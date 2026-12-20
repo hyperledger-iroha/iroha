@@ -39,7 +39,7 @@ async function pending(nativeWallet, trustedToriiClient, requestId, operation) {
 
 export async function approvePendingStockRequest(nativeWallet, trustedToriiClient, requestId) {
   const { payloadBytes, pins, wallet } = await pending(
-    nativeWallet, trustedToriiClient, requestId, "SettleGameSessionV1",
+    nativeWallet, trustedToriiClient, requestId, "SettleStockSessionV1",
   );
   return approveStockSettlementInWalletV1(payloadBytes, pins, {
     ...wallet, verifySettlement: input => nativeWallet.verifyStockSettlement(requestId, input),

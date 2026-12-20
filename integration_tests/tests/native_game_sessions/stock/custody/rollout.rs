@@ -113,7 +113,7 @@ async fn run_rollout() -> Result<()> {
         let approved = Pricing::OneXor
             .prepare(
                 &payer,
-                SettleGameSessionV1::new(source.session_id, proof, outcome),
+                SettleStockSessionV1::new(source.session_id, proof, outcome),
             )
             .await?;
         rollout.submit(&payer, &approved, 11, &lower).await?;

@@ -510,13 +510,13 @@ the output row each have an independent 1 MiB limit. [Sumeragi consumer
 qualification](specs/sumeragi_pq_finality.md) remains open for the combined
 native and SDK release.
 
-The daemon and Nexus harness build with the optimized compiler settings, but
-both exceed the 20-minute target. On macOS with Cargo's default job count,
-both `local-release` builds exceeded the 13 GiB per-compiler ceiling in Core.
-The four-job `local-release` and one-job `release` builds stayed below the
-ceiling. Other feature combinations and the complete release remain
-unqualified. Complete Core unit tests and fresh native network consumers
-still require the same repaired candidate.
+The daemon and Nexus harness both exceed the 20-minute build target.
+On macOS, Core exceeded the 13 GiB per-compiler ceiling for both
+`local-release` builds with four jobs as well as with Cargo's default job
+count. The earlier one-job `release` builds stayed below the ceiling.
+Other feature combinations and the complete release remain unqualified.
+Complete Core unit tests and fresh native network consumers still require
+the same repaired candidate.
 The earlier eighteen-target Core/Kagami build and all 262 selected native
 executions passed with their recorded source and artifacts; they do not qualify
 the changed combined candidate. They account for all original
@@ -759,11 +759,11 @@ passes.
   RS16 availability at whole-node/network scope, DS-local State/AMX and E+2/beacon
   custody. All six [staking scenarios](specs/staking_validator_completion.md)
   pass with the harness, daemon, ceremony executable and broker built from a
-  clean checkout of `68c202cbe3`. They cover paid 4→7→4 rotation, nomination exit,
+  clean checkout of `8497accf5b`. They cover paid 4→7→4 rotation, nomination exit,
   a slash during unbonding, remainder withdrawal, restart, retention and
   readiness renewal. Historical lots and suspended readiness require governed
-  adoption. Funded claims need
-  thirty days of enactment notice and a closed earning month on a real network.
+  adoption. Funded claims need thirty days of enactment notice and a closed
+  earning month on a real network.
 - **Privacy/crypto:** no retained joint X509 maximum run for the current
   profile qualifies the 300-second deadline and all resource limits.
   Current Linux address-space enforcement, complete platform/delivery checks,

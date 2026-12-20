@@ -502,6 +502,7 @@ impl_direct_instruction_box!(crate::isi::game::JoinGameSessionV1);
 impl_direct_instruction_box!(crate::isi::game::StartGameSessionV1);
 impl_direct_instruction_box!(crate::isi::game::CommitGameCheckpointV1);
 impl_direct_instruction_box!(crate::isi::game::CommitStockCheckpointV1);
+impl_direct_instruction_box!(crate::isi::game::SettleStockSessionV1);
 impl_direct_instruction_box!(crate::isi::game::ChallengeGameSessionV1);
 impl_direct_instruction_box!(crate::isi::game::CommitGameInputsV1);
 impl_direct_instruction_box!(crate::isi::game::RevealGameInputsV1);

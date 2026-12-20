@@ -160,7 +160,6 @@ pub fn install_for_test(world: &mut crate::state::World) {
         catalog::{MigrationStep, additions::RUNTIME_LIFECYCLE},
         change_set::PublishedDefinitions,
     };
-    use crate::state::StorageReadOnly as _;
     use iroha_data_model::runtime::obligation::{MigrationRecordV1, MigrationStatusV1};
 
     assert!(world.game_sessions.view().is_empty());

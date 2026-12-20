@@ -498,11 +498,9 @@ impl Collector {
         type Encoder<'a> = dyn Fn(&mut dyn Write) -> Result<(), norito::core::Error> + 'a;
         let key = |writer: &mut dyn Write| bare(key, writer);
         let value = value.map(|value| move |writer: &mut dyn Write| encode(value, writer));
-        self.row(
-            undo,
-            &key as &Encoder<'_>,
-            value.as_ref().map(|encode| encode as &Encoder<'_>),
-        )
+        let key: &Encoder<'_> = &key;
+        let value = value.as_ref().map(|encode| -> &Encoder<'_> { encode });
+        self.row(undo, key, value)
     }
 
     /// Borrowed semantic storage; the concrete owning module supplies its exact encoder.

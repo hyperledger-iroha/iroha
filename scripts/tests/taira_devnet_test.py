@@ -5863,7 +5863,9 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertIn("-p iroha_torii --bin attachment_sanitizer", rendered)
         self.assertNotIn("external-software-signer-bin", rendered)
         self.assertIn("--locked", command)
-        self.assertNotIn("--features", command)
+        self.assertEqual(command[command.index("--features") + 1].split(","), [
+            "iroha_torii/zk-proof-tags", "irohad/telegram-alerts", "irohad/profiling-endpoint",
+        ])
 
         for retired in ("--no-build", "--bin-dir"):
             with contextlib.redirect_stderr(io.StringIO()):

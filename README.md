@@ -348,8 +348,8 @@ tab.
 
 For a history-compatible release, use the [Taira updater](./docs/source/taira_release.md#updating-an-initialized-testnet).
 `--plan-only` previews the change offline and `--deploy` stages, verifies
-and installs every release binary. Check the [current cutover status](./status.md)
-before updating. A fresh network uses the [signed reset workflow](./configs/soranexus/taira/README.md).
+and installs every release binary. The [current cutover](./status.md#deployment-state)
+requires a fresh genesis through the [signed reset workflow](./configs/soranexus/taira/README.md#public-reset).
 
 Start a disposable four-validator Taira network with
 `python3 scripts/taira_devnet.py up --inrou-canary-dir <owner-only-workspace>`;

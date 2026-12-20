@@ -30,8 +30,8 @@ ARG VERGEN_GIT_SHA=""
 # An image starts one daemon: `iroha3d` for the single and nexus profiles and
 # `iroha3d_taira` for taira. Each links the whole daemon, about 66 CPU-minutes
 # and 9-14 GiB of compiler memory with ThinLTO, so the image builds only the
-# daemon its CONFIG_PROFILE starts, plus every binary BINARIES names; list the
-# other daemon there to ship both. Every binary builds in one Cargo invocation:
+# daemon its CONFIG_PROFILE starts, its required helpers and every additional
+# binary BINARIES names. Every binary builds in one Cargo invocation:
 # each invocation resolves its own feature graph, so a separate build compiled
 # iroha_core, iroha_data_model, ivm and about 70 other units a second time.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -44,12 +44,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     export CARGO_TARGET_DIR=/cargo-target; \
     mkdir -p /outbin; \
     case "${CONFIG_PROFILE}" in \
-        single|nexus) profile_daemon=iroha3d ;; \
-        taira) profile_daemon=iroha3d_taira ;; \
+        single|nexus) profile_daemon=iroha3d; profile_binaries="" ;; \
+        taira) profile_daemon=iroha3d_taira; \
+            profile_binaries="iroha sorafs-node kagami attachment_sanitizer iroha-taira-connect taira_bootle_lantern_broker sorafs_governance_dag sorafs_external_software_signer" ;; \
         *) echo "Unsupported CONFIG_PROFILE ${CONFIG_PROFILE}" >&2; exit 1 ;; \
     esac; \
     build_bins="${profile_daemon}"; \
-    for bin in ${BINARIES}; do \
+    for bin in ${profile_binaries} ${BINARIES}; do \
         case " ${build_bins} " in *" ${bin} "*) ;; *) build_bins="${build_bins} ${bin}" ;; esac; \
     done; \
     if [ "${USE_PREBUILT}" = "1" ]; then \
@@ -68,7 +69,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         if [ "${PROFILE}" = "dev" ] || [ "${PROFILE}" = "test" ]; then \
             cargo_target_profile_dir="debug"; \
         fi; \
-        set -- cargo ${CARGOFLAGS} build --locked --profile "${PROFILE}" --features "${FEATURES}"; \
+        if [ "${CONFIG_PROFILE}" = "taira" ]; then \
+            set -- cargo ${CARGOFLAGS} build --locked --profile "${PROFILE}" --features "${FEATURES}" \
+                --features "iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint" \
+                -p irohad -p iroha_cli -p sorafs_node -p iroha_kagami -p iroha_torii; \
+        else \
+            set -- cargo ${CARGOFLAGS} build --locked --profile "${PROFILE}" --features "${FEATURES}"; \
+        fi; \
         for bin in ${build_bins}; do \
             set -- "$@" --bin "${bin}"; \
         done; \

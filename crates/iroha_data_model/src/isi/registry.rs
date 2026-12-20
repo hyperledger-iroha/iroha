@@ -687,6 +687,7 @@ mod tests {
         crate::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1::WIRE_ID,
         crate::governance::anonymous_ballot::RegisterParliamentCredentialV1::WIRE_ID,
         game::CommitStockCheckpointV1::WIRE_ID,
+        game::SettleStockSessionV1::WIRE_ID,
         "iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal",
         crate::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1::WIRE_ID,
         crate::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1::WIRE_ID,

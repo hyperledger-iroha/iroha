@@ -1,21 +1,21 @@
 import Iroha.Isi.Game.SoundMoney
 
-/-! The invariant over every reachable state of the thirteen game-session instructions (the item
+/-! The invariant over every reachable state of the game-session instructions (the item
 wager included), at arbitrary block heights. -/
 
 namespace Iroha.Isi.Game
 variable {caller : AccountId} {entryPolicy : EntryPolicy}
 variable {A : Type} {c : Crypto} {net : Nat} {k : Kernel A}
 
-theorem settle_sound {h id : Nat} {p : Proof} {o : Outcome} {w w' : World (State A)}
+theorem settle_sound {route : SessionRoute} {h id : Nat} {p : Proof} {o : Outcome} {w w' : World (State A)}
     (hk : k.Clean c net) (hS : Sound c net w)
-    (hr : (settle ⟨h, net, c, k, caller, entryPolicy⟩ id p o).run w = .ok ((), w')) : Sound c net w' := by
+    (hr : (settle ⟨h, net, c, k, caller, entryPolicy⟩ route id p o).run w = .ok ((), w')) : Sound c net w' := by
   obtain ⟨s, t, m, hs, hg, hp, _, rfl⟩ := settle_ok.1 hr
   have hs' := rooted_lookup hS hs
   have hph : s.phase.closed = false := by
     simp only [settleGuards, List.cons_append, List.nil_append, passed_cons, Bool.or_eq_true,
       beq_iff_eq] at hg
-    rcases hg.1 with (x | x) | x <;> rw [x] <;> rfl
+    rcases hg.2.2.1 with (x | x) | x <;> rw [x] <;> rfl
   have tb := withReceipt_tables ⟨h, net, c, k, caller, entryPolicy⟩ w.fam p
   have hS' : Sound c net { w with fam := withReceipt ⟨h, net, c, k, caller, entryPolicy⟩ w.fam p } :=
     hS.same_tables tb.1 tb.2.1 rfl
@@ -118,7 +118,8 @@ inductive Step (c : Crypto) (net : Nat) (k : Kernel A) : World (State A) → Wor
   | reveal {w v} (h who policy a) : (reveal ⟨h, net, c, k, who, policy⟩ a).run w = .ok ((), v) → Step c net k w v
   | deadline {w v} (h who policy id) :
       (advanceDeadline ⟨h, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
-  | settle {w v} (h who policy id p o) : (settle ⟨h, net, c, k, who, policy⟩ id p o).run w = .ok ((), v) → Step c net k w v
+  | settle {w v} (h who policy route id p o) :
+      (settle ⟨h, net, c, k, who, policy⟩ route id p o).run w = .ok ((), v) → Step c net k w v
   | expire {w v} (h who policy id) : (expire ⟨h, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
   | claim {w v} (h who policy a) : (claim ⟨h, net, c, k, who, policy⟩ who a).run w = .ok ((), v) → Step c net k w v
   | profile {w v} (h who policy id) :
@@ -142,7 +143,7 @@ theorem step_sound (hk : k.Clean c net) {w v : World (State A)} (hS : Sound c ne
   | commit h who _ a hr => exact commitInputs_sound hS hr
   | reveal h who _ a hr => exact reveal_sound hS hr
   | deadline h who _ id hr => exact advanceDeadline_sound hS hr
-  | settle h who _ id p o hr => exact settle_sound hk hS hr
+  | settle h who _ _ id p o hr => exact settle_sound hk hS hr
   | expire h who _ id hr => exact expire_sound hk hS hr
   | claim h who _ a hr => exact claim_sound hk hS hr
   | profile h who _ id hr => exact registerProfile_sound hS hr

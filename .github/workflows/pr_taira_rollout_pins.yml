@@ -5,6 +5,19 @@ on:
     branches: [main]
     paths:
       - "Cargo.lock"
+      - "Dockerfile"
+      - "crates/iroha_cli/src/taira.rs"
+      - "crates/iroha_cli/src/taira_public_reset*.rs"
+      - "crates/iroha_cli/src/taira_dataspace_runtime_update.rs"
+      - "crates/irohad/bins/Cargo.toml"
+      - "crates/iroha_cli/bins/Cargo.toml"
+      - "crates/iroha_torii/Cargo.toml"
+      - "crates/iroha_kagami/Cargo.toml"
+      - "crates/sorafs_node/Cargo.toml"
+      - "scripts/taira_*.py"
+      - "scripts/check_release_feature_graph.py"
+      - "scripts/tests/taira_update_test.py"
+      - "scripts/tests/taira_disk_capacity_test.py"
       - "configs/soranexus/taira/privacy_bootstrap_plan.json"
       - "configs/soranexus/taira/privacy_rollout_plan_v1.json"
       - "configs/soranexus/taira/config.toml"
@@ -32,6 +45,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.11"
+      - name: Check complete Taira release coverage without Cargo or SSH
+        run: |
+          python3 -B scripts/tests/taira_update_test.py CanonicalUpdateContractTests ArtifactPreparationPhaseTests
+          python3 -B scripts/tests/taira_disk_capacity_test.py CoreDerivationTests
       - name: Check that the rollout plan pins the exact Cargo.lock
         run: python3 scripts/update_taira_privacy_rollout_pins.py --check
       - name: Exercise the pin generator

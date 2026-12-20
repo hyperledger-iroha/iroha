@@ -1,10 +1,11 @@
 # Stock replay formal review
 
-The governed release gives `CommitStockCheckpointV1` its own instruction
-and retains the two-field certificate in `CommitGameCheckpointV1`. The
-[play model](../../formal/lean/Iroha/Isi/Game/Play.lean) distinguishes the
+The governed release adds distinct `CommitStockCheckpointV1` and
+`SettleStockSessionV1` instructions. This preserves the two-field certificate
+in `CommitGameCheckpointV1` and the installed charge for `SettleGameSessionV1`.
+The [play model](../../formal/lean/Iroha/Isi/Game/Play.lean) distinguishes the
 wire identity from the root's selection. A new build and catalog check
-must include both instruction registrations.
+must include both Stock registrations and both installed instructions.
 
 ## Earlier review scope
 
@@ -12,7 +13,7 @@ The earlier focused Lean check covered 14 game instructions and 82 catalog
 obligations. It used Lean 4.30.0 at commit
 `d024af099ca4bf2c86f649261ebf59565dc8c622`. It covered 51 Rust source
 items, including the paid Stock entry guards. The full repository catalog
-was outside this check. These numbers predate the separate Stock instruction
+was outside this check. These numbers predate the separate Stock instructions
 and do not qualify the governed release.
 
 The following 22 [previously pinned Rust items](../../formal/lean/anchors.json)

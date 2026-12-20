@@ -78,8 +78,10 @@ test("the generic signing prompt refuses settlement even in mixed instruction li
   const proof = value("ExecutionProofEnvelopeV1");
   const session_id = proof.statement.session_id;
   const settlement = { SettleGameSessionV1: { session_id, proof, outcome: value("GameOutcomeV1") } };
+  const stock = { SettleStockSessionV1: settlement.SettleGameSessionV1 };
   const claim = { ClaimGamePayoutV1: { ...value("ClaimGamePayoutV1"), destination: ISSUER } };
-  for (const instructions of [[settlement], [{ StartGameSessionV1: { session_id } }, settlement], [claim]]) {
+  const start = { StartGameSessionV1: { session_id } };
+  for (const instructions of [[settlement], [start, settlement], [stock], [start, stock], [claim]]) {
     const draft = draftFor(instructions);
     assert.throws(
       () => reviewTransactionPayload(draft.payloadBytes, { networkId: NETWORK_ID, authority: ISSUER }),

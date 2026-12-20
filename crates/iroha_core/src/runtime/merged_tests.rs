@@ -172,10 +172,10 @@ fn supported_pairs_source() -> String {
     // Both lifecycle roots after the release's activation of the anonymous Parliament family,
     // as Taira's bootstrap certificate schedules it: the family's four wires gain their own
     // owner and the lifecycle bundle is replaced under the composed services.
+    let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+        iroha_crypto::Hash::new(b"lifecycle SDK catalog pins"),
+    ));
     let activate = |module: &str, selection: &RootSelectionV1| {
-        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
-            iroha_crypto::Hash::new(b"lifecycle SDK catalog pins"),
-        ));
         builder
             .activation(
                 module,
@@ -232,6 +232,57 @@ fn supported_pairs_source() -> String {
         assert_eq!(all, activate(c10, &contract));
         selections.extend([registered, lifecycle, contract, both, all]);
     }
+    // Pin the exact cutover bindings, including both Spartan orders. Staging
+    // leaves the existing bindings unchanged, as does retirement after drain.
+    let migrate = |selection: &RootSelectionV1| {
+        use catalog::MigrationStep::{CutOver, Retire, Start};
+
+        let mut current = selection.clone();
+        for (height, step) in [(21, Start), (22, CutOver), (23, Retire)] {
+            let change = builder
+                .migration_step(
+                    stock_replay::MIGRATION,
+                    step,
+                    &current,
+                    &builder.definitions,
+                    network,
+                    height,
+                    [0x73; 32],
+                )
+                .unwrap();
+            let next = change
+                .apply(&current, &builder.definitions)
+                .unwrap()
+                .selection;
+            assert_eq!(builder.unsupported(&next), None);
+            if step != CutOver {
+                assert_eq!(current.bindings, next.bindings);
+            }
+            assert_eq!(owners(&next).unwrap().stock.is_some(), step != Start);
+            current = next;
+        }
+        current
+    };
+    let mut replay: Vec<_> = selections
+        .iter()
+        .filter(|selection| owners(selection).unwrap().kernel.is_some())
+        .map(migrate)
+        .collect();
+    assert_eq!(replay.len(), 16);
+    let staged_spartan = [&selections[4], &selections[5]].map(|root| activate(kernel, root));
+    for (root, staged) in selections[2..4].iter().zip(&staged_spartan) {
+        let after = migrate(staged);
+        let before = migrate(&activate(kernel, root));
+        assert_eq!(after, activate(spartan, &before));
+        let spartan_owners = owners(&after).unwrap();
+        let ledger = spartan_owners.spartan.unwrap();
+        let association = &catalog.spartan_predecessors[&spartan_owners.lifecycle];
+        assert_eq!(association.implementation, ledger);
+        assert_eq!(catalog.spartan_composition(&ledger), Some(association));
+        replay.push(after);
+    }
+    selections.extend(replay);
+    selections.extend(staged_spartan);
     let mut source = String::from(
         "// Generated from the release catalog by regenerate_merged_lifecycle_supported_pairs.\n\
          // Services, native lifecycle implementation and Norito hash of all ordered bindings.\n\

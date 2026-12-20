@@ -56,12 +56,13 @@ def theProof : Proof := ⟨1, 0, ⟨0, 3, 5, 9, 6, 11, 17⟩, []⟩
 def outcome : Outcome := ⟨2, [0], []⟩
 
 /-- Alice wins the whole pool of 200. -/
-theorem settle_succeeds : (settle ctx 3 theProof outcome).succeeds proving = true := by decide +kernel
+theorem settle_succeeds : (settleGameSession ctx 3 theProof outcome).succeeds proving = true := by
+  decide +kernel
 witness "iroha.instruction.v1::game::SettleGameSessionV1" := settle_succeeds
 
 /-- The asset family defers the payout, so alice's award of 200 stays claimable. -/
 def deferred : World (State Unit) :=
-  after (settle { ctx with kernel := deferring } 3 theProof outcome) proving
+  after (settleGameSession { ctx with kernel := deferring } 3 theProof outcome) proving
 
 theorem claim_succeeds : (claim ctx alice ⟨3, 0, 200, alice⟩).succeeds deferred = true := by
   decide +kernel
@@ -74,7 +75,9 @@ authorization boundary independently of the concrete replay implementation. -/
 def stockCtx : Ctx Unit :=
   { ctx with policy := ⟨none, .admitting⟩, crypto := { crypto with
       compiled := fun i => some ⟨i, false⟩
-      validStockPrefix := fun _ b data => b.tick == 6 && data == List.replicate 12 1 } }
+      validStockPrefix := fun _ b data => b.tick == 6 && data == List.replicate 12 1
+      verifyStockReplay := fun p s o =>
+        p.payload == List.replicate 52 7 && s.profile == 1 && o.tick == 6 } }
 
 def stockLobbyWith (stake : Nat) : World (State Unit) :=
   let m := { manifest with profile := 1, maxTicks := 8100, batchTicks := 6, maxInput := 12 }
@@ -154,6 +157,34 @@ theorem stock_checkpoint_rejects_short_signatures :
 theorem stock_checkpoint_rejects_wrong_submitter :
     (commitStockCheckpoint { stockCtx with relayer := ⟨77⟩ } (stockPrefix ⟨3309, 0⟩)).succeeds
       stockStarted = false := by
+  decide +kernel
+
+def stockProving : World (State Unit) :=
+  let a := stockPrefix ⟨3309, 0⟩
+  let certificate := { a.checkpoint with body := { a.checkpoint.body with terminal := true } }
+  after (commitStockCheckpoint stockCtx { a with checkpoint := certificate }) stockStarted
+
+def stockProof : Proof := { theProof with profile := 1, payload := List.replicate 52 7 }
+def stockOutcome : Outcome := { outcome with tick := 6 }
+
+/-- The proof of a selected terminal history can still settle after admission closes. -/
+theorem stock_settlement_succeeds :
+    (settleStockSession restrictedStockCtx 3 stockProof stockOutcome).succeeds stockProving = true := by
+  decide +kernel
+witness "iroha.instruction.v1::game::SettleStockSessionV1" := stock_settlement_succeeds
+
+theorem settlement_requires_the_correct_selected_wire :
+    (settleGameSession stockCtx 3 stockProof stockOutcome).succeeds stockProving = false ∧
+    (settleStockSession stockCtx 3 theProof outcome).succeeds proving = false ∧
+    (settleStockSession { stockCtx with policy := ⟨none, .dormant⟩ } 3 stockProof stockOutcome).succeeds
+      stockProving = false := by
+  decide +kernel
+
+theorem stock_settlement_rechecks_authority_and_history :
+    (settleStockSession { stockCtx with relayer := ⟨77⟩ } 3 stockProof stockOutcome).succeeds
+      stockProving = false ∧
+    (settleStockSession stockCtx 3 { stockProof with payload := [] } stockOutcome).succeeds
+      stockProving = false := by
   decide +kernel
 
 end Iroha.Isi.Witness.Game

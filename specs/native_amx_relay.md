@@ -302,9 +302,24 @@ tip in its original pending slot. A generic later prefix cannot replace inspecti
 earlier blocks for this exact effect. The captured tip advances only after that finite
 scan completes. A local refusal is neither absence nor delivery. A retained positive
 checkpoint is reauthenticated under the original genesis and its exact successful
-effect is checked before recovery reports success. Another carrier's successful effect still requires independent recovery of
-any original local signed carrier before pending slots retire. Restart reconstructs
-the same source deliveries and reauthenticates their bounded progress.
+effect is checked before recovery reports success. Under the matching observation
+lease, an independently verified success advances the authority barrier even if
+the original local signed carrier remains unresolved. Its workflow, fee identity
+and pending slots still require independent outcome recovery before retirement.
+Restart reconstructs the same source deliveries and reauthenticates their bounded
+progress.
+
+If status overstated the tip, a later hint equal to the inspected height lets the
+ordinary workflow checks resume at that verified prefix. This leaves the stored
+target and proof intact. A missing successor, a lower hint or a failed proof
+cannot establish a miss. Neither a hint nor a miss proves an execution or grants
+permission to retry.
+
+When a completed negative scan sees a higher tip and an original signed carrier
+exists, the relay first publishes the new finite target under the original
+checkpoint digest. It then checks the exact local identity read-only, sharing
+the same proof budget. With one read per visit, the next visit resumes the
+unfinished effect scan even across restart and continued destination growth.
 
 The two-bank acceptance cases run one four-validator Global root and two
 independent four-validator bank roots. Run the [network checks](../integration_tests/README.md#autonomous-two-bank-amx-acceptance)

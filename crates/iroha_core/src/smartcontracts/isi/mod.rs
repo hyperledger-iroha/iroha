@@ -378,6 +378,7 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::game::RegisterExecutionProofProfileV1>,
     dispatch_instruction::<iroha_data_model::isi::game::VerifyExecutionProofV1>,
     dispatch_instruction::<iroha_data_model::isi::game::SettleGameSessionV1>,
+    dispatch_instruction::<iroha_data_model::isi::game::SettleStockSessionV1>,
     dispatch_instruction::<iroha_data_model::isi::game::OpenGameSessionV1>,
     dispatch_instruction::<iroha_data_model::isi::game::JoinGameSessionV1>,
     dispatch_instruction::<iroha_data_model::isi::game::StartGameSessionV1>,
@@ -1591,6 +1592,7 @@ mod registry_dispatch_tests {
         assert_native_registration::<game::RegisterExecutionProofProfileV1>();
         assert_native_registration::<game::VerifyExecutionProofV1>();
         assert_native_registration::<game::SettleGameSessionV1>();
+        assert_native_registration::<game::SettleStockSessionV1>();
         assert_native_registration::<game::OpenGameSessionV1>();
         assert_native_registration::<game::JoinGameSessionV1>();
         assert_native_registration::<game::StartGameSessionV1>();

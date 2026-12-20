@@ -282,6 +282,9 @@ STAGES = (
         "taira_public_reset::config::tests::config_rebase_preserves_caller_offset_and_rejects_writable_or_unlinked_descriptors",
         "taira_public_reset::host::tests::config_upload_admission_requires_owner_private_artifact_mode",
         "taira_public_reset::executor_model::tests::shared_validator_artifacts_are_hashed_once_per_local_source",
+        "taira_public_reset::executor_model::tests::every_guest_release_binary_is_mandatory_and_shared",
+        "taira_public_reset::history::tests::sealed_validator_artifacts_are_historical_proof_only",
+        "taira_dataspace_deploy::runtime_update::tests::runtime_transition_requires_every_ordered_release_artifact",
         "taira_public_reset::executor_model::tests::shared_artifact_declarations_must_agree_on_content_size_and_mode",
         "taira_public_reset::executor_model::tests::shared_artifact_descriptor_clone_rejects_path_identity_drift",
         "taira_public_reset::inputs::tests::fresh_output_is_private_durable_and_never_overwrites_or_follows_a_symlink",
@@ -715,7 +718,9 @@ DISPATCHER_TRANSITION_STAGES = (("reversible dispatcher upgrade and native plan 
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_derives_guards_without_changing_existing_trust_or_roles",
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_staging_publication_crashes_resume_only_owned_prefixes",
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_inode_scan_rejects_alias_executable_own_fd_and_maps",
+    "taira_public_reset::host::dispatcher_transition::prepare::topology::tests::candidate_binaries_map_the_complete_import_to_the_validator_release",
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_requires_complete_qualified_transfer_producer_join",
+    "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_requires_every_release_binary_in_order_from_its_package",
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_artifact_target_matches_each_preparation_record",
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_requires_exact_candidate_target_elf_header",
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_prepare_reuses_current_typed_split_source_bindings",
@@ -1346,7 +1351,14 @@ TORII_UNIT_STAGES = (("released State snapshots and exact canonical outcome auth
     'tests_runtime_handlers::canonical_outcome_authentication_error_cannot_fall_back_to_terminal_cache',
 )), ) + TORII_UNIT_STAGES
 
-SIGNER_FEATURE = "irohad/external-software-signer-bin"
+# Independent exact audit of the shipping selection. Captured checks never
+# import another controller from the mutable checkout.
+SHIPPING_FEATURES = (
+    "irohad/external-software-signer-bin",
+    "iroha_torii/zk-proof-tags",
+    "irohad/telegram-alerts",
+    "irohad/profiling-endpoint",
+)
 HARNESS_TARGETS = {
     'norito-exact-field': ('native retained canonical sequence custody', 'exact_field_streaming_allocations', 'test', ['-p', 'norito', '--test', 'exact_field_streaming_allocations']),
     'primitives-quantity': ('native retained canonical Quantity custody', 'iroha_primitives', 'lib', ['-p', 'iroha_primitives', '--lib']),
@@ -1398,6 +1410,9 @@ DEPLOY_STAGES = (("native generated genesis and Sora network profiles", (
     "genesis::staging::tests::default_genesis_staging_authenticates_catalog_and_reproduces_signed_context",
     "sora_network::tests::generated_taira_genesis_grants_deployment_only_to_generated_client",
     "sora_network::tests::canonical_taira_generation_binds_four_runtime_signers_to_validator_peers",
+    "sora_network::tests::parent_admission_is_enabled_for_taira_and_disposable_global_roots",
+    "sora_network::tests::canonical_taira_seated_genesis_stays_within_bootstrap_network_inputs",
+    "sora_network::private_beacon_launch_tests::private_beacon_state_rejects_serving_roots_and_linked_candidate_storage",
     "sora_network::tests::localnet_runtime_bundle_separates_ledger_and_http_operator_custody",
     "sora_network::tests::generated_nexus_localnet_serves_xor_faucet_from_client_signer",
     "sora_network::tests::private_dataspace_manifests_use_the_selected_lane_alias",
@@ -1746,11 +1761,12 @@ def shipping_harnesses(root: Path) -> tuple[str, ...]:
                 raise CheckError("shipping binary requires an existing explicit source path: " + name)
             features = manifest.get("features", {})
             enabled, pending = set(), list(features.get("default", []))
-            if matches[0] == "sorafs-signer":
-                owner, feature = SIGNER_FEATURE.split("/")
-                if package != owner or feature not in features:
-                    raise CheckError("missing shipping software signer feature")
-                pending.append(feature)
+            for qualified in SHIPPING_FEATURES:
+                owner, feature = qualified.split("/")
+                if package == owner:
+                    if feature not in features:
+                        raise CheckError("missing shipping feature: " + qualified)
+                    pending.append(feature)
             while pending:
                 feature = pending.pop()
                 if feature not in enabled:
@@ -3065,7 +3081,7 @@ class CargoBuildProgress:
 
 
 def native_harness_selection(harnesses: tuple[str, ...]) -> list[str]:
-    """Share the package/target/default-feature union for check and build.
+    """Share the package, target and feature selection for check and build.
 
     Cargo applies --lib to every selected package; requested harnesses are the
     qualification census, not an exact count of compiler targets. Progress uses
@@ -3095,7 +3111,8 @@ def native_harness_selection(harnesses: tuple[str, ...]) -> list[str]:
     # must not decide whether required cryptographic regressions exist.
     selected_features = []
     if "sorafs-signer" in harnesses:
-        selected_features.append(SIGNER_FEATURE)
+        selected_features.extend(feature for feature in SHIPPING_FEATURES
+                                 if feature.partition("/")[0] in packages)
     if "data-model" in harnesses:
         selected_features.append("iroha_data_model/transparent_api")
     if "torii-lifecycle" in harnesses:
@@ -3202,6 +3219,20 @@ def check_test_harnesses(root: Path, env: dict[str, str], *,
           + "full harness compilation remains required", flush=True)
 
 
+def require_shipping_binary_features(package: str, name: str, event: dict) -> None:
+    """Confirm that Cargo actually enabled the selected features for this executable."""
+    prefix = package + "/"
+    required = {flag.removeprefix(prefix) for flag in SHIPPING_FEATURES if flag.startswith(prefix)}
+    if not required:
+        return
+    features = event.get("features")
+    if not isinstance(features, list) or not all(isinstance(item, str) for item in features):
+        raise CheckError("Cargo omitted shipping binary features for " + name)
+    missing = required.difference(features)
+    if missing:
+        raise CheckError(f"Cargo omitted required features for {name}: " + ", ".join(sorted(missing)))
+
+
 def check_shipping_binaries(root: Path, env: dict[str, str], lock_fds: tuple[int, ...]) -> None:
     """Check the authoritative production graph without test/dev feature unification.
 
@@ -3214,13 +3245,9 @@ def check_shipping_binaries(root: Path, env: dict[str, str], lock_fds: tuple[int
     selection = native_harness_selection(harnesses)
     if any(HARNESS_TARGETS[name][2] != "bin" for name in harnesses):
         raise CheckError("shipping metadata requires only authoritative binary targets")
-    requested = {("bin", HARNESS_TARGETS[name][1]) for name in harnesses}
-    fixture_features = {
-        "iroha_core": "iroha-core-tests",
-        "iroha_core_zk": "test-utils",
-        "iroha_core_privacy": "test-utils",
-        "iroha_torii": "test-fixtures",
-    }
+    owners = {HARNESS_TARGETS[name][1]: HARNESS_TARGETS[name][3][1] for name in harnesses}
+    requested = {("bin", name) for name in owners}
+    feature_error: CheckError | None = None
     command = [env["CARGO"], "--config", str(root / ".cargo/config.toml"), "check", "--keep-going",
                "--manifest-path", str(root / "Cargo.toml"), "--locked", "--offline",
                *selection, "--message-format=json-render-diagnostics"]
@@ -3242,24 +3269,34 @@ def check_shipping_binaries(root: Path, env: dict[str, str], lock_fds: tuple[int
                 continue
             target, profile = event.get("target"), event.get("profile")
             if (isinstance(target, dict) and isinstance(target.get("name"), str)
-                    and target["name"] in fixture_features
+                    and target["name"] in PRODUCTION_LIBRARY_FORBIDDEN_FEATURES
                     and isinstance(target.get("kind"), list) and "lib" in target["kind"]):
                 features = event.get("features")
                 if not isinstance(features, list) or not all(isinstance(feature, str) for feature in features):
-                    raise CheckError("shipping metadata omitted production library features: " + target["name"])
-                forbidden = fixture_features[target["name"]]
+                    feature_error = feature_error or CheckError(
+                        "shipping metadata omitted production library features: " + target["name"])
+                    continue
+                forbidden = PRODUCTION_LIBRARY_FORBIDDEN_FEATURES[target["name"]]
                 if forbidden in features:
-                    raise CheckError(f"shipping metadata enabled forbidden fixture feature: {target['name']}/{forbidden}")
+                    feature_error = feature_error or CheckError(
+                        f"shipping metadata enabled forbidden fixture feature: {target['name']}/{forbidden}")
             if (isinstance(target, dict) and isinstance(profile, dict)
                     and profile.get("test") is False and isinstance(target.get("kind"), list)
                     and isinstance(target.get("name"), str)
                     and "bin" in target["kind"] and ("bin", target.get("name")) in requested):
+                try:
+                    require_shipping_binary_features(owners[target["name"]], target["name"], event)
+                except CheckError as error:
+                    # Drain Cargo's output before reporting an incomplete build.
+                    feature_error = feature_error or error
                 observed.add(("bin", target["name"]))
         code = child.wait()
     elapsed = time.monotonic() - started
     progress.report(f"Cargo exited {code}")
     if code:
         raise CheckError(f"shipping metadata check failed (exit {code}, {elapsed:.1f}s)")
+    if feature_error is not None:
+        raise feature_error
     missing = sorted(name for kind, name in requested - observed)
     if missing:
         raise CheckError("shipping metadata check omitted production binary targets: " + ", ".join(missing))
@@ -3275,7 +3312,7 @@ PRODUCTION_LIBRARY_FORBIDDEN_FEATURES = {
 
 
 def observe_shipping_production_library(event: dict, observed: set[str]) -> None:
-    """Audit Core/proof/privacy/Torii features in the required default-feature build stream.
+    """Audit Core/proof/privacy/Torii features in the shipping build stream.
 
     Cargo reports fresh and rebuilt compiler artifacts alike. A missing library
     report is an evidence failure, even when every binary artifact is present.
@@ -4211,11 +4248,12 @@ def compile_network_binaries(root: Path, env: dict[str, str], lock_fds: tuple[in
             _, name, _, arguments = HARNESS_TARGETS[selection]
             expected[name] = ("iroha" if name == "iroha" else selection, arguments[1])
     packages = tuple(dict.fromkeys(package for _, package in expected.values()))
+    shipping_features = SHIPPING_FEATURES if "sorafs_external_software_signer" in expected else ()
     command = [env["CARGO"], "--config", str(root / ".cargo/config.toml"), "build",
                "--manifest-path", str(root / "Cargo.toml"), "--locked", "--offline",
                *(argument for package in packages for argument in ("-p", package)),
                *(argument for name in expected for argument in ("--bin", name)),
-               *(["--features", SIGNER_FEATURE] if "sorafs_external_software_signer" in expected else []),
+               *(["--features", ",".join(shipping_features)] if shipping_features else []),
                *(["--features", "irohad/test-network-private-settlement-route-control"] if settlement_route_control else []),
                *(["--features", "irohad/test-network-disposable-broker"] if disposable_broker else []),
                "--message-format=json-render-diagnostics"]
@@ -4257,6 +4295,8 @@ def compile_network_binaries(root: Path, env: dict[str, str], lock_fds: tuple[in
                 if (isinstance(name, str) and name in expected and "bin" in target.get("kind", [])
                         and event.get("profile", {}).get("test") is False
                         and isinstance(executable, str) and executable):
+                    if shipping_features:
+                        require_shipping_binary_features(expected[name][1], name, event)
                     if name in artifacts and artifacts[name] != executable:
                         raise CheckError("native network binary has conflicting Cargo artifacts")
                     record = native_artifact_record(event)

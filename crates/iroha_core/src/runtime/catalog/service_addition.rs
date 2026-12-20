@@ -80,6 +80,9 @@ impl ReleaseCatalog {
     /// Match the auxiliary bindings of a compact trigger witness to the exact
     /// implementations and interfaces compiled for this services profile.
     pub(crate) fn supports_lifecycle_bindings(&self, selection: &RootSelectionV1) -> bool {
+        if self.unsupported_stock(selection).is_some() {
+            return false;
+        }
         let profile = selection.services_profile;
         let matches = |family: additions::Addition,
                        compiled: Option<&AdditionDefinitions>,
@@ -303,6 +306,7 @@ impl ReleaseCatalog {
             // lifecycle tables first. This publishes no extra descriptor and installs
             // neither the registry nor its independently governed contract bridge.
             if (module == additions::IVM_C10.module
+                || module == additions::RUNTIME_RETIREMENT.module
                 || module == additions::PARLIAMENT_ANONYMOUS.module)
                 && let Some(mut lifecycle) =
                     self.runtime_lifecycle_compositions.get(profile).cloned()
@@ -361,6 +365,40 @@ impl ReleaseCatalog {
         let failure = |reason: &str| CatalogError::Addition {
             module: composition.addition.module.into(),
             reason: reason.into(),
+        };
+        // Once the Stock migration has retired, a later services change must select the
+        // same storage owners as applying those services before the Stock cutover.
+        let mut projected;
+        let composition = if crate::runtime::stock_replay::selected(current) {
+            let before = self
+                .stock
+                .owners
+                .get(&current.services_profile)
+                .ok_or_else(|| failure("missing selected Stock checkpoint owner"))?;
+            let after = self
+                .stock
+                .owners
+                .get(&composition.services)
+                .ok_or_else(|| failure("the services have no Stock checkpoint owner"))?;
+            if before.interfaces != after.interfaces || self.unsupported_stock(current).is_some() {
+                return Err(failure(
+                    "service composition changes the Stock checkpoint interface",
+                ));
+            }
+            projected = composition.clone();
+            let owner = |id: &DefinitionId| self.stock.replacements.get(id).copied().unwrap_or(*id);
+            projected.replacements = composition
+                .replacements
+                .iter()
+                .map(|(old, new)| (owner(old), owner(new)))
+                .collect();
+            projected
+                .replacements
+                .insert(before.implementation, after.implementation);
+            projected.addition.implementation = owner(&composition.addition.implementation);
+            &projected
+        } else {
+            composition
         };
         let addition = &composition.addition;
         let mut successor = current.clone();

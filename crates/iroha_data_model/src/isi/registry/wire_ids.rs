@@ -278,6 +278,7 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(game::StartGameSessionV1 => "iroha.instruction.v1::game::StartGameSessionV1"),
     built_in_wire_id!(game::CommitGameCheckpointV1 => "iroha.instruction.v1::game::CommitGameCheckpointV1"),
     built_in_wire_id!(game::CommitStockCheckpointV1 => "iroha.instruction.v1::game::CommitStockCheckpointV1", tolerant),
+    built_in_wire_id!(game::SettleStockSessionV1 => "iroha.instruction.v1::game::SettleStockSessionV1", tolerant),
     built_in_wire_id!(game::ChallengeGameSessionV1 => "iroha.instruction.v1::game::ChallengeGameSessionV1"),
     built_in_wire_id!(game::CommitGameInputsV1 => "iroha.instruction.v1::game::CommitGameInputsV1"),
     built_in_wire_id!(game::RevealGameInputsV1 => "iroha.instruction.v1::game::RevealGameInputsV1"),

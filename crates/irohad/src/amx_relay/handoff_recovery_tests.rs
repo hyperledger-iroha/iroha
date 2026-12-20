@@ -827,26 +827,332 @@ fn paid_decision() -> (CertifiedTestChain, [CertifiedTestChain; 2]) {
     (global, banks)
 }
 
-// The locator supplies only a height. Every successful outcome must come from the
-// original proof stream, one certified block at a time, without another dispatch.
-struct SettlementHistory {
+// Both the locator and the reported tip are hints. Only the independent native
+// proof stream establishes an outcome, one certified block at a time.
+struct CarrierHistory {
     history: Arc<dyn Source>,
     carrier: HashOf<SignedTransaction>,
-    height: u64,
+    location: Location,
+    reported_tip: u64,
     reads: Arc<Mutex<Vec<u64>>>,
 }
-impl Source for SettlementHistory {
+impl Source for CarrierHistory {
     fn locate(&self, hash: HashOf<SignedTransaction>) -> WorkflowFuture<'_, Result<Location>> {
         assert_eq!(hash, self.carrier);
-        Box::pin(async { Ok(Location::Observed(Some(self.height))) })
+        Box::pin(async { Ok(self.location) })
     }
     fn applied_height(&self) -> WorkflowFuture<'_, Result<u64>> {
-        self.history.applied_height()
+        Box::pin(async { Ok(self.reported_tip) })
     }
     fn proof(&self, height: NonZeroU64) -> WorkflowFuture<'_, Result<ProofInput>> {
         self.reads.lock().unwrap().push(height.get());
         self.history.proof(height)
     }
+}
+
+#[tokio::test]
+async fn independent_handoff_advances_authority_without_retiring_absent_local_carrier() {
+    use crate::amx_relay::{HandoffOrder, ScanPosition};
+
+    let (global, mut target) = roots();
+    let intent = delivery(&global, 10, &target);
+    let instruction = intent.instruction();
+    let digest = instruction_digest(instruction).unwrap();
+    let position = ScanPosition::from_descriptor(intent.descriptor(), digest).unwrap();
+    let effect = handoff_effect(instruction).unwrap().unwrap();
+    let local = target.sign(&receiver(), [instruction.clone()], 2_998);
+    let id = TransactionIdentityV1 {
+        signed_transaction_hash: *Hash::from(local.hash()).as_ref(),
+        entrypoint_hash: *Hash::from(local.hash_as_entrypoint()).as_ref(),
+    };
+    // Only the other relayer submits. Its paid transaction advances the bank's
+    // authority but cannot prove an outcome for this separate signed identity.
+    let other = target.sign(&payer(), [instruction.clone()], 2_999);
+    assert_ne!(local.hash(), other.hash());
+    assert_eq!(target.commit_at(3_000, vec![other]), vec![true]);
+    let mut writer = recovery_ledger(&target, 4);
+    writer.fee_payment = local.fee_payment_intent().clone();
+    let lease = writer
+        .begin_observation(
+            position.identity,
+            digest,
+            None,
+            Some(effect),
+            Observation::Admit,
+        )
+        .unwrap();
+    writer
+        .check_signed(&local.encode_wire_v1().unwrap(), &id)
+        .unwrap();
+    writer.select_carrier_identity(&id).await.unwrap();
+    drop(lease);
+    let mut custody = writer.custody.reopen_for_test();
+    drop(writer);
+
+    for restart in 0..2 {
+        let mut ledger = recovery_ledger(&target, 4);
+        ledger.custody = custody;
+        ledger.fee_payment = local.fee_payment_intent().clone();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        ledger.source = Arc::new(CarrierHistory {
+            history: ledger.source,
+            carrier: local.hash(),
+            location: Location::Absent,
+            reported_tip: target.height(),
+            reads: reads.clone(),
+        });
+        let lease = ledger
+            .begin_observation(
+                position.identity,
+                digest,
+                None,
+                Some(effect),
+                Observation::Reopen,
+            )
+            .unwrap();
+        let mut order = HandoffOrder::default();
+        let later = ScanPosition {
+            boundary: false,
+            height: position.height + 1,
+            ..position
+        };
+        let pending = Err(eyre!("local carrier remains unresolved"));
+        order.observed(position, ledger.handoff_applied(&lease, &pending));
+        assert!(
+            !order.permits(later),
+            "a new lease must first authenticate the effect"
+        );
+        order.restart_scan();
+        assert!(order.permits(position));
+        assert!(ledger.recover_handoff(instruction).await.unwrap());
+        assert_eq!(
+            ledger.committed_outcome(&id).await,
+            CommittedOutcome::ExactAbsence
+        );
+        let result = ledger.finish_observation(&lease).await;
+        assert!(
+            result.is_err(),
+            "independent success cannot retire the local fee identity"
+        );
+        let mut foreign = lease.clone();
+        foreign.handoff_effect = Some(Hash::new(b"different boundary"));
+        assert!(!ledger.handoff_applied(&foreign, &result));
+        assert!(!ledger.handoff_applied(&foreign, &Ok(())));
+        drop(foreign);
+        order.observed(position, ledger.handoff_applied(&lease, &result));
+        assert!(
+            order.permits(later),
+            "the authenticated handoff must unblock later ordinary delivery"
+        );
+        assert_eq!(
+            order.completed_height(position.target),
+            Some(position.height)
+        );
+        assert!(ledger.authorize_new_identity().await.is_err());
+        let carrier = ledger
+            .custody
+            .load(&Slot::Pending(ledger.carrier_key().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            carrier.progress,
+            Progress::Carrier {
+                identity: id,
+                target_height: 2
+            }
+        );
+        assert_eq!(carrier.tip.unwrap().height(), 2);
+        let effect_slot = Slot::Pending(PendingKey {
+            source_plan: position.identity,
+            instruction: digest,
+            kind: PendingKind::Handoff(effect),
+        });
+        let saved = ledger.custody.load(&effect_slot).unwrap().unwrap();
+        assert_eq!(saved.tip.unwrap().height(), 2);
+        if restart == 0 {
+            assert_eq!(*reads.lock().unwrap(), [1, 2, 1, 2]);
+        } else {
+            assert!(
+                reads.lock().unwrap().is_empty(),
+                "both original authenticated cuts survive restart"
+            );
+        }
+        drop(lease);
+        custody = ledger.custody.reopen_for_test();
+    }
+    assert_eq!(participant_epoch(&target), 1);
+    assert_eq!(target.height(), 2);
+}
+
+#[tokio::test]
+async fn corrected_handoff_tip_resumes_at_verified_idle_prefix() {
+    let (global, mut target) = roots();
+    let first = boundary_instruction(&global, 10);
+    let signed = target.sign(&payer(), [first.clone()], 2_999);
+    let mut ledger = recovery_ledger(&target, 2);
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    // An inflated hint persists across a failed read and a cold restart. Even
+    // a lowered hint below the authenticated prefix cannot establish a miss.
+    let mut initial = None;
+    for reported_tip in [3, 0, 1] {
+        ledger.source = Arc::new(CarrierHistory {
+            history: ledger.source,
+            carrier: signed.hash(),
+            location: Location::Absent,
+            reported_tip,
+            reads: reads.clone(),
+        });
+        ledger.begin_test_handoff(&first).unwrap();
+        let observed = ledger.recover_handoff(&first).await;
+        if reported_tip == 1 {
+            assert!(
+                matches!(observed, Ok(false)),
+                "a corrected idle tip must resume the ordinary workflow at the authenticated prefix"
+            );
+            assert!(reads.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(observed.unwrap_err().to_string(), "no successor");
+            let expected: &[u64] = if reported_tip == 3 { &[1, 2] } else { &[2] };
+            assert_eq!(reads.lock().unwrap().as_slice(), expected);
+        }
+        reads.lock().unwrap().clear();
+        let (key, applied) = ledger.handoff.lock().unwrap().clone().unwrap();
+        assert!(!applied);
+        let saved = ledger.custody.load(&Slot::Pending(key)).unwrap().unwrap();
+        assert_eq!(
+            saved.progress,
+            Progress::Handoff {
+                inspected_height: 1,
+                captured_tip: 3
+            }
+        );
+        assert_eq!(*initial.get_or_insert(saved.digest), saved.digest);
+        let lease = ledger.test_lease.lock().unwrap().take().unwrap();
+        assert!(ledger.finish_observation(&lease).await.is_err());
+        drop(lease);
+        let custody = ledger.custody.reopen_for_test();
+        ledger = recovery_ledger(&target, 2);
+        ledger.custody = custody;
+    }
+    // Only the original funded handoff is needed. H3 still does not exist.
+    assert_eq!(target.height(), 1);
+    assert_eq!(target.commit_at(3_000, vec![signed]), vec![true]);
+    ledger.source = recovery_ledger(&target, 2).source;
+    ledger.begin_test_handoff(&first).unwrap();
+    assert!(ledger.recover_handoff(&first).await.unwrap());
+    let lease = ledger.test_lease.lock().unwrap().take().unwrap();
+    let result = ledger.finish_observation(&lease).await;
+    assert!(result.is_ok());
+    assert!(ledger.handoff_applied(&lease, &result));
+    assert_eq!(target.height(), 2);
+}
+
+#[tokio::test]
+async fn one_read_growing_handoff_recovers_exact_rejected_carrier_across_restart() {
+    use crate::amx_relay::ScanPosition;
+
+    let (mut global, mut target) = roots();
+    global.advance_to_npos_pre_boundary_fixture();
+    global.commit(Vec::new());
+    let intent = delivery(&global, 20, &target);
+    let second = intent.instruction();
+    let digest = instruction_digest(second).unwrap();
+    let plan = ScanPosition::from_descriptor(intent.descriptor(), digest)
+        .unwrap()
+        .identity;
+    let effect = handoff_effect(second).unwrap();
+    // The bank cannot install the second boundary before the first. Authentic
+    // rejections therefore exercise exact recovery without a successful effect.
+    let signed = target.sign(&receiver(), [second.clone()], 2_999);
+    let id = TransactionIdentityV1 {
+        signed_transaction_hash: *Hash::from(signed.hash()).as_ref(),
+        entrypoint_hash: *Hash::from(signed.hash_as_entrypoint()).as_ref(),
+    };
+    let mut writer = recovery_ledger(&target, 1);
+    writer.fee_payment = signed.fee_payment_intent().clone();
+    let lease = writer
+        .begin_observation(plan, digest, None, effect, Observation::Admit)
+        .unwrap();
+    writer
+        .check_signed(&signed.encode_wire_v1().unwrap(), &id)
+        .unwrap();
+    writer.select_carrier_identity(&id).await.unwrap();
+    drop(lease);
+    let mut custody = writer.custody.reopen_for_test();
+    drop(writer);
+    assert_eq!(target.commit_at(3_000, vec![signed.clone()]), vec![false]);
+
+    for (reported_tip, expected_read, inspected_height, captured_tip) in [
+        (2, 1, 1, 2),
+        (2, 2, 2, 2),
+        (3, 1, 2, 3),
+        (4, 3, 3, 3),
+        (5, 2, 3, 5),
+        (5, 4, 4, 5),
+        (5, 5, 5, 5),
+    ] {
+        if target.height() < reported_tip {
+            let at = 1_000 * (reported_tip + 1);
+            let other = target.sign(&payer(), [second.clone()], at - 1);
+            assert_eq!(target.commit_at(at, vec![other]), vec![false]);
+        }
+        let mut ledger = recovery_ledger(&target, 1);
+        ledger.custody = custody;
+        ledger.fee_payment = signed.fee_payment_intent().clone();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        ledger.source = Arc::new(CarrierHistory {
+            history: ledger.source,
+            carrier: signed.hash(),
+            location: Location::Observed(Some(2)),
+            reported_tip,
+            reads: reads.clone(),
+        });
+        let lease = ledger
+            .begin_observation(plan, digest, None, effect, Observation::Reopen)
+            .unwrap();
+        let observed = ledger.recover_handoff(second).await;
+        assert_eq!(
+            *reads.lock().unwrap(),
+            [expected_read],
+            "a growing handoff must give the exact signed carrier a proof turn"
+        );
+        if inspected_height == captured_tip {
+            assert!(!observed.unwrap());
+        } else {
+            assert!(
+                observed
+                    .unwrap_err()
+                    .to_string()
+                    .contains("proof-read budget exhausted")
+            );
+        }
+        let (key, applied) = ledger.handoff.lock().unwrap().clone().unwrap();
+        assert!(!applied);
+        let saved = ledger.custody.load(&Slot::Pending(key)).unwrap().unwrap();
+        assert_eq!(
+            saved.progress,
+            Progress::Handoff {
+                inspected_height,
+                captured_tip
+            }
+        );
+        if reported_tip == 5 {
+            assert!(matches!(
+                ledger.committed_outcome(&id).await,
+                CommittedOutcome::Rejected { .. }
+            ));
+            ledger.authorize_new_identity().await.unwrap();
+        } else {
+            assert!(ledger.authorize_new_identity().await.is_err());
+        }
+        let result = ledger.finish_observation(&lease).await;
+        assert!(result.is_err());
+        assert!(!ledger.handoff_applied(&lease, &result));
+        assert_eq!(*reads.lock().unwrap(), [expected_read]);
+        drop(lease);
+        custody = ledger.custody.reopen_for_test();
+    }
+    assert_eq!(participant_epoch(&target), 0);
 }
 
 fn assert_payment(bank: &CertifiedTestChain, dataspace: DataSpaceId, settled: bool) {
@@ -968,10 +1274,11 @@ async fn paid_settlement_reopens_under_single_slot_backpressure() {
             ledger.custody = custody;
             ledger.fee_payment = carrier.fee_payment_intent().clone();
             let reads = Arc::new(Mutex::new(Vec::new()));
-            ledger.source = Arc::new(SettlementHistory {
+            ledger.source = Arc::new(CarrierHistory {
                 history: ledger.source,
                 carrier: carrier.hash(),
-                height,
+                location: Location::Observed(Some(height)),
+                reported_tip: restored.height(),
                 reads: reads.clone(),
             });
             if height == 4 {

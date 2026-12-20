@@ -1076,8 +1076,8 @@ NetworkId or authority differs from the session or the payload has more than
 `TRANSACTION_REVIEW_MAX_INSTRUCTIONS` (64) instructions. All rendered text goes
 through `sanitizeReviewText`, which escapes control, format (bidirectional) and
 line-separator characters as `\u{...}` and bounds the length.
-The generic review rejects `SettleGameSessionV1` and `ClaimGamePayoutV1`
-even in mixed instruction lists.
+The generic review rejects `SettleGameSessionV1`, `SettleStockSessionV1` and
+`ClaimGamePayoutV1` even in mixed instruction lists.
 Use the dedicated wallet review described under [Stock settlement](#stock-settlement).
 
 For a single external transaction, `submitTransaction` requires HTTP 202 and
@@ -6381,8 +6381,9 @@ outside the roster. A native builder can derive the entire instruction value
 from the canonical finalized record with
 `deriveStockSettlementV1(sessionRecordBytes, networkPrefix)` from
 `@iroha/iroha-js/stock-settlement`. Wrap the value with
-`buildGameInstructionV1("SettleGameSessionV1", value)`. The Stock profile
-supports free play or equal stakes in the globally scoped network fee
+`buildGameInstructionV1("SettleStockSessionV1", value)`. Stock review requires
+this wire identity even when the settlement fields match an ordinary game.
+The Stock profile supports free play or equal stakes in the globally scoped network fee
 asset. Paid sessions split the pool among winners or refund the entrants.
 It excludes item stakes and equipment. A relayer may submit without a seat.
 Check the verified remaining balance before requesting a separate claim.
@@ -6593,8 +6594,9 @@ Norito bytes and local signature verification.
 envelope and typed settlement payload bound. The RaceV1 inner STARK is separately
 limited to three MiB. Browser transaction construction, signable validation and
 signed hashing admit larger payloads only for one canonical
-`VerifyExecutionProofV1` or `SettleGameSessionV1`; unrelated transactions retain
-their one MiB bound, and larger mixed or executable-batch payloads are rejected.
+`VerifyExecutionProofV1`, `SettleGameSessionV1` or `SettleStockSessionV1`.
+Stock profile and wallet limits still apply. Unrelated transactions retain their
+one MiB bound, and larger mixed or executable-batch payloads are rejected.
 Transport and wallet implementations must independently support the resulting
 frame size before a network release can enable these proofs.
 

@@ -70,6 +70,7 @@ test("paid Stock entry selects one exact native operation and fee cap", () => {
     assert.deepEqual(encodeGameValueV1(operation, inspected.body), encodeGameValueV1(operation, body));
     assert.throws(() => inspectStockEntryPayloadV1(tx, asset, "1", operation));
     assert.throws(() => inspectStockEntryPayloadV1(tx, asset, maxFee, "SettleGameSessionV1"));
+    assert.throws(() => inspectStockEntryPayloadV1(tx, asset, maxFee, "SettleStockSessionV1"));
     assert.throws(() => inspectStockEntryPayloadV1(tx, asset, maxFee, "CommitGameCheckpointV1"));
     if (operation !== "CommitStockCheckpointV1") {
       assert.throws(() => inspectStockEntryPayloadV1(tx, asset, maxFee, "CommitStockCheckpointV1"));

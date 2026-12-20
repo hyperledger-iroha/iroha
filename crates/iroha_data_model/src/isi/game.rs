@@ -513,33 +513,77 @@ impl SettleGameSessionV1 {
 }
 impl<'a> norito::core::DecodeFromSlice<'a> for SettleGameSessionV1 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let session_id = super::decode_aos_canonical_field::<iroha_crypto::Hash>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let proof = super::decode_aos_canonical_field::<
-            crate::execution_proofs::ExecutionProofEnvelopeV1,
-        >(super::read_aos_field(bytes, &mut offset, flags)?, flags)?;
-        let outcome = super::decode_aos_canonical_field::<crate::game::GameOutcomeV1>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                session_id,
-                proof,
-                outcome,
-            },
-            offset,
-        ))
+        decode_settlement_instruction(bytes, Self::new)
     }
+}
+isi! {
+ /// Settle a Stock session by replaying its authenticated history under the selected release.
+ #[derive (crate :: DeriveJsonSerialize , crate :: DeriveJsonDeserialize)]
+ #[norito (deny_unknown_fields)]
+ #[norito_schema(name = "iroha_data_model::isi::game::SettleStockSessionV1")]
+ pub struct SettleStockSessionV1 {
+  /// Exact immutable session identifier.
+  pub session_id: iroha_crypto::Hash,
+  /// Stock proof bound to the retained history.
+  pub proof: crate::execution_proofs::ExecutionProofEnvelopeV1,
+  /// Claimed outcome checked against the replay.
+  pub outcome: crate::game::GameOutcomeV1,
+ }
+}
+impl crate::seal::Instruction for SettleStockSessionV1 {}
+impl SettleStockSessionV1 {
+    /// The separate instruction identity selects the bounded Stock replay charge.
+    pub const WIRE_ID: &'static str = "iroha.instruction.v1::game::SettleStockSessionV1";
+
+    /// Bind a Stock replay proof and its claimed outcome to a specific session.
+    #[must_use]
+    pub fn new(
+        session_id: iroha_crypto::Hash,
+        proof: crate::execution_proofs::ExecutionProofEnvelopeV1,
+        outcome: crate::game::GameOutcomeV1,
+    ) -> Self {
+        Self {
+            session_id,
+            proof,
+            outcome,
+        }
+    }
+}
+impl<'a> norito::core::DecodeFromSlice<'a> for SettleStockSessionV1 {
+    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
+        decode_settlement_instruction(bytes, Self::new)
+    }
+}
+
+// The wire identity fixes the route and gas schedule independently of the proof profile.
+fn decode_settlement_instruction<I>(
+    bytes: &[u8],
+    new: fn(
+        iroha_crypto::Hash,
+        crate::execution_proofs::ExecutionProofEnvelopeV1,
+        crate::game::GameOutcomeV1,
+    ) -> I,
+) -> Result<(I, usize), norito::core::Error> {
+    let flags =
+        norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags);
+    let mut offset = 0usize;
+    let session_id = super::decode_aos_canonical_field(
+        super::read_aos_field(bytes, &mut offset, flags)?,
+        flags,
+    )?;
+    let proof = super::decode_aos_canonical_field(
+        super::read_aos_field(bytes, &mut offset, flags)?,
+        flags,
+    )?;
+    let outcome = super::decode_aos_canonical_field(
+        super::read_aos_field(bytes, &mut offset, flags)?,
+        flags,
+    )?;
+    if offset != bytes.len() {
+        return Err(norito::core::Error::LengthMismatch);
+    }
+    norito::core::note_payload_access(bytes, offset);
+    Ok((new(session_id, proof, outcome), offset))
 }
 isi! {
  /// Native `ExpireGameSessionV1` operation with complete authorization in Core.

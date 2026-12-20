@@ -280,7 +280,9 @@ The commands enforce separate lane ownership: mutable
 development checks cannot use a captured release lane, and authenticated
 preparation cannot use the routine development lane. Preparation uses the
 release profile and six jobs for the full inventory. Cargo uses package defaults
-plus `irohad/external-software-signer-bin` for the signer executable. Preparation selects the Rust toolchain from the captured
+plus `iroha_torii/zk-proof-tags`, `irohad/telegram-alerts`,
+`irohad/profiling-endpoint` and `irohad/external-software-signer-bin` for
+the signer executable. Preparation selects the Rust toolchain from the captured
 `rust-toolchain.toml`, then runs Cargo from `/` with the captured manifest and
 `.cargo/config.toml` explicitly selected. A persistent config-free Cargo home
 under the project target reuses the existing registry and Git caches. Ancestor
@@ -657,7 +659,8 @@ the [OVH login and sudo roles](taira_retry.md#ovh-ssh-routes) on a single host,
 the network, retained directories and
 completed predecessor receipts. Keep that record outside Git. Use this procedure
 only when the new daemon can replay the installed history. See the
-[account ID cutover](../../status.md) before selecting a candidate.
+[account ID cutover](../../status.md#deployment-state) before selecting a candidate.
+The current cutover requires the [signed public reset](../../configs/soranexus/taira/README.md#public-reset).
 
 From the `optimizations` checkout, supply an existing deployment record, the
 completed [preparation](#local-taira-release-preparation) result and a new output
@@ -694,6 +697,8 @@ authenticated authority. Helpers that run as separate services still need their
 own configuration, permissions and credentials. See the
 [Taira deployment notes](../../configs/soranexus/taira/README.md#update-an-existing-testnet).
 
+During transfer, stderr identifies each executable and its position in the
+release. On failure, inspect the named transfer log before retrying.
 During guest apply, it reports the phase, elapsed time and owner-private attempt
 path to stderr at start and every 30 seconds. A failed or timed-out child reports
 that path without printing captured stderr; submission has one bounded timeout.

@@ -92,7 +92,7 @@ pub(super) async fn settle(
     let round = Round {
         source,
         expected,
-        instruction: SettleGameSessionV1::new(source.session_id, proof, outcome).into(),
+        instruction: SettleStockSessionV1::new(source.session_id, proof, outcome).into(),
         action: StockActionV1::Settle,
         previous: None,
     };

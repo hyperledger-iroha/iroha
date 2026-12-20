@@ -28,6 +28,7 @@ export const GAME_INSTRUCTION_SCHEMAS_V1 = Object.freeze({
   RevealGameInputsV1: fields("reveal:GameInputRevealV1"),
   AdvanceGameDeadlineV1: fields("session_id:hash"),
   SettleGameSessionV1: fields((TEXT_SESSION_ID_HASH + "proof:ExecutionProofEnvelopeV1 outcome:GameOutcomeV1")),
+  SettleStockSessionV1: fields((TEXT_SESSION_ID_HASH + "proof:ExecutionProofEnvelopeV1 outcome:GameOutcomeV1")),
   ExpireGameSessionV1: fields("session_id:hash"),
   StakeGameItemV1: fields((TEXT_SESSION_ID_HASH + "nft_id:nft expected_manifest_hash:hash")),
   ClaimGamePayoutV1: fields((TEXT_SESSION_ID_HASH + "slot:u8 destination:account amount:quantity")),

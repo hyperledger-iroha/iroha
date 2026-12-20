@@ -119,8 +119,10 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   payload's nominal type. The test authenticates the entire 410-row capture and compares every
   wire ID and layout in order. `CommitGameCheckpointV1` still carries the two-field
   `SignedGameCheckpointV1`. `iroha.game.stock_replay.v1` adds the independent
-  `CommitStockCheckpointV1` interface, `SignedStockCheckpointV1` payload with a required
-  replay vector and `world.replay_game_sessions` storage. The implementation binds the
+  `CommitStockCheckpointV1` and `SettleStockSessionV1` interfaces, a
+  `SignedStockCheckpointV1` payload with a required replay vector and
+  `world.replay_game_sessions` storage. The installed `SettleGameSessionV1` keeps its
+  byte-based verification price. Only the Stock settlement reserves replay work. The implementation binds the
   [Stock source descriptor](../crates/iroha_data_model/src/game/stock_profile_v1.txt).
   Publishing or staging these definitions leaves original sessions authoritative.
   The [Taira deployment decision](account_id_commitment.md#92-owner-decision-and-taira)
@@ -635,10 +637,13 @@ The universal root can stage `iroha.game.stock_replay_migration.v1` after select
 up to two `world.game_sessions` rows per stage in session hash order. It preserves the
 checkpoint and signatures, adds an empty replay vector to an existing certificate and
 rejects a predecessor claiming Stock history. The committed cursor is a canonical Norito
-hash. The barrier mirrors touched rows including deletions. Cutover activates the Stock
-interface and replaces every selected native implementation declaring the old table
+hash. The barrier mirrors touched rows including deletions. Cutover activates both Stock
+interfaces and replaces every selected native implementation declaring the old table
 in one change set. Incompatible closures, unresolved implementation restrictions or
 unstaged rows prevent cutover. Draining removes at most two old rows per stage.
+The services profile stays fixed until retirement. Stock admission requires both
+interfaces and their shared owner to be open. Protective checkpoints and settlement
+for existing Stock sessions can still run through admission closure and completion-only.
 Retiring storage leaves historical definitions published. Removing their code still
 requires drained obligations and the authenticated startup floor above last use.
 

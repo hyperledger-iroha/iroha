@@ -146,6 +146,7 @@ const MAX_EXECUTION_PAYLOAD_BYTES = EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1;
 const MAX_EXECUTION_SIGNED_TRANSACTION_BYTES = MAX_EXECUTION_PAYLOAD_BYTES + MAX_SIGNED_ENVELOPE_OVERHEAD;
 const LARGE_EXECUTION_WIRE_IDS = new Set([
   "iroha.instruction.v1::game::SettleGameSessionV1",
+  "iroha.instruction.v1::game::SettleStockSessionV1",
   "iroha.instruction.v1::game::VerifyExecutionProofV1",
 ]);
 const MAX_VERIFYING_KEY_DRAFT_PAYLOAD_BYTES = 16 * 1024 * 1024;
@@ -2687,7 +2688,7 @@ export function _inspectStockWalletPayloadV1(signable, assetDefinitionId, maxAmo
     if (destination.algorithm !== "ml-dsa") {
       fail(UNSUPPORTED_ALGORITHM, "Stock payout owner must use ML-DSA-65");
     }
-  } else if (!["SettleGameSessionV1", "OpenGameSessionV1", "JoinGameSessionV1", "StartGameSessionV1", "CommitStockCheckpointV1",
+  } else if (!["SettleStockSessionV1", "OpenGameSessionV1", "JoinGameSessionV1", "StartGameSessionV1", "CommitStockCheckpointV1",
     "AdvanceGameDeadlineV1", "ExpireGameSessionV1", "ChallengeGameSessionV1", "CommitGameInputsV1", "RevealGameInputsV1"].includes(operation)) {
     fail(UNSUPPORTED_INSTRUCTION, "Unsupported Stock wallet operation");
   }

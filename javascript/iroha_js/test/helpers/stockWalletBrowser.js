@@ -81,7 +81,7 @@ export async function checkStockWalletRenderer(page) {
     }, {
       accountHex, receipt: f.receipt, record: [...f.record], ownerHex: f.ownerHex,
       request: {
-        operation: claim ? "ClaimGamePayoutV1" : "SettleGameSessionV1",
+        operation: claim ? "ClaimGamePayoutV1" : "SettleStockSessionV1",
         owner: f.pins.owner, amount: f.pins.amount, slot: f.pins.slot, revision: f.pins.revision,
         networkId: identity.networkId.toString(), baseUrl: identity.baseUrl, authority: identity.authority,
         networkPrefix: identity.networkPrefix, signingPublicKey: [...publicKey], payloadBytes: [...payload],

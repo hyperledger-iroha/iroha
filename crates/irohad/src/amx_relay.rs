@@ -1210,8 +1210,9 @@ impl RouteWorker {
         let Some(result) = result else {
             return true;
         };
-        if permitted {
-            self.handoff_order.observed(position, result.is_ok());
+        if permitted && position.boundary {
+            self.handoff_order
+                .observed(position, route.ledger.handoff_applied(&lease, &result));
         }
         if let Err(error) = result {
             iroha_logger::warn!(height, %error, "AMX workflow remains resumable");

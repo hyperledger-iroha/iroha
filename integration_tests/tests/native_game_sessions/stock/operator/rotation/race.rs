@@ -203,7 +203,7 @@ async fn exercise(
     );
     let relay = client(&network.committee_validators()[0], &payer)?;
     let tx = pricing
-        .prepare(&relay, SettleGameSessionV1::new(session, proof, outcome))
+        .prepare(&relay, SettleStockSessionV1::new(session, proof, outcome))
         .await?;
     ensure!(
         relay

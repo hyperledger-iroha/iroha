@@ -14,7 +14,7 @@ use crate::{
 use iroha_core_privacy::execution_proofs;
 use iroha_data_model::{
     block::{BlockSignatures, builder::BlockBuilder},
-    isi::game::SettleGameSessionV1,
+    isi::game::{SettleGameSessionV1, SettleStockSessionV1},
     sumeragi_finality::{
         SumeragiFinalityProof, pq::SumeragiPqVerifierV1, test_fixtures::NativeFinalityFixture,
     },
@@ -423,7 +423,7 @@ fn stock_signs_only_the_replayed_settlement_and_remaining_owner_claim() {
         let instruction = instructions[0].as_any();
         match order.action {
             StockActionV1::Settle => {
-                let settle = instruction.downcast_ref::<SettleGameSessionV1>().unwrap();
+                let settle = instruction.downcast_ref::<SettleStockSessionV1>().unwrap();
                 execution_proofs::verify_stock_settlement_v1(
                     &view.row,
                     &settle.proof,
@@ -451,7 +451,16 @@ fn stock_never_prompts_for_different_bytes_terms_or_operation() {
     let (_temporary, store, relayer, before, after) = fixture();
     let order = before.order(&relayer, StockActionV1::Settle);
     let read = before.read().unwrap();
-    let payload = builder_for(&order, &read).unwrap().0.encode_payload();
+    let builder = builder_for(&order, &read).unwrap().0;
+    let payload = builder.encode_payload();
+    let settle = read.settlement.as_ref().unwrap();
+    let wrong_instruction = builder
+        .with_instructions([SettleGameSessionV1::new(
+            settle.session_id,
+            settle.proof.clone(),
+            settle.outcome.clone(),
+        )])
+        .encode_payload();
     let mut wrong_asset = order.clone();
     wrong_asset.xor_asset = AssetDefinitionId::derive_from_components(
         iroha_model_base::domain::DomainId::try_new("session", "universal").unwrap(),
@@ -473,6 +482,7 @@ fn stock_never_prompts_for_different_bytes_terms_or_operation() {
     };
     reject(&order, &appended, &before);
     reject(&order, &altered, &before);
+    reject(&order, &wrong_instruction, &before);
     reject(&wrong_asset, &payload, &before);
     let mut changed = order.clone();
     changed.max_fee = 2_u32.into();

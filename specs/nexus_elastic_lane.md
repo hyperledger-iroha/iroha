@@ -11,18 +11,17 @@ description: Bootstrap workflow for creating Nexus lane manifests, catalog entri
 > and the load-test bundle helper now stitches slot latency gating + evidence manifests so validator
 > load runs can be published without bespoke scripting.
 
-This guide walks operators through the new `scripts/nexus_lane_bootstrap.sh` helper that automates
-lane manifest generation, lane/dataspace catalog snippets, and rollout evidence. The goal is to make
-it easy to spin up new Nexus lanes (public or private) without hand-editing multiple files or
-re-deriving the catalog geometry by hand.
+Each data space owns its validator cohort and governance policy. Use
+`scripts/nexus_lane_bootstrap.sh` to prepare a lane governance manifest, catalog
+entries, and rollout evidence for the owning data space.
 
 ## 1. Prerequisites
 
-1. Governance approval for the lane alias, owning dataspace, that dataspace's
+1. Governance approval for the lane alias, owning data space, that data space's
    validator cohort and fault tolerance (`f`), and the lane settlement policy.
-2. A finalized validator list (account IDs) for the owning dataspace and a
+2. A finalized list of validator account and peer ID pairs for the owning data space and a
    protected namespace list for the lane. In the V1 manifest layout, every
-   lane in one dataspace must project the same validator cohort and quorum.
+   lane in one data space must project the same validator cohort and quorum.
 3. Access to the node configuration repository so you can append the generated snippets.
 4. Paths for the lane manifest registry (see `nexus.registry.manifest_directory` and
    `cache_directory`).
@@ -31,24 +30,29 @@ re-deriving the catalog geometry by hand.
 
 ## 2. Generate lane artefacts
 
-Run the helper from the repository root:
+Run the helper from the repository root. Set `PAYMENTS_DATA_SPACE_HASH` to
+the approved 32-byte manifest hash for the payments data space and
+`PAYMENTS_VALIDATORS` to the file of account and peer ID pairs for its
+four validators. For optional Space Directory encoding, set
+`PAYMENTS_CAPABILITY_JSON` to a separate `AssetPermissionManifest` for the same
+data space. Omit both encoding flags when preparing only the lane configuration.
 
 ```bash
 scripts/nexus_lane_bootstrap.sh \
-  --lane-alias "Payments Lane" \
+  --lane-alias payments \
   --lane-id 3 \
   --dataspace-alias payments \
+  --dataspace-hash "$PAYMENTS_DATA_SPACE_HASH" \
   --governance-module parliament \
   --settlement-handle xor_global \
-  --validator <i105-account-id> \
-  --validator <i105-account-id> \
-  --validator <i105-account-id> \
+  --validators-file "$PAYMENTS_VALIDATORS" \
+  --quorum 3 \
   --protected-namespace payments \
   --description "High-throughput interbank payments lane" \
-  --dataspace-description "Payments dataspace" \
+  --dataspace-description "Payments data space" \
   --route-instruction finance::pacs008 \
-  --encode-space-directory \
-  --space-directory-out artifacts/nexus/payments_lane/payments.manifest.to \
+  --encode-space-directory "$PAYMENTS_CAPABILITY_JSON" \
+  --space-directory-out payments.capability.to \
   --telemetry-contact payments-ops@sora.org \
   --output-dir artifacts/nexus/payments_lane
 ```
@@ -56,19 +60,22 @@ scripts/nexus_lane_bootstrap.sh \
 Key flags:
 
 - `--lane-id` must match the new entry’s index in `nexus.lane_catalog`.
-- `--dataspace-alias` and `--dataspace-id/hash` bind the lane to a dataspace
-  catalog entry (the legacy helper defaults the ID to the lane ID when
-  omitted). Reuse an existing dataspace for another logical lane; create a new
-  entry only when a distinct physical cohort and storage boundary are being
-  deployed.
-- `--validator` can be repeated or sourced from `--validators-file`.
+- Supply `--dataspace-hash` as 64 hex characters for every data space except
+  `universal`, which reserves ID 0 and permits omitting the hash.
+  `DataSpaceId::from_hash` reads the first eight bytes as a little-endian
+  unsigned integer. The summary records that ID and the TOML preserves the
+  full hash for the node to derive it. An optional `--dataspace-id` must
+  match. Reuse the same alias and hash for lanes sharing a data space.
+- Repeat `--validator ACCOUNT_ID PEER_ID` or use `--validators-file` with one
+  whitespace-separated pair per line. Each account and peer must be unique.
 - `--route-instruction` / `--route-account` emit ready-to-paste routing rules.
 - `--metadata key=value` (or `--telemetry-contact/channel/runbook`) capture runbook contacts so
   dashboards immediately list the right owners.
 - `--allow-runtime-upgrades` + `--runtime-upgrade-*` add the runtime-upgrade hook to the manifest
   when the lane requires extended operator controls.
-- `--encode-space-directory` invokes `cargo xtask space-directory encode` automatically. Pair it with
-  `--space-directory-out` when you want the encoded `.to` file somewhere other than the default.
+- `--encode-space-directory CAPABILITY_JSON` passes the UAID capability manifest
+  to `cargo xtask space-directory encode`. Its `dataspace` must match the selected
+  data space. Relative `--space-directory-out` paths resolve under `--output-dir`.
 
 The script produces three artefacts inside the `--output-dir` (defaults to the current directory),
 plus an optional fourth when encoding is enabled:
@@ -77,17 +84,18 @@ plus an optional fourth when encoding is enabled:
    optional runtime-upgrade hook metadata.
 2. `<slug>.catalog.toml` — a TOML snippet with `[[nexus.lane_catalog]]`, a
    candidate `[[nexus.dataspace_catalog]]`, and any requested routing rules.
-   Omit or merge the candidate dataspace entry when binding the lane to an
-   existing physical dataspace. For a genuinely new dataspace, ensure
+   Omit or merge the candidate data space entry when binding the lane to an
+   existing data space. For a new data space, ensure
    `fault_tolerance` sizes its consensus/relay committee (`3f+1`) and archive
    evidence of the distinct deployed cohort.
 3. `<slug>.summary.json` — audit summary describing the geometry (slug, segments, metadata) plus the
-   required rollout steps and the exact `cargo xtask space-directory encode` command (under
-   `space_directory_encode.command`). Attach this JSON to the onboarding ticket for evidence.
-4. `<slug>.manifest.to` — emitted when `--encode-space-directory` is set; ready for Torii’s
-   `iroha app space-directory manifest publish` flow.
+   required rollout steps. When encoding is requested, `space_directory_encode.command`
+   records a replayable command. `executed` becomes true only after the encoder
+   succeeds and the helper installs its output. A dry run leaves it false.
+4. `<slug>.manifest.to` (or `--space-directory-out`) — optional encoded UAID
+   capability manifest for Space Directory publication.
 
-Use `--dry-run` to preview the JSON/ snippets without writing files, and `--force` to overwrite
+Use `--dry-run` to preview the summary and snippet without writing files, and `--force` to overwrite
 existing artefacts.
 
 ## 3. Apply the changes
@@ -98,10 +106,9 @@ existing artefacts.
 2. Append the catalog snippet to `config/config.toml` (or the appropriate `config.d/*.toml`). Ensure
    `nexus.lane_count` is at least `lane_id + 1`, and update any `nexus.routing_policy.rules` that
    should point at the new lane.
-3. Encode (if you skipped `--encode-space-directory`) and publish the manifest to the Space Directory
-   using the command captured in the summary (`space_directory_encode.command`). This produces the
-   `.manifest.to` payload Torii expects and records the evidence for auditors; submit via
-   `iroha app space-directory manifest publish`.
+3. If the rollout includes an approved capability grant, submit its separate
+   payload with `iroha app space-directory manifest publish --manifest <capability.to>`.
+   The generated lane JSON belongs in the governance registry.
 4. Run `iroha3d --sora --config path/to/config.toml --trace-config` and archive the trace output in
    the rollout ticket. This proves the new geometry matches the generated slug/kura segments.
 5. Restart the validators assigned to the lane once the manifest/catalog changes are deployed. Keep
@@ -462,8 +469,7 @@ checks remain separate open gates until their own artifacts pass.
   it simple to pre-fill labels.
 - Wire PagerDuty/Alertmanager rules for the new lane before enabling admission. The `summary.json`
   next-steps array mirrors the checklist in `specs/nexus_operations.md`.
-- Register the manifest bundle in the Space Directory once the validator set is live. Use the same
-  manifest JSON generated by the helper, signed according to the governance runbook.
+- Archive the lane registry bundle separately from any Space Directory publication evidence.
 - Follow `specs/sora_nexus_operator_onboarding.md` for smoke tests (FindNetworkStatus, Torii
   reachability) and capture the evidence with the artefact set produced above.
 
@@ -473,13 +479,14 @@ To preview the artefacts without writing files:
 
 ```bash
 scripts/nexus_lane_bootstrap.sh \
-  --lane-alias "Payments Lane" \
+  --lane-alias payments \
   --lane-id 3 \
   --dataspace-alias payments \
+  --dataspace-hash "$PAYMENTS_DATA_SPACE_HASH" \
   --governance-module parliament \
   --settlement-handle xor_global \
-  --validator <i105-account-id> \
-  --validator <i105-account-id> \
+  --validators-file "$PAYMENTS_VALIDATORS" \
+  --quorum 3 \
   --dry-run
 ```
 

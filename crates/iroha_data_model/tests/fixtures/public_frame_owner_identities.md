@@ -128,20 +128,21 @@ impose no current code-size requirement. Dependency limits are unchanged.
 Fifteen public owners now declare their observed identities. The same integration
 target adds two permanent tests to the seven above, preserving **325 frames**.
 The shared checker verifies complete public semantics for query owners without
-requiring Clone, Debug, equality or a new JSON API. Every preceding assertion
-and fixture remains; temporary capture writers are removed.
+requiring Clone, Debug, equality or a new JSON API. The ignored capture tests
+emit candidate frames for review separately from the regression checks.
 
 | Fixture | Coverage | SHA-256 |
 | --- | --- | --- |
-| `query_manual_identity_frames.json` | Seven owners, 59 root/Option/Vec frames: erased queries, typed signatures, authorized requests, signed envelopes, batch tuples, responses and time intervals | `5e5a3cec646debce4c71d03274f29eccfc9d4e9e8211c9f807f02d5b1e42fb7f` |
-| `query_derived_identity_frames.json` | Eight connected owners, 122 frames: requests, parameters, all 31 item-kind tags, output, batches, singular query/output and cursors | `2c6966eb91156f728c2b47f5e199167acb449e93160cf424a19178d0dbf8a61d` |
+| `query_manual_identity_frames.json` | Seven owners, 59 root/Option/Vec frames: erased queries, typed signatures, authorized requests, signed envelopes, batch tuples, responses and time intervals | `2af4e079c6a1f11e16e34ba7b497d39c1c986beb6bb196dbae47f119b60d0815` |
+| `query_derived_identity_frames.json` | Eight connected owners, 122 frames: requests, parameters, all 31 item-kind tags, output, batches, singular query/output and cursors | `55c6dc21fb21b47d0a1479ee65d7064e979a8099011a4f57005415af6d7923d4` |
 
-The query parameter frames were regenerated on 2026-10-15 from the current first-release
-model using the ignored `capture_current_query_and_time_identity_frames` and
-`capture_current_derived_query_identity_frames` tests. They include the current
-60,000 ms due-work lag default and 16 MiB maximum block size, alongside the
-nonempty-work payload retry parameter and execution-source budgets; no retired
-parameter wire layout is accepted as a compatibility input.
+The `capture_current_query_and_time_identity_frames` and
+`capture_current_derived_query_identity_frames` tests use the first-release
+model. The root, Option and Vec frames for `QueryResponse` and
+`SingularQueryOutputBox` include both default validator signing algorithms
+(`bls_normal` and `ml-dsa`). The parameters also include the 60,000 ms
+due-work lag, 16 MiB maximum block size, nonempty-work payload retry interval
+and execution-source budgets.
 
 QuerySignature retains its own nominal identity and projects its root to
 `SignatureOf<QueryRequestWithAuthority>`; wrapper containers remain distinct.

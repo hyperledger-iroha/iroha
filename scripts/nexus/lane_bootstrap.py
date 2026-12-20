@@ -7,10 +7,11 @@ import math
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 
 @dataclass
@@ -32,7 +33,7 @@ class LaneBootstrapConfig:
     lane_id: int
     dataspace_alias: str
     dataspace_id: int
-    dataspace_manifest_hash: str
+    dataspace_manifest_hash: Optional[str]
     governance_module: str
     settlement_handle: str
     description: Optional[str]
@@ -40,7 +41,7 @@ class LaneBootstrapConfig:
     visibility: str
     lane_type: str
     storage_profile: str
-    validators: List[str]
+    validators: List[Dict[str, str]]
     quorum: int
     protected_namespaces: List[str]
     metadata: Dict[str, str]
@@ -51,10 +52,10 @@ class LaneBootstrapConfig:
     manifest_path: Path
     catalog_path: Path
     summary_path: Path
-    space_directory_out: Path
+    space_directory_input: Optional[Path]
+    space_directory_out: Optional[Path]
     force: bool
     dry_run: bool
-    encode_space_directory: bool
     cargo_bin: str
 
 
@@ -73,9 +74,8 @@ class LaneBootstrapPlan:
     summary: dict
     dry_run: bool
     force: bool
-    space_directory_path: Path
-    encode_space_directory: bool
-    cargo_bin: str
+    space_directory_path: Optional[Path]
+    encode_command: Optional[List[str]]
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -89,6 +89,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     write_plan(plan)
     print(f"[nexus] manifest written to {plan.manifest_path}")
     print(f"[nexus] catalog snippet written to {plan.catalog_path}")
+    if plan.space_directory_path:
+        print(f"[nexus] capability manifest encoded to {plan.space_directory_path}")
     print(f"[nexus] summary written to {plan.summary_path}")
 
 
@@ -108,20 +110,21 @@ def parse_args(argv: Optional[Sequence[str]]) -> LaneBootstrapConfig:
     parser.add_argument(
         "--dataspace-alias",
         required=True,
-        help="Dataspace alias bound to this lane",
+        type=str.strip,
+        help="Data space alias bound to this lane",
     )
     parser.add_argument(
         "--dataspace-id",
         type=int,
-        help="Explicit dataspace identifier override (defaults to lane-id)",
+        help="Check the derived data space ID against this expected value",
     )
     parser.add_argument(
         "--dataspace-hash",
-        help="32-byte hex hash that derives the dataspace id (used when dataspace-id is omitted)",
+        help="32-byte data space manifest hash in hex (required except for universal)",
     )
     parser.add_argument(
         "--dataspace-description",
-        help="Optional dataspace description for docs and dashboards",
+        help="Optional data space description for docs and dashboards",
     )
     parser.add_argument("--description", help="Lane description for docs/dashboards")
     parser.add_argument(
@@ -137,13 +140,15 @@ def parse_args(argv: Optional[Sequence[str]]) -> LaneBootstrapConfig:
     parser.add_argument(
         "--validator",
         action="append",
+        nargs=2,
+        metavar=("ACCOUNT_ID", "PEER_ID"),
         default=[],
-        help="Validator account id (repeatable)",
+        help="Bind a validator account to its peer identity (repeatable)",
     )
     parser.add_argument(
         "--validators-file",
         type=Path,
-        help="Path to newline-delimited validator list",
+        help="File with one whitespace-separated ACCOUNT_ID PEER_ID pair per line",
     )
     parser.add_argument(
         "--quorum",
@@ -211,8 +216,9 @@ def parse_args(argv: Optional[Sequence[str]]) -> LaneBootstrapConfig:
     parser.add_argument("--telemetry-runbook", help="Runbook URL stored in metadata.runbook")
     parser.add_argument(
         "--encode-space-directory",
-        action="store_true",
-        help="Encode the manifest into a Norito `.to` file via `cargo xtask space-directory encode`.",
+        type=Path,
+        metavar="CAPABILITY_JSON",
+        help="Encode a separate AssetPermissionManifest JSON for this data space via cargo xtask.",
     )
     parser.add_argument(
         "--space-directory-out",
@@ -237,7 +243,7 @@ def parse_args(argv: Optional[Sequence[str]]) -> LaneBootstrapConfig:
     if not validators:
         parser.error("at least one --validator or --validators-file entry is required")
 
-    quorum = args.quorum or default_quorum(len(validators))
+    quorum = args.quorum if args.quorum is not None else default_quorum(len(validators))
     if quorum < 1 or quorum > len(validators):
         parser.error("--quorum must be between 1 and the number of validators")
 
@@ -261,15 +267,35 @@ def parse_args(argv: Optional[Sequence[str]]) -> LaneBootstrapConfig:
             allowed_ids=sorted(set(args.runtime_upgrade_allowed_id)),
         )
 
-    dataspace_id = compute_dataspace_id(args)
-    dataspace_manifest_hash = compute_dataspace_manifest_hash(args, dataspace_id)
+    if any(not value.strip() for value in args.route_account + args.route_instruction):
+        parser.error("routing matchers must be nonempty")
+    dataspace_id, dataspace_manifest_hash = resolve_dataspace(
+        args.dataspace_alias, args.dataspace_hash, args.dataspace_id
+    )
 
     output_dir = Path(args.output_dir).expanduser().resolve()
     slug = slugify_alias(args.lane_alias, args.lane_id)
     manifest_path = resolve_out_path(output_dir, args.manifest_out, f"{slug}.manifest.json")
     catalog_path = resolve_out_path(output_dir, args.catalog_out, f"{slug}.catalog.toml")
     summary_path = resolve_out_path(output_dir, args.summary_out, f"{slug}.summary.json")
-    space_dir_path = resolve_out_path(output_dir, args.space_directory_out, f"{slug}.manifest.to")
+    space_dir_input = space_dir_path = None
+    if args.encode_space_directory:
+        space_dir_input = args.encode_space_directory.expanduser().resolve()
+        if not space_dir_input.is_file():
+            parser.error(f"capability manifest does not exist: {space_dir_input}")
+        # Check the binding here. xtask owns full AssetPermissionManifest validation.
+        capability = json.loads(space_dir_input.read_text(encoding="utf-8"))
+        bound_id = capability.get("dataspace") if isinstance(capability, dict) else None
+        if type(bound_id) is not int or bound_id != dataspace_id:
+            parser.error(f"expected an AssetPermissionManifest for data space {dataspace_id}")
+        space_dir_path = resolve_out_path(output_dir, args.space_directory_out, f"{slug}.manifest.to")
+        outputs = (manifest_path, catalog_path, summary_path, space_dir_path)
+        if len(set(outputs)) != len(outputs):
+            parser.error("bootstrap outputs must have distinct paths")
+        if any(path.exists() and path.samefile(space_dir_input) for path in outputs):
+            parser.error("bootstrap outputs must not overwrite the capability manifest input")
+    elif args.space_directory_out:
+        parser.error("--space-directory-out requires --encode-space-directory CAPABILITY_JSON")
 
     return LaneBootstrapConfig(
         lane_alias=args.lane_alias,
@@ -296,10 +322,10 @@ def parse_args(argv: Optional[Sequence[str]]) -> LaneBootstrapConfig:
         manifest_path=manifest_path,
         catalog_path=catalog_path,
         summary_path=summary_path,
+        space_directory_input=space_dir_input,
         space_directory_out=space_dir_path,
         force=args.force,
         dry_run=args.dry_run,
-        encode_space_directory=args.encode_space_directory,
         cargo_bin=args.cargo_bin,
     )
 
@@ -312,15 +338,14 @@ def build_plan(config: LaneBootstrapConfig) -> LaneBootstrapPlan:
 
     manifest = build_manifest(config)
     catalog_snippet = build_catalog_snippet(config, slug)
-    summary = build_summary(
-        config,
-        slug,
-        kura_segment,
-        merge_segment,
-        config.space_directory_out,
-        config.encode_space_directory,
-        config.cargo_bin,
-    )
+    encode_command = None
+    if config.space_directory_input:
+        encode_command = [
+            config.cargo_bin, "xtask", "space-directory", "encode",
+            "--json", str(config.space_directory_input),
+            "--out", str(config.space_directory_out),
+        ]
+    summary = build_summary(config, slug, kura_segment, merge_segment, encode_command)
 
     return LaneBootstrapPlan(
         slug=slug,
@@ -335,8 +360,7 @@ def build_plan(config: LaneBootstrapConfig) -> LaneBootstrapPlan:
         dry_run=config.dry_run,
         force=config.force,
         space_directory_path=config.space_directory_out,
-        encode_space_directory=config.encode_space_directory,
-        cargo_bin=config.cargo_bin,
+        encode_command=encode_command,
     )
 
 
@@ -363,71 +387,71 @@ def build_manifest(config: LaneBootstrapConfig) -> dict:
     return manifest
 
 
+def toml_string(value: str) -> str:
+    """Quote a TOML basic string, including DEL which JSON leaves unescaped."""
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def build_catalog_snippet(config: LaneBootstrapConfig, slug: str) -> str:
-    """Create a TOML snippet covering lane + dataspace + routing entries."""
+    """Create a TOML snippet covering the lane, data space and routing entries."""
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     lines: List[str] = [
         f"# Generated by nexus_lane_bootstrap on {timestamp}",
-        f"# Lane alias '{config.lane_alias}' (id {config.lane_id})",
+        f"# Lane {slug} (id {config.lane_id})",
         "",
         "[[nexus.lane_catalog]]",
         f"index = {config.lane_id}",
-        f'alias = "{config.lane_alias}"',
-        f'dataspace = "{config.dataspace_alias}"',
+        f"alias = {toml_string(config.lane_alias)}",
+        f"dataspace = {toml_string(config.dataspace_alias)}",
     ]
     if config.description:
-        lines.append(f'description = "{config.description}"')
+        lines.append(f"description = {toml_string(config.description)}")
     lines.extend(
         [
-            f'visibility = "{config.visibility}"',
-            f'lane_type = "{config.lane_type}"',
-            f'governance = "{config.governance_module}"',
-            f'settlement = "{config.settlement_handle}"',
-            f'storage = "{config.storage_profile}"',
+            f"visibility = {toml_string(config.visibility)}",
+            f"lane_type = {toml_string(config.lane_type)}",
+            f"governance = {toml_string(config.governance_module)}",
+            f"settlement = {toml_string(config.settlement_handle)}",
+            f"storage = {toml_string(config.storage_profile)}",
         ]
     )
     if config.metadata:
         lines.append("[nexus.lane_catalog.metadata]")
-        for key in sorted(config.metadata):
-            value = config.metadata[key]
-            lines.append(f'{key} = "{value}"')
+        for key, value in sorted(config.metadata.items()):
+            lines.append(f"{toml_string(key)} = {toml_string(value)}")
     lines.append("")
     lines.extend(
         [
             "[[nexus.dataspace_catalog]]",
-            f'alias = "{config.dataspace_alias}"',
-            f"id = {config.dataspace_id}",
-            f'manifest_hash = "{config.dataspace_manifest_hash}"',
+            f"alias = {toml_string(config.dataspace_alias)}",
         ]
     )
+    # The node derives the full u64 ID from the hash. TOML integers are signed.
+    if config.dataspace_id == 0:
+        lines.append("id = 0")
+    if config.dataspace_manifest_hash is not None:
+        lines.append(f"manifest_hash = {toml_string(config.dataspace_manifest_hash)}")
     if config.dataspace_description:
-        lines.append(f'description = "{config.dataspace_description}"')
+        lines.append(f"description = {toml_string(config.dataspace_description)}")
     lines.append("")
 
-    for instruction in config.route_instructions:
-        lines.extend(
-            [
-                "[[nexus.routing_policy.rules]]",
-                f"lane = {config.lane_id}",
-                f'dataspace = "{config.dataspace_alias}"',
-                "[nexus.routing_policy.rules.matcher]",
-                f'instruction = "{instruction}"',
-                f'description = "Route instruction {instruction} to lane {config.lane_alias}"',
-                "",
-            ]
-        )
-    for account in config.route_accounts:
-        lines.extend(
-            [
-                "[[nexus.routing_policy.rules]]",
-                f"lane = {config.lane_id}",
-                f'dataspace = "{config.dataspace_alias}"',
-                "[nexus.routing_policy.rules.matcher]",
-                f'account = "{account}"',
-                f'description = "Route account {account} to lane {config.lane_alias}"',
-                "",
-            ]
-        )
+    for key, values in (
+        ("instruction", config.route_instructions),
+        ("account", config.route_accounts),
+    ):
+        for value in values:
+            description = f"Route {key} {value} to lane {config.lane_alias}"
+            lines.extend(
+                [
+                    "[[nexus.routing_policy.rules]]",
+                    f"lane = {config.lane_id}",
+                    f"dataspace = {toml_string(config.dataspace_alias)}",
+                    "[nexus.routing_policy.rules.matcher]",
+                    f"{key} = {toml_string(value)}",
+                    f"description = {toml_string(description)}",
+                    "",
+                ]
+            )
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -436,26 +460,9 @@ def build_summary(
     slug: str,
     kura_segment: str,
     merge_segment: str,
-    space_directory_path: Path,
-    encode_space_directory: bool,
-    cargo_bin: str,
+    encode_command: Optional[List[str]],
 ) -> dict:
     """Assemble the JSON summary for auditors and automation."""
-    encode_command = [
-        cargo_bin,
-        "xtask",
-        "space-directory",
-        "encode",
-        "--json",
-        str(config.manifest_path),
-        "--out",
-        str(space_directory_path),
-    ]
-    encode_step = (
-        f"Encoded the manifest into {space_directory_path} via `{format_shell_command(encode_command)}`."
-        if encode_space_directory
-        else f"Encode the manifest via `{format_shell_command(encode_command)}` before publishing to the Space Directory."
-    )
     return {
         "lane_id": config.lane_id,
         "lane_alias": config.lane_alias,
@@ -468,10 +475,10 @@ def build_summary(
         "manifest_path": str(config.manifest_path),
         "catalog_snippet_path": str(config.catalog_path),
         "summary_path": str(config.summary_path),
-        "space_directory_manifest_to": str(space_directory_path),
+        "space_directory_manifest_to": str(config.space_directory_out) if encode_command else None,
         "space_directory_encode": {
             "command": encode_command,
-            "executed": encode_space_directory,
+            "executed": False,
         },
         "governance_module": config.governance_module,
         "settlement_handle": config.settlement_handle,
@@ -496,7 +503,6 @@ def build_summary(
         "next_steps": [
             "Copy the manifest into the configured `nexus.registry.manifest_directory` (and cache directory, if set).",
             "Append the catalog snippet to your Nexus config and bump `[nexus] lane_count` accordingly.",
-            encode_step,
             "Restart iroha3d with `--trace-config` to validate the new geometry and capture evidence for the rollout ticket.",
             "Follow specs/nexus_elastic_lane.md to complete validator bootstrap and telemetry wiring.",
         ],
@@ -505,16 +511,29 @@ def build_summary(
 
 def write_plan(plan: LaneBootstrapPlan) -> None:
     """Persist artefacts to disk."""
-    for path in (plan.manifest_path, plan.catalog_path, plan.summary_path):
+    outputs = [plan.manifest_path, plan.catalog_path, plan.summary_path]
+    if plan.space_directory_path:
+        outputs.append(plan.space_directory_path)
+    for path in outputs:
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() and not plan.force:
             raise RuntimeError(f"{path} already exists (rerun with --force to overwrite)")
 
+    if plan.encode_command and plan.space_directory_path:
+        # Keep prior output intact on failure, even with --force. The summary
+        # records a replayable command with the final destination.
+        destination = plan.space_directory_path
+        with tempfile.TemporaryDirectory(dir=destination.parent) as temp_dir:
+            staged = Path(temp_dir) / destination.name
+            subprocess.run([*plan.encode_command[:-1], str(staged)], check=True)
+            if not staged.is_file() or not staged.stat().st_size:
+                raise RuntimeError("Space Directory encoder produced no payload")
+            staged.replace(destination)
+        plan.summary["space_directory_encode"]["executed"] = True
+
     plan.manifest_path.write_text(json.dumps(plan.manifest, indent=2) + "\n", encoding="utf-8")
     plan.catalog_path.write_text(plan.catalog_snippet, encoding="utf-8")
     plan.summary_path.write_text(json.dumps(plan.summary, indent=2) + "\n", encoding="utf-8")
-    if plan.encode_space_directory and not plan.dry_run:
-        encode_space_directory_manifest(plan)
 
 
 def slugify_alias(alias: str, lane_id: int) -> str:
@@ -525,35 +544,28 @@ def slugify_alias(alias: str, lane_id: int) -> str:
     return normalized
 
 
-def collect_validators(inline: List[str], file_path: Optional[Path]) -> List[str]:
-    """Load validators from CLI flags and optional file."""
-    validators: List[str] = []
-    for literal in inline:
-        append_if_new(validators, literal.strip())
+def collect_validators(inline: List[List[str]], file_path: Optional[Path]) -> List[Dict[str, str]]:
+    """Load NativeLaneValidatorBindingV1 pairs from CLI flags and an optional file."""
+    pairs = list(inline)
     if file_path:
-        data = file_path.read_text(encoding="utf-8").splitlines()
-        for line in data:
-            stripped = line.strip()
-            if stripped and not stripped.startswith("#"):
-                append_if_new(validators, stripped)
-    for validator in validators:
-        if not validator:
-            raise ValueError("validator account identifier must be non-empty")
-        if any(ch.isspace() for ch in validator):
-            raise ValueError(
-                f"invalid validator `{validator}` (whitespace is not allowed in encoded account identifiers)"
-            )
-        if "@" in validator:
-            raise ValueError(
-                f"invalid validator `{validator}` (expected encoded account identifier; @domain literals are rejected)"
-            )
+        for line in file_path.read_text(encoding="utf-8").splitlines():
+            if line.strip() and not line.lstrip().startswith("#"):
+                pairs.append(line.split())
+    validators = []
+    accounts = set()
+    peers = set()
+    for pair in pairs:
+        if len(pair) != 2 or any(
+            not field or "@" in field or field.split() != [field] for field in pair
+        ):
+            raise ValueError("expected a validator ACCOUNT_ID PEER_ID pair")
+        account, peer = pair
+        if account in accounts or peer in peers:
+            raise ValueError("validator accounts and peer IDs must each be unique")
+        accounts.add(account)
+        peers.add(peer)
+        validators.append({"validator": account, "peer_id": peer})
     return validators
-
-
-def append_if_new(container: List[str], value: str) -> None:
-    """Append value if not already present."""
-    if value and value not in container:
-        container.append(value)
 
 
 def default_quorum(count: int) -> int:
@@ -584,32 +596,29 @@ def parse_metadata(pairs: List[str]) -> Dict[str, str]:
     return metadata
 
 
-def compute_dataspace_id(args: argparse.Namespace) -> int:
-    """Derive dataspace id from explicit id, hash, or lane id fallback."""
-    if args.dataspace_id is not None:
-        return args.dataspace_id
-    if args.dataspace_hash:
-        data = bytes.fromhex(normalize_dataspace_hash(args.dataspace_hash))
-        return int.from_bytes(data[:8], "little")
-    return args.lane_id
-
-
-def compute_dataspace_manifest_hash(args: argparse.Namespace, dataspace_id: int) -> str:
-    """Return the canonical 32-byte manifest hash persisted in catalog snippets."""
-    if args.dataspace_hash:
-        return normalize_dataspace_hash(args.dataspace_hash)
-    return dataspace_id.to_bytes(8, "little").hex() + ("00" * 24)
-
-
-def normalize_dataspace_hash(raw_hash: str) -> str:
-    """Normalize a CLI dataspace hash to lowercase 32-byte hex."""
-    digest = raw_hash.strip().lower()
-    if digest.startswith("0x"):
-        digest = digest[2:]
-    if len(digest) != 64:
-        raise ValueError("--dataspace-hash must contain 32 bytes (64 hex chars)")
-    bytes.fromhex(digest)
-    return digest
+def resolve_dataspace(
+    alias: str, raw_hash: Optional[str], expected_id: Optional[int]
+) -> tuple[int, Optional[str]]:
+    """Match iroha_config's catalog checks and DataSpaceId::from_hash."""
+    if not alias:
+        raise ValueError("--dataspace-alias must be nonempty")
+    digest = None
+    if raw_hash is None:
+        if alias != "universal":
+            raise ValueError("--dataspace-hash is required for every non-universal data space")
+        data_space_id = 0
+    else:
+        digest = raw_hash.strip().lower().removeprefix("0x")
+        if not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError("--dataspace-hash must contain 32 bytes (64 hex characters)")
+        data_space_id = int.from_bytes(bytes.fromhex(digest)[:8], "little")
+        if alias == "universal" and data_space_id != 0:
+            raise ValueError("the universal data space hash must derive ID 0")
+        if alias != "universal" and data_space_id == 0:
+            raise ValueError("data space ID 0 is reserved for universal")
+    if expected_id is not None and expected_id != data_space_id:
+        raise ValueError(f"--dataspace-id {expected_id} does not match derived ID {data_space_id}")
+    return data_space_id, digest
 
 
 def resolve_out_path(base: Path, override: Optional[str], default_name: str) -> Path:
@@ -620,36 +629,6 @@ def resolve_out_path(base: Path, override: Optional[str], default_name: str) -> 
             path = base / path
         return path.resolve()
     return (base / default_name).resolve()
-
-
-def encode_space_directory_manifest(plan: LaneBootstrapPlan) -> None:
-    """Invoke `cargo xtask space-directory encode` to produce the Norito manifest."""
-    plan.space_directory_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        plan.cargo_bin,
-        "xtask",
-        "space-directory",
-        "encode",
-        "--json",
-        str(plan.manifest_path),
-        "--out",
-        str(plan.space_directory_path),
-    ]
-    subprocess.run(cmd, check=True)
-
-
-def format_shell_command(command: List[str]) -> str:
-    """Return a shell-friendly representation of the provided command list."""
-    return " ".join(shlex_quote(arg) for arg in command)
-
-
-def shlex_quote(value: str) -> str:
-    """Minimal POSIX shell escaping for command previews."""
-    if not value:
-        return "''"
-    if re.fullmatch(r"[A-Za-z0-9_./:=+-]+", value):
-        return value
-    return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
 if __name__ == "__main__":

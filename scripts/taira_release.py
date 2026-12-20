@@ -107,7 +107,7 @@ from release_artifact_contract import (
 )
 from taira_cargo_cache import (admit_source_fingerprints, local_package_names,
                                local_package_roots, source_fingerprints)
-from taira_cargo_artifact import cargo_hash_path, cargo_open_relative
+from taira_cargo_artifact import TAIRA_NODE_FEATURES, cargo_hash_path, cargo_open_relative
 
 
 # The existing explicit CLI default; helpers always receive the selected target.
@@ -1220,7 +1220,7 @@ def build_command(root: Path, target_dir: Path, cargo: str, target: str) -> list
                "--profile", "release", "--target", target]
     for package in dict.fromkeys(package for _, package in BINARIES):
         command.extend(("-p", package))
-    command.extend(("--features", "irohad/external-software-signer-bin"))
+    command.extend(("--features", ",".join(("irohad/external-software-signer-bin", *TAIRA_NODE_FEATURES))))
     for name, _ in BINARIES:
         command.extend(("--bin", name))
     return command

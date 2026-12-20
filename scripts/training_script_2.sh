@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 usage() {
   cat <<'EOF'
@@ -11,7 +12,7 @@ Options:
   --runs <N>            Number of runs to execute (default: 1)
   --out-dir <DIR>       Localnet output directory (default: /tmp/iroha-localnet-training)
   --seed <SEED>         Kagami seed for localnet generation (default: training)
-  --peers <N>           Number of peers (default: 4)
+  --peers <N>           Sumeragi committee size: 4, 7, ..., 31 (default: 4)
   --base-api-port <P>   Base Torii API port (default: 29080)
   --base-p2p-port <P>   Base P2P port (default: 33337)
   --auto-ports          Auto-advance base ports if the range is already in use
@@ -63,6 +64,12 @@ FAST_NO_INCREMENTAL=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --runs|--out-dir|--seed|--peers|--base-api-port|--base-p2p-port|--profile|--target-dir|\
+    --ready-timeout|--height-timeout|--stall-threshold)
+      require_option_value "$1" "${2-}"
+      ;;
+  esac
+  case "$1" in
     --runs)
       RUNS="$2"
       shift 2
@@ -96,7 +103,6 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --target-dir)
-      require_option_value "--target-dir" "${2-}"
       TARGET_DIR="$2"
       shift 2
       ;;
@@ -171,7 +177,22 @@ if [[ "$PROFILE" != "release" && "$PROFILE" != "debug" ]]; then
   exit 2
 fi
 
-for cmd in cargo curl python3 rg; do
+if [[ ! "$PEERS" =~ ^(4|7|10|13|16|19|22|25|28|31)$ ]]; then
+  echo "Invalid --peers value: $PEERS (expected 4, 7, ..., 31)" >&2
+  exit 2
+fi
+for value in "$RUNS" "$READY_TIMEOUT" "$HEIGHT_TIMEOUT" "$STALL_THRESHOLD" "$BASE_API_PORT" "$BASE_P2P_PORT"; do
+  if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Expected a positive integer, got: $value" >&2
+    exit 2
+  fi
+done
+
+prerequisites=(curl python3 rg)
+if [[ "$DO_BUILD" == true ]]; then
+  prerequisites+=(cargo)
+fi
+for cmd in "${prerequisites[@]}"; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "Missing prerequisite: $cmd" >&2
     exit 1
@@ -192,6 +213,7 @@ if [[ "$USE_CARGO_FAST" == true ]]; then
   if [[ "$FAST_NO_INCREMENTAL" == true ]]; then
     cargo_runner+=("--no-incremental")
   fi
+  cargo_runner+=(--)
   echo "[training-script-2] using scripts/cargo_fast.sh for cargo commands"
 elif [[ "$FAST_ZERO_DEBUG" == true || "$FAST_NO_INCREMENTAL" == true ]]; then
   echo "--fast-zero-debug and --fast-no-incremental require --fast" >&2
@@ -199,18 +221,19 @@ elif [[ "$FAST_ZERO_DEBUG" == true || "$FAST_NO_INCREMENTAL" == true ]]; then
 fi
 
 if [[ -n "${TARGET_DIR}" ]]; then
-  export CARGO_TARGET_DIR="$(resolve_dir "${TARGET_DIR}")"
+  CARGO_TARGET_DIR="$(resolve_dir "${TARGET_DIR}")"
 fi
 TARGET_DIR="$(resolve_dir "${CARGO_TARGET_DIR:-target}")"
 export CARGO_TARGET_DIR="${TARGET_DIR}"
 
 if [[ "$DO_BUILD" == true ]]; then
   echo "Building kagami/iroha3d/iroha ($PROFILE)..."
+  build_args=(build --locked)
   if [[ "$PROFILE" == "release" ]]; then
-    (cd "$REPO_ROOT" && "${cargo_runner[@]}" -- build --release --bin kagami --bin iroha3d --bin iroha)
-  else
-    (cd "$REPO_ROOT" && "${cargo_runner[@]}" -- build --bin kagami --bin iroha3d --bin iroha)
+    build_args+=(--release)
   fi
+  (cd "$REPO_ROOT" && "${cargo_runner[@]}" "${build_args[@]}" \
+    -p iroha_kagami --bin kagami -p irohad --bin iroha3d -p iroha_cli --bin iroha)
 fi
 
 default_kagami_bin="$TARGET_DIR/$PROFILE/kagami"
@@ -231,11 +254,12 @@ PEER_STATUS_NAMES=()
 PEER_STATUS_URLS=()
 
 for bin in "$IROHAD_BIN" "$IROHA_BIN"; do
-  if [[ ! -x "$bin" ]]; then
+  if [[ ! -f "$bin" || ! -x "$bin" ]]; then
     echo "Missing binary: $bin" >&2
     exit 1
   fi
 done
+[[ "$IROHAD_BIN" == /* ]] || IROHAD_BIN="$PWD/$IROHAD_BIN"
 
 read_toml_section_string() {
   local section="$1"
@@ -270,6 +294,8 @@ load_peer_status_endpoints() {
   local cfg
   for cfg in "$run_dir"/peer*.toml; do
     [[ -f "$cfg" ]] || continue
+    # Validate every configuration before start.sh consumes first-boot tokens.
+    "$IROHAD_BIN" --config "$cfg" --check-config || return 1
     local peer_name
     local torii_address
     peer_name="$(basename "$cfg" .toml)"
@@ -283,8 +309,8 @@ load_peer_status_endpoints() {
     PEER_STATUS_URLS+=("http://${torii_address}/status")
   done
 
-  if ((${#PEER_STATUS_URLS[@]} == 0)); then
-    echo "[run $run] no peer status endpoints discovered under $run_dir" >&2
+  if ((${#PEER_STATUS_URLS[@]} != PEERS)); then
+    echo "[run $run] expected $PEERS peer status endpoints under $run_dir" >&2
     return 1
   fi
 }
@@ -292,7 +318,7 @@ load_peer_status_endpoints() {
 fetch_status_fields() {
   local url="$1"
   local payload
-  payload="$(curl -sf "$url" 2>/dev/null || true)"
+  payload="$(curl -sf --connect-timeout 2 --max-time 5 -H 'Accept: application/json' "$url")" || return 1
   STATUS_PAYLOAD="$payload" python3 - <<'PY'
 import json
 import os
@@ -341,18 +367,6 @@ peer_status_snapshot() {
   [[ "$all_reachable" == true ]]
 }
 
-array_contains() {
-  local needle="$1"
-  shift
-  local candidate
-  for candidate in "$@"; do
-    if [[ "$candidate" == "$needle" ]]; then
-      return 0
-    fi
-  done
-  return 1
-}
-
 dump_peer_status_snapshot() {
   local label="$1"
   local snapshot
@@ -362,46 +376,6 @@ dump_peer_status_snapshot() {
     [[ -n "$name" ]] || continue
     echo "[run $run] ${name} status url=${url} blocks=${blocks} queue_size=${queue_size} view_changes=${view_changes} commit_time_ms=${commit_time_ms}" >&2
   done <<<"$snapshot"
-}
-
-wait_for_ready() {
-  local deadline=$((SECONDS + READY_TIMEOUT))
-  local seen_names=()
-  while ((SECONDS < deadline)); do
-    local snapshot
-    snapshot="$(peer_status_snapshot || true)"
-    local min_height=""
-    local max_height=0
-    local all_reachable=true
-    local ready=false
-    while IFS='|' read -r name _url blocks _queue_size _view_changes _commit_time_ms; do
-      [[ -n "$name" ]] || continue
-      if [[ "$blocks" == "UNREACHABLE" ]]; then
-        all_reachable=false
-        continue
-      fi
-      if ! array_contains "$name" "${seen_names[@]-}"; then
-        seen_names+=("$name")
-      fi
-      if [[ -z "$min_height" || "$blocks" -lt "$min_height" ]]; then
-        min_height="$blocks"
-      fi
-      if [[ "$blocks" -gt "$max_height" ]]; then
-        max_height="$blocks"
-      fi
-    done <<<"$snapshot"
-    if [[ "$all_reachable" == true && ${#seen_names[@]} -eq ${#PEER_STATUS_URLS[@]} && -n "$min_height" ]]; then
-      local spread=$((max_height - min_height))
-      if ((spread <= 1)); then
-        ready=true
-      fi
-    fi
-    if [[ "$ready" == true ]]; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
 }
 
 fetch_height() {
@@ -432,8 +406,8 @@ fetch_commit_time_ms() {
 
 wait_for_height() {
   local target="$1"
-  local start=$SECONDS
-  local deadline=$((start + HEIGHT_TIMEOUT))
+  local timeout="${2:-$HEIGHT_TIMEOUT}"
+  local deadline=$((SECONDS + timeout))
   while ((SECONDS < deadline)); do
     local snapshot
     snapshot="$(peer_status_snapshot || true)"
@@ -454,66 +428,7 @@ wait_for_height() {
       fi
     done <<<"$snapshot"
     if [[ "$all_reachable" == true && -n "$min_height" && "$min_height" -ge "$target" && $((max_height - min_height)) -le 1 ]]; then
-      echo "$((SECONDS - start))"
       return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
-wait_for_reuse_stabilization() {
-  local baseline_height="$1"
-  local deadline=$((SECONDS + HEIGHT_TIMEOUT))
-  local zero_queue_since=0
-  local converged_since=0
-  while ((SECONDS < deadline)); do
-    local snapshot
-    snapshot="$(peer_status_snapshot || true)"
-    local all_reachable=true
-    local all_zero_queue=true
-    local min_height=""
-    local max_height=0
-    while IFS='|' read -r _name _url blocks queue_size _view_changes _commit_time_ms; do
-      [[ -n "$blocks" ]] || continue
-      if [[ "$blocks" == "UNREACHABLE" ]]; then
-        all_reachable=false
-        all_zero_queue=false
-        continue
-      fi
-      if [[ -z "$min_height" || "$blocks" -lt "$min_height" ]]; then
-        min_height="$blocks"
-      fi
-      if [[ "$blocks" -gt "$max_height" ]]; then
-        max_height="$blocks"
-      fi
-      if [[ "$queue_size" != "0" ]]; then
-        all_zero_queue=false
-      fi
-    done <<<"$snapshot"
-    if [[ "$all_reachable" == true && "$max_height" -gt "$baseline_height" ]]; then
-      echo "[run $run] reused network advanced from restart baseline ${baseline_height} to ${max_height}" >&2
-      return 0
-    fi
-    if [[ "$all_reachable" == true && -n "$min_height" && "$min_height" -ge "$baseline_height" && "$min_height" -eq "$max_height" ]]; then
-      if ((converged_since == 0)); then
-        converged_since=$SECONDS
-      elif ((SECONDS - converged_since >= 5)); then
-        echo "[run $run] reused network converged at common height ${max_height}" >&2
-        return 0
-      fi
-    else
-      converged_since=0
-    fi
-    if [[ "$all_reachable" == true && "$all_zero_queue" == true ]]; then
-      if ((zero_queue_since == 0)); then
-        zero_queue_since=$SECONDS
-      elif ((SECONDS - zero_queue_since >= 5)); then
-        echo "[run $run] reused network held queue_size=0 across all peers for 5s at height ${max_height}" >&2
-        return 0
-      fi
-    else
-      zero_queue_since=0
     fi
     sleep 1
   done
@@ -635,129 +550,6 @@ wait_for_account() {
     --id "$account"
 }
 
-build_multisig_spec_json() {
-  local quorum="$1"
-  local transaction_ttl_ms="$2"
-  shift 2
-  python3 - "$quorum" "$transaction_ttl_ms" "$@" <<'PY'
-import json
-import sys
-
-quorum = int(sys.argv[1])
-transaction_ttl_ms = int(sys.argv[2])
-signatories = {account: 1 for account in sys.argv[3:]}
-print(
-    json.dumps(
-        {
-            "quorum": quorum,
-            "signatories": signatories,
-            "transaction_ttl_ms": transaction_ttl_ms,
-        },
-        sort_keys=True,
-    )
-)
-PY
-}
-
-resolve_multisig_account_by_spec() {
-  local cfg="$1"
-  local expected_spec_json="$2"
-  local accounts_json=""
-  accounts_json="$(retry_list_json "multisig account discovery" 3 1 \
-    "$IROHA_BIN" --config "$cfg" --output-format json account list --all)" || return 1
-  ACCOUNTS_PAYLOAD="$accounts_json" EXPECTED_SPEC_JSON="$expected_spec_json" python3 - <<'PY'
-import json
-import os
-import sys
-
-accounts = json.loads(os.environ["ACCOUNTS_PAYLOAD"])["items"]
-expected = json.loads(os.environ["EXPECTED_SPEC_JSON"])
-matches = []
-for account in accounts:
-    metadata = account.get("metadata") or {}
-    if metadata.get("multisig/spec") == expected:
-        matches.append(account["id"])
-
-if len(matches) == 1:
-    print(matches[0])
-    raise SystemExit(0)
-if len(matches) == 0:
-    raise SystemExit(1)
-print(
-    f"multiple multisig accounts matched the expected spec: {matches}",
-    file=sys.stderr,
-)
-raise SystemExit(2)
-PY
-}
-
-wait_for_multisig_account_by_spec() {
-  local cfg="$1"
-  local expected_spec_json="$2"
-  local attempt=1
-  local output=""
-  while true; do
-    output=""
-    if output="$(resolve_multisig_account_by_spec "$cfg" "$expected_spec_json")"; then
-      printf '%s' "$output"
-      return 0
-    fi
-    if [[ "$attempt" -ge 10 ]]; then
-      echo "[run $run] canonical multisig account discovery failed after 10 attempts" >&2
-      return 1
-    fi
-    echo "[run $run] canonical multisig account discovery attempt ${attempt}/10 failed; retrying..." >&2
-    sleep 1
-    attempt=$((attempt + 1))
-  done
-}
-
-retry_list_json() {
-  local label="$1"
-  local attempts="$2"
-  local delay="$3"
-  shift 3
-  local attempt=1
-  local output=""
-  while true; do
-    output=""
-    if output="$("$@")"; then
-      if output="$(printf '%s' "$output" | extract_json_output)"; then
-        if [[ -n "$output" && "$output" != "{}" && "$output" != "[]" ]]; then
-          printf '%s' "$output"
-          return 0
-        fi
-      fi
-    fi
-    if [[ "$attempt" -ge "$attempts" ]]; then
-      echo "[run $run] ${label} failed after ${attempts} attempts" >&2
-      return 1
-    fi
-    echo "[run $run] ${label} attempt ${attempt}/${attempts} failed; retrying..." >&2
-    sleep "$delay"
-    attempt=$((attempt + 1))
-  done
-}
-
-extract_json_output() {
-  python3 -c 'import json,sys
-raw = sys.stdin.read()
-if not raw:
-    raise SystemExit(1)
-decoder = json.JSONDecoder()
-for idx, ch in enumerate(raw):
-    if ch not in "{[":
-        continue
-    try:
-        value, _ = decoder.raw_decode(raw[idx:])
-    except json.JSONDecodeError:
-        continue
-    sys.stdout.write(json.dumps(value))
-    raise SystemExit(0)
-raise SystemExit(1)
-'
-}
-
 read_toml_string() {
   local key="$1"
   local path="$2"
@@ -781,16 +573,51 @@ read_public_key() {
 }
 
 public_key_to_i105() {
-  local public_key="$1"
-  ADDRESS_PAYLOAD="$("$IROHA_BIN" --output-format json tools address convert "$public_key" --format json | extract_json_output)" \
-    python3 - <<'PY'
-import json
-import os
+  "$IROHA_BIN" --config "$client_cfg" tools address convert "$1" --format i105
+}
 
-payload = os.environ["ADDRESS_PAYLOAD"]
-data = json.loads(payload)
-print(data["i105"]["value"])
-PY
+propose_training_metadata() {
+  local cfg="$1" account="$2" nonce="$3"
+  printf '%s\n' '"congratulations"' | \
+    "$IROHA_BIN" --machine --config "$cfg" --emit-instructions --output-format json \
+      account meta set --id "$account" --key success_marker | \
+    "$IROHA_BIN" --machine --config "$cfg" --fee-payer authority --output-format text \
+      ledger multisig propose --account "$account" --proposal-nonce "$nonce"
+}
+
+submit_training_multisig() {
+  local registration account nonce proposal proposal_id instructions_hash cfg
+  # Matching registrations succeed on reuse. Conflicting native policies must fail.
+  registration="$(retry_cmd_output "multisig register" 3 2 \
+    "${client[@]}" --output-format text ledger multisig register \
+    --signatories "$sig1_pub" "$sig2_pub" "$sig3_pub" \
+    --weights 1 1 1 --quorum 3 --transaction-ttl 2m)" || return 1
+  account="$(sed -n 's/^multisig account id: //p' <<<"$registration")"
+  if [[ -z "$account" || "$account" == *$'\n'* ]]; then
+    echo "[run $run] missing or ambiguous multisig account ID" >&2
+    return 1
+  fi
+  echo "[run $run] canonical multisig account: $account"
+
+  # Each training run creates one proposal. Keep its nonce stable across retries.
+  nonce="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" || return 1
+  proposal="$(retry_cmd_output "multisig propose" 3 2 \
+    propose_training_metadata "$sig1_cfg" "$account" "$nonce")" || return 1
+  proposal_id="$(sed -n 's/^proposal_id: //p' <<<"$proposal")"
+  instructions_hash="$(sed -n 's/^instructions_hash: //p' <<<"$proposal")"
+  if [[ -z "$proposal_id" || -z "$instructions_hash" ]]; then
+    echo "[run $run] missing proposal ID or instructions hash" >&2
+    return 1
+  fi
+
+  for cfg in "$sig2_cfg" "$sig3_cfg"; do
+    retry_cmd "multisig approve ($cfg)" 10 1 \
+      "$IROHA_BIN" --config "$cfg" --fee-payer authority ledger multisig approve \
+      --account "$account" --proposal-id "$proposal_id" \
+      --instructions-hash "$instructions_hash" || return 1
+  done
+  retry_cmd "multisig meta get" 10 2 \
+    "$IROHA_BIN" --config "$client_cfg" account meta get --id "$account" --key success_marker
 }
 
 generate_client_configs() {
@@ -1042,6 +869,7 @@ for run in $(seq 1 "$RUNS"); do
     if ! "$KAGAMI_BIN" localnet generate \
         --out-dir "$run_dir" \
         --peers "$PEERS" \
+        --asset-definition-id "$TRAINING_ASSET_DEFINITION_ID" \
         --seed "$SEED" \
         --base-api-port "$BASE_API_PORT" \
         --base-p2p-port "$BASE_P2P_PORT" \
@@ -1053,6 +881,11 @@ for run in $(seq 1 "$RUNS"); do
     fi
   fi
 
+  if ! load_peer_status_endpoints "$run_dir"; then
+    echo "[run $run] peer configuration checks failed" >&2
+    failures=$((failures + 1))
+    continue
+  fi
   echo "[run $run] starting peers..."
   if ! (cd "$run_dir" && IROHAD_BIN="$IROHAD_BIN" ./start.sh); then
     echo "[run $run] start.sh failed" >&2
@@ -1068,14 +901,8 @@ for run in $(seq 1 "$RUNS"); do
     failures=$((failures + 1))
     continue
   fi
-  if ! load_peer_status_endpoints "$run_dir"; then
-    stop_localnet "$run_dir"
-    cleanup_run_dir=""
-    failures=$((failures + 1))
-    continue
-  fi
-
-  if ! wait_for_ready; then
+  # Genesis is the only committed block on an idle fresh network.
+  if ! wait_for_height 1 "$READY_TIMEOUT"; then
     echo "[run $run] readiness timeout after ${READY_TIMEOUT}s" >&2
     dump_peer_status_snapshot "peer readiness timeout snapshot"
     stop_localnet "$run_dir"
@@ -1084,45 +911,14 @@ for run in $(seq 1 "$RUNS"); do
     continue
   fi
 
-  if [[ "$reuse_existing_run" == true ]]; then
-    restart_baseline_height="$(fetch_height)"
-    if [[ ! "$restart_baseline_height" =~ ^[0-9]+$ ]]; then
-      restart_baseline_height=0
-    fi
-    if ! wait_for_reuse_stabilization "$restart_baseline_height"; then
-      echo "[run $run] reused-run stabilization timeout after ${HEIGHT_TIMEOUT}s" >&2
-      dump_reuse_stall_diagnostics "$run_dir" "reused-run stabilization timed out"
-      stop_localnet "$run_dir"
-      cleanup_run_dir=""
-      failures=$((failures + 1))
-      continue
-    fi
-  fi
-
-  echo "[run $run] waiting for block heights..."
-  height2_s=""
-  height10_s=""
-  commit_time_ms=""
-  if ! height2_s="$(wait_for_height 2)"; then
-    echo "[run $run] height 2 timeout after ${HEIGHT_TIMEOUT}s" >&2
-  fi
-  if ! height10_s="$(wait_for_height 10)"; then
-    echo "[run $run] height 10 timeout after ${HEIGHT_TIMEOUT}s" >&2
-  fi
-  commit_time_ms="$(fetch_commit_time_ms)"
-  if [[ ! "$commit_time_ms" =~ ^[0-9]+$ ]]; then
-    commit_time_ms=0
-  fi
-
   client_cfg="$run_dir/client.toml"
   sender_pub="$(read_public_key "$client_cfg")"
   sender_account="$(public_key_to_i105 "$sender_pub")"
   asset_def="$TRAINING_ASSET_DEFINITION_ID"
-  asset_name="train${run}"
 
   clients_dir="$run_dir/clients"
   if [[ "$reuse_existing_run" == true ]]; then
-    if [[ ! -f "$clients_dir/sig1.toml" ]] || [[ ! -f "$clients_dir/sig2.toml" ]] || [[ ! -f "$clients_dir/sig3.toml" ]]; then
+    if [[ ! -f "$clients_dir/recipient.toml" ]] || [[ ! -f "$clients_dir/sig1.toml" ]] || [[ ! -f "$clients_dir/sig2.toml" ]] || [[ ! -f "$clients_dir/sig3.toml" ]]; then
       echo "[run $run] existing run dir is missing generated client configs under $clients_dir" >&2
       stop_localnet "$run_dir"
       cleanup_run_dir=""
@@ -1130,10 +926,8 @@ for run in $(seq 1 "$RUNS"); do
       continue
     fi
   else
-    rm -rf "$clients_dir"
-    mkdir -p "$clients_dir"
     client_seed_material="${SEED}-clients-${run}"
-    client_names="recipient,sig1,sig2,sig3,multisig"
+    client_names="recipient,sig1,sig2,sig3"
     if ! generate_client_configs "$client_cfg" "$clients_dir" "$client_seed_material" "$client_names"; then
       echo "[run $run] kagami client-configs failed" >&2
       stop_localnet "$run_dir"
@@ -1144,20 +938,22 @@ for run in $(seq 1 "$RUNS"); do
   fi
 
   height_traffic_start=$SECONDS
+  height2_s=""
+  height10_s=""
   echo "[run $run] asset flow..."
+  # Kagami registers the definition in genesis with the generated client as owner.
+  client=("$IROHA_BIN" --config "$client_cfg" --fee-payer authority)
   asset_ok=true
-  if ! retry_cmd_allow_existing "$reuse_existing_run" "asset definition register" 3 2 \
-      "$IROHA_BIN" --config "$client_cfg" ledger asset definition register \
-      --id "$asset_def" \
-      --name "$asset_name" \
-      --scale 0; then
-    asset_ok=false
-  fi
   if ! retry_cmd "asset mint" 3 2 \
-      "$IROHA_BIN" --config "$client_cfg" ledger asset mint \
+      "${client[@]}" ledger asset mint \
       --definition "$asset_def" \
       --account "$sender_account" \
       --quantity 10; then
+    asset_ok=false
+  elif wait_for_height 2; then
+    height2_s="$((SECONDS - height_traffic_start))"
+  else
+    echo "[run $run] height 2 timeout after ${HEIGHT_TIMEOUT}s" >&2
     asset_ok=false
   fi
 
@@ -1168,13 +964,13 @@ for run in $(seq 1 "$RUNS"); do
   fi
   recipient_account="$(public_key_to_i105 "$recipient_pub")"
   if ! retry_cmd_allow_existing "$reuse_existing_run" "recipient account register" 3 2 \
-      "$IROHA_BIN" --config "$client_cfg" account register --id "$recipient_account"; then
+      "${client[@]}" account register --id "$recipient_account"; then
     asset_ok=false
   elif ! wait_for_account "$client_cfg" "$recipient_account"; then
     asset_ok=false
   fi
   if ! retry_cmd "asset transfer" 3 2 \
-      "$IROHA_BIN" --config "$client_cfg" ledger asset transfer \
+      "${client[@]}" ledger asset transfer \
       --definition "$asset_def" \
       --account "$sender_account" \
       --to "$recipient_account" \
@@ -1205,89 +1001,32 @@ for run in $(seq 1 "$RUNS"); do
 
   for acct in "$sig1_account" "$sig2_account" "$sig3_account"; do
     if ! retry_cmd_allow_existing "$reuse_existing_run" "signatory account register" 3 2 \
-        "$IROHA_BIN" --config "$client_cfg" account register --id "$acct"; then
+        "${client[@]}" account register --id "$acct"; then
       multisig_ok=false
     elif ! wait_for_account "$client_cfg" "$acct"; then
+      multisig_ok=false
+    elif ! "${client[@]}" ledger asset transfer --definition-alias "xor#universal" \
+        --account "$sender_account" --to "$acct" --quantity 100; then
+      echo "[run $run] failed to fund signatory transaction fees" >&2
       multisig_ok=false
     fi
   done
 
-  multisig_spec_json="$(build_multisig_spec_json 3 120000 "$sig1_account" "$sig2_account" "$sig3_account")"
-
-  if ! retry_cmd_allow_existing "$reuse_existing_run" "multisig register" 3 2 \
-      "$IROHA_BIN" --config "$client_cfg" ledger multisig register \
-      --signatories "$sig1_pub" "$sig2_pub" "$sig3_pub" \
-      --weights 1 1 1 \
-      --quorum 3 \
-      --transaction-ttl "2m"; then
-    multisig_ok=false
-  elif ! multisig_account="$(wait_for_multisig_account_by_spec "$client_cfg" "$multisig_spec_json")"; then
-    multisig_ok=false
-  else
-    echo "[run $run] canonical multisig account: $multisig_account"
-  fi
-
-  propose_output=""
-  instructions_hash=""
-  if propose_output="$(retry_cmd_output "multisig propose" 3 2 bash -c \
-    "echo '\"congratulations\"' | \"$IROHA_BIN\" --machine --config \"$sig1_cfg\" --emit-instructions --output-format json account meta set --id \"$multisig_account\" --key success_marker | \"$IROHA_BIN\" --machine --config \"$sig1_cfg\" --output-format text ledger multisig propose --account \"$multisig_account\"")"; then
-    instructions_hash="$(printf '%s\n' "$propose_output" | sed -n 's/^instructions_hash: //p' | head -n 1)"
-    if [[ -z "$instructions_hash" ]]; then
-      echo "[run $run] failed to parse multisig instructions hash" >&2
-      multisig_ok=false
+  # The mint, recipient registration and transfer, plus registration and fee
+  # funding for three signatories, submit nine transactions after genesis.
+  if [[ "$asset_ok" == true && "$multisig_ok" == true ]]; then
+    if wait_for_height 10; then
+      height10_s="$((SECONDS - height_traffic_start))"
+    else
+      echo "[run $run] height 10 timeout after ${HEIGHT_TIMEOUT}s" >&2
     fi
-  else
-    multisig_ok=false
   fi
-
-  if [[ -n "${instructions_hash:-}" ]]; then
-    if ! retry_cmd "multisig approve (sig2)" 10 1 \
-        "$IROHA_BIN" --config "$sig2_cfg" ledger multisig approve \
-        --account "$multisig_account" \
-        --instructions-hash "$instructions_hash"; then
-      multisig_ok=false
-    fi
-    if ! retry_cmd "multisig approve (sig3)" 10 1 \
-        "$IROHA_BIN" --config "$sig3_cfg" ledger multisig approve \
-        --account "$multisig_account" \
-        --instructions-hash "$instructions_hash"; then
-      multisig_ok=false
-    fi
-  else
-    multisig_ok=false
-  fi
-
-  if ! retry_cmd "multisig meta get" 10 2 \
-      "$IROHA_BIN" --config "$client_cfg" account meta get \
-      --id "$multisig_account" \
-      --key success_marker; then
+  if [[ "$multisig_ok" == true ]] && ! submit_training_multisig; then
     multisig_ok=false
   fi
 
   final_height="$(fetch_height)"
-  if [[ ! "$final_height" =~ ^[0-9]+$ ]]; then
-    final_height=0
-  fi
-  if [[ -z "$height2_s" && "$final_height" -ge 2 ]]; then
-    height2_s="$((SECONDS - height_traffic_start))"
-    echo "[run $run] height 2 reached after traffic in ${height2_s}s"
-  fi
-  if [[ -z "$height10_s" && "$final_height" -ge 10 ]]; then
-    height10_s="$((SECONDS - height_traffic_start))"
-    echo "[run $run] height 10 reached after traffic in ${height10_s}s"
-  elif [[ -z "$height10_s" ]]; then
-    if wait_for_height 10 >/dev/null; then
-      height10_s="$((SECONDS - height_traffic_start))"
-      if [[ -z "$height2_s" ]]; then
-        height2_s="$height10_s"
-      fi
-      echo "[run $run] height 10 reached after traffic in ${height10_s}s"
-      final_height="$(fetch_height)"
-      if [[ ! "$final_height" =~ ^[0-9]+$ ]]; then
-        final_height=0
-      fi
-    fi
-  fi
+  commit_time_ms="$(fetch_commit_time_ms)"
 
   if rg -n "DA availability gate still active|DA availability still missing \\(advisory\\)" "$run_dir"/peer*.log >/dev/null 2>&1; then
     warn_availability=$((warn_availability + 1))
@@ -1335,3 +1074,7 @@ echo "  failures: $failures"
 echo "  slow runs (> ${STALL_THRESHOLD}s to height 10): $slow_runs"
 echo "  warning: missing availability QC: $warn_availability"
 echo "  warning: DAG fingerprint mismatch: $warn_dag"
+
+if (( failures > 0 )); then
+  exit 1
+fi

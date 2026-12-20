@@ -173,6 +173,19 @@ pub(super) fn unsupported_transition(
         let installed = |s: &RootSelectionV1| s.installed_storage.binary_search(target).is_ok();
         let before = super::stock_replay::selected(predecessor);
         let after = super::stock_replay::selected(successor);
+        if predecessor.services_profile != successor.services_profile
+            && predecessor
+                .active
+                .iter()
+                .chain(&successor.active)
+                .any(|id| {
+                    catalog
+                        .migration(id)
+                        .is_some_and(|program| program.module == super::stock_replay::MIGRATION)
+                })
+        {
+            return Some("Stock migration must finish before changing execution services".into());
+        }
         if before && !after {
             return Some("Stock cutover cannot return to drained session storage".into());
         }

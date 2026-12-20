@@ -24,7 +24,7 @@ export function prepareStockRelay({
   }
   const payloadBytes = buildBrowserInstructionTransactionPayload({
     networkId, networkPrefix, authority, creationTimeMs, ttlMs: 60_000,
-    instructions: [buildGameInstructionV1("SettleGameSessionV1", settlement)],
+    instructions: [buildGameInstructionV1("SettleStockSessionV1", settlement)],
     feePayment: {
       payer: "authority",
       chargeLimits: [{ kind: "nexus", assetDefinitionId: xorAssetDefinition, maxAmount: maxFee }],

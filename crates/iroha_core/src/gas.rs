@@ -537,14 +537,13 @@ fn meter_instruction_without_proof_attachment(
     // Unclassified instructions use the fixed first-release base cost.
     let any = instr.as_any();
     // Native game charges reserve bounded record traversal and crypto before execution.
+    if any.is::<dm_isi::game::SettleStockSessionV1>() {
+        // The compact certificate selects up to 64,800 slot-ticks from the migrated row.
+        return DEFAULT_ZK_GAS_BASE_VERIFY
+            + STOCK_MAX_SLOT_TICKS * STOCK_SLOT_TICK
+            + 8 * STOCK_SIGNATURE;
+    }
     if let Some(proof) = any.downcast_ref::<dm_isi::game::SettleGameSessionV1>() {
-        // The 52 wire bytes select up to 64,800 slot-ticks from state. Reserve
-        // the entire bounded traversal, including eight ML-DSA signatures.
-        if proof.proof.profile_id == iroha_data_model::game::stock_replay_profile_id_v1() {
-            return DEFAULT_ZK_GAS_BASE_VERIFY
-                + STOCK_MAX_SLOT_TICKS * STOCK_SLOT_TICK
-                + 8 * STOCK_SIGNATURE;
-        }
         return 250_000_u64
             .saturating_add((proof.proof.proof_bytes.len() as u64).saturating_mul(5));
     }
@@ -1015,7 +1014,14 @@ mod tests {
             winner_slots: vec![0],
             result: vec![],
         };
-        let settlement: InstructionBox = SettleGameSessionV1::new(id, proposal, outcome).into();
+        let original: InstructionBox =
+            SettleGameSessionV1::new(id, proposal.clone(), outcome.clone()).into();
+        assert_eq!(
+            meter_instruction(&original, &DEFAULT_ZK_GAS).unwrap(),
+            250_000 + 52 * 5
+        );
+        let settlement: InstructionBox =
+            dm_isi::game::SettleStockSessionV1::new(id, proposal, outcome).into();
         let publish = meter_instruction(&publication, &DEFAULT_ZK_GAS).unwrap();
         let settle = meter_instruction(&settlement, &DEFAULT_ZK_GAS).unwrap();
         assert!(publish >= 16 * STOCK_SIGNATURE + 8094 * 8 * STOCK_SLOT_TICK);
