@@ -393,51 +393,89 @@ fn ingress_readiness_before_deadline<const N: usize>(
     ensure!(N > 0 && target > 0, "missing readers or applied height");
     Ok(latest.iter().all(|height| *height >= target))
 }
-/// Observe every candidate reader in one successful round under the original
-/// absolute deadline. A busy response cannot reuse an earlier observation.
+/// Poll each observer once, concurrently, under the original phase deadline.
+/// Retain old heights for diagnostics only. A busy reader invalidates the round.
+async fn ingress_applied_round<const N: usize, Fut>(
+    latest: &mut [u64; N],
+    busy: &mut [u32; N],
+    target: u64,
+    deadline: tokio::time::Instant,
+    read: impl Fn(usize) -> Fut,
+) -> Result<(bool, Duration)>
+where
+    Fut: Future<Output = iroha::Result<u64>>,
+{
+    ingress_readiness_before_deadline(latest, target, tokio::time::Instant::now(), deadline)?;
+    let read = &read;
+    let observations =
+        latest.iter_mut().zip(busy.iter_mut()).enumerate().map(
+            |(index, (height, refusals))| async move {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "ingress observer {index} missed the read deadline"
+                );
+                let status = tokio::time::timeout_at(deadline, read(index))
+                    .await
+                    .wrap_err_with(|| {
+                        format!(
+                            "ingress observer {index} timed out waiting for applied height {target}"
+                        )
+                    })?;
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "ingress observer {index} returned too late for height {target}"
+                );
+                match status {
+                    Ok(blocks) => {
+                        *height = blocks;
+                        Ok(None)
+                    }
+                    Err(error) => match ingress_status_retry_delay(&error) {
+                        Some(delay) => {
+                            *refusals += 1;
+                            Ok(Some(delay))
+                        }
+                        None => Err(eyre!(error)
+                            .wrap_err(format!("ingress observer {index} status failed"))),
+                    },
+                }
+            },
+        );
+    let retry = futures_util::future::try_join_all(observations)
+        .await?
+        .into_iter()
+        .flatten()
+        .max();
+    let ready =
+        ingress_readiness_before_deadline(latest, target, tokio::time::Instant::now(), deadline)?;
+    Ok((
+        ready && retry.is_none(),
+        retry.unwrap_or(STATUS_POLL_INTERVAL),
+    ))
+}
+
+/// Use the same readiness rule for the two ingress observers and the full
+/// reader roster that must apply a rejection before checking manifest absence.
 async fn wait_for_applied_readers<const N: usize>(
     readers: [&Client; N],
     target: u64,
     deadline: tokio::time::Instant,
 ) -> Result<[u64; N]> {
     let mut latest = [0_u64; N];
+    let mut busy = [0_u32; N];
     loop {
-        let mut delay = STATUS_POLL_INTERVAL;
-        let mut complete_snapshot = true;
-        for (index, client) in readers.into_iter().enumerate() {
-            ingress_readiness_before_deadline(
-                &latest,
-                target,
-                tokio::time::Instant::now(),
-                deadline,
-            )?;
-            let status = tokio::time::timeout_at(deadline, client.client().status().get())
-                .await
-                .wrap_err_with(|| format!("ingress applied readiness timed out: {latest:?}"))?;
-            ingress_readiness_before_deadline(
-                &latest,
-                target,
-                tokio::time::Instant::now(),
-                deadline,
-            )?;
-            match status {
-                Ok(status) => latest[index] = status.blocks,
-                Err(error) => match ingress_status_retry_delay(&error) {
-                    Some(retry_delay) => {
-                        complete_snapshot = false;
-                        delay = delay.max(retry_delay);
-                    }
-                    None => return Err(eyre!(error)),
-                },
-            }
-        }
-        let ready = ingress_readiness_before_deadline(
-            &latest,
+        let (ready, delay) = ingress_applied_round(
+            &mut latest,
+            &mut busy,
             target,
-            tokio::time::Instant::now(),
             deadline,
-        )?;
-        if complete_snapshot && ready {
+            |index| async move { readers[index].client().status().get().await.map(|status| status.blocks) },
+        )
+        .await
+        .wrap_err_with(|| format!(
+            "ingress readiness for height {target}, last applied={latest:?}, state-busy counts={busy:?}"
+        ))?;
+        if ready {
             return Ok(latest);
         }
         tokio::time::sleep_until(
@@ -3043,6 +3081,162 @@ mod tests {
                 deadline + super::STATUS_POLL_INTERVAL,
                 deadline
             )
+            .is_err()
+        );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn ingress_round_polls_each_observer_once_concurrently() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+        let mut latest = [0; 2];
+        let mut busy = [0; 2];
+        let calls = &[AtomicUsize::new(0), AtomicUsize::new(0)];
+        let gate = &tokio::sync::Barrier::new(2);
+        let deadline = tokio::time::Instant::now() + super::STATUS_WAIT_TIMEOUT;
+        let result = super::ingress_applied_round(
+            &mut latest,
+            &mut busy,
+            3,
+            deadline,
+            |index: usize| async move {
+                calls[index].fetch_add(1, Ordering::Relaxed);
+                // Neither read can complete until the other has started.
+                gate.wait().await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(3)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls.each_ref().map(|count| count.load(Ordering::Relaxed)),
+            [1, 1]
+        );
+        assert_eq!(result, (true, super::STATUS_POLL_INTERVAL));
+        assert_eq!(latest, [3, 3]);
+        assert_eq!(busy, [0, 0]);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn ingress_round_rejects_stale_busy_and_lagging_snapshots() {
+        use std::time::Duration;
+        let mut latest = [3, 3];
+        let mut busy = [0; 2];
+        let deadline = tokio::time::Instant::now() + super::STATUS_WAIT_TIMEOUT;
+        let result = super::ingress_applied_round(
+            &mut latest,
+            &mut busy,
+            3,
+            deadline,
+            |index: usize| async move {
+                if index == 1 {
+                    return Err(iroha::Error::StatusUnavailable {
+                        reason: Some(iroha::StatusFailureReason::StateBusy),
+                        retry_after: Some(Duration::from_secs(2)),
+                    });
+                }
+                Ok(3)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(latest, [3, 3]);
+        assert_eq!(busy, [0, 1]);
+        assert_eq!(result, (false, Duration::from_secs(2)));
+        let result = super::ingress_applied_round(&mut latest, &mut busy, 3, deadline, |index| {
+            std::future::ready(Ok(if index == 0 { 3 } else { 2 }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(latest, [3, 2]);
+        assert_eq!(result, (false, super::STATUS_POLL_INTERVAL));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn ingress_round_observes_the_full_manifest_roster_and_longest_busy_delay() {
+        const COUNT: usize = super::TOTAL_PEERS + super::INGRESS_OBSERVER_COUNT;
+        let mut latest = [7; COUNT];
+        let mut busy = [0; COUNT];
+        let deadline = tokio::time::Instant::now() + super::STATUS_WAIT_TIMEOUT;
+        let result = super::ingress_applied_round(&mut latest, &mut busy, 7, deadline, |index| {
+            std::future::ready(if index == 0 || index == COUNT - 1 {
+                Err(iroha::Error::StatusUnavailable {
+                    reason: Some(iroha::StatusFailureReason::StateBusy),
+                    retry_after: Some(std::time::Duration::from_secs(if index == 0 {
+                        1
+                    } else {
+                        3
+                    })),
+                })
+            } else {
+                Ok(8)
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, (false, std::time::Duration::from_secs(3)));
+        assert_eq!(busy[0], 1);
+        assert_eq!(busy[COUNT - 1], 1);
+        assert!(latest[1..COUNT - 1].iter().all(|height| *height == 8));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn ingress_round_keeps_deadline_and_preserves_terminal_errors() {
+        let mut latest = [0, 0];
+        let mut busy = [0; 2];
+        let deadline = tokio::time::Instant::now() + super::STATUS_WAIT_TIMEOUT;
+        let error = super::ingress_applied_round(
+            &mut latest,
+            &mut busy,
+            3,
+            deadline,
+            |index: usize| async move {
+                if index == 0 {
+                    return std::future::pending().await;
+                }
+                Err(iroha::Error::StatusUnavailable {
+                    reason: Some(iroha::StatusFailureReason::StateUnavailable),
+                    retry_after: None,
+                })
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<iroha::Error>(),
+            Some(iroha::Error::StatusUnavailable {
+                reason: Some(iroha::StatusFailureReason::StateUnavailable),
+                ..
+            })
+        ));
+        assert!(tokio::time::Instant::now() < deadline);
+        let error = super::ingress_applied_round(
+            &mut latest,
+            &mut busy,
+            3,
+            deadline,
+            |index: usize| async move {
+                if index == 1 {
+                    return std::future::pending().await;
+                }
+                Ok(3)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("observer 1 timed out"));
+        assert_eq!(latest, [3, 0]);
+        assert_eq!(tokio::time::Instant::now(), deadline);
+        assert!(
+            super::ingress_applied_round(
+                &mut latest,
+                &mut busy,
+                3,
+                deadline,
+                |_| -> std::future::Ready<iroha::Result<u64>> {
+                    panic!("an expired round must issue no requests")
+                }
+            )
+            .await
             .is_err()
         );
     }

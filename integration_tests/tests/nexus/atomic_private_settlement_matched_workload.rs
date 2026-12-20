@@ -828,11 +828,17 @@ fn stable_control_balances(
     ids: &[AssetId],
     mut height: impl FnMut() -> Result<u64>,
     mut read: impl FnMut(&AssetId) -> Result<Quantity>,
+    mut publication: impl FnMut() -> Result<(u64, Hash)>,
 ) -> Result<Vec<TransparentControlBalanceExpectation>> {
     ensure!(
         !ids.is_empty() && ids.windows(2).all(|pair| pair[0] < pair[1]),
         "transparent control requires a nonempty canonical bucket inventory"
     );
+    // The single-route latency control uses only global assets. The test
+    // validator's commitment is defined for data space buckets exclusively.
+    let scoped = ids
+        .iter()
+        .any(|id| id.scope() != &AssetBalanceScope::Global);
     let started = Instant::now();
     loop {
         let before = height()?;
@@ -845,7 +851,17 @@ fn stable_control_balances(
                     amount: read(id)?,
                 })
             })
-            .collect::<Result<Vec<_>>>();
+            .collect::<Result<Vec<_>>>()
+            .and_then(|balances| {
+                if scoped {
+                    let (at, digest) = publication()?;
+                    ensure!(
+                        at == before && transparent_control_commitment(at, &balances)? == digest,
+                        "signed holdings disagree with the validator's published balance vector"
+                    );
+                }
+                Ok(balances)
+            });
         let after = height()?;
         ensure!(after >= before, "transparent control tip regressed");
         if before == after {
@@ -887,6 +903,7 @@ pub(super) fn coherent_control_balances(
         ids,
         || Ok(client.get_privacy_capabilities()?.committed_height),
         |id| read_control_holding(&client, id),
+        || client.private_settlement_test_network_transparent_balance_commitment_v1(ids),
     )
 }
 
@@ -1044,7 +1061,6 @@ pub(super) fn wait_for_matched_replay_rejection(
     use iroha::data_model::{ValidationFail, query::error::QueryExecutionFail};
     use iroha::query::QueryError;
     let started = Instant::now();
-    let genesis = network.genesis();
     while started.elapsed() <= FINALITY_TIMEOUT {
         let mut retained = Vec::new();
         for peer in network.all_peers() {
@@ -1064,15 +1080,9 @@ pub(super) fn wait_for_matched_replay_rejection(
             };
             validate_matched_replay_details(&details, replay, settlement)?;
             let history = authenticated_native_history(network, &client)?;
-            let Some(block) = canonical_carrier_in_history(&history, replay.hash_as_entrypoint())?
-            else {
+            if !matched_replay_included(&history, &details.transaction)? {
                 continue;
-            };
-            ensure!(
-                &block.hash() == details.transaction.block_hash()
-                    && details.transaction.verify_inclusion_in_block(block),
-                "replay failure lacks exact entrypoint/result inclusion in canonical block"
-            );
+            }
             retained.push(norito::encode_canonical(&details.transaction)?);
         }
         if retained.len() == network.all_peers().count() {
@@ -1343,6 +1353,14 @@ mod tests {
             .into_iter()
             .map(|row| row.asset_id)
             .collect::<Vec<_>>();
+        let expected = ids
+            .iter()
+            .map(|id| TransparentControlBalanceExpectation {
+                asset_id: id.clone(),
+                amount: Quantity::from(2_u64),
+            })
+            .collect::<Vec<_>>();
+        let published = transparent_control_commitment(14, &expected).unwrap();
         let mut heights = [13, 14, 14, 14].into_iter();
         let mut reads = 0;
         let sample = stable_control_balances(
@@ -1356,6 +1374,7 @@ mod tests {
                     2_u64
                 }))
             },
+            || Ok((14, published)),
         )
         .unwrap();
         assert_eq!(reads, 2 * ids.len());
@@ -1371,19 +1390,57 @@ mod tests {
             stable_control_balances(
                 &ids,
                 || Ok(heights.next().unwrap()),
-                |_| Ok(Quantity::zero())
+                |_| Ok(Quantity::from(2_u64)),
+                || Ok((14, published)),
             )
             .is_err()
         );
-        assert!(stable_control_balances(&ids, || Ok(14), |_| Err(eyre!("read refused"))).is_err());
+        assert!(
+            stable_control_balances(
+                &ids,
+                || Ok(14),
+                |_| Err(eyre!("read refused")),
+                || panic!("failed read")
+            )
+            .is_err()
+        );
         assert!(
             stable_control_balances(
                 &[ids[0].clone(), ids[0].clone()],
                 || Ok(14),
-                |_| Ok(Quantity::zero())
+                |_| Ok(Quantity::zero()),
+                || panic!("duplicate bucket")
             )
             .is_err()
         );
+        for evidence in [
+            Ok((15, transparent_control_commitment(15, &expected).unwrap())),
+            Ok((
+                14,
+                transparent_control_commitment(14, &prestate(&workload, 1000)).unwrap(),
+            )),
+            Err(eyre!("publication refused")),
+        ] {
+            let mut evidence = Some(evidence);
+            assert!(
+                stable_control_balances(
+                    &ids,
+                    || Ok(14),
+                    |_| Ok(Quantity::from(2_u64)),
+                    || evidence.take().unwrap()
+                )
+                .is_err()
+            );
+        }
+        let global = AssetId::new(ids[0].definition().clone(), ids[0].account().clone());
+        let balances = stable_control_balances(
+            &[global],
+            || Ok(14),
+            |_| Ok(Quantity::from(2_u64)),
+            || panic!("global control"),
+        )
+        .unwrap();
+        assert_eq!(balances[0].amount, Quantity::from(2_u64));
     }
 
     #[test]

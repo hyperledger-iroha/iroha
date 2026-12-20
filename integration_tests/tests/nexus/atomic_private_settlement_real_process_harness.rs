@@ -13602,6 +13602,24 @@ fn native_history_public_proofs_authenticate_exact_complete_prefix() {
             let original = certified[1].commit_qc().unwrap();
             let mut source = [0; Hash::LENGTH];
             let tx = tip.block().external_transactions().next().unwrap();
+            // A typed replay refusal must also prove the input and output in
+            // the same certified carrier. Test this independently of its result.
+            let block = tip.block();
+            let (output_index, output) = block.network_execution_output_at(0).unwrap();
+            let mut record = iroha::data_model::query::CommittedTransaction {
+                block_hash: block.hash(),
+                entrypoint_hash: tx.hash_as_entrypoint(),
+                entrypoint_proof: block.network_input_proof(0).unwrap(),
+                entrypoint: TransactionEntrypoint::External(tx.clone()),
+                output_hash: HashOf::new(output),
+                output_proof: block.output_proof(output_index).unwrap(),
+                output: output.clone(),
+            };
+            assert!(matched_replay_included(&certified, &record).unwrap());
+            assert!(!matched_replay_included(&certified[..1], &record).unwrap());
+            assert!(matched_replay_included(&duplicate, &record).is_err());
+            record.block_hash = certified[0].committed().block_hash();
+            assert!(matched_replay_included(&certified, &record).is_err());
             source.copy_from_slice(tx.hash().as_ref());
             assert!(
                 certified_settlement(&certified[..1], source)
@@ -13825,6 +13843,21 @@ fn canonical_carrier_in_history(
         }
     }
     Ok(carrier)
+}
+
+/// Replays are submitted after genesis. Only a missing carrier may be retried.
+fn matched_replay_included(
+    history: &[iroha_core::sumeragi::certified_chain::CertifiedBlock],
+    transaction: &iroha::data_model::query::CommittedTransaction,
+) -> Result<bool> {
+    let Some(block) = canonical_carrier_in_history(history, *transaction.entrypoint_hash())? else {
+        return Ok(false);
+    };
+    ensure!(
+        transaction.verify_inclusion_in_block(block),
+        "replay failure lacks exact entrypoint/result inclusion in canonical block"
+    );
+    Ok(true)
 }
 
 fn wait_for_identical_canonical_carrier(
