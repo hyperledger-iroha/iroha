@@ -299,6 +299,10 @@ RULES = {
                 } else { None };
                 if let Some(original) = support_refusal { return Err(original); }
                 let event = if let Some(applied) = applied {
+                    super::lifecycle_support::projected_output_support(&*wtx, &applied.selection)
+                        .map_err(|reason| crate::state::StateStorageAdmissionError::UnsupportedRuntime {
+                            height, reason: format!($output_message:literal, record.change_set.successor),
+                        },)?;
                     for (key, value) in replication_index {
                         wtx.smart_contract_state.insert(key, value);
                     }
@@ -724,7 +728,7 @@ structure Observations where
   is true for Ok(None) (including no installation) and false for Ok(Some(reason)). -/
   support : Support
   native : NativeCheck → Bool
-  /-- All three fallible activated-branch World writes return successfully. -/
+  /-- The successor output check and all three fallible activated-branch World writes succeed. -/
   installs : Bool
 
 /-- Check each encoded identity before inserting its descriptor in the fresh BTreeMap. -/

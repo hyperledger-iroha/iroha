@@ -29,7 +29,10 @@ use iroha_sccp_rpc::{
     endpoints::{
         Backoff, EndpointSet, FailoverPolicy, PollBudget, SecretFileProblem, Sleeper, start_index,
     },
-    evm::{BlockId, BlockTag, EvmCallRequest, EvmClient, U256},
+    evm::{
+        BlockId, BlockTag, DestinationLogDirection, EvmCallRequest, EvmClient,
+        MAX_DESTINATION_LOG_BLOCKS, U256, format_quantity,
+    },
     http::{HttpConfig, HttpTransport, JsonRpcCall, RpcError},
     limits::{JsonLimits, SMALL_RESPONSE_BYTES},
 };
@@ -477,14 +480,18 @@ fn evm(server: &MockServer) -> EvmClient {
     EvmClient::new(transport(&[server], 1).0)
 }
 
-#[test]
-fn destination_log_discovery_bounds_queries_and_rejects_foreign_or_unpositioned_answers() {
-    let log = norito::json!({
+fn destination_log(block: u64) -> Value {
+    norito::json!({
         "address":(format!("0x{}", "11".repeat(20))),
         "topics":[(format!("0x{}", "22".repeat(32)))],
-        "data":"0x1234", "blockNumber":"0x10", "logIndex":"0x1",
+        "data":"0x1234", "blockNumber":(format_quantity(block)), "logIndex":"0x1",
         "blockHash":(format!("0x{}", "33".repeat(32))), "removed":false,
-    });
+    })
+}
+
+#[test]
+fn destination_log_discovery_bounds_queries_and_rejects_foreign_or_unpositioned_answers() {
+    let log = destination_log(16);
     let body = norito::json::to_json(&vec![log.clone()]).unwrap();
     let server = MockServer::start(vec![Reply::rpc_result(&body)]);
     let client = evm(&server);
@@ -525,6 +532,132 @@ fn destination_log_discovery_bounds_queries_and_rejects_foreign_or_unpositioned_
                 .is_err(),
             "{field}"
         );
+    }
+}
+
+#[test]
+fn dense_destination_pages_keep_the_requested_edge_and_only_the_final_logs() {
+    let overfull =
+        Reply::rpc_result(&norito::json::to_json(&vec![destination_log(10); 4_097]).unwrap());
+    for (direction, expected, block) in [
+        (DestinationLogDirection::Forward, (8, 10), 8),
+        (DestinationLogDirection::Backward, (10, 12), 12),
+    ] {
+        let body = norito::json::to_json(&vec![destination_log(block)]).unwrap();
+        let server = MockServer::start(vec![overfull.clone(), Reply::rpc_result(&body)]);
+        let page = evm(&server)
+            .destination_log_page([0x11; 20], 8, 12, &[[0x22; 32]], direction)
+            .unwrap();
+        assert_eq!((page.from, page.through), expected);
+        assert_eq!(page.logs.len(), 1);
+        assert_eq!(page.logs[0].block_number, Some(block));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        for (request, (from, through)) in requests.iter().zip([(8, 12), expected]) {
+            let call = request.json();
+            let filter = &call["params"].as_array().unwrap()[0];
+            assert_eq!(filter["fromBlock"], Value::from(format_quantity(from)));
+            assert_eq!(filter["toBlock"], Value::from(format_quantity(through)));
+        }
+    }
+    // Both an exact request and the smallest possible page fail inside the
+    // transport attempt. The next query starts at the other endpoint.
+    let first = MockServer::start(vec![overfull.clone()]);
+    let second = MockServer::start(vec![overfull]);
+    let client = EvmClient::new(transport(&[&first, &second], 1).0);
+    assert!(
+        client
+            .destination_logs([0x11; 20], 8, 12, &[[0x22; 32]])
+            .is_err()
+    );
+    assert_eq!(client.transport().endpoints().preferred(), 1);
+    assert!(
+        client
+            .destination_log_page(
+                [0x11; 20],
+                10,
+                10,
+                &[[0x22; 32]],
+                DestinationLogDirection::Forward
+            )
+            .is_err()
+    );
+    assert_eq!(client.transport().endpoints().preferred(), 0);
+    assert_eq!((first.request_count(), second.request_count()), (1, 1));
+}
+
+#[test]
+fn destination_pages_bound_retries_on_body_and_json_limits_and_honor_the_poll_budget() {
+    let mut replies = vec![Reply::json(&" ".repeat(1_001)); 10];
+    replies.push(Reply::rpc_result(&format!("[{}0]", "0,".repeat(200))));
+    replies.push(Reply::rpc_result("[]"));
+    let server = MockServer::start(replies);
+    let set = EndpointSet::parse(&[&server.url()], &[]).unwrap();
+    let cfg = config(Duration::from_secs(5)).with_max_response_bytes(1_000);
+    let client = EvmClient::new(transport_with(set, cfg, 1).0);
+    let read = |from| {
+        client.destination_log_page(
+            [0x11; 20],
+            from,
+            u64::MAX,
+            &[[0x22; 32]],
+            DestinationLogDirection::Backward,
+        )
+    };
+    let start = u64::MAX - (MAX_DESTINATION_LOG_BLOCKS - 1);
+    assert!(read(start - 1).is_err());
+    {
+        let _poll = client.transport().budget().start(Duration::ZERO);
+        assert!(matches!(read(start), Err(RpcError::BudgetExhausted { .. })));
+    }
+    assert_eq!(server.request_count(), 0);
+    let page = read(start).unwrap();
+    assert_eq!((page.from, page.through), (u64::MAX, u64::MAX));
+    assert!(page.logs.is_empty());
+    assert_eq!(server.request_count(), 12);
+}
+
+#[test]
+fn a_later_unavailable_endpoint_does_not_hide_an_earlier_size_limit() {
+    let first = MockServer::start(vec![
+        Reply::json(&" ".repeat(1_001)),
+        Reply::rpc_result("[]"),
+    ]);
+    let second = MockServer::start(vec![Reply::status(503, "text/plain", b"busy")]);
+    let set = EndpointSet::parse(&[&first.url(), &second.url()], &[]).unwrap();
+    let cfg = config(Duration::from_secs(5)).with_max_response_bytes(1_000);
+    let page = EvmClient::new(transport_with(set, cfg, 1).0)
+        .destination_log_page(
+            [0x11; 20],
+            8,
+            11,
+            &[[0x22; 32]],
+            DestinationLogDirection::Forward,
+        )
+        .unwrap();
+    assert_eq!((page.from, page.through), (8, 9));
+    assert_eq!((first.request_count(), second.request_count()), (2, 1));
+}
+
+#[test]
+fn destination_pages_reject_malformed_data_without_narrowing_or_partial_results() {
+    let body = norito::json::to_json(&vec![destination_log(8), destination_log(13)]).unwrap();
+    for result in ["{}", &body] {
+        let first = MockServer::start(vec![Reply::rpc_result(result)]);
+        let second = MockServer::start(vec![Reply::rpc_result("[]")]);
+        let client = EvmClient::new(transport(&[&first, &second], 1).0);
+        assert!(matches!(
+            client.destination_log_page(
+                [0x11; 20],
+                8,
+                12,
+                &[[0x22; 32]],
+                DestinationLogDirection::Forward
+            ),
+            Err(RpcError::InvalidResponse { .. })
+        ));
+        assert_eq!(client.transport().endpoints().preferred(), 1);
+        assert_eq!((first.request_count(), second.request_count()), (1, 0));
     }
 }
 

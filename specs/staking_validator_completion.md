@@ -361,7 +361,10 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   `python3 scripts/validator_staking_network.py` from the chosen checkout.
   The runner builds the daemon, ceremony, broker and harness with the locked
   dependencies and requires an exact passing result for every named case.
-  It checks executable identity before and after execution. The macOS test
+  It checks executable identity before and after execution. For a dedicated
+  candidate checkout, add `--require-commit` with the full lowercase Git SHA.
+  This checks the clean revision at build and suite boundaries, checks Cargo
+  target paths and reports the four binary digests on success. The macOS test
   harness tolerates a change to lock-file change time alone when another
   application opens a lease. It still verifies the original file, private
   permissions, owner, link count, length and modification time.
@@ -609,10 +612,24 @@ The last page may precede a new conversion in that block. When a window
 starts mid-allocation, its outstanding pages and visible unpaid entitlements
 remain reserved. A full claim drains the original beneficiary's balance
 across account recovery. Only newly accrued credits can fund a later claim.
-The authenticated window covers the accounting records. Check transaction
-signatures, the rejected replay and peer restart history separately. The signed-claim controls in
-`integration_tests/tests/support/committee_staking.rs` exercise the plan,
-pending entitlement and custody arithmetic with component observations.
+The window binds attempts, service records and claims to their exact custody
+paths and checks claim times against the certified block, including the opening
+checkpoint. With the four pool and wrapper artifact flags, both code hashes
+must match the policy effective at the qualifying conversion and at the close.
+
+Use `--require-staking-replay` to include the staking accounting check and to
+require a direct, single-instruction signed transaction for each qualifying
+payment. The verifier matches the network, lane, recipient, beneficiary and
+revision, lifecycle, asset and exact scale-nine amount to certified execution.
+A later block must reject a different signed transaction carrying one of those
+same still-valid plans for consumed credit or a stale monetary plan. Expired
+plans, unrelated rejections and reuse of the same transaction do not qualify.
+Global receipt numbers are distinct from per-beneficiary claim counters.
+The production-pool regression exports the window from replayed State after
+receipt compaction and checks four payments and a rejected retry. Its policy
+and fee inputs remain fixtures. Verify the network's actual enactment, elapsed
+earning period and peer restart history independently. This check alone
+establishes neither that history nor a nonzero Nexus fee on each claim.
 
 The canonical reward plan requires one positive `fee_claim` with exact lifecycle,
 beneficiary identity and revision, global XOR source and destination, amount

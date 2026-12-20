@@ -10,9 +10,11 @@ is needed. This diagnostic cannot establish funded monthly reward eligibility.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -40,7 +42,24 @@ SCENARIOS = (
 )
 
 
-def build(root: Path, target: Path, kind: str, name: str, *features: str) -> str:
+def require_clean_source(root: Path, commit: str, env: dict[str, str]) -> None:
+    """Detect persistent checkout changes at each boundary of the serial run."""
+    def git(*args: str) -> bytes:
+        return subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", *args], cwd=root, env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True,
+        ).stdout
+
+    if git("rev-parse", "--show-toplevel") != os.fsencode(root) + b"\n":
+        raise native.CheckError("staking runner must be in the selected Git worktree")
+    if git("rev-parse", "--verify", "HEAD^{commit}") != commit.encode("ascii") + b"\n":
+        raise native.CheckError(f"staking checkout differs from required commit {commit}")
+    if git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"):
+        raise native.CheckError(f"staking checkout must be clean at {commit}")
+
+
+def build(root: Path, target: Path, kind: str, name: str, *features: str,
+          commit_env: dict[str, str] | None = None) -> str:
     """Use only the executable Cargo emitted for this invocation and target."""
     if kind == "test":
         args = ["test", "--no-run", "-p", "integration_tests", "--test", name]
@@ -48,7 +67,7 @@ def build(root: Path, target: Path, kind: str, name: str, *features: str) -> str
         args = ["build", "--profile", "local-release", "-p", "irohad", "--bin", name, *features]
     command = [str(root / "scripts/cargo_fast.sh"), "--target-dir", str(target), "--jobs", "1", "--",
                *args, "--locked", "--message-format=json-render-diagnostics"]
-    result = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, text=True, check=True)
+    result = subprocess.run(command, cwd=root, env=commit_env, stdout=subprocess.PIPE, text=True, check=True)
     matches = []
     for line in result.stdout.splitlines():
         if not line.startswith("{"):
@@ -59,6 +78,15 @@ def build(root: Path, target: Path, kind: str, name: str, *features: str) -> str
                 and kind in event["target"]["kind"]
                 and event["profile"]["test"] == (kind == "test")
                 and event.get("executable")):
+            if commit_env is not None:
+                package = root / ("integration_tests" if kind == "test" else "crates/irohad/bins")
+                source = package / ("tests" if kind == "test" else "src/bin") / f"{name}.rs"
+                executable = Path(event["executable"])
+                if (event.get("manifest_path") != str(package / "Cargo.toml")
+                        or event["target"].get("src_path") != str(source)
+                        or executable.resolve(strict=True) != executable
+                        or not executable.is_relative_to(target)):
+                    raise native.CheckError(f"unexpected Cargo source or output path for {name}")
             matches.append(event["executable"])
     if len(matches) != 1 or not os.path.isfile(matches[0]) or not os.access(matches[0], os.X_OK):
         raise native.CheckError(f"expected one executable for {name} from Cargo")
@@ -72,11 +100,23 @@ def require_unchanged(outputs: list[tuple[str, list[int]]]) -> None:
             raise native.CheckError(f"executable changed after build: {executable}")
 
 
-def run_networks(root: Path, target: Path, daemon: str, ceremony: str, broker: str, harness: str) -> None:
+def executable_sha256(executable: str, identity: list[int]) -> str:
+    """Read the same executable that Cargo emitted, checking the open file at both ends."""
+    with open(executable, "rb") as stream:
+        if native.native_test_output_identity(os.fstat(stream.fileno())) != identity:
+            raise native.CheckError(f"executable changed before hashing: {executable}")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if native.native_test_output_identity(os.fstat(stream.fileno())) != identity:
+            raise native.CheckError(f"executable changed while hashing: {executable}")
+    return digest
+
+
+def run_networks(root: Path, target: Path, daemon: str, ceremony: str, broker: str, harness: str,
+                 *, env: dict[str, str] | None = None) -> None:
     """Require each exact libtest result, including the final pass and skip counts."""
     # The broker rejects writable ancestors (including /tmp) and long socket paths.
     with tempfile.TemporaryDirectory(prefix=".vs-", dir=Path.home().resolve()) as scratch:
-        env = os.environ | {
+        env = (os.environ if env is None else env) | {
             "TEST_NETWORK_BIN_IROHAD": daemon,
             "TEST_NETWORK_BIN_IROHAD_TAIRA": ceremony,
             "TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER": broker,
@@ -103,20 +143,47 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-dir", type=Path, help="Cargo output directory for all builds",
                         default=Path(os.environ.get("CARGO_TARGET_DIR", root / "target")))
-    target = parser.parse_args().target_dir.resolve()
+    parser.add_argument("--require-commit", metavar="SHA",
+                        help="Require a clean checkout at this full lowercase Git SHA and report executable digests")
+    args = parser.parse_args()
+    target = args.target_dir.resolve()
+    commit = args.require_commit
+    env = None
     try:
+        if commit is not None:
+            if not re.fullmatch(r"[0-9a-f]{40}", commit):
+                raise native.CheckError("--require-commit needs a full lowercase 40-digit Git SHA")
+            env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_OPTIONAL_LOCKS="0",
+                       GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", VERGEN_GIT_SHA=commit)
+            if env.get("IROHA_GIT_COMMIT_HASH", commit) != commit:
+                raise native.CheckError("IROHA_GIT_COMMIT_HASH conflicts with --require-commit")
+            require_clean_source(root, commit, env)
         outputs = []
-        for args in (
+        digests = {}
+        for kind, name, *features in (
             ("bin", "iroha3d"),
             ("bin", "iroha3d_taira"),
             ("bin", "iroha_test_runtime_provider_broker", "--features", "test-network-disposable-broker"),
             ("test", HARNESS),
         ):
-            executable = build(root, target, *args)
-            outputs.append((executable, native.native_test_output_identity(os.stat(executable))))
+            executable = build(root, target, kind, name, *features, commit_env=env)
+            identity = native.native_test_output_identity(os.stat(executable))
+            if commit is not None:
+                if any(os.path.samefile(executable, path) for path, _ in outputs):
+                    raise native.CheckError(f"reused Cargo executable for {name}")
+                digests[name] = executable_sha256(executable, identity)
+                require_clean_source(root, commit, env)
+            outputs.append((executable, identity))
+            require_unchanged(outputs)
+        run_networks(root, target, *(executable for executable, _ in outputs), env=env)
+        if commit is not None:
+            require_clean_source(root, commit, env)
         require_unchanged(outputs)
-        run_networks(root, target, *(executable for executable, _ in outputs))
-        require_unchanged(outputs)
+        if commit is not None:
+            print(f"[validator-staking] clean commit {commit}")
+            for name, digest in digests.items():
+                print(f"[validator-staking] {name} sha256 {digest}")
     except (native.CheckError, OSError, subprocess.CalledProcessError) as error:
         print(f"validator staking network check failed: {error}", file=sys.stderr)
         return 1

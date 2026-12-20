@@ -1114,7 +1114,7 @@ pub mod json {
     pub mod native {
         use super::ValueIndex;
         use core::mem;
-        use std::{collections::BTreeMap, ops::Index};
+        use std::{borrow::Cow, collections::BTreeMap, ops::Index};
         #[derive(Debug, Clone, Copy)]
         pub enum Number {
             I64(i64),
@@ -1231,9 +1231,9 @@ pub mod json {
             }
         }
         pub type Map = BTreeMap<String, Value>;
-        fn decode_pointer_segment(segment: &str) -> Option<String> {
+        fn decode_pointer_segment(segment: &str) -> Option<Cow<'_, str>> {
             if !segment.contains('~') {
-                return Some(segment.to_owned());
+                return Some(Cow::Borrowed(segment));
             }
             let mut out = String::with_capacity(segment.len());
             let mut chars = segment.chars();
@@ -1248,8 +1248,25 @@ pub mod json {
                     out.push(ch);
                 }
             }
-            Some(out)
+            Some(Cow::Owned(out))
         }
+
+        // Split before unescaping so a ~1 stays within its object key. The
+        // empty path selects the root, while "/" selects an empty key.
+        fn walk_pointer<T>(
+            mut current: T,
+            path: &str,
+            mut step: impl FnMut(T, &str) -> Option<T>,
+        ) -> Option<T> {
+            if path.is_empty() {
+                return Some(current);
+            }
+            for segment in path.strip_prefix('/')?.split('/') {
+                current = step(current, &decode_pointer_segment(segment)?)?;
+            }
+            Some(current)
+        }
+
         /// One owned native JSON value.
         ///
         /// Parsing and parse-error cleanup are iterative, but the public derived `Clone`, `Debug`,
@@ -1368,51 +1385,21 @@ pub mod json {
                     None
                 }
             }
+            /// Resolve a JSON pointer, returning `None` for an invalid or missing path.
             pub fn pointer(&self, pointer: &str) -> Option<&Value> {
-                if pointer.is_empty() {
-                    return Some(self);
-                }
-                if !pointer.starts_with('/') {
-                    return None;
-                }
-                let mut current = self;
-                for segment in pointer.split('/').skip(1) {
-                    let key = decode_pointer_segment(segment)?;
-                    match current {
-                        Value::Object(map) => {
-                            current = map.get(key.as_str())?;
-                        }
-                        Value::Array(arr) => {
-                            let idx = key.parse::<usize>().ok()?;
-                            current = arr.get(idx)?;
-                        }
-                        _ => return None,
-                    }
-                }
-                Some(current)
+                walk_pointer(self, pointer, |value, key| match value {
+                    Value::Object(map) => map.get(key),
+                    Value::Array(items) => items.get(key.parse::<usize>().ok()?),
+                    _ => None,
+                })
             }
+            /// Mutably borrow the value selected by [`Self::pointer`].
             pub fn pointer_mut(&mut self, pointer: &str) -> Option<&mut Value> {
-                if pointer.is_empty() {
-                    return Some(self);
-                }
-                if !pointer.starts_with('/') {
-                    return None;
-                }
-                let mut current = self;
-                for segment in pointer.split('/').skip(1) {
-                    let key = decode_pointer_segment(segment)?;
-                    match current {
-                        Value::Object(map) => {
-                            current = map.get_mut(key.as_str())?;
-                        }
-                        Value::Array(arr) => {
-                            let idx = key.parse::<usize>().ok()?;
-                            current = arr.get_mut(idx)?;
-                        }
-                        _ => return None,
-                    }
-                }
-                Some(current)
+                walk_pointer(self, pointer, |value, key| match value {
+                    Value::Object(map) => map.get_mut(key),
+                    Value::Array(items) => items.get_mut(key.parse::<usize>().ok()?),
+                    _ => None,
+                })
             }
             pub fn take(&mut self) -> Value {
                 mem::replace(self, Value::Null)
@@ -1507,21 +1494,13 @@ pub mod json {
         impl Index<&str> for Value {
             type Output = Value;
             fn index(&self, index: &str) -> &Self::Output {
-                if let Value::Object(map) = self {
-                    map.get(index).unwrap_or(&NULL)
-                } else {
-                    &NULL
-                }
+                self.get(index).unwrap_or(&NULL)
             }
         }
         impl Index<usize> for Value {
             type Output = Value;
             fn index(&self, idx: usize) -> &Self::Output {
-                if let Value::Array(a) = self {
-                    a.get(idx).unwrap_or(&NULL)
-                } else {
-                    &NULL
-                }
+                self.get(idx).unwrap_or(&NULL)
             }
         }
     }
@@ -1531,50 +1510,26 @@ pub mod json {
     }
     impl ValueIndex for &str {
         fn index_into<'a>(&self, value: &'a Value) -> Option<&'a Value> {
-            if let Value::Object(map) = value {
-                map.get(*self)
-            } else {
-                None
-            }
+            value.as_object()?.get(*self)
         }
         fn index_into_mut<'a>(&self, value: &'a mut Value) -> Option<&'a mut Value> {
-            if let Value::Object(map) = value {
-                map.get_mut(*self)
-            } else {
-                None
-            }
+            value.as_object_mut()?.get_mut(*self)
         }
     }
     impl ValueIndex for String {
         fn index_into<'a>(&self, value: &'a Value) -> Option<&'a Value> {
-            if let Value::Object(map) = value {
-                map.get(self.as_str())
-            } else {
-                None
-            }
+            self.as_str().index_into(value)
         }
         fn index_into_mut<'a>(&self, value: &'a mut Value) -> Option<&'a mut Value> {
-            if let Value::Object(map) = value {
-                map.get_mut(self.as_str())
-            } else {
-                None
-            }
+            self.as_str().index_into_mut(value)
         }
     }
     impl ValueIndex for usize {
         fn index_into<'a>(&self, value: &'a Value) -> Option<&'a Value> {
-            if let Value::Array(arr) = value {
-                arr.get(*self)
-            } else {
-                None
-            }
+            value.as_array()?.get(*self)
         }
         fn index_into_mut<'a>(&self, value: &'a mut Value) -> Option<&'a mut Value> {
-            if let Value::Array(arr) = value {
-                arr.get_mut(*self)
-            } else {
-                None
-            }
+            value.as_array_mut()?.get_mut(*self)
         }
     }
     pub type Map = native::Map;

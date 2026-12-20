@@ -45,6 +45,8 @@ def test_source_decision_changes_translation(gate, name, before, after):
     ("activate", ".with_registered(wtx, now_ms)", ""),
     ("check_attestation", "change_set.effective_height, end", "change_set.effective_height, end - 1"),
     ("activate", "wtx.runtime_definitions.insert(definition, descriptor);", ""),
+    ("activate", "projected_output_support(&*wtx, &applied.selection)",
+     "projected_output_support(&*wtx, &current)"),
     ("activate", "support_refusal = Some(original.into_block_start(height));", "let _ = original;"),
     ("activate", "ballot_capacity::installation_lapse", "other::installation_lapse"),
     ("activate", "support_refusal = Some(original);", "let _ = original;"),

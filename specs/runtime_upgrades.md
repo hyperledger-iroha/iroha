@@ -85,7 +85,11 @@ The proof guide names the storage, native execution and cryptographic assumption
    `Lapsed` records the identity and height. The keyed State rehearsal names missing signers when
    support is the first unmet condition.
 5. **Stop the unsupported.** Check each successor before staging its writes, even if a later
-   change in the same block removes the definition. Check the final selection as well.
+   change in the same block removes the definition. After deterministic lapse checks, verify
+   that the committed output limits cover that successor and retained C10 registrations.
+   Check the final selection again against the resulting World. Insufficient capacity stops
+   block start with `UnsupportedRuntime` and leaves the scheduled changes unpublished.
+   Restore and the committed release read enforce the same capacity check.
    If a checked selection names a definition this release does not
    implement, block start fails with `StateStorageAdmissionError::UnsupportedRuntime`, which
    consensus classifies as recovery-required: the node halts with
@@ -744,6 +748,8 @@ inventory and buffers before creating a fresh private directory. It creates and 
 Kura store lock through publication so the stopped store can first open read-only for copied
 replay. The lock stays outside the transfer inventory. The receiver checks lengths and digests,
 rechecks the sealed destination bytes, and waits for the source's final inventory check.
+The receiver checks the original deadline around each request and between verification
+chunks. A late response cannot authorize another write. The transport bounds blocking I/O.
 Before publishing the original transfer marker it checks every sealed file identity again,
 the local lock and the receiver's original deadline.
 Substitution, truncation, an unavailable source or original resource refusal cannot complete it.

@@ -1893,16 +1893,23 @@ deadline and destination commitment. A deferred refund may change its hold
 reason. Its void kind and proof height stay fixed until discharge, and a
 completed refund or stranded transfer cannot reopen. Every bounce creates
 one fresh escrow transfer to the burn sender for the actual payout. Neither
-another burn nor a later block can reuse that transfer.
+another burn nor a later block can reuse that transfer. If the destination
+revision was already `InboundOnly` in the parent, its only new outbound
+transfers are bounces of its own burns. A pending burn cannot carry the
+outbound-only reason `RefundDeferred`. In each image a pending `Frozen`
+void requires the freeze on that revision, even when the tip settles it.
 
 A newly recorded deployment registration, transfer, burn proof, void
 proof or settlement must carry the tip height. An event already present
 in the predecessor must predate the tip, including the registration of
-a staged deployment removed in this block. At height zero there can be
-no such events or block commitments. These checks use the Taira execution
-height, independent of the external event's source height. A retry that
-changes a hold reason keeps the original proof height. A burn proof cannot
-predate its deployment's registration.
+a staged deployment removed in this block. In each image registration
+heights cannot decrease with revision id. Several registrations can share
+one block and removing a staged revision can leave a gap. At height zero
+there can be no such events, destination word reservations or block
+commitments. This also applies to the parent of block one. These checks
+use the Taira execution height, independent of the external event's
+source height. A retry that changes a hold reason keeps the original proof
+height. A burn proof cannot predate its deployment's registration.
 
 Restore walks the retained block commitments in height order. For each
 block it resolves the indexed controls and transfers in execution order,
@@ -2590,8 +2597,31 @@ verify the deployment before the vote (§4.14.4).
     mismatch it builds `SubmitSccpForgeryEvidenceV1` straight from the
     published certificate (recompressing EVM's 192-byte `σ`), adds an anchor
     witness from local Kura, and submits it. It alerts before both the last
-    safe send time and expiry (§7.4).
-    Watching is node-local duty, not a consensus rule.
+    safe send time and expiry (§7.4). Watching is a node-local duty.
+
+    On EVM, a poll inspects one recent page and then at most one older
+    page. A first read or failover below the saved range starts at the
+    reported tip. Neither that starting point nor the observed committee
+    deadline changes until the recent page passes inspection. A catch-up
+    page ending below the tip advances to the next block and keeps the
+    previous deadline. At the tip the next poll rechecks up to 64 blocks
+    of the completed page. Older pages walk down toward genesis. A failed
+    backfill preserves completed recent work.
+
+    A certificate from a generation ahead of local State cannot authorize
+    a submission. The keeper continues looking for the original rotation
+    (§5.1 step 12). For each deployment it saves the lowest such generation
+    and the newest affected page. Once the committed Taira generation
+    reaches that number, the descending scan revisits that page and older
+    ones. Each certificate must pass the native verifier on that visit.
+
+    The transport handles RPC failover. When a deadline interrupts a
+    round, the next poll starts at the first untried endpoint. The watch
+    rotates the endpoint once if its own checks reject served data.
+    A busy local State or refused allocation leaves the endpoint choice
+    unchanged. Shutdown signals the workers and expires their RPC budgets.
+    Workers check the original poll deadline before publishing page
+    progress and again before handing evidence to the queue.
 
   The keeper is its own supervised task and polls each network independently,
   so a slow, firewalled or hostile endpoint of one chain delays neither block
@@ -6061,13 +6091,21 @@ the control step of step 5.
   To resume, select one deployment with `--network` and `--revision` and pass
   the matching report string unchanged. The cursor flags are mutually exclusive.
   - EVM reads at most 2,048 blocks and 16 new certificate positions per
-    pass. A malformed certificate consumes its position and holds the
-    cursor. The monitor still inspects other decodable certificates in
-    the page. It rechecks the supplied resume certificate separately. Supply
+    pass. The CLI and keeper halve a range if it exceeds 4,096 logs or
+    if all transport attempts fail and at least one hits a byte or JSON
+    limit. The keeper shares one poll budget across all retries. A retry
+    keeps the newest block for initial reads and backfill, or the oldest
+    block on forward scans. At most 12 range queries reach a single block.
+    If that block still exceeds a limit the page fails. Only the final
+    accepted range supplies logs and cursor bounds. A malformed
+    certificate consumes its position and holds the cursor. The monitor
+    still inspects other decodable certificates in the page. It rechecks
+    the supplied resume certificate separately. Supply
     `next_evm` as `--evm-cursor BLOCK:LOG_INDEX` (both decimal). The cursor
     is exclusive. Its certificate must still be present unless the index
     is `18446744073709551615`, which marks the end of the entire queried
-    range, including an empty range. Removed, reordered, duplicate or
+    range, including an empty range. A completed range resumes at the
+    next block once it exists. Removed, reordered, duplicate or
     conflicting positions invalidate the page.
   - TON discovery reads up to 16 linked transactions, newest first, one
     distinct root per transaction in a single bag of cells. The account
@@ -6114,8 +6152,9 @@ the control step of step 5.
   certificates through the keeper (§4.13.4). On EVM, the keeper and
   CLI use the same event decoder. A malformed certificate keeps the
   keeper's affected range pending while other decodable rows remain
-  eligible for inspection. The keeper stops on cancellation, expiry of
-  its poll budget, a native inspection error or a queued submission.
+  eligible for inspection. The keeper defers unknown generations as
+  described in §4.13.4. It stops on cancellation, expiry of its poll
+  budget, a local verification failure or a queued submission.
   Only a completed range advances its cursor.
 - **Light-client keeper.** This runs in validator nodes by default (§4.13.4).
   Anyone may also run `iroha sccp light-client advance --network <p>`.

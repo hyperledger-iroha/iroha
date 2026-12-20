@@ -7,7 +7,10 @@ use iroha_sccp::v1::{
     destination_abi::{TOPIC_CERTIFICATE, TOPIC_CHECKPOINTED, TOPIC_COMMITTEE_ROTATED},
     evm_abi::decode_rotation_logs,
 };
-use iroha_sccp_rpc::evm::{EvmLog, EvmReceipt, decode_certificate};
+use iroha_sccp_rpc::evm::{
+    DestinationLogDirection, DestinationLogPage, EvmLog, EvmReceipt, MAX_DESTINATION_LOG_BLOCKS,
+    decode_certificate,
+};
 
 const DISCOVERY_TOPICS: [[u8; 32]; 3] = [
     TOPIC_CERTIFICATE,
@@ -25,6 +28,38 @@ fn checkpoint_heights(
         .and_then(|_| committee.start.checked_sub(1))
         .filter(|height| *height > 0);
     high.into_iter().chain(installation)
+}
+
+// Keep the tip on a first read. A resumed page must keep its starting block
+// even if the RPC can return only one block at a time.
+fn discovery_range(
+    latest: u64,
+    after: Option<EvmCursor>,
+) -> Result<(u64, u64, DestinationLogDirection)> {
+    let span = MAX_DESTINATION_LOG_BLOCKS - 1;
+    let Some(cursor) = after else {
+        return Ok((
+            latest.saturating_sub(span),
+            latest,
+            DestinationLogDirection::Backward,
+        ));
+    };
+    ensure!(
+        cursor.block <= latest,
+        "certificate cursor is ahead of destination"
+    );
+    // Reopen a certificate to verify its position. Only a fully consumed
+    // block can be skipped, and an idle poll stays at the tip.
+    let from = if cursor.log_index == u64::MAX && cursor.block < latest {
+        cursor.block + 1
+    } else {
+        cursor.block
+    };
+    Ok((
+        from,
+        from.saturating_add(span).min(latest),
+        DestinationLogDirection::Forward,
+    ))
 }
 
 // Validate the entire bounded response before moving the cursor, including
@@ -262,12 +297,18 @@ impl EvmDestination {
             .ok_or_else(|| eyre!("no latest destination block"))?
             .header
             .number;
-        let from = after.map_or_else(|| latest.saturating_sub(2047), |cursor| cursor.block);
-        ensure!(from <= latest, "certificate cursor is ahead of destination");
-        let through = from.saturating_add(2047).min(latest);
-        let logs = self
-            .client
-            .destination_logs(self.contract, from, through, &DISCOVERY_TOPICS)?;
+        let (first, last, direction) = discovery_range(latest, after)?;
+        let DestinationLogPage {
+            from,
+            through,
+            logs,
+        } = self.client.destination_log_page(
+            self.contract,
+            first,
+            last,
+            &DISCOVERY_TOPICS,
+            direction,
+        )?;
         discovery_page(&logs, after, through, page, |checkpoint, rotation| {
             let hash = rotation
                 .transaction_hash
@@ -309,6 +350,62 @@ impl EvmDestination {
 mod tests {
     use super::*;
     use iroha_sccp::v1::{evm_abi::CertificateLogV1, finality::SccpFinalityHeaderV1};
+
+    #[test]
+    fn dense_ranges_preserve_the_tip_or_the_exact_resume_position() {
+        use DestinationLogDirection::{Backward, Forward};
+        assert_eq!(discovery_range(0, None).unwrap(), (0, 0, Backward));
+        assert_eq!(discovery_range(5000, None).unwrap(), (2953, 5000, Backward));
+        let certificate = EvmCursor {
+            block: 15,
+            log_index: 4,
+        };
+        assert_eq!(
+            discovery_range(5000, Some(certificate)).unwrap(),
+            (15, 2062, Forward)
+        );
+        assert!(discovery_range(14, Some(certificate)).is_err());
+
+        // A narrowed page covering just the resume block advances past it,
+        // even when a subsequent one-block page is empty.
+        let (mut log, _) = rotation_certificate();
+        log.log_index = Some(certificate.log_index);
+        let mut page = Discovery::default();
+        discovery_page(
+            &[log],
+            Some(certificate),
+            15,
+            &mut page,
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        assert!(page.certificates.is_empty());
+        assert_eq!(
+            discovery_range(5000, page.next_evm).unwrap(),
+            (16, 2063, Forward)
+        );
+        let mut empty = Discovery::default();
+        discovery_page(&[], page.next_evm, 16, &mut empty, |_, _| unreachable!()).unwrap();
+        assert_eq!(
+            discovery_range(5000, empty.next_evm).unwrap(),
+            (17, 2064, Forward)
+        );
+        assert_eq!(
+            discovery_range(16, empty.next_evm).unwrap(),
+            (16, 16, Forward)
+        );
+        assert!(discovery_range(15, empty.next_evm).is_err());
+        for block in [u64::MAX - 1, u64::MAX] {
+            let cursor = EvmCursor {
+                block,
+                log_index: u64::MAX,
+            };
+            assert_eq!(
+                discovery_range(u64::MAX, Some(cursor)).unwrap(),
+                (u64::MAX, u64::MAX, Forward)
+            );
+        }
+    }
 
     fn rotation_certificate() -> (EvmLog, SccpFinalityHeaderV1) {
         use iroha_sccp::v1::{

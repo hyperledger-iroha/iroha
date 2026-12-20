@@ -325,6 +325,10 @@ fn observation_and_signing_require_capacity_for_the_projected_result_profile() {
         parameters.commit();
         let world = state.world_view();
         assert_eq!(world.runtime_selection(), &catalog.baseline);
+        assert_eq!(
+            committed_release_support(catalog, &world).unwrap(),
+            ReleaseSupport::Supported
+        );
         let (_, projected) = successor_selection(&world, id).expect("still structurally valid");
         assert_eq!(projected.id().unwrap(), change.successor);
         let observed = successor_release_support(&world, id).unwrap_err();
@@ -339,6 +343,16 @@ fn observation_and_signing_require_capacity_for_the_projected_result_profile() {
                 "{error:?}"
             );
         }
+        drop(world);
+        // A restored selection must meet the same capacity requirement as a signed successor.
+        let mut selection = state.world.runtime_selection.block();
+        *selection.get_mut() = projected;
+        selection.commit();
+        assert!(matches!(
+            committed_release_support(catalog, &state.world_view()),
+            Err(ReleaseSupportError::OutputSupport(reason))
+                if reason == "execution output envelope has invalid terminal ceilings"
+        ));
     }
 }
 

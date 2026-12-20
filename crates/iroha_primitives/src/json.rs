@@ -20,18 +20,36 @@ mod custody;
 pub use custody::JsonRetentionError;
 use custody::{JsonText, SharedJsonText};
 
+/// Size the diagnostic before copying a potentially long input into it.
+#[cold]
+fn invalid_number(field: &'static str, text: core::fmt::Arguments<'_>) -> json::Error {
+    use core::fmt::Write as _;
+
+    let mut len = 0;
+    json::visit_json_display_text(&text, |part| {
+        len += part.len();
+        Ok(())
+    })
+    .expect("measuring a numeric diagnostic cannot fail");
+    let mut message = String::with_capacity(len);
+    message
+        .write_fmt(text)
+        .expect("writing to a string cannot fail");
+    json::Error::InvalidField {
+        field: field.into(),
+        message,
+    }
+}
+
 /// Require the decoded string to match the number's canonical decimal spelling.
 pub(crate) fn parse_canonical_number<T>(source: &str, field: &'static str) -> Result<T, json::Error>
 where
     T: FromStr + core::fmt::Display,
     T::Err: core::fmt::Display,
 {
-    let value = source
-        .parse::<T>()
-        .map_err(|error| json::Error::InvalidField {
-            field: field.into(),
-            message: format!("invalid {field} `{source}`: {error}"),
-        })?;
+    let value = source.parse::<T>().map_err(|error| {
+        invalid_number(field, format_args!("invalid {field} `{source}`: {error}"))
+    })?;
     // Compare each display fragment in place, including the sign and decimal
     // point. A matching prefix alone would accept redundant fractional zeroes.
     let mut remaining = Some(source);
@@ -40,10 +58,10 @@ where
         Ok(())
     });
     if rendered.is_err() || remaining != Some("") {
-        return Err(json::Error::InvalidField {
-            field: field.into(),
-            message: format!("noncanonical {field} `{source}`"),
-        });
+        return Err(invalid_number(
+            field,
+            format_args!("noncanonical {field} `{source}`"),
+        ));
     }
     Ok(value)
 }

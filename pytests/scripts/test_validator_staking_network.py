@@ -1,8 +1,10 @@
 """Check the disposable validator suite selection without starting a daemon."""
 
 import contextlib
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -59,7 +61,8 @@ class ValidatorNetworkTests(unittest.TestCase):
                   patch.object(gate, "build") as build,
                   patch.object(gate, "run_networks") as run,
                   contextlib.redirect_stderr(io.StringIO()) as errors):
-                def produce(root, target, kind, name, *features):
+                def produce(root, target, kind, name, *features, commit_env):
+                    self.assertIsNone(commit_env)
                     output = target / name
                     output.touch(mode=0o700)
                     if phase == "build" and name == gate.HARNESS:
@@ -69,11 +72,118 @@ class ValidatorNetworkTests(unittest.TestCase):
                     return str(output)
 
                 build.side_effect = produce
-                run.side_effect = lambda *args: Path(args[-1]).write_bytes(b"changed")
+                run.side_effect = lambda *args, env: Path(args[-1]).write_bytes(b"changed")
                 self.assertEqual(gate.main(), 1)
                 self.assertEqual(run.call_count, int(phase == "networks"))
                 self.assertIn("executable changed after build", errors.getvalue())
                 self.assertIn("iroha3d" if phase == "build" else gate.HARNESS, errors.getvalue())
+
+    def test_commit_mode_checks_each_build_and_reports_only_a_complete_run(self):
+        commit = "a1" * 20
+        names = ["iroha3d", "iroha3d_taira", "iroha_test_runtime_provider_broker", gate.HARNESS]
+        for dirty_at in (None, 0, 1, 2, 3, 4, 5):
+            with (self.subTest(dirty_at=dirty_at), tempfile.TemporaryDirectory() as tmp,
+                  patch.object(sys, "argv", ["check", "--target-dir", tmp, "--require-commit", commit]),
+                  patch.dict(os.environ, GIT_DIR="/other", GIT_WORK_TREE="/elsewhere",
+                             GIT_INDEX_FILE="/another", VERGEN_GIT_SHA="local-fast-build",
+                             IROHA_GIT_COMMIT_HASH=commit),
+                  patch.object(gate.native, "run_stages") as stages,
+                  contextlib.redirect_stdout(io.StringIO()) as output,
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                built = []
+                checks = 0
+
+                def command(args, *, cwd, env, **kwargs):
+                    nonlocal checks
+                    self.assertFalse({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} & env.keys())
+                    self.assertEqual(env["VERGEN_GIT_SHA"], commit)
+                    if args[0] == "git":
+                        if "--show-toplevel" in args:
+                            data = os.fsencode(cwd) + b"\n"
+                        elif "HEAD^{commit}" in args:
+                            data = commit.encode() + b"\n"
+                        else:
+                            self.assertIn("--untracked-files=all", args)
+                            self.assertIn("--porcelain=v1", args)
+                            self.assertEqual(len(built) + stages.call_count, checks)
+                            data = b"?? unexpected.rs\0" if dirty_at == checks else b""
+                            checks += 1
+                        return subprocess.CompletedProcess(args, 0, stdout=data)
+
+                    self.assertEqual(args[0], str(cwd / "scripts/cargo_fast.sh"))
+                    kind = "test" if "--test" in args else "bin"
+                    name = args[args.index("--" + kind) + 1]
+                    built.append(name)
+                    package = cwd / ("integration_tests" if kind == "test" else "crates/irohad/bins")
+                    source = package / ("tests" if kind == "test" else "src/bin") / f"{name}.rs"
+                    binary = Path(tmp).resolve() / name
+                    binary.touch(mode=0o700)
+                    binary.write_bytes(name.encode())
+                    event = {"reason": "compiler-artifact", "executable": str(binary),
+                             "manifest_path": str(package / "Cargo.toml"), "profile": {"test": kind == "test"},
+                             "target": {"kind": [kind], "name": name, "src_path": str(source)}}
+                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps(event))
+
+                with patch.object(subprocess, "run", side_effect=command):
+                    self.assertEqual(gate.main(), int(dirty_at is not None), errors.getvalue())
+                self.assertEqual(built, names[:dirty_at])
+                self.assertEqual(stages.call_count, int(dirty_at in (None, 5)))
+                if dirty_at is not None:
+                    self.assertIn("must be clean", errors.getvalue())
+                    self.assertEqual(output.getvalue(), "")
+                else:
+                    self.assertEqual(checks, 6)
+                    self.assertNotIn("GIT_DIR", stages.call_args.args[2])
+                    self.assertIn(f"clean commit {commit}", output.getvalue())
+                    for name in names:
+                        digest = hashlib.sha256(name.encode()).hexdigest()
+                        self.assertIn(f"{name} sha256 {digest}", output.getvalue())
+
+    def test_commit_mode_rejects_malformed_or_foreign_commit_before_cargo(self):
+        for commit in ("HEAD", "a" * 39, "A" * 40, "b" * 40):
+            with (self.subTest(commit=commit), patch.object(sys, "argv", ["check", "--require-commit", commit]),
+                  patch.dict(os.environ, IROHA_GIT_COMMIT_HASH=commit), patch.object(gate, "build") as build,
+                  patch.object(subprocess, "run") as git, contextlib.redirect_stderr(io.StringIO()) as errors):
+                root = Path(gate.__file__).resolve().parents[1]
+                git.side_effect = [subprocess.CompletedProcess([], 0, stdout=os.fsencode(root) + b"\n"),
+                                   subprocess.CompletedProcess([], 0, stdout=b"a" * 40 + b"\n")]
+                self.assertEqual(gate.main(), 1)
+                self.assertIn("differs from required" if commit == "b" * 40 else "full lowercase", errors.getvalue())
+                build.assert_not_called()
+
+    def test_commit_mode_rejects_wrong_cargo_source_or_output(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "run") as cargo:
+            root = Path(tmp).resolve()
+            target = root / "target"
+            target.mkdir()
+            binary = target / "iroha3d"
+            binary.touch(mode=0o700)
+            package = root / "crates/irohad/bins"
+            event = {"reason": "compiler-artifact", "executable": str(binary),
+                     "manifest_path": str(package / "Cargo.toml"), "profile": {"test": False},
+                     "target": {"name": "iroha3d", "kind": ["bin"], "src_path": str(package / "src/bin/iroha3d.rs")}}
+            for change in ({"manifest_path": str(root / "Cargo.toml")},
+                           {"target": event["target"] | {"src_path": str(root / "wrong.rs")}},
+                           {"executable": str(Path(sys.executable).resolve())}):
+                cargo.return_value.stdout = json.dumps(event | change)
+                with self.assertRaisesRegex(gate.native.CheckError, "unexpected Cargo"):
+                    gate.build(root, target, "bin", "iroha3d", commit_env={})
+
+    def test_commit_mode_rejects_changes_while_hashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "daemon"
+            binary.touch(mode=0o700)
+            identity = gate.native.native_test_output_identity(binary.stat())
+
+            def mutate(stream, algorithm):
+                binary.write_bytes(b"changed")
+                return hashlib.new(algorithm, stream.read())
+
+            with (patch.object(hashlib, "file_digest", side_effect=mutate),
+                  self.assertRaisesRegex(gate.native.CheckError, "changed while hashing")):
+                gate.executable_sha256(str(binary), identity)
+            with self.assertRaisesRegex(gate.native.CheckError, "changed before hashing"):
+                gate.executable_sha256(str(binary), identity)
 
     def test_all_six_cases_are_mandatory_and_ignored_is_a_failure(self):
         cases = [case for _, names in gate.SCENARIOS for case in names]

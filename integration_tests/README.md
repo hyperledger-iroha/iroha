@@ -246,8 +246,12 @@ owner consent while leaving its delivery route configured. It verifies bank A's 
 expiry, restarts the Global service before the signed time boundary, and requires
 the original Abort to come from its actual paid Expire carrier below the height
 deadline despite B's unavailable transport. It verifies the original escrow refund,
-then restarts bank B and requires delivery of that same decision. No unrelated
-transaction or empty block advances either test. Epoch handoff network qualification remains separate.
+then restarts bank B and requires delivery of that same decision. Before the
+final restart it waits for B's original authorized Prepare and its paid vote
+on Global. It checks the vote against B's independently certified Prepare
+block and result. A held Abort requires No. A Prepare executed first requires
+Yes for the exact funded leg followed by a refund. No unrelated transaction
+or empty block advances either test. Epoch handoff network qualification remains separate.
 
 The ignored `sumeragi_npos_committee_transition` case
 `amx_rotation::original_epoch_zero_commit_releases_paid_escrow_after_real_four_seven_four_rotation_and_restart`
@@ -340,9 +344,16 @@ split a test name from its verdict. It runs the two cases above, retention
 with five and eleven candidates, missing incumbent custody with eight candidates,
 and missing target custody after successful DKG. The runner requires each exact
 test to execute and pass, uses a private temporary directory under the user's
-home for broker sockets, and removes the disposable state on exit. Use
-`--target-dir` for a separate Cargo directory during concurrent builds.
-For candidate qualification run from a clean checkout at the chosen commit.
+home for broker sockets, and removes the disposable state on exit.
+
+For a candidate run, use a dedicated clean checkout and pass
+`--require-commit "$CANDIDATE_SHA"` with the full lowercase commit ID.
+Use `--target-dir` to select a private Cargo output directory. The runner
+checks HEAD and Git status before the first build, after each build and
+after the scenarios. It checks Cargo's source and output paths and reports
+the four executable SHA-256 digests only after all six scenarios pass.
+Keep the checkout isolated throughout the run. Boundary checks cannot detect
+an edit reverted between checks.
 
 To diagnose the slash case alone with the daemon built first, run
 

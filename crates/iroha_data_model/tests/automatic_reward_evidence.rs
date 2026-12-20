@@ -121,6 +121,101 @@ fn certified_automatic_rewards_verify_delayed_funding_sources_and_recovered_clai
 }
 
 #[test]
+fn reward_records_bind_receipt_numbers_and_bound_custody_heights() {
+    let binding = binding(&prefix().network_id());
+    let records = vectors(&binding);
+    for (index, leaf, wrong_leaf) in [
+        (1usize, "Attempt/17", "Attempt/18"),
+        (3, "Claim/1", "Claim/01"),
+        (3, "Claim/1", "Claim/2"),
+    ] {
+        let key = validation_fee_reward_state_key(&binding, leaf).unwrap();
+        let mut receipt = records[index]
+            .iter()
+            .find(|r| r.key == key)
+            .unwrap()
+            .clone();
+        assert!(receipt.is_valid());
+        receipt.key = validation_fee_reward_state_key(&binding, wrong_leaf).unwrap();
+        assert!(!receipt.is_valid(), "{wrong_leaf}");
+    }
+    for (service, attempt, valid) in [(16, 17, true), (17, 17, false), (16, 18, false)] {
+        let mut record = records[1][0].clone();
+        let FeeEvidencePayloadV1::RewardCustody(custody) = &mut record.payload else {
+            unreachable!()
+        };
+        custody.state.service_height = service;
+        custody.state.last_attempt_height = attempt;
+        assert_eq!(record.is_valid(), valid);
+    }
+}
+
+#[test]
+fn certified_reward_records_require_their_governed_custody_path() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let mut foreign = binding.clone();
+    foreign.reward_pool_account_id = account(9);
+    let original = vectors(&binding);
+    let period = original[1]
+        .iter()
+        .find_map(|r| match &r.payload {
+            FeeEvidencePayloadV1::RewardService(s) => Some(s.earning_period_start_ms),
+            _ => None,
+        })
+        .unwrap();
+    let service = format!("Service/{period:020}");
+    for (index, leaf) in [
+        (1usize, "Attempt/17"),
+        (3, "Claim/1"),
+        (1, service.as_str()),
+    ] {
+        let mut records = original.clone();
+        let key = validation_fee_reward_state_key(&binding, leaf).unwrap();
+        let row = records[index].iter_mut().find(|r| r.key == key).unwrap();
+        // Keep the valid service too, so the allocation still has a matching source.
+        let retained_service = (leaf == service.as_str()).then(|| row.clone());
+        row.key = validation_fee_reward_state_key(&foreign, leaf).unwrap();
+        records[index].extend(retained_service);
+        // Keep the native suffix and re-certify the entire modified corpus.
+        let (proof, anchor) = prove(prefix.clone(), records);
+        let error = proof.verify(&anchor).unwrap_err();
+        assert!(error.contains("native reward key"), "{leaf}: {error}");
+    }
+}
+
+#[test]
+fn certified_claim_time_must_match_even_at_the_opening_checkpoint() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let mut records = vectors(&binding);
+    let mut closing = records[3]
+        .iter()
+        .find(|row| matches!(row.payload, FeeEvidencePayloadV1::RewardCustody(_)))
+        .unwrap()
+        .clone();
+    closing.recorded_at_height += 1;
+    records.push(vec![closing]);
+    let claim = records[3]
+        .iter_mut()
+        .find_map(|row| match &mut row.payload {
+            FeeEvidencePayloadV1::RewardClaim(claim) => Some(claim),
+            _ => None,
+        })
+        .unwrap();
+    claim.claimed_at_ms -= 1;
+    let (mut proof, mut anchor) = prove(prefix, records);
+    let expected = "funded claim time differs from its certified block";
+    assert_eq!(proof.verify(&anchor).unwrap_err(), expected);
+    // The opening checkpoint already reflects these withdrawals. Repinning
+    // skips their balance effects but must still validate the receipts.
+    while proof.blocks.len() > 2 {
+        (proof, anchor) = after_conversion(&proof, &anchor);
+    }
+    assert_eq!(proof.verify(&anchor).unwrap_err(), expected);
+}
+
+#[test]
 fn certified_reward_pages_follow_archive_predecessors_across_checkpoints() {
     let prefix = prefix();
     let binding = binding(&prefix.network_id());

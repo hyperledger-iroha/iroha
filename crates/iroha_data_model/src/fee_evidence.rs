@@ -141,6 +141,10 @@ impl FeeEvidenceRecordV1 {
             FeeEvidencePayloadV1::RewardCustody(r) => {
                 r.binding.invariant_error().is_none()
                     && r.xor_scale <= 18
+                    // Service folds the authenticated parent, while conversion
+                    // attempts may already belong to this block.
+                    && r.state.service_height < self.recorded_at_height
+                    && r.state.last_attempt_height <= self.recorded_at_height
                     && r.state.pending_sbd_total <= r.treasury_sbd_minor
                     && r.state.reserved_xor <= r.reward_pool_xor_minor
                     && crate::validation_fee_rewards::validation_fee_reward_state_key(
@@ -241,7 +245,10 @@ impl FeeEvidenceRecordV1 {
                     && r.sbd_minor > 0
                     && r.min_xor_minor > 0
                     && self.key.as_ref().contains("/ValidationFeeRewards/")
-                    && self.key.as_ref().contains("/Attempt/")
+                    && self
+                        .key
+                        .as_ref()
+                        .ends_with(&format!("/Attempt/{}", r.attempted_at_height))
             }
             FeeEvidencePayloadV1::RewardBeneficiaryAlias(r) => {
                 self.key.as_ref().contains("/ValidationFeeRewards/")
@@ -271,7 +278,10 @@ impl FeeEvidenceRecordV1 {
                 r.claimed_at_height == self.recorded_at_height
                     && r.xor_minor > 0
                     && self.key.as_ref().contains("/ValidationFeeRewards/")
-                    && self.key.as_ref().contains("/Claim/")
+                    && self
+                        .key
+                        .as_ref()
+                        .ends_with(&format!("/Claim/{}", r.sequence))
             }
         }
     }
@@ -722,8 +732,16 @@ impl FeeEvidenceWindowProofV1 {
                 })
                 .collect::<Vec<_>>();
             match retained {
-                None if !custody.is_empty() => {
-                    return Err("unconfigured fees have reward custody".into());
+                None if block.evidence.records.iter().any(|record| {
+                    !matches!(
+                        record.payload,
+                        FeeEvidencePayloadV1::PolicyRegistry(_)
+                            | FeeEvidencePayloadV1::RetailReceipt(_)
+                            | FeeEvidencePayloadV1::RetailReceiptHead(_)
+                    )
+                }) =>
+                {
+                    return Err("unconfigured fees have native reward records".into());
                 }
                 Some(entry) if custody.len() != 1 || entry.payout_binding != custody[0].binding => {
                     return Err(
@@ -750,19 +768,38 @@ impl FeeEvidenceWindowProofV1 {
                 }
                 verify_beneficiary_sources(&block.evidence.records, &c.binding)?;
                 verify_entitlement_sources(&block.evidence.records, &c.binding)?;
-                let attempts = block
-                    .evidence
-                    .records
-                    .iter()
-                    .filter_map(|r| match &r.payload {
-                        FeeEvidencePayloadV1::RewardAttempt(a) => Some(a),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                if attempts.len() > 1 {
-                    return Err("multiple native conversion attempts in one block".into());
+                let mut attempt = None;
+                for record in &block.evidence.records {
+                    let leaf = match &record.payload {
+                        FeeEvidencePayloadV1::RewardAttempt(a) => {
+                            if attempt.replace(a).is_some() {
+                                return Err(
+                                    "multiple native conversion attempts in one block".into()
+                                );
+                            }
+                            format!("Attempt/{}", a.attempted_at_height)
+                        }
+                        FeeEvidencePayloadV1::RewardClaim(claim) => {
+                            if claim.claimed_at_ms != at_ms {
+                                return Err(
+                                    "funded claim time differs from its certified block".into()
+                                );
+                            }
+                            format!("Claim/{}", claim.sequence)
+                        }
+                        FeeEvidencePayloadV1::RewardService(service) => {
+                            format!("Service/{:020}", service.earning_period_start_ms)
+                        }
+                        _ => continue,
+                    };
+                    if crate::validation_fee_rewards::validation_fee_reward_state_key(
+                        &c.binding, &leaf,
+                    )? != record.key
+                    {
+                        return Err("native reward key differs from its custody or identity".into());
+                    }
                 }
-                for attempt in &attempts {
+                if let Some(attempt) = attempt {
                     if attempt.lifecycle_seal
                         != c.binding.lifecycle_seal().map_err(|e| e.to_string())?
                         || attempt.attempted_at_ms != at_ms
@@ -796,10 +833,8 @@ impl FeeEvidenceWindowProofV1 {
                         _ => None,
                     })
                 {
-                    if attempts.len() != 1 {
-                        return Err("allocation has no unique native conversion attempt".into());
-                    }
-                    let attempt = attempts[0];
+                    let attempt =
+                        attempt.ok_or("allocation has no unique native conversion attempt")?;
                     if allocation.lifecycle_seal != attempt.lifecycle_seal
                         || allocation.sbd_minor != attempt.sbd_minor
                         || allocation.min_xor_minor != attempt.min_xor_minor
@@ -817,11 +852,6 @@ impl FeeEvidenceWindowProofV1 {
                             };
                             service.earning_period_start_ms == allocation.earning_period_start_ms
                                 && service.service_blocks == allocation.service_blocks
-                                && crate::validation_fee_rewards::validation_fee_reward_state_key(
-                                    &c.binding,
-                                    &format!("Service/{:020}", service.earning_period_start_ms),
-                                )
-                                .is_ok_and(|key| key == source.key)
                         })
                     {
                         return Err("allocation differs from funded conversion or authenticated historical service".into());

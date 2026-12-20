@@ -261,6 +261,20 @@ fn check_json_roundtrip() {
     }
 }
 #[test]
+fn numeric_json_distinguishes_invalid_and_noncanonical_text() {
+    for (source, expected) in [
+        (
+            r#""NaN""#,
+            format!("invalid numeric `NaN`: {}", NumericError::Malformed),
+        ),
+        (r#""1.0""#, "noncanonical numeric `1.0`".to_owned()),
+    ] {
+        let error = json::from_str::<Numeric>(source).unwrap_err();
+        assert!(matches!(error, json::Error::InvalidField { field, message }
+            if field == "numeric" && message == expected));
+    }
+}
+#[test]
 fn numeric_spec_json_roundtrip() {
     let specs = [NumericSpec::unconstrained(), NumericSpec::fractional(5)];
     let mut serialized = Vec::new();

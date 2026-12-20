@@ -19,14 +19,16 @@ use iroha_sccp::{
     },
 };
 use iroha_sccp_rpc::{
-    evm::{BlockId, BlockTag, EvmCallRequest, EvmLog, decode_certificate},
+    evm::{
+        BlockId, BlockTag, DestinationLogDirection, EvmCallRequest, EvmLog,
+        MAX_DESTINATION_LOG_BLOCKS, decode_certificate,
+    },
     ton::AccountId as TonAccount,
 };
 
 use super::*;
 
 const SCAN_PAGE: usize = 64;
-const EVM_PAGE_BLOCKS: u64 = 2_048;
 const EVM_RECHECK_BLOCKS: u64 = 64;
 const CURSOR_POOL_BYTES: usize = 8 << 20;
 const SOURCE_POOL_BYTES: usize = 128 << 20;
@@ -38,12 +40,48 @@ fn send_alert_due(now_ms: u64, last_send_ms: Option<u64>) -> bool {
     last_send_ms.is_none_or(|last| now_ms >= last.saturating_sub(ALERT_LEAD_MS))
 }
 
+/// A later, unknown generation must not hide the original rotation (§5.1).
+/// Remember just the earliest generation to retry and the newest page that
+/// needs it. A descending scan from that page also covers every older one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Deferred<T> {
+    generation: u64,
+    newest: T,
+}
+
+impl<T: Copy> Deferred<T> {
+    fn record(saved: &mut Option<Self>, generation: u64, page: T, height: impl Fn(T) -> u64) {
+        let pending = saved.get_or_insert(Self {
+            generation,
+            newest: page,
+        });
+        pending.generation = pending.generation.min(generation);
+        if height(page) > height(pending.newest) {
+            pending.newest = page;
+        }
+    }
+
+    fn resume(
+        saved: &mut Option<Self>,
+        current: u64,
+        older: &mut Option<T>,
+        height: impl Fn(T) -> u64,
+    ) {
+        if let Some(pending) = saved.take_if(|p| p.generation <= current)
+            && older.is_none_or(|cursor| height(cursor) < height(pending.newest))
+        {
+            *older = Some(pending.newest);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct EvmCursor {
     /// First block of the next recent scan, including the reorganisation overlap.
     next: Option<u64>,
     /// Last block still pending in the independent descending scan.
     older: Option<u64>,
+    deferred: Option<Deferred<u64>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -52,6 +90,7 @@ struct TonCursor {
     catchup: Option<ton_watch::Cursor>,
     tip: Option<ton_watch::Cursor>,
     older: Option<ton_watch::Cursor>,
+    deferred: Option<Deferred<ton_watch::Cursor>>,
 }
 
 impl TonCursor {
@@ -62,7 +101,10 @@ impl TonCursor {
             && latest != tip
             && latest.lt <= tip.lt
         {
-            eyre::bail!("TON watch tip regressed or conflicts with retained history");
+            return Err(InvalidWatchData(
+                "TON watch tip regressed or conflicts with retained history",
+            )
+            .into());
         }
         if self.catchup.is_none() && self.newest != Some(latest) {
             self.tip = Some(latest);
@@ -86,41 +128,47 @@ impl Row {
     /// Publish only completed pages. The first RPC head can be wrong, and
     /// failover can return a head below even the retained overlap. Re-read a
     /// bounded window there, preserving any older work still below it.
+    /// The visitor returns the actual inclusive bounds after any narrowing,
+    /// or `None` when a submission still needs to be published.
     fn scan_evm(
         &mut self,
         head: u64,
         committee: CommitteeViewV1,
-        mut inspect_range: impl FnMut(u64, u64) -> eyre::Result<bool>,
+        mut inspect_range: impl FnMut(
+            u64,
+            u64,
+            DestinationLogDirection,
+        ) -> eyre::Result<Option<(u64, u64)>>,
     ) -> eyre::Result<()> {
-        let first = self
-            .evm
-            .next
-            .filter(|&next| next <= head)
-            .unwrap_or_else(|| head.saturating_sub(EVM_PAGE_BLOCKS - 1));
-        let last = first.saturating_add(EVM_PAGE_BLOCKS - 1).min(head);
-        if !inspect_range(first, last)? {
+        use DestinationLogDirection::{Backward, Forward};
+        let span = MAX_DESTINATION_LOG_BLOCKS - 1;
+        let (from, through, direction) = match self.evm.next {
+            Some(next) if next <= head => (next, next.saturating_add(span).min(head), Forward),
+            _ => (head.saturating_sub(span), head, Backward),
+        };
+        let Some((first, last)) = inspect_range(from, through, direction)? else {
             return Ok(());
-        }
+        };
         let older = match (self.evm.next, self.evm.older) {
             (None, _) => first.checked_sub(1),
             (_, Some(end)) if end >= first => first.checked_sub(1),
             (_, pending) => pending,
         };
-        self.evm = EvmCursor {
-            next: Some(last.saturating_sub(EVM_RECHECK_BLOCKS - 1)),
-            older,
-        };
-        // The view was read at head. A partial catch-up page cannot
-        // justify changing the last observed expiry at an unseen height.
-        if last == head {
+        // Apply overlap only at the tip. A dense catch-up page can be
+        // just one block, and re-reading it forever would prevent progress.
+        let next = if last == head {
             self.generation = committee.generation;
             self.until_ms = committee.until_ms;
-        }
-        if let Some(end) = older {
-            let start = end.saturating_sub(EVM_PAGE_BLOCKS - 1);
-            if inspect_range(start, end)? {
-                self.evm.older = start.checked_sub(1);
-            }
+            last.saturating_sub(EVM_RECHECK_BLOCKS - 1).max(first)
+        } else {
+            last + 1
+        };
+        self.evm.next = Some(next);
+        self.evm.older = older;
+        if let Some(end) = older
+            && let Some((start, _)) = inspect_range(end.saturating_sub(span), end, Backward)?
+        {
+            self.evm.older = start.checked_sub(1);
         }
         Ok(())
     }
@@ -184,12 +232,21 @@ impl Rows {
     }
 }
 
+/// An answer passed transport checks but failed watch-specific validation.
+/// Transport failures already own failover. Local refusal leaves the endpoint alone.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct InvalidWatchData(&'static str);
+
 enum Source {
     Evm(EvmClient),
     Ton(Box<LiteClient>),
 }
 impl Source {
-    fn rotate_after_refusal(&self) {
+    fn rotate_after_refusal(&self, error: &eyre::Report) {
+        if !error.is::<InvalidWatchData>() {
+            return;
+        }
         match self {
             Self::Evm(client) => client.transport().rotate_preferred(),
             Self::Ton(client) => client.rotate_preferred(),
@@ -208,6 +265,24 @@ struct Lane {
     selected: usize,
 }
 
+/// Keep cancellation with the supervisor. Aborting a lane can detach its
+/// blocking worker, including one between two requests for a dense page.
+#[derive(Default)]
+struct WatchShutdown {
+    stop: Arc<AtomicBool>,
+    budgets: [PollBudget; NETWORKS.len()],
+}
+
+impl Drop for WatchShutdown {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let now = Instant::now();
+        for budget in &self.budgets {
+            budget.set_deadline(Some(now));
+        }
+    }
+}
+
 /// Watch the configured networks independently; one slow endpoint never delays another duty.
 pub(super) async fn run(
     host: Arc<NodeHost>,
@@ -216,13 +291,19 @@ pub(super) async fn run(
     shutdown: ShutdownSignal,
 ) {
     let mut tasks = JoinSet::new();
-    for network in NETWORKS {
-        let host = Arc::clone(&host);
-        let config = config.clone();
-        let shutdown = shutdown.clone();
-        tasks.spawn(async move { run_lane(host, config, seed, network, shutdown).await });
+    let workers = WatchShutdown::default();
+    for (network, budget) in NETWORKS.into_iter().zip(&workers.budgets) {
+        tasks.spawn(run_lane(
+            Arc::clone(&host),
+            config.clone(),
+            seed,
+            network,
+            Arc::clone(&workers.stop),
+            budget.clone(),
+        ));
     }
     shutdown.receive().await;
+    drop(workers);
     tasks.shutdown().await;
 }
 
@@ -231,11 +312,12 @@ async fn run_lane(
     config: SccpLightClientKeeper,
     seed: u64,
     network: SccpNetworkV1,
-    shutdown: ShutdownSignal,
+    stop: Arc<AtomicBool>,
+    budget: PollBudget,
 ) {
     let builder = config.clone();
     let lane = join_recoverable(spawn_blocking_recoverable(move || {
-        Lane::new(&builder, seed, network)
+        Lane::new(&builder, seed, network, budget)
     }))
     .await;
     let mut lane = if let Ok(Ok(lane)) = lane {
@@ -246,33 +328,26 @@ async fn run_lane(
             network = network.profile_key(),
             "SCCP watch endpoints unavailable"
         );
-        shutdown.receive().await;
         return;
     };
-    let stop = Arc::new(AtomicBool::new(false));
     let mut cadence = Cadence::new(config.poll_interval, lane_seed(seed, network));
     let mut wait = cadence.first();
     loop {
-        tokio::select! { () = tokio::time::sleep(wait) => {}, () = shutdown.receive() => return }
+        tokio::time::sleep(wait).await;
         let host = Arc::clone(&host);
         let poll_stop = Arc::clone(&stop);
         let duration = config.poll_budget;
         let poll = spawn_blocking_recoverable(move || {
             let _poll = lane.budget.start(duration);
             let control = SccpNativeReadControl {
-                deadline: Instant::now() + duration,
+                deadline: lane.budget.deadline().unwrap_or_else(Instant::now),
                 stop: &poll_stop,
             };
             let result = lane.poll(&host, control);
             (lane, result)
         });
-        let finished = tokio::select! {
-            result = join_recoverable(poll) => result,
-            () = shutdown.receive() => { stop.store(true, Ordering::Release); return; }
-        };
-        let Ok((returned, result)) = finished else {
+        let Ok((returned, result)) = join_recoverable(poll).await else {
             health::Health::Poll(network, health::Duty::Watch, false).report();
-            shutdown.receive().await;
             return;
         };
         lane = returned;
@@ -281,7 +356,7 @@ async fn run_lane(
             Ok(()) => cadence.after_success(),
             Err(error) => {
                 iroha_logger::warn!(%error, network = network.profile_key(), "SCCP watch poll unavailable");
-                lane.source.rotate_after_refusal();
+                lane.source.rotate_after_refusal(&error);
                 cadence.after_failure()
             }
         };
@@ -293,8 +368,8 @@ impl Lane {
         config: &SccpLightClientKeeper,
         seed: u64,
         network: SccpNetworkV1,
+        budget: PollBudget,
     ) -> eyre::Result<Self> {
-        let budget = PollBudget::new();
         let source = match network {
             SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => {
                 let kind = if network == SccpNetworkV1::EthereumMainnet {
@@ -326,7 +401,7 @@ impl Lane {
 
     fn poll(&mut self, host: &NodeHost, control: SccpNativeReadControl<'_>) -> eyre::Result<()> {
         {
-            let view = host.state.view();
+            let view = watch_view(host, control)?;
             let Some(route) = store::routes::get(view.world(), &self.network) else {
                 return Ok(());
             };
@@ -363,7 +438,7 @@ impl Lane {
         self.selected += 1;
         let mut row = self.rows.rows[index];
         let registration = {
-            let view = host.state.view();
+            let view = watch_view(host, control)?;
             store::routes::get(view.world(), &self.network)
                 .and_then(|route| route.revisions.get(&row.revision))
                 .filter(|record| record.deployment == row.deployment)
@@ -371,18 +446,21 @@ impl Lane {
                     (
                         record.activation.is_live(),
                         *store::parameters::get(view.world()),
+                        *store::committee_current::get(view.world()),
                     )
                 })
         };
-        let Some((live, parameters)) = registration else {
+        let Some((live, parameters, current)) = registration else {
             self.rows.rows.remove(index);
             return Ok(());
         };
         let result = match (&self.source, row.deployment) {
             (Source::Evm(client), SccpDeploymentV1::Evm(deployment)) => {
+                Deferred::resume(&mut row.evm.deferred, current, &mut row.evm.older, |h| h);
                 self.poll_evm(client, deployment.address, &mut row, host, control)
             }
             (Source::Ton(client), SccpDeploymentV1::Ton(deployment)) => {
+                Deferred::resume(&mut row.ton.deferred, current, &mut row.ton.older, |c| c.lt);
                 self.poll_ton(client, deployment.master_account, &mut row, host, control)
             }
             _ => eyre::bail!("registered deployment family differs"),
@@ -425,20 +503,24 @@ impl Lane {
         } else {
             56
         };
-        eyre::ensure!(
-            client.chain_id()? == expected_chain,
-            "watch RPC chain id differs"
-        );
+        check(control)?;
+        if client.chain_id()? != expected_chain {
+            return Err(InvalidWatchData("watch RPC chain id differs").into());
+        }
+        check(control)?;
         let head = client.block_number()?;
+        check(control)?;
         let state = client.call(
             &EvmCallRequest::new(address, SELECTOR_COMMITTEE_STATE.to_vec()),
             BlockId::Tag(BlockTag::Number(head)),
         )?;
-        let committee = decode_committee_state_return(&state)?;
+        let committee = decode_committee_state_return(&state)
+            .wrap_err(InvalidWatchData("invalid EVM watch committee state"))?;
         let revision = row.revision;
-        row.scan_evm(head, committee, |first, last| {
+        let mut deferred = row.evm.deferred;
+        let result = row.scan_evm(head, committee, |first, last, direction| {
             check(control)?;
-            let logs = client.destination_logs(
+            let page = client.destination_log_page(
                 address,
                 first,
                 last,
@@ -448,11 +530,20 @@ impl Lane {
                     TOPIC_CHECKPOINTED,
                     TOPIC_LATCHED,
                 ],
+                direction,
             )?;
-            inspect_evm_page(&logs, self.network, revision, control, |evidence| {
-                inspect(host, evidence, &self.work, control)
-            })
-        })
+            let mut future = None;
+            let complete =
+                inspect_evm_page(&page.logs, self.network, revision, control, |evidence| {
+                    inspect(host, evidence, &self.work, control, &mut future)
+                })?;
+            if complete && let Some(generation) = future {
+                Deferred::record(&mut deferred, generation, page.through, |h| h);
+            }
+            Ok(complete.then_some((page.from, page.through)))
+        });
+        row.evm.deferred = deferred;
+        result
     }
 
     fn poll_ton(
@@ -467,10 +558,13 @@ impl Lane {
             workchain: 0,
             address: account,
         };
+        check(control)?;
         let at = client.get_masterchain_info()?.last;
+        check(control)?;
         let state = client.get_account_state(at, id)?;
+        check(control)?;
         let latest = ton_watch::account_cursor(self.network, &state.proof, &account)
-            .ok_or_else(|| eyre::eyre!("TON watch account cursor unavailable"))?;
+            .ok_or(InvalidWatchData("TON watch account cursor unavailable"))?;
         let mut observed = *row;
         observed.ton = row.ton.with_tip(latest)?;
         for older in [false, true] {
@@ -483,8 +577,10 @@ impl Lane {
             };
             check(control)?;
             let page = client.get_transactions(16, id, cursor.lt, cursor.hash)?;
+            check(control)?;
             let mut refusal = None;
             let mut pending = false;
+            let mut future = None;
             let next = ton_watch::certificates_since(
                 &page.transactions,
                 &account,
@@ -497,7 +593,7 @@ impl Lane {
                         aggregate_signature: cert.aggregate_signature,
                         anchor: None,
                     };
-                    match inspect(host, evidence, &self.work, control) {
+                    match inspect(host, evidence, &self.work, control, &mut future) {
                         Ok(true) => true,
                         Ok(false) => {
                             pending = true;
@@ -517,8 +613,16 @@ impl Lane {
             let next = match next {
                 Ok(next) => next,
                 Err(ton_watch::CertificatePageError::VisitorRefused) if pending => return Ok(()),
-                Err(_) => eyre::bail!("TON watch transaction page malformed or unlinked"),
+                Err(_) => {
+                    return Err(InvalidWatchData(
+                        "TON watch transaction page malformed or unlinked",
+                    )
+                    .into());
+                }
             };
+            if let Some(generation) = future {
+                Deferred::record(&mut observed.ton.deferred, generation, cursor, |c| c.lt);
+            }
             if older {
                 observed.ton.older = next;
             } else if observed.ton.newest.is_none() || next.is_none() {
@@ -530,9 +634,10 @@ impl Lane {
             } else {
                 observed.ton.catchup = next;
             }
+            check(control)?;
             *row = observed;
         }
-        Ok(())
+        check(control)
     }
 }
 
@@ -572,7 +677,7 @@ fn inspect_evm_page(
         }
     }
     if let Some(error) = malformed {
-        return Err(error.into());
+        return Err(error).wrap_err(InvalidWatchData("invalid EVM watch certificate"));
     }
     // Empty responses and the last inspection can also exhaust the poll.
     check(control)?;
@@ -588,17 +693,49 @@ fn check(control: SccpNativeReadControl<'_>) -> eyre::Result<()> {
     Ok(())
 }
 
-/// True retires this discovery item; false retains its source page until publication.
+// A busy publication defers this poll. Never spin on a committing State
+// while retaining the lane's blocking worker and poll budget.
+fn watch_view<'a>(
+    host: &'a NodeHost,
+    control: SccpNativeReadControl<'_>,
+) -> eyre::Result<iroha_core::state::StateView<'a>> {
+    check(control)?;
+    let view = host.state.try_view_once()?;
+    check(control)?;
+    Ok(view)
+}
+
+/// Continue past a certificate that cannot be evidence. A future generation
+/// might reflect local sync lag, so schedule a fresh native check on catch-up.
+fn inspect_refusal(
+    error: forgery::ForgeryVerificationError,
+    header: &[u8],
+    future: &mut Option<u64>,
+) -> eyre::Result<bool> {
+    use forgery::ForgeryVerificationError as Error;
+    match error {
+        Error::NotEvidence | Error::EvidenceExpired | Error::BadSignature => Ok(true),
+        Error::EvidenceUnknownGeneration => {
+            let generation =
+                iroha_sccp::v1::finality::SccpFinalityHeaderV1::parse(header)?.generation();
+            *future = Some(future.map_or(generation, |old| old.min(generation)));
+            Ok(true)
+        }
+        error => Err(error.into()),
+    }
+}
+
+/// True continues discovery. False retains the source page until publication.
 fn inspect(
     host: &NodeHost,
     mut evidence: SubmitSccpForgeryEvidenceV1,
     budget: &AllocationBudget,
     control: SccpNativeReadControl<'_>,
+    future: &mut Option<u64>,
 ) -> eyre::Result<bool> {
-    check(control)?;
     let now = wall_clock_ms();
     {
-        let view = host.state.view();
+        let view = watch_view(host, control)?;
         let mut checked = forgery::verify_committed(&view, &evidence, now, budget, control);
         if matches!(
             checked,
@@ -620,15 +757,18 @@ fn inspect(
                     return Ok(true);
                 }
             }
-            Err(
-                forgery::ForgeryVerificationError::NotEvidence
-                | forgery::ForgeryVerificationError::EvidenceExpired
-                | forgery::ForgeryVerificationError::BadSignature,
-            ) => return Ok(true),
-            Err(error) => return Err(error.into()),
+            Err(error) => return inspect_refusal(error, &evidence.header, future),
         }
     }
-    submit_transaction_at(&host.state, &host.queue, &host.key, evidence.into(), now)?;
+    check(control)?;
+    submit_transaction_if(
+        &host.state,
+        &host.queue,
+        &host.key,
+        evidence.into(),
+        now,
+        || check(control),
+    )?;
     iroha_logger::warn!(
         health = "sccp_forgery_submitted",
         "SCCP watch submitted original-state verified destination forgery evidence"
@@ -697,9 +837,39 @@ mod tests {
             visited += 1;
             Ok(true)
         });
-        assert!(result.is_err());
+        assert!(result.unwrap_err().is::<InvalidWatchData>());
         assert_eq!(visited, 2);
         assert!(inspect_evm_page(&logs[1..], network, 1, control, |_| Ok(true)).unwrap());
+        // A later generation may be unknown locally. It cannot be queued,
+        // but the next certificate must still reach the native verifier.
+        use forgery::ForgeryVerificationError as Error;
+        let mut future = None;
+        let mut seen = 0;
+        assert!(
+            !inspect_evm_page(&logs[1..], network, 1, control, |evidence| {
+                seen += 1;
+                if seen == 1 {
+                    return inspect_refusal(
+                        Error::EvidenceUnknownGeneration,
+                        &evidence.header,
+                        &mut future,
+                    );
+                }
+                Ok(false)
+            })
+            .unwrap()
+        );
+        assert_eq!(seen, 2);
+        assert_eq!(future, Some(header.generation()));
+        assert!(
+            inspect_refusal(
+                Error::Unavailable("syncing"),
+                header.as_bytes(),
+                &mut future
+            )
+            .is_err()
+        );
+        assert!(inspect_refusal(Error::EvidenceUnknownGeneration, &[], &mut future).is_err());
         let mut queued = 0;
         assert!(
             !inspect_evm_page(&logs, network, 1, control, |_| {
@@ -744,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    fn refused_watch_pages_rotate_both_endpoint_families() {
+    fn only_watch_validation_rotates_after_the_transport_has_returned() {
         use iroha_sccp_rpc::{
             FailoverPolicy,
             ton::{LiteClientConfig, LiteServerSet},
@@ -774,11 +944,69 @@ mod tests {
                 Source::Ton(client) => client.servers().preferred(),
             };
             let first = preferred(&source);
-            source.rotate_after_refusal();
+            let rejected = InvalidWatchData("invalid watch response").into();
+            source.rotate_after_refusal(&rejected);
             assert_eq!(preferred(&source), (first + 1) % 2);
-            source.rotate_after_refusal();
+            // The transport has already moved on. A second rotation here
+            // would move a two-endpoint lane back to the failing server.
+            let transport = iroha_sccp_rpc::RpcError::Exhausted {
+                failures: Vec::new(),
+            }
+            .into();
+            source.rotate_after_refusal(&transport);
+            source.rotate_after_refusal(&eyre::eyre!("local allocation refused"));
+            assert_eq!(preferred(&source), (first + 1) % 2);
+            source.rotate_after_refusal(&rejected);
             assert_eq!(preferred(&source), first);
         }
+    }
+
+    #[test]
+    fn shutdown_stops_detached_workers_and_expires_every_transport_budget() {
+        let workers = WatchShutdown::default();
+        let stop = Arc::clone(&workers.stop);
+        let budgets = workers.budgets.clone();
+        let _polls = budgets
+            .each_ref()
+            .map(|b| b.start(Duration::from_secs(120)));
+        assert!(!stop.load(Ordering::Acquire));
+        drop(workers);
+        assert!(stop.load(Ordering::Acquire));
+        for budget in budgets {
+            assert!(budget.deadline().unwrap() <= Instant::now());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_or_expired_watch_defers_even_an_idle_poll() {
+        let (state, queue) = super::super::tests::node();
+        let host = NodeHost {
+            state,
+            queue,
+            key: KeyPair::from_seed(vec![5; 32], iroha_crypto::Algorithm::Ed25519),
+            l5_cursors: parking_lot::Mutex::default(),
+        };
+        let mut lane = Lane::new(
+            &SccpLightClientKeeper::default(),
+            0,
+            SccpNetworkV1::TonMainnet,
+            PollBudget::new(),
+        )
+        .unwrap();
+        let stop = AtomicBool::new(true);
+        let live = SccpNativeReadControl {
+            stop: &stop,
+            deadline: Instant::now() + Duration::from_secs(120),
+        };
+        assert!(lane.poll(&host, live).is_err());
+        stop.store(false, Ordering::Release);
+        let expired = SccpNativeReadControl {
+            deadline: Instant::now(),
+            ..live
+        };
+        assert!(lane.poll(&host, expired).is_err());
+        lane.poll(&host, live).unwrap();
+        assert!(lane.rows.rows.is_empty());
     }
 
     fn evm_row() -> Row {
@@ -809,18 +1037,18 @@ mod tests {
     fn first_evm_refusal_or_queued_evidence_cannot_pin_the_next_endpoint() {
         for queued in [false, true] {
             let mut row = evm_row();
-            let result = row.scan_evm(u64::MAX, COMMITTEE, |first, last| {
+            let result = row.scan_evm(u64::MAX, COMMITTEE, |first, last, _| {
                 assert_eq!((first, last), (u64::MAX - 2047, u64::MAX));
                 eyre::ensure!(queued, "refused page");
-                Ok(false)
+                Ok(None)
             });
             assert_eq!(result.is_ok(), queued);
             assert_eq!(row.evm, EvmCursor::default());
             assert_eq!((row.generation, row.until_ms), (1, 100));
             let mut calls = Vec::new();
-            row.scan_evm(5000, COMMITTEE, |first, last| {
+            row.scan_evm(5000, COMMITTEE, |first, last, _| {
                 calls.push((first, last));
-                Ok(true)
+                Ok(Some((first, last)))
             })
             .unwrap();
             assert_eq!(calls, [(2953, 5000), (905, 2952)]);
@@ -833,13 +1061,13 @@ mod tests {
     fn recent_watch_and_older_backfill_have_independent_bounded_progress() {
         for queued in [false, true] {
             let mut row = evm_row();
-            let result = row.scan_evm(5000, COMMITTEE, |first, last| {
+            let result = row.scan_evm(5000, COMMITTEE, |first, last, _| {
                 if (first, last) == (2953, 5000) {
-                    return Ok(true);
+                    return Ok(Some((first, last)));
                 }
                 assert_eq!((first, last), (905, 2952));
                 eyre::ensure!(queued, "refused backfill");
-                Ok(false)
+                Ok(None)
             });
             assert_eq!(result.is_ok(), queued);
             assert_eq!((row.generation, row.until_ms), (2, 200));
@@ -850,23 +1078,111 @@ mod tests {
                 ..COMMITTEE
             };
             let mut calls = Vec::new();
-            row.scan_evm(8000, newer, |first, last| {
+            row.scan_evm(8000, newer, |first, last, _| {
                 calls.push((first, last));
-                Ok(true)
+                Ok(Some((first, last)))
             })
             .unwrap();
             assert_eq!(calls, [(4937, 6984), (905, 2952)]);
             assert_eq!((row.generation, row.until_ms), (2, 200));
             calls.clear();
-            row.scan_evm(8000, newer, |first, last| {
+            row.scan_evm(8000, newer, |first, last, _| {
                 calls.push((first, last));
-                Ok(true)
+                Ok(Some((first, last)))
             })
             .unwrap();
-            assert_eq!(calls, [(6921, 8000), (0, 904)]);
+            assert_eq!(calls, [(6985, 8000), (0, 904)]);
             assert_eq!((row.generation, row.until_ms), (3, 300));
             assert_eq!(row.evm.older, None);
         }
+    }
+
+    #[test]
+    fn deferred_pages_reopen_at_the_first_known_generation_without_skipping_older_work() {
+        let mut row = evm_row();
+        for (generation, end) in [(8, 6500), (7, 4000), (9, 7000)] {
+            Deferred::record(&mut row.evm.deferred, generation, end, |h| h);
+        }
+        row.evm.next = Some(8000);
+        row.evm.older = Some(3000);
+        Deferred::resume(&mut row.evm.deferred, 6, &mut row.evm.older, |h| h);
+        assert_eq!(row.evm.older, Some(3000));
+        Deferred::resume(&mut row.evm.deferred, 7, &mut row.evm.older, |h| h);
+        assert!(row.evm.deferred.is_none());
+        let mut calls = Vec::new();
+        row.scan_evm(8100, COMMITTEE, |first, last, _| {
+            calls.push((first, last));
+            Ok(Some((first, last)))
+        })
+        .unwrap();
+        assert_eq!(calls, [(8000, 8100), (4953, 7000)]);
+        assert_eq!(row.evm.older, Some(4952));
+
+        let latest = ton_watch::Cursor {
+            lt: 25,
+            hash: [3; 32],
+        };
+        let earlier = ton_watch::Cursor {
+            lt: 15,
+            hash: [2; 32],
+        };
+        let mut ton = TonCursor::default();
+        Deferred::record(&mut ton.deferred, 4, earlier, |c| c.lt);
+        Deferred::record(&mut ton.deferred, 5, latest, |c| c.lt);
+        Deferred::resume(&mut ton.deferred, 4, &mut ton.older, |c| c.lt);
+        assert_eq!(ton.older, Some(latest));
+        Deferred::record(&mut ton.deferred, 6, earlier, |c| c.lt);
+        Deferred::resume(&mut ton.deferred, 6, &mut ton.older, |c| c.lt);
+        assert_eq!(
+            ton.older,
+            Some(latest),
+            "a pending newer page already covers this retry"
+        );
+        assert!(ton.deferred.is_none());
+    }
+
+    #[test]
+    fn dense_evm_pages_cover_both_edges_without_repeating_a_short_catchup() {
+        use DestinationLogDirection::{Backward, Forward};
+        let mut row = evm_row();
+        let mut requests = Vec::new();
+        // Every query can fit only one block. The initial read keeps the
+        // tip, the backfill walks down and each partial catch-up walks up.
+        let mut one_block = |from, through, direction| {
+            requests.push((from, through, direction));
+            let height = match direction {
+                Forward => from,
+                Backward => through,
+            };
+            Ok(Some((height, height)))
+        };
+        row.scan_evm(3, COMMITTEE, &mut one_block).unwrap();
+        assert_eq!((row.evm.next, row.evm.older), (Some(3), Some(1)));
+        let newer = CommitteeViewV1 {
+            generation: 3,
+            until_ms: 300,
+            ..COMMITTEE
+        };
+        for next in [4, 5] {
+            row.scan_evm(5, newer, &mut one_block).unwrap();
+            assert_eq!(row.evm.next, Some(next));
+            assert_eq!((row.generation, row.until_ms), (2, 200));
+        }
+        row.scan_evm(5, newer, &mut one_block).unwrap();
+        assert_eq!((row.generation, row.until_ms), (3, 300));
+        assert_eq!((row.evm.next, row.evm.older), (Some(5), None));
+        assert_eq!(
+            requests,
+            [
+                (0, 3, Backward),
+                (0, 2, Backward),
+                (3, 5, Forward),
+                (0, 1, Backward),
+                (4, 5, Forward),
+                (0, 0, Backward),
+                (5, 5, Forward),
+            ]
+        );
     }
 
     #[test]
@@ -877,14 +1193,15 @@ mod tests {
             (0, vec![(0, 0)]),
         ] {
             let mut row = evm_row();
-            row.scan_evm(5000, COMMITTEE, |_, _| Ok(true)).unwrap();
+            row.scan_evm(5000, COMMITTEE, |first, last, _| Ok(Some((first, last))))
+                .unwrap();
             let before = row.evm;
-            row.scan_evm(head, COMMITTEE, |_, _| Ok(false)).unwrap();
+            row.scan_evm(head, COMMITTEE, |_, _, _| Ok(None)).unwrap();
             assert_eq!(row.evm, before);
             let mut calls = Vec::new();
-            row.scan_evm(head, COMMITTEE, |first, last| {
+            row.scan_evm(head, COMMITTEE, |first, last, _| {
                 calls.push((first, last));
-                Ok(true)
+                Ok(Some((first, last)))
             })
             .unwrap();
             assert_eq!(calls, expected);
@@ -918,6 +1235,7 @@ mod tests {
             tip: Some(tip),
             older: Some(cursor(10, 1)),
             catchup: None,
+            deferred: None,
         };
         assert!(retained.with_tip(cursor(19, 1)).is_err());
         assert!(retained.with_tip(cursor(20, 3)).is_err());

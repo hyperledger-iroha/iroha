@@ -158,11 +158,22 @@ fn run_silent_bank_lifecycle(exchange: &Exchange) -> Result<()> {
     exchange.resume_second_bank()?;
     let resumed = exchange.observe(&transaction, &approvals, AmxOutcomeV1::Abort, [true; 2])?;
     ensure!(resumed.deliveries[0] == abort.deliveries[0]);
+    ensure!(resumed.preparations[0] == abort.preparations[0]);
+    ensure!(resumed.prepare_sources[0] == abort.prepare_sources[0]);
+    ensure!(resumed.results[0] == abort.results[0] && resumed.fees[0] == abort.fees[0]);
     ensure!(
         resumed
             .decisions
             .iter()
             .all(|source| source.as_ref() == Some(original_abort))
+    );
+    // Wait for the original authorized work even if B received Abort first.
+    // Global must have decided before B's late vote reached it.
+    let source = resumed.prepare_sources[1].ok_or_else(|| eyre!("missing bank B Prepare"))?;
+    let late = exchange.global_progress(&transaction, GlobalProgress::LateSecondVote(source))?;
+    ensure!(
+        late.height() > expiry.height(),
+        "bank B voted before the certified expiry"
     );
     let after = exchange.quiescent_fee_heights()?;
     ensure!(

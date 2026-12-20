@@ -440,6 +440,30 @@ pub struct EvmLog {
     pub removed: bool,
 }
 
+/// Maximum number of contiguous blocks in one destination log query.
+pub const MAX_DESTINATION_LOG_BLOCKS: u64 = 2_048;
+
+/// Which edge of a destination log query to keep when a response exceeds a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationLogDirection {
+    /// Start at the requested first block and scan towards the tip.
+    Forward,
+    /// End at the requested last block and scan towards genesis.
+    Backward,
+}
+
+/// One bounded destination response, including its actual inclusive block range.
+/// An empty response covers the same range as a nonempty one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationLogPage {
+    /// First block queried.
+    pub from: u64,
+    /// Last block queried.
+    pub through: u64,
+    /// Untrusted discovery data in the order returned by the endpoint.
+    pub logs: Vec<EvmLog>,
+}
+
 /// Decode a published certificate for independent original-state verification.
 /// The endpoint and the decoded signature carry no authority on their own.
 ///
@@ -629,7 +653,74 @@ impl EvmClient {
         through: u64,
         topics: &[[u8; 32]],
     ) -> Result<Vec<EvmLog>, RpcError> {
-        if through.checked_sub(from).is_none_or(|range| range >= 2_048)
+        self.query_destination_logs(address, from, through, topics, false)?
+            .ok_or_else(|| invalid_response("destination log result exceeds bounds"))
+    }
+
+    /// Read a contiguous page from one edge of an inclusive destination range.
+    ///
+    /// If the response exceeds the log count, body size or JSON decode limits,
+    /// retry the retained half under the same transport budget. At most twelve
+    /// queries reach a single block. Only the final response supplies logs.
+    /// Advance a cursor using the returned bounds, even for an empty response.
+    ///
+    /// # Errors
+    /// As [`Self::destination_logs`] for an invalid query, malformed answer or
+    /// a single block exceeding the limits. A spent poll budget ends the read.
+    pub fn destination_log_page(
+        &self,
+        address: [u8; 20],
+        mut from: u64,
+        mut through: u64,
+        topics: &[[u8; 32]],
+        direction: DestinationLogDirection,
+    ) -> Result<DestinationLogPage, RpcError> {
+        loop {
+            match self.query_destination_logs(address, from, through, topics, from < through) {
+                Ok(Some(logs)) => {
+                    return Ok(DestinationLogPage {
+                        from,
+                        through,
+                        logs,
+                    });
+                }
+                Ok(None) => {}
+                // A later unavailable peer must not hide an earlier peer
+                // that could serve a smaller range. Never restart a spent poll.
+                Err(RpcError::Exhausted { failures })
+                    if from < through
+                        && failures.iter().any(|failure| {
+                            matches!(
+                                failure.error,
+                                RpcError::ResponseTooLarge { .. }
+                                    | RpcError::ResponseTooComplex { .. }
+                            )
+                        }) => {}
+                Err(error) => return Err(error),
+            }
+            // The difference is bounded and computing it first also works at u64::MAX.
+            let half = (through - from) / 2;
+            match direction {
+                DestinationLogDirection::Forward => through = from + half,
+                DestinationLogDirection::Backward => from = through - half,
+            }
+        }
+    }
+
+    // An overfull array is a signal to narrow only when the caller has a
+    // smaller range to try. Otherwise reject it inside the transport attempt
+    // so the next call moves past the endpoint that supplied it.
+    fn query_destination_logs(
+        &self,
+        address: [u8; 20],
+        from: u64,
+        through: u64,
+        topics: &[[u8; 32]],
+        can_narrow: bool,
+    ) -> Result<Option<Vec<EvmLog>>, RpcError> {
+        if through
+            .checked_sub(from)
+            .is_none_or(|range| range >= MAX_DESTINATION_LOG_BLOCKS)
             || topics.is_empty()
             || topics.len() > 4
         {
@@ -652,8 +743,14 @@ impl EvmClient {
             .json_rpc_then("eth_getLogs", vec![Value::Object(filter)], |value| {
                 let values = value
                     .as_array()
-                    .filter(|logs| logs.len() <= 4_096)
                     .ok_or_else(|| invalid_response("destination log result exceeds bounds"))?;
+                if values.len() > 4_096 {
+                    return if can_narrow {
+                        Ok(None)
+                    } else {
+                        Err(invalid_response("destination log result exceeds bounds"))
+                    };
+                }
                 values
                     .iter()
                     .map(|value| {
@@ -677,7 +774,8 @@ impl EvmClient {
                         }
                         Ok(log)
                     })
-                    .collect()
+                    .collect::<Result<_, _>>()
+                    .map(Some)
             })
     }
 
