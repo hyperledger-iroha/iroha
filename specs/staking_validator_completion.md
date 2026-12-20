@@ -32,7 +32,7 @@ restoration and escrow conservation before adoption.
 | Monetary fees | Exact signed effects, bounded claims with retained dust, and principal distinct from assessed fees | Monetary plans and native effect checks are present. Required explicit fee-reward claim bindings and additive shared custody are implemented; canonical reward-currency admission, current-policy integration, multisig/proved execution and paid network coverage remain under validation |
 | Production progress | One funded original execution reaches durable Apply; native lane runner is the sole production owner | Native execution/context retention, deterministic history and Kura's fail-stop gate are integrated. Complete original-pool funding through World/DA/proof graphs, publication, replay and retained-generation reclamation remains open |
 | Operator/client delivery | Canonical signing, provisioning, status, SDK and fixture workflows | Candidate and credential commands and native evidence readers are present. Same-source native artifacts, regenerated fixtures, complete SDK consumers and operator network qualification remain open |
-| Unchanged network qualification | Real 4→7→4 network, faults, replay, restart, penalties and withdrawal, funded rewards on an aged network and maintained formal, DA, workspace and SDK gates | All six disposable scenarios pass with the `local-release` daemons and broker from `4690653e56`. The test harness includes a local macOS port-lease correction. Repeat with all components from one committed release candidate. Funded claims require the separate aged-network gate below. |
+| Unchanged network qualification | Real 4→7→4 network, faults, replay, restart, penalties and withdrawal, funded rewards on an aged network and maintained formal, DA, workspace and SDK gates | All six disposable scenarios pass with the harness, daemon, ceremony executable and broker built from a clean checkout of `68c202cbe3`. The broader release checks and the separate aged-network gate below remain open. |
 
 Rewards automatically accrue from authenticated funded XOR conversion using
 historical validator and nominator exposure. Committee preparation
@@ -337,7 +337,14 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   an earlier ordered penalty. The planner sums bonded and pending principal
   separately in bounded arithmetic at the original liability height. The
   debit retains the exact charge for the combined exposure through movement
-  binding. The evidence table funds current and undo nodes
+  binding. Whole liable lots debit inline in their original order. A split
+  admits the debit before editing the lot. Bonded and pending observation
+  amounts keep their original digit charges through block publication or
+  discard. The transaction preflights both its list and any block growth
+  before transferring funds. Apply merges the original rows in order
+  without allocating. Withdrawal checks both release clocks and the signed commitment
+  before copying the stake position. The canonical transfer binding borrows
+  its verified fields. The evidence table funds current and undo nodes
   from the original execution pool. Its values share the immutable proof and
   copy only lifecycle fields. Refusal while pruning, admitting a report or
   marking it applied survives child rollback. Snapshot recovery streams both
@@ -349,8 +356,8 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   Penalty and proposal capture first reclaim obsolete reads so that their
   own allocations can make progress when the preparation pool is full.
   Staking and asset storage, semantic proof decoding,
-  nested history, share contents and remaining slash arithmetic still need
-  original-pool coverage.
+  nested history, share contents, quotient and row results and the
+  post-publication status updates still need original-pool coverage.
 - Authority fee admission and debit apply the same reserve floor to each exact
   asset and scope. Bonded and pending stake, unpaid rewards and retained fee
   proceeds cannot supply available capacity for Nexus fees or pipeline gas.
@@ -410,12 +417,17 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   roster and beacon against the frozen target and actual DKG transcript.
   SCCP checks both generation records against the certified handoff, each
   ordered seat's staking registration and the liability clock replayed from
-  genesis. AMX binds the pending dispatch to both ledger identity hashes
+  genesis. Each SCCP capability, pause and historical certificate read
+  retries only a typed busy refusal on its original route and deadline.
+  AMX binds the pending dispatch to both ledger identity hashes
   and checks the route's signed fee asset and maximum before funding.
   A missing dispatch may become ready. An invalid journal ends the read.
   AMX checks the ordered handoffs on both banks and the rejected replay
-  through final proof verification within the original deadlines. Final
-  idle observations include all eight Global processes and both banks.
+  through final proof verification within the original deadlines. The final
+  Global prefix must contain the same three imported handoffs. At heights
+  65, 129 and 193 it must authenticate each original signed payment as the
+  sole customer input, its successful result and its receipt under the
+  exact successor authority. Final idle observations include all eight Global processes and both banks.
   AMX debit-approval and fee-audit reads present the relay's and auditor's
   respective signing keys alongside the canonical account signatures. The
   listener credential remains separate. Authentication failures are terminal.
@@ -532,7 +544,7 @@ node's own certificates (certificates are per node, `specs/sumeragi.md` §12.7):
 | Staking under the enacted validation-fee policy | `RetailMonthlyAllowance` covers calendar maintenance, included payments, overage and institutional per-payment fees. A certified-chain test covers a signed nomination with a separate institutional payment, both fee limits and rollback. TODO: qualify payer bounds and distinct fee-asset custody on peers after enactment, including retail allowances, bounded claims and multisig/proved overlays. Staking principal cannot satisfy a fee obligation. | Core/native execution and fees |
 | Production liveness | Complete the original Validate-to-Apply owner, admitted resources, durable publication and autonomous lane runner together. TODO: qualify silent authors, saturation, final-transaction progress and retirement/restart cuts, with named deterministic regressions and mutation controls. | Core/Sumeragi, Queue, Kura and formal owners |
 | Reward allocation | Funded canonical-XOR conversion preserves validator service-count gross rewards and automatically divides them using historical eligible stake and commission cohorts. TODO: qualify monthly funding, multiple nominator claims and restart together on an authentically aged real network; the reward gate below rules out a fresh disposable network. | Core finalized service, fee conversion and staking custody |
-| Network qualification | The paid rotation covers nomination and self-bond exits, a slash during unbonding, withdrawal of the remainder, Parliament sortition, all-seat restarts, replay rejection and refusal of an unfunded claim. The retention cases cover five, eight and eleven candidates, withheld incumbent and target custody, readiness renewal and replay. TODO: repeat the six scenarios and run the fault, DA, formal and workspace gates on one committed candidate. | Integration, release and subsystem owners |
+| Network qualification | The paid rotation covers nomination and self-bond exits, a slash during unbonding, withdrawal of the remainder, Parliament sortition, all-seat restarts, replay rejection and refusal of an unfunded claim. The retention cases cover five, eight and eleven candidates, withheld incumbent and target custody, readiness renewal and replay. TODO: qualify faults, DA, formal and workspace gates on the same candidate as the six peer scenarios. | Integration, release and subsystem owners |
 
 The current fee owners are `iroha_data_model::validation_fee`,
 `iroha_core::retail_fee` and the common numeric-asset mutation path. The native

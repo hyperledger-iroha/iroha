@@ -2213,6 +2213,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         ),
     },
     ConstructionUse {
+        path: "crates/iroha_data_model/src/sumeragi_finality/taira_history/lanes.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "Reconstruct the signed proposal header's entrypoint root after removing the executed lane suffix",
+        ),
+    },
+    ConstructionUse {
         path: "crates/iroha_data_model/src/sumeragi_finality/world_state.rs",
         uses: &[("WORLD_STATE_ACCUMULATOR_LANES", 6)],
         owner: UseOwner::Roots(&["world_state_root"]),
@@ -5538,6 +5546,10 @@ const CARRIERS: &[Carrier] = &[
                 "exact installed beacon binding, walked as InstalledBeaconEpochBindingV1",
             ),
             (
+                "BeaconEpochBindingV1.PqV1",
+                "signed genesis selects the PQ beacon for all epochs, with no payload on the tag",
+            ),
+            (
                 "ValidatorCommitteePreparationV1.version",
                 "sole first-release preparation layout version",
             ),
@@ -6149,6 +6161,10 @@ const CARRIERS: &[Carrier] = &[
             (
                 "NetworkMessage.DaProposal",
                 "bounded producer-authorized DA commitment and pin scope submitted to route validators",
+            ),
+            (
+                "NetworkMessage.PqBeacon",
+                "bounded public beacon packet carried separately from the native consensus wire protocol",
             ),
             (
                 "NetworkMessage.PeersGossiper",
@@ -12419,13 +12435,16 @@ fn protocol_carriers_classify_every_hash_bearing_field() {
     let envelope = carrier("node_network_envelope");
     let mut network = carrier_types(envelope);
     assert_eq!(network[0].0, "NetworkMessage");
-    assert_eq!(network[0].1.len(), 12);
-    assert!(
-        network[0]
-            .1
-            .iter()
-            .any(|(name, kind)| name == "DaProposal" && kind == "Arc<Vec<u8>>")
-    );
+    assert_eq!(network[0].1.len(), 13);
+    for variant in ["DaProposal", "PqBeacon"] {
+        assert!(
+            network[0]
+                .1
+                .iter()
+                .any(|(name, kind)| name == variant && kind == "Arc<Vec<u8>>"),
+            "unexpected frame representation for {variant}"
+        );
+    }
     assert!(state_fields("node_network_envelope").is_empty());
     network[0]
         .1
@@ -12438,8 +12457,25 @@ fn protocol_carriers_classify_every_hash_bearing_field() {
         unclassified_value_fields(&network, envelope.hashes, envelope.opaque),
         ["unclassified hash field NetworkMessage.StateDigest: [u8; 32]"]
     );
+    let execution = carrier("execution_result");
+    let binding = carrier_types(execution)
+        .into_iter()
+        .find(|(name, _)| *name == "BeaconEpochBindingV1")
+        .expect("the epoch beacon selection is walked");
+    assert!(
+        binding
+            .1
+            .iter()
+            .any(|(name, kind)| name == "PqV1" && kind.is_empty())
+    );
+    assert!(
+        execution
+            .content
+            .iter()
+            .any(|(field, _)| *field == "BeaconEpochBindingV1.PqV1")
+    );
     assert_eq!(
-        carrier("execution_result").embeds,
+        execution.embeds,
         [
             (
                 "ExecutionResultCommitment.schedule",

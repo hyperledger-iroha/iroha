@@ -105,9 +105,10 @@ time expiry, an original-Begin-authenticated funded `ExpireAmxV1` carrier, and
 bounded local Decision recovery before submission. Polling alone never changes
 escrow; participants need the actual certified Abort. The existing exact-carrier
 journal resumes after restart and remains independent of a Decision produced by
-another carrier. Bound the destination verifier's resident decision history while
-retaining progress for each unresolved carrier and handoff; a per-call proof-read
-limit alone does not bound memory, and blind pruning can strand obligations.
+another carrier. Each destination verification walk retains three resident
+decisions. Qualify restart with every ordinary slot occupied, including the
+reserved handoff pair and the separate approval floor. Require the exact
+original carrier and authenticated progress for each outstanding obligation.
 Qualify this path with its consensus/resource controls without
 empty blocks, unrelated transactions or local-time escrow release. It depends on
 the application clock guards in [Sumeragi §4.5](specs/sumeragi.md). Full State roots now forward the certified
@@ -204,9 +205,9 @@ candidate. Geometry changes cannot silently remove or replace live lanes.
 consent, immutable validator authority generations, E+2 elections, a full E+1 preparation
 interval, per-seat beacon custody and atomic activation. Qualify the staking storage
 successor for historical lots and readiness, including restored pending custody and
-reward cohorts. Run all six disposable scenarios with the harness and daemons
-from one committed release candidate, including nomination exit and readiness
-renewal. Verify signed payer limits and separate fee-asset custody under an
+reward cohorts. Keep all six disposable scenarios passing on the release
+candidate, including nomination exit and readiness renewal. Verify signed
+payer limits and separate fee-asset custody under an
 enacted policy on peers. Qualify funded rewards on an aged network under the
 [reward gate](specs/staking_validator_completion.md#real-network-reward-gate).
 Complete the DA, liveness, formal, SDK and workspace gates on the same candidate.

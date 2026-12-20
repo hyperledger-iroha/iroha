@@ -797,6 +797,8 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC924": {"smartcontracts/isi/staking.rs"},
         "HC925": {"sumeragi/evidence/record.rs"},
         "HC908": {"smartcontracts/isi/staking.rs"},
+        "HC909": {"smartcontracts/isi/staking.rs"},
+        "HC931": {"state.rs"},
         "HC956": {"sumeragi/evidence.rs"},
         "HC990": {"sumeragi/evidence.rs"},
         "HC991": {"sumeragi/evidence.rs"},
@@ -4781,6 +4783,8 @@ def test_world_evidence_edits_preserve_the_original_storage_refusal():
     rows = (ROOT / "specs/sumeragi.md").read_text().splitlines()
     for identifier, name in (
         ("HC908", "smartcontracts::isi::staking::funded_numeric_tests::slash_exposure_preserves_original_capacity_and_physical_refusal_through_debit"),
+        ("HC909", "smartcontracts::isi::staking::funded_numeric_tests::slash_lots_spends_whole_lots_inline_and_defers_a_split_on_the_original_pool"),
+        ("HC931", "state::public_lane_slash_observability_staging_tests::slash_observations_admit_original_growth_before_infallible_ordered_append"),
         ("HC956", "sumeragi::evidence::admission::tests::due_penalty_retires_obsolete_admission_before_funding_parent_snapshot"),
         ("HC992", "sumeragi::evidence::record::tests::evidence_storage_restore_requires_original_pool_before_either_map"),
         ("HC993", "sumeragi::penalties::tests::evidence_marker_storage_refusal_survives_child_discard_and_retries_once"),

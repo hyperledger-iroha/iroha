@@ -144,17 +144,17 @@ pub(super) fn on_tape<T>(
     parse: impl FnOnce(&mut Parser<'_>, Source) -> Result<T, Error>,
 ) -> Result<T, Error> {
     walker.skip_ws_raw();
-    let mut p = walker.parser_at_raw()?;
-    let value = parse(&mut p, Source::Tape)?;
-    if !matches!(
-        p.peek(),
-        None | Some(b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}')
-    ) {
-        return Err(p.err_at(p.i, "invalid number"));
-    }
-    walker.raw = p.i;
-    walker.skip_ws();
-    Ok(value)
+    walker.with_parser(|p| {
+        let value = parse(p, Source::Tape)?;
+        if !matches!(
+            p.peek(),
+            None | Some(b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}')
+        ) {
+            return Err(p.err_at(p.i, "invalid number"));
+        }
+        p.skip_ws();
+        Ok(value)
+    })
 }
 
 pub(super) fn float(p: &mut Parser<'_>, source: Source) -> Result<f64, Error> {

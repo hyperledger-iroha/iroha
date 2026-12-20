@@ -237,8 +237,8 @@ fn slash_first_loss_and_proportional_delegation_preserve_late_and_released_lots(
     )
     .unwrap();
     assert_eq!(budget.reserved_bytes(), 0);
-    assert_eq!(bonded, Quantity::from(20u64));
-    assert_eq!(own, Quantity::from(10u64));
+    assert!(bonded.cmp_quantity(&Quantity::from(20u64)).is_eq());
+    assert!(own.cmp_quantity(&Quantity::from(10u64)).is_eq());
     for (key, row) in shares {
         row.validate_lots().unwrap();
         if key.2 == first {
@@ -300,11 +300,13 @@ fn delegated_slash_rejects_a_wide_cumulative_quotient_before_differencing() {
     invalid.lots = [(1, a), (2, half.clone()), (3, half.clone())].into();
     assert!(invalid.validate_lots().is_err());
     let mut lots = [(1, half)].into();
-    let mut remaining = loss;
+    let mut remaining = QuantityAccumulator::from_quantity(&loss);
     assert!(matches!(
-        slash_lots(&mut lots, &mut remaining, Some(1)),
-        Err(Error::Math(MathError::Overflow))
+        slash_lots(&mut lots, &mut remaining, Some(1), &budget),
+        Err(Attempt::Rejected(Error::Math(MathError::Overflow)))
     ));
+    assert!(remaining.cmp_quantity(&loss).is_eq());
+    assert_eq!(lots.len(), 1);
 }
 
 #[test]
@@ -327,7 +329,7 @@ fn fractional_delegated_loss_conserves_the_last_nano_xor() {
         &AllocationBudget::new(1 << 20),
     )
     .unwrap();
-    assert_eq!(bonded, Quantity::one());
+    assert!(bonded.cmp_quantity(&Quantity::one()).is_eq());
     assert!(own.is_zero());
     assert_eq!(rows[0].1.bonded, "0.666666667".parse::<Quantity>().unwrap());
     assert_eq!(rows[1].1.bonded, "0.666666667".parse::<Quantity>().unwrap());

@@ -200,10 +200,13 @@ C10 identity `f06b6d0e…` with the DA proof scheme's corrected label (tag 0 `So
 formerly `MerkleSha256`) and the exact BLAKE3 commitment `chunk_root`; the stored pin-intent
 types keep the frozen baseline layout. The new closure includes
 the tag-7 C10 result with its original rejection, receipts, emissions and source. The current build computes
-`439e0a6d3fdb4903439046be0c04cc49a20851bfed34ec1e227ba1aa2eb4b975`
-with the single IVM ABI and pending Sumeragi wire changes. Core's release,
-snapshot and trigger tests pin this compiled identity. Deployment still
-requires coordinated decoder qualification. Recompile and re-sign contracts
+`21b0c1b5921fdf7fa5aaca01690538e7ada01885ef2f539623407688ee5e747d`
+with the single IVM ABI, the certified result's projected validator rosters
+and the `PqV1` beacon binding. Core's release, snapshot and trigger tests pin
+this compiled identity. The result peer projects as `PeerId` in the schema,
+so decoders must also verify the tagged ML-DSA representation against the
+result codec. Deployment still requires coordinated decoder qualification.
+Recompile and re-sign contracts
 for the selected host profile before activation.
 Before C10 activation the rollout also covers BPNG and CBSI consumers of certified block
 output and transaction proofs. The opt-in event subprotocol `iroha.events.c10.norito.v1`

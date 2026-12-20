@@ -263,6 +263,16 @@ fn sccp_liable_unbond_keeps_exact_pending_request_and_both_balances() {
             preflight.activation_height,
             validator_before.activation_height
         );
+        let pending = &share_before.pending_unbonds[&request_id];
+        assert_eq!(
+            preflight.slashable_through_height,
+            pending.slashable_through_height
+        );
+        assert_eq!(
+            preflight.liability_release_height,
+            pending.liability_release_height
+        );
+        assert_eq!(preflight.release_at_ms, pending.release_at_ms);
         assert_eq!(
             preflight.release.unwrap(),
             Some(super::super::sccp::liability::ReleaseBlocker::LiabilityActive),

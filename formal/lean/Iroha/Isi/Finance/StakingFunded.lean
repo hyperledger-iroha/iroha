@@ -306,6 +306,8 @@ isi "iroha.instruction.v1::staking::FinalizePublicLaneUnbond" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn prune_zero_custody_exited_validators(",
     "crates/iroha_core/src/smartcontracts/isi/staking_effects.rs::pub(super) fn verify_transfer_plan(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_staking_unbond_transfer(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl norito::NoritoSchema for StakingUnbondBindingRef",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl norito::core::SerializePayload for StakingUnbondBindingRef",
     "crates/iroha_core/src/smartcontracts/isi/staking_custody.rs::pub fn prepare_stake_custody_debit("]
   model := finalizeUnbond
   characterization := [finalize_ok]

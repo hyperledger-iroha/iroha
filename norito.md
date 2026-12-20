@@ -1114,8 +1114,9 @@ text that should become a JSON string uses `Json::new` or `Json::from`.
 Each generic or tape-first typed document entry point preflights the complete
 document's maximum value depth with an allocation-free, quote-aware scalar
 scan before generated `JsonDeserialize` or custom `FastFromJson` recursion
-begins. Fast entry checks depth before allocating the Stage-1 tape and retains
-the walker's cached-depth guard; constructing the walker scans depth again.
+begins. Fast entry checks depth before allocating the Stage-1 tape and gives
+the walker that same depth for its cached guard. A standalone
+`TapeWalker::new` computes its own depth once.
 Generic-to-tape adapters may validate the exact next subtree again to
 find its boundary, but construct their tape over only that non-overlapping
 slice and never rescan unrelated enclosing bytes. The security bound is
@@ -1182,6 +1183,9 @@ Owned JSON cleanup threads parent ownership through existing child slots and
 releases only leaves or empty containers with ordinary drop. It therefore uses
 constant native stack space and allocates no cleanup storage, including for
 manually constructed branching trees beyond the parser's fixed depth ceiling.
+The native parser checks for a duplicate object key after decoding its
+complete value. On a duplicate, it reuses the stored key in the error and
+releases both the original and incoming subtrees iteratively.
 
 Checked JSON writers stream into the original `JsonWriteSink`. Every container
 they successfully enter is released when the write returns, including byte,

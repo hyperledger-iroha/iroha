@@ -1245,9 +1245,11 @@ without reading its runtime-signer descriptors.
 - The whole store (blocks, native execution context records, lane stores and geometry journals;
   every file but the store-root lock) is copied into a temporary directory, and the original is
   released. The State is built on the copy as a Strict startup builds it: restored from the
-  newest snapshot whose World the next stored block certifies (a snapshot at the tip has no
-  successor yet, so an older generation is used), or empty to re-execute signed genesis when none
-  restores. Blocks at or below `snapshot.upgrade_checkpoint` are never re-executed.
+  newest fresh snapshot whose complete State the next stored block authenticates. A tip
+  snapshot has no successor, so restore needs an earlier generation. A live State or the
+  published result of a previous replay cannot serve as a fresh snapshot claim. If no snapshot
+  restores, replay may start from signed genesis only where the authenticated history boundary
+  permits it. Blocks at or below `snapshot.upgrade_checkpoint` are never re-executed.
 - Every later block's certificate is verified and the block re-executed through the startup
   executor. The first block whose execution result differs from its certificate ends the check
   with `outcome: "diverged"`, naming the first differing commitment component in report order

@@ -124,7 +124,7 @@ impl State {
         {
             pending_parliament_telemetry_events = Some(Vec::new());
         }
-        pending_public_lane_slash_observability = Some(Vec::new());
+        pending_public_lane_slash_observability = Some(SlashObservations::default());
         #[cfg(feature = "zk-preverify")]
         {
             zk_dedup = Some(iroha_core_zk::DedupCache::default());

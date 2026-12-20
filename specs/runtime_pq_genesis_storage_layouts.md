@@ -1,11 +1,11 @@
 # Storage evidence for a fresh genesis with the PQ beacon
 
-The [six reviewed changes](runtime_pq_genesis_storage_layouts.tsv) apply to
+The [eight recorded changes](runtime_pq_genesis_storage_layouts.tsv) apply to
 the first release on an empty State. The [original local
 capture](runtime_baseline_storage_layouts.tsv) from `f6b3044dd2` stays intact.
 The [Core test](../crates/iroha_core/src/state/authority_registry/storage_layout.rs)
 pins its SHA-256 and checks the same 460 ordered positions and declared codecs.
-All keys and 454 of the 460 positions retain their exact structural digests.
+All keys and 452 of the 460 positions retain their exact structural digests.
 For each changed value, the test compares both digests and the complete list
 of reachable changed Rust types against the separate evidence file.
 
@@ -14,6 +14,8 @@ of reachable changed Rust types against the separate evidence file.
 | `game_sessions` | `SignedGameCheckpointV1.replay` carries the signed Stock input prefix. This change predates the beacon and entered in `f75448594b`. |
 | `consensus_schedule` | A ready slot holds the epoch context. Its authorization now admits `BeaconEpochBindingV1::PqV1`. |
 | `private_dataspaces` | The registration's initial epoch reaches the same beacon binding. |
+| `public_lane_stake_shares` | Bonded and pending unbonding principal carry lots keyed by the first liable height. |
+| `public_lane_validators` | The status admits `AwaitingReadiness` with the cancelled target epoch. |
 | `sumeragi_amx` | A foreign committee tracker stores current and prior epoch contexts. |
 | `sumeragi_amx_participant` | The global tracker and retained decision contexts reach the beacon binding. |
 | `validator_committee_transitions` | The outcome reaches the beacon binding. The transition also stores `pq_readiness`, the signed target seat proofs. |

@@ -208,6 +208,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Seed,
+        reason: "Temporary network identifier used to derive the network-independent fields of the keyed State genesis recipe. Execution reconstructs both changes with the actual network identifier.",
+        literals: &[r"iroha:keyed-state:genesis-draft:v1"],
+    },
+    OtherDomains {
         usage: Use::Record,
         reason: "Committed rollout identity over original signed genesis, selected runtime and governed activation change set/height; not a State root or certificate",
         literals: &[r"iroha:governed:lifecycle-activation:v1\0"],
@@ -706,6 +711,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[r"iroha:sumeragi-global-execution:ml-dsa-65:v1\0"],
     },
     OtherDomains {
+        usage: Use::ResultBinding,
+        reason: "Taira activation digest binding the certified block, pinned execution result and initial ML-DSA committee as the parent of the first supplemental execution decision.",
+        literals: &[r"iroha:taira-global-execution:ml-dsa-65:activation:v1\0"],
+    },
+    OtherDomains {
         usage: Use::Record,
         reason: "Stock application identifier, gameplay checkpoint message and additional validator witness over one session record, certified block identity and roster. The witness binds the supplied record to a result and cannot establish State inclusion on its own",
         literals: &[
@@ -1004,6 +1014,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
+        reason: "ML-DSA validator readiness message over the network identifier, frozen committee transition and seat index.",
+        literals: &[r"iroha:validator-committee-seat-readiness:ml-dsa-65:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Record,
         reason: "Digest of the original configured lane count and ordered complete lane projections within the borrowed Nexus policy payload. It identifies that one configured catalog, not a keyed State root, State opening, finality proof, or evidence that node-local policies have become committed validity",
         literals: &[r"iroha:nexus:configured-lane-catalog:v1\0"],
     },
@@ -1108,6 +1123,33 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.runtime-consensus-threshold.public-inventory.v1",
             r"iroha.runtime_provider_broker.v1.consensus_threshold.global_beacon_public_inventory",
             r"iroha.runtime_provider_broker.v1.consensus_threshold.global_beacon_signer_credential",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "PQ beacon ceremony identifiers, authenticated messages, pulse digest and derived leader and election seeds.",
+        literals: &[r"iroha:sumeragi-pq-beacon:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "PQ beacon cross-point tag binding one pair of seats to a dealer contribution.",
+        literals: &[r"iroha:sumeragi-pq-beacon:cross-point:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "PQ beacon row transport key derivation and personalization of the randomness used for encapsulation.",
+        literals: &[
+            r"iroha/sumeragi/pq-beacon/v1",
+            r"iroha/sumeragi/pq-beacon/v1/row/encapsulate",
+        ],
+    },
+    OtherDomains {
+        usage: Use::LocalArtifact,
+        reason: "Node-local bindings for the PQ beacon dealer vault, encrypted rows and stored recipient deliveries.",
+        literals: &[
+            r"iroha:sumeragi-pq-beacon:dealer-vault:v1\0",
+            r"iroha:sumeragi-pq-beacon:local-row:v1\0",
+            r"iroha:sumeragi-pq-beacon:stored-delivery:v1\0",
         ],
     },
     OtherDomains {

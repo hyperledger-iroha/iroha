@@ -14294,16 +14294,112 @@ impl AxtBlockStartSnapshot {
         snapshot
     }
 }
-/// Slash observability retained until the entire canonical block commits.
+/// Slash observability and both original digit charges travel together until
+/// the canonical block publishes the observations or discards its effects.
 struct PendingPublicLaneSlashObservability {
     lane_id: LaneId,
     #[cfg(feature = "telemetry")]
     previous_status: iroha_data_model::nexus::PublicLaneValidatorStatus,
     #[cfg(feature = "telemetry")]
     slashed_status: iroha_data_model::nexus::PublicLaneValidatorStatus,
-    bonded_amount: Quantity,
-    pending_unbond_amount: Quantity,
+    bonded_amount: iroha_primitives::numeric::ChargedQuantity,
+    pending_unbond_amount: iroha_primitives::numeric::ChargedQuantity,
 }
+
+/// A transaction keeps its observations separate until apply. Its original
+/// backing also pays for the merged list if the block has no spare capacity.
+#[derive(Default)]
+struct SlashObservations(
+    Option<iroha_allocation::ChargedBuffer<PendingPublicLaneSlashObservability>>,
+);
+
+impl std::ops::Deref for SlashObservations {
+    type Target = [PendingPublicLaneSlashObservability];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().map_or(&[], |rows| rows.as_slice())
+    }
+}
+
+impl SlashObservations {
+    fn capacity(&self) -> usize {
+        self.0.as_ref().map_or(0, |rows| rows.capacity())
+    }
+
+    /// Admit the next observation before the slash changes any balance.
+    /// Never mutate the block or relinquish an original row on refusal.
+    fn reserve_next(
+        &mut self,
+        block: &Self,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<(), iroha_allocation::ChargedBufferError> {
+        use iroha_allocation::{AllocationRefusal, ChargedBuffer};
+        let next = self
+            .len()
+            .checked_add(1)
+            .ok_or(AllocationRefusal::DemandOverflow)?;
+        let needed = if next <= block.capacity() - block.len() {
+            next
+        } else {
+            block
+                .len()
+                .checked_add(next)
+                .ok_or(AllocationRefusal::DemandOverflow)?
+        };
+        if needed <= self.capacity() {
+            return Ok(());
+        }
+        let capacity = needed
+            .checked_next_power_of_two()
+            .ok_or(AllocationRefusal::DemandOverflow)?;
+        #[cfg(all(test, sumeragi_core_mutation = "HC931"))]
+        let budget = &if self.0.is_some() {
+            iroha_allocation::AllocationBudget::new(budget.limit_bytes())
+        } else {
+            budget.clone()
+        };
+        let mut next_rows = ChargedBuffer::new(capacity, budget)?;
+        if let Some(mut current) = self.0.take() {
+            for row in current.drain_all() {
+                next_rows.push_reserved(row);
+            }
+        }
+        self.0 = Some(next_rows);
+        Ok(())
+    }
+
+    fn push_reserved(&mut self, row: PendingPublicLaneSlashObservability) {
+        self.0
+            .as_mut()
+            .expect("preflighted slash slot")
+            .push_reserved(row);
+    }
+
+    /// No fallible work remains at the transaction's publication boundary.
+    fn append(&mut self, staged: Self) {
+        if staged.is_empty() {
+            return;
+        }
+        let mut rows = staged.0.expect("nonempty staging owns its backing");
+        if rows.as_slice().len() <= self.capacity() - self.len() {
+            for row in rows.drain_all() {
+                self.push_reserved(row);
+            }
+        } else {
+            // The transaction reserved room for the old prefix as well.
+            // Move it into the tail, then restore canonical order in place.
+            let prefix = self.len();
+            if let Some(mut current) = self.0.take() {
+                for row in current.drain_all() {
+                    rows.push_reserved(row);
+                }
+            }
+            rows.as_mut_slice().rotate_right(prefix);
+            self.0 = Some(rows);
+        }
+    }
+}
+
 /// Struct for block's aggregated changes.
 ///
 /// The original fields stay in one retirement owner throughout execution.
@@ -14481,7 +14577,7 @@ pub struct StateBlockFields<'state> {
         Option<iroha_data_model::governance::types::ParliamentNoResultKindV1>,
     )>,
     /// Slash status and metrics waiting for the canonical block commit boundary.
-    pending_public_lane_slash_observability: Vec<PendingPublicLaneSlashObservability>,
+    pending_public_lane_slash_observability: SlashObservations,
     /// Gas used so far by accepted transactions in this block.
     pub gas_used_in_block: u64,
     /// Confidential gas charged so far in this block.
@@ -15885,10 +15981,9 @@ pub struct StateTransaction<'block, 'state> {
     pub(crate) pending_nexus_fee_receipt:
         Option<iroha_data_model::block::consensus::NexusFeeReceipt>,
     /// Parent block's slash-observability buffer.
-    block_pending_public_lane_slash_observability:
-        &'block mut Vec<PendingPublicLaneSlashObservability>,
+    block_pending_public_lane_slash_observability: &'block mut SlashObservations,
     /// Slash observability staged until this transaction is accepted.
-    pending_public_lane_slash_observability: Vec<PendingPublicLaneSlashObservability>,
+    pending_public_lane_slash_observability: SlashObservations,
     /// Block fee amount staged until the transaction is committed.
     #[cfg(feature = "telemetry")]
     pending_block_fee_amount: Quantity,
@@ -16325,19 +16420,27 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
         );
         self.pending_nexus_fee_event = Some(event);
     }
+    /// Admit staging and any block growth before applying a verified slash.
+    pub(crate) fn reserve_public_lane_slash_observability(
+        &mut self,
+    ) -> Result<(), iroha_allocation::ChargedBufferError> {
+        let budget = self.execution_budget();
+        self.pending_public_lane_slash_observability
+            .reserve_next(self.block_pending_public_lane_slash_observability, &budget)
+    }
     /// Stage slash observability until both this transaction and its block commit.
     pub(crate) fn stage_public_lane_slash_observability(
         &mut self,
         lane_id: LaneId,
         previous_status: iroha_data_model::nexus::PublicLaneValidatorStatus,
         slashed_status: iroha_data_model::nexus::PublicLaneValidatorStatus,
-        bonded_amount: Quantity,
-        pending_unbond_amount: Quantity,
+        bonded_amount: iroha_primitives::numeric::ChargedQuantity,
+        pending_unbond_amount: iroha_primitives::numeric::ChargedQuantity,
     ) {
         #[cfg(not(feature = "telemetry"))]
         let _ = (previous_status, slashed_status);
-        self.pending_public_lane_slash_observability
-            .push(PendingPublicLaneSlashObservability {
+        self.pending_public_lane_slash_observability.push_reserved(
+            PendingPublicLaneSlashObservability {
                 lane_id,
                 #[cfg(feature = "telemetry")]
                 previous_status,
@@ -16345,7 +16448,8 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
                 slashed_status,
                 bonded_amount,
                 pending_unbond_amount,
-            });
+            },
+        );
     }
     /// Stage block fee amount so telemetry only reflects committed transactions.
     #[cfg(feature = "telemetry")]
@@ -41827,7 +41931,7 @@ impl<'state> StateBlock<'state> {
             pending_nexus_fee_receipt: None,
             block_pending_public_lane_slash_observability: &mut fields
                 .pending_public_lane_slash_observability,
-            pending_public_lane_slash_observability: Vec::new(),
+            pending_public_lane_slash_observability: SlashObservations::default(),
             #[cfg(feature = "telemetry")]
             pending_block_fee_amount: Quantity::zero(),
             zk_confidential_ops_in_tx: 0,
@@ -42745,6 +42849,7 @@ mod public_lane_slash_observability_staging_tests {
     use super::*;
     use crate::{kura::Kura, query::store::LiveQueryStore};
     use iroha_data_model::{block::BlockHeader, nexus::PublicLaneValidatorStatus};
+    use iroha_primitives::numeric::{ChargedQuantity, QuantityAccumulator};
 
     fn test_state() -> State {
         State::with_telemetry(
@@ -42758,22 +42863,141 @@ mod public_lane_slash_observability_staging_tests {
         )
     }
 
+    // Isolate just these two refunds on the real transaction pool. Other State
+    // allocations and retirements cannot satisfy the returned credit check.
+    fn stage_slash(
+        transaction: &mut StateTransaction<'_, '_>,
+        lane_id: LaneId,
+        slash_id: Hash,
+        bonded: u128,
+        pending: u128,
+    ) -> (iroha_allocation::RetainedAttemptCredits, usize) {
+        let budget = transaction.execution_budget();
+        let bonded = QuantityAccumulator::from_scaled_u128(bonded, 0).unwrap();
+        let pending = QuantityAccumulator::from_scaled_u128(pending, 0).unwrap();
+        let bytes =
+            bonded.admission_layout().unwrap().size() + pending.admission_layout().unwrap().size();
+        let ((bonded, pending), credits) = budget
+            .try_with_attempt_credits(None, || {
+                (
+                    ChargedQuantity::try_from_accumulator(bonded, &budget).unwrap(),
+                    ChargedQuantity::try_from_accumulator(pending, &budget).unwrap(),
+                )
+            })
+            .unwrap();
+        transaction
+            .reserve_public_lane_slash_observability()
+            .unwrap();
+        transaction.stage_public_lane_slash_observability(
+            lane_id,
+            PublicLaneValidatorStatus::Active,
+            PublicLaneValidatorStatus::Slashed(slash_id),
+            bonded,
+            pending,
+        );
+        let observation = &transaction.pending_public_lane_slash_observability[0];
+        assert!(observation.bonded_amount.belongs_to(&budget));
+        assert!(observation.pending_unbond_amount.belongs_to(&budget));
+        assert!(bytes > 0);
+        assert_eq!(credits.retained_bytes(), 0);
+        (credits, bytes)
+    }
+
+    #[test]
+    fn slash_observations_admit_original_growth_before_infallible_ordered_append() {
+        use crate::test_allocations::{allocations_during, refuse_one_layout_during};
+        use iroha_allocation::{AllocationBudget, ChargedBufferError};
+        use std::alloc::Layout;
+
+        let layout = Layout::array::<PendingPublicLaneSlashObservability>(4).unwrap();
+        let slot = layout.size() / 4;
+        let pool = AllocationBudget::new(7 * slot);
+        let row = |lane| PendingPublicLaneSlashObservability {
+            lane_id: LaneId::new(lane),
+            #[cfg(feature = "telemetry")]
+            previous_status: PublicLaneValidatorStatus::Active,
+            #[cfg(feature = "telemetry")]
+            slashed_status: PublicLaneValidatorStatus::Slashed(Hash::new("ordered")),
+            bonded_amount: ChargedQuantity::try_copy(&Quantity::zero(), &pool).unwrap(),
+            pending_unbond_amount: ChargedQuantity::try_copy(&Quantity::zero(), &pool).unwrap(),
+        };
+        let mut block = SlashObservations::default();
+        let mut first = SlashObservations::default();
+        first.reserve_next(&block, &pool).unwrap();
+        first.push_reserved(row(1));
+        block.append(first);
+        let prefix = block.as_ptr();
+        let mut staged = SlashObservations::default();
+        staged.reserve_next(&block, &pool).unwrap();
+        staged.push_reserved(row(2));
+        let original = staged.as_ptr();
+        let hold = pool.try_reserve_bytes(1).unwrap();
+        let expected = pool.try_reserve(layout).unwrap_err();
+        assert!(
+            matches!(staged.reserve_next(&block, &pool),
+                Err(ChargedBufferError::Admission(refusal)) if refusal == expected),
+            "HC931 slash observation growth must defer on the original execution pool"
+        );
+        drop(hold);
+        let (result, refused) =
+            refuse_one_layout_during(layout, || staged.reserve_next(&block, &pool));
+        assert!(refused);
+        assert!(
+            matches!(result, Err(ChargedBufferError::Allocator { requested_bytes }) if requested_bytes == layout.size())
+        );
+        assert_eq!(block.as_ptr(), prefix);
+        assert_eq!(staged.as_ptr(), original);
+        assert_eq!(block[0].lane_id, LaneId::new(1));
+        assert_eq!(staged[0].lane_id, LaneId::new(2));
+        assert_eq!(pool.reserved_bytes(), 3 * slot);
+
+        staged.reserve_next(&block, &pool).unwrap();
+        staged.push_reserved(row(3));
+        let merged = staged.as_ptr();
+        assert_eq!(allocations_during(|| block.append(staged)), 0);
+        assert_eq!(block.as_ptr(), merged);
+        assert_eq!(pool.reserved_bytes(), layout.size());
+
+        let mut last = SlashObservations::default();
+        last.reserve_next(&block, &pool).unwrap();
+        last.push_reserved(row(4));
+        assert_eq!(allocations_during(|| block.append(last)), 0);
+        assert_eq!(block.as_ptr(), merged);
+        assert_eq!(pool.reserved_bytes(), layout.size());
+        assert_eq!(block.len(), 4);
+        for (observation, expected) in block.iter().zip(1..=4) {
+            assert_eq!(observation.lane_id, LaneId::new(expected));
+        }
+        drop(block);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
     #[test]
     fn accepted_transaction_moves_slash_observability_to_the_block_boundary() {
+        let _status_guard = crate::status::operator_status_test_guard();
+        crate::status::reset_nexus_economics_for_tests();
         let state = test_state();
         let header = BlockHeader::new(core::num::NonZeroU64::MIN, None, None, 0, 0);
         let mut block = state.block(header);
         let lane_id = LaneId::new(71);
         let slash_id = Hash::new("block-boundary-slash");
+        crate::status::record_public_lane_bonded_delta(lane_id, &Quantity::from(12_u64), true);
+        crate::status::record_public_lane_pending_unbond_delta(
+            lane_id,
+            &Quantity::from(3_u64),
+            true,
+        );
+        let snapshot = || {
+            crate::status::nexus_staking_snapshot()
+                .lanes
+                .into_iter()
+                .find(|lane| lane.lane_id == lane_id)
+                .unwrap()
+        };
+        let (credits, bytes);
         {
             let mut transaction = block.transaction();
-            transaction.stage_public_lane_slash_observability(
-                lane_id,
-                PublicLaneValidatorStatus::Active,
-                PublicLaneValidatorStatus::Slashed(slash_id),
-                Quantity::from(5_u64),
-                Quantity::from(2_u64),
-            );
+            (credits, bytes) = stage_slash(&mut transaction, lane_id, slash_id, 5, 2);
             assert_eq!(transaction.pending_public_lane_slash_observability.len(), 1);
             transaction.apply();
         }
@@ -42792,8 +43016,26 @@ mod public_lane_slash_observability_staging_tests {
                 PublicLaneValidatorStatus::Slashed(slash_id)
             );
         }
-        assert_eq!(observation.bonded_amount, Quantity::from(5_u64));
-        assert_eq!(observation.pending_unbond_amount, Quantity::from(2_u64));
+        let budget = block.execution_budget();
+        assert!(observation.bonded_amount.belongs_to(&budget));
+        assert!(observation.pending_unbond_amount.belongs_to(&budget));
+        assert_eq!(observation.bonded_amount.get(), &Quantity::from(5_u64));
+        assert_eq!(
+            observation.pending_unbond_amount.get(),
+            &Quantity::from(2_u64)
+        );
+        assert_eq!(credits.retained_bytes(), 0);
+        let lane = snapshot();
+        assert_eq!(lane.bonded, Quantity::from(12_u64));
+        assert_eq!(lane.pending_unbond, Quantity::from(3_u64));
+        assert_eq!(lane.slash_total, 0);
+        block.commit_empty_block_for_testing().unwrap();
+        assert_eq!(credits.retained_bytes(), bytes);
+        let lane = snapshot();
+        assert_eq!(lane.bonded, Quantity::from(7_u64));
+        assert_eq!(lane.pending_unbond, Quantity::from(1_u64));
+        assert_eq!(lane.slash_total, 1);
+        crate::status::reset_nexus_economics_for_tests();
     }
 
     #[test]
@@ -42801,17 +43043,19 @@ mod public_lane_slash_observability_staging_tests {
         let state = test_state();
         let header = BlockHeader::new(core::num::NonZeroU64::MIN, None, None, 0, 0);
         let mut block = state.block(header);
+        let (credits, bytes);
         {
             let mut transaction = block.transaction();
-            transaction.stage_public_lane_slash_observability(
+            (credits, bytes) = stage_slash(
+                &mut transaction,
                 LaneId::new(72),
-                PublicLaneValidatorStatus::Active,
-                PublicLaneValidatorStatus::Slashed(Hash::new("discarded-slash")),
-                Quantity::from(3_u64),
-                Quantity::from(1_u64),
+                Hash::new("discarded-slash"),
+                3,
+                1,
             );
         }
 
+        assert_eq!(credits.retained_bytes(), bytes);
         assert!(block.pending_public_lane_slash_observability.is_empty());
     }
 
@@ -42831,6 +43075,7 @@ mod public_lane_slash_observability_staging_tests {
         let mut block = state.consensus_effects_probe_block(header).unwrap();
         let lane_id = LaneId::new(73);
         let status_before = crate::status::lane_scoped_status_fingerprint_for_tests();
+        let (credits, bytes);
 
         {
             let mut transaction = block.consensus_effects_transaction().unwrap();
@@ -42849,12 +43094,12 @@ mod public_lane_slash_observability_staging_tests {
             });
             #[cfg(feature = "telemetry")]
             transaction.stage_block_fee_amount(&(Quantity::from(4_u64)));
-            transaction.stage_public_lane_slash_observability(
+            (credits, bytes) = stage_slash(
+                &mut transaction,
                 lane_id,
-                PublicLaneValidatorStatus::Active,
-                PublicLaneValidatorStatus::Slashed(Hash::new("scratch-only slash")),
-                Quantity::from(7_u64),
-                Quantity::from(2_u64),
+                Hash::new("scratch-only slash"),
+                7,
+                2,
             );
             transaction.apply_consensus_effects();
         }
@@ -42876,8 +43121,12 @@ mod public_lane_slash_observability_staging_tests {
         assert_eq!(block.pending_public_lane_slash_observability.len(), 1);
         let observation = &block.pending_public_lane_slash_observability[0];
         assert_eq!(observation.lane_id, lane_id);
-        assert_eq!(observation.bonded_amount, Quantity::from(7_u64));
-        assert_eq!(observation.pending_unbond_amount, Quantity::from(2_u64));
+        assert_eq!(observation.bonded_amount.get(), &Quantity::from(7_u64));
+        assert_eq!(
+            observation.pending_unbond_amount.get(),
+            &Quantity::from(2_u64)
+        );
+        assert_eq!(credits.retained_bytes(), 0);
         assert!(
             crate::status::nexus_staking_snapshot()
                 .lanes
@@ -42906,6 +43155,7 @@ mod public_lane_slash_observability_staging_tests {
         }
 
         drop(block);
+        assert_eq!(credits.retained_bytes(), bytes);
         let live_world = state.world.view();
         assert_eq!(*live_world.governance_last_unlock_sweep_height, 0);
         crate::status::reset_nexus_economics_for_tests();
@@ -45989,11 +46239,11 @@ impl StateTransaction<'_, '_> {
             block_fastpq_quantity_candidate,
             mut pending_fastpq_quantity_candidate,
             block_pending_public_lane_slash_observability,
-            mut pending_public_lane_slash_observability,
+            pending_public_lane_slash_observability,
             ..
         } = self;
         block_pending_public_lane_slash_observability
-            .append(&mut pending_public_lane_slash_observability);
+            .append(pending_public_lane_slash_observability);
         pending_fastpq_quantity_candidate.observe(&world);
         world.apply();
         block_fastpq_quantity_candidate.apply(pending_fastpq_quantity_candidate);
@@ -46120,7 +46370,7 @@ impl StateTransaction<'_, '_> {
             pending_nexus_fee_event,
             pending_nexus_fee_receipt: _,
             block_pending_public_lane_slash_observability,
-            mut pending_public_lane_slash_observability,
+            pending_public_lane_slash_observability,
             #[cfg(feature = "telemetry")]
             pending_block_fee_amount,
             fastpq_transcripts,
@@ -46246,7 +46496,7 @@ impl StateTransaction<'_, '_> {
             *implicit_account_creations_in_block = new_total;
         }
         block_pending_public_lane_slash_observability
-            .append(&mut pending_public_lane_slash_observability);
+            .append(pending_public_lane_slash_observability);
         *committed_fragments += 1;
         prev_committed_topology.apply();
         committed_topology.apply();

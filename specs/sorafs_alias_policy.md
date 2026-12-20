@@ -293,8 +293,12 @@ registry fixture generator and focused Torii/cache tests before promoting
 gateway builds:
 
 1. **Fixture refresh.** Run
-   `cargo xtask sorafs-pin-fixtures --out crates/iroha_core/tests/fixtures/sorafs_pin_registry/snapshot.json`
-   to rebuild the canonical snapshot. The snapshot includes the signed
+   `UPDATE_FIXTURES=1 cargo test -p iroha_core --features iroha-core-tests --test iroha_core_group_04 pin_registry::pin_registry_snapshot_matches_fixture -- --exact`
+   to rebuild the canonical snapshot from the certified test genesis. The test
+   deliberately fails after writing the file. Review the diff and repeat the
+   command without `UPDATE_FIXTURES=1` to verify the snapshot. Each provider
+   completion must name the exact height-one block stored in Kura.
+   The snapshot includes the signed
    `AliasProofBundleV1` for `sora/docs`, the approved manifest, and the
    replication order used by pin registry tests. Store the resulting digest in
    the release evidence bundle.
