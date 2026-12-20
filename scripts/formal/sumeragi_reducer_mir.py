@@ -42,6 +42,46 @@ def compile_mir() -> str:
         return output.read_text(encoding="utf-8")
 
 
+def function_header(header: str) -> tuple[str, str, str]:
+    """Split a pinned MIR function at its outer parameter list.
+
+    Both parameter and result types can themselves contain a callback's
+    `) -> `. A truncated parameter list would hide later locals from the
+    writer inventories. Reject malformed delimiters or argument slots.
+    """
+    error = f"unrecognized MIR function header: {header}"
+    match = re.fullmatch(r"fn ([^()\n]+)\((.*) \{", header)
+    if not match:
+        raise Unsupported(error)
+    signature = match[2]
+    closing = {"(": ")", "[": "]", "{": "}", "<": ">"}
+    stack = [")"]
+    end = None
+    start, slot = 0, 1
+    for i, char in enumerate(signature):
+        if char == ">" and i and signature[i - 1] == "-":
+            continue
+        if end is None and len(stack) == 1 and char in ",)":
+            if i or char != ")":
+                if not re.fullmatch(rf"_{slot}: \S.*", signature[start:i]):
+                    raise Unsupported(error)
+                slot += 1
+            if char == ",":
+                if not signature.startswith(", ", i):
+                    raise Unsupported(error)
+                start = i + 2
+            else:
+                end = i
+        if char in closing:
+            stack.append(closing[char])
+        elif char in ")]}>":
+            if not stack or stack.pop() != char:
+                raise Unsupported(error)
+    if stack or end is None or not re.fullmatch(r"\) -> \S.*", signature[end:]):
+        raise Unsupported(error)
+    return match[1], signature[:end], signature[end + len(") -> "):]
+
+
 def method(mir: str, path: str, name: str, signature: str) -> str:
     """Resolve an inherent or derived method by its compiler owner location and full ABI."""
     header = (r"^fn [\w:]*<impl at " + re.escape(path) + r":\d+:\d+: \d+:\d+>::"

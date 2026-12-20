@@ -77,6 +77,10 @@ pub(crate) fn can_reuse_publication_wire(
 pub(crate) struct PreparedIndexWitness<'block> {
     pub(super) block: &'block SharedSignedBlock,
     pub(super) prepared: &'block PreparedWireIdentity,
+    /// The canonical writer independently checks the allocation and codec
+    /// scope. The proposal never supplies a Merkle or durability verdict.
+    pub(crate) proposal:
+        Option<&'block iroha_data_model::sumeragi_finality::ComparedProposal<'block>>,
 }
 
 impl PreparedIndexWitness<'_> {

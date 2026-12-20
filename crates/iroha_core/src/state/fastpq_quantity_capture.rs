@@ -652,14 +652,18 @@ impl WorldTransaction<'_, '_> {
     /// Assign after all paired inputs passed their original checks under this same
     /// exclusive World transaction; no fallible business step follows the first write.
     pub(crate) fn assign_prechecked_quantity_balance(&mut self, id: &AssetId, value: Quantity) {
-        if self.assets.get(id).is_none() {
-            self.emit_asset_event(AssetEvent::Created(Asset::new(
-                id.clone(),
-                Quantity::zero(),
-            )));
-            self.track_asset_holder(id);
-        }
-        let value = AssetValue::new(value);
+        let Err(value) = self.assets.replace_present_balance(
+            id,
+            AssetValue::new(value),
+            self.quantity_mutation_observation.plan.as_mut(),
+        ) else {
+            return;
+        };
+        self.emit_asset_event(AssetEvent::Created(Asset::new(
+            id.clone(),
+            Quantity::zero(),
+        )));
+        self.track_asset_holder(id);
         if let Some(plan) = self.quantity_mutation_observation.plan.as_mut() {
             self.assets.write_balance(id.clone(), Some(value), plan);
         } else {

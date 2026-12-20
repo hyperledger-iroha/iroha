@@ -16477,6 +16477,16 @@
         }
       },
       {
+        "path": "crates/iroha_core/src/kura/checkpoint_prefix.rs",
+        "reason": "The portable checkpoint reader compares every expected hash and checks each marker bit, including in the final partial read. WINDOW only divides the existing journal I/O buffer into fixed-width hashes.",
+        "symbols": [
+          "WINDOW"
+        ],
+        "exprs": {
+          "WINDOW": "journal_scan::BATCH_BYTES / Hash::LENGTH"
+        }
+      },
+      {
         "path": "crates/iroha_core/src/kura/journal_scan.rs",
         "reason": "Kura reads journal records in bounded I/O batches and visits every requested record, including a partial final batch.",
         "symbols": [
@@ -28866,6 +28876,17 @@
           ]
         },
         {
+          "reason": "A speculative native parent result decoder may spend at most 64 MiB of cumulative codec allocations. A miss runs the original serial leaf with its full remaining quotas. The main reader debits all actual charges at the original field position on a hit. This threshold controls only local overlap and leaves block validity and admission limits unchanged.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/block/prepared_signatures/parent_result.rs",
+              "sites": {
+                "limits.max_total_allocated_bytes().min(64 * 1024 * 1024)": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "Local scheduling of missing individual Ed25519 equations. These thresholds choose whether to group work by public key and how many original slots a worker visits at once. Both walks check every missing equation and leave admission, batch boundaries and refusal order unchanged.",
           "files": [
             {
@@ -32383,6 +32404,7 @@
             {
               "path": "crates/iroha_core/src/state/output_network.rs",
               "sites": {
+                "inputs.len() < 256": 1,
                 "order.len() >= 8": 1,
                 "(order.len() / 2).min(128)": 1
               }

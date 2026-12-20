@@ -153,12 +153,20 @@ impl PayloadAuthoring {
                         .to_be_bytes(),
                 )
                 .expect("exact table backing");
-            for index in 0..count {
-                let range = shape.chunk_range(index).expect("bounded row index");
-                bytes
-                    .append(row_digest(crypto, &encoded.codeword()[range]).as_bytes())
-                    .expect("exact table backing");
-            }
+            let codeword = encoded.codeword();
+            super::ordered_rows(
+                crypto,
+                count,
+                codeword.len() >= crate::availability::MAX_DA_CHUNK_SIZE_BYTES as usize,
+                |index, crypto| {
+                    let range = shape.chunk_range(index).expect("bounded row index");
+                    row_digest(crypto, &codeword[range])
+                },
+                |hash| {
+                    bytes.append(hash.as_bytes()).expect("exact table backing");
+                    Ok::<(), AuthoringError>(())
+                },
+            )?;
             self.header.availability_digest = content_digest(crypto, bytes.as_slice());
             self.pending = Some(bytes);
         }

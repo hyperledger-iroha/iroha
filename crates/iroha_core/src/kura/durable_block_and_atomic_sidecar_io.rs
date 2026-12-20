@@ -190,13 +190,14 @@ impl Kura {
         height: u64,
     ) -> Result<()> {
         let write_guard = self.lock_block_store_for_write();
-        self.persist_block_at_height_while_locked(block, height, &write_guard)
+        self.persist_block_at_height_while_locked(block, height, &write_guard, None)
     }
     fn persist_block_at_height_while_locked(
         &self,
         block: &iroha_data_model::block::SharedSignedBlock,
         height: u64,
         _write_guard: &parking_lot::MutexGuard<'_, ()>,
+        proposal: Option<&ComparedProposal<'_>>,
     ) -> Result<()> {
         self.ensure_canonical_storage_not_poisoned()?;
         #[cfg(test)]
@@ -241,6 +242,7 @@ impl Kura {
             start_height,
             std::slice::from_ref(block),
             self.max_disk_usage_bytes,
+            proposal,
         ) {
             if matches!(error, Error::DaBlockRewriteCommitStateUnknown { .. }) {
                 self.poison_canonical_storage("ambiguous DA block rewrite publication", &error);
@@ -377,7 +379,11 @@ impl Kura {
             }
         }
 
-        self.check_storage_budget(block)?;
+        // The borrowed proposal can supply only its exactly compared
+        // payload field. Both encodings independently check the live graph,
+        // registry and codec scope, including after waiting for the writer.
+        let proposal = witness.as_ref().and_then(|checked| checked.proposal);
+        self.check_storage_budget(block, proposal)?;
 
         // Canonical mutation retains the original physical writer and block-data order.
         let write_guard = self.lock_block_store_for_write();
@@ -421,7 +427,7 @@ impl Kura {
             return Ok(());
         }
         if let Err(err) =
-            self.persist_block_at_height_while_locked(block, actual_height, &write_guard)
+            self.persist_block_at_height_while_locked(block, actual_height, &write_guard, proposal)
         {
             if matches!(
                 err,

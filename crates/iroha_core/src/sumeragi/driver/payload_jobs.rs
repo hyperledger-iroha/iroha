@@ -376,6 +376,105 @@ mod indexed_tests {
     use std::cell::Cell;
 
     #[test]
+    fn pooled_availability_matches_serial_signatures_restoration_and_refusals() {
+        use iroha_crypto::{Algorithm, KeyPair, bls_normal_pop_prove};
+        use iroha_sumeragi::availability::{BodyRestoration, verify_availability};
+        use iroha_sumeragi::types::SIGNATURE_LEN;
+        use std::sync::Arc;
+
+        // Five complete stripes plus a compact, padded terminal stripe cross the
+        // 32-row window. Use the same real BLS proposer and original payload twice.
+        let f = Fixture::with_payload_size(5 * 4 * 16_384 + 21);
+        let mut config = f.source.config().clone();
+        config.epoch.da_layout.chunk_size_bytes = 16_384;
+        config.epoch.da_layout.max_payload_size_bytes = 1 << 20;
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(3)
+                .build()
+                .unwrap(),
+        );
+        let serial = BlsCrypto::with_availability_pool(None);
+        let parallel = BlsCrypto::with_availability_pool(Some(pool.clone()));
+        for seed in 1..=4 {
+            let pair = KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal);
+            parallel
+                .admit(
+                    pair.public_key(),
+                    &bls_normal_pop_prove(pair.private_key()).unwrap(),
+                )
+                .unwrap();
+        }
+        assert!(serial.availability_workers().is_none());
+        let workers = parallel.availability_workers().expect("caller can submit");
+        workers.for_each_row(6, &|_| {
+            assert!(pool.current_thread_index().is_some());
+            assert!(
+                parallel.availability_workers().is_none(),
+                "no nested submission"
+            );
+        });
+        let payload = f.body.payload();
+        let before = f.budget.reserved_bytes();
+        {
+            let author = |crypto: &dyn Crypto| {
+                let mut header = f.body.header().clone();
+                header.availability_digest = Hash32::ZERO;
+                AuthorJob::new(1, config.clone(), header, payload.clone())
+                    .poll(&f.budget, crypto, &*f.signers[0])
+                    .unwrap()
+            };
+            let reference = author(&serial);
+            let pooled = author(&parallel);
+            assert_eq!(reference.body, pooled.body);
+            assert_eq!(reference.codeword.codeword(), pooled.codeword.codeword());
+            assert_eq!(pooled.codeword.shape().chunk_count(), 36);
+            assert!(pooled.codeword.belongs_to(&f.budget));
+            assert_eq!(
+                pooled.body.payload().as_slice().as_ptr(),
+                payload.as_slice().as_ptr()
+            );
+
+            let header = pooled.body.header();
+            let frame = pooled.body.availability();
+            let restored = BodyRestoration::new(
+                pooled.body.source().clone(),
+                header.clone(),
+                frame.clone(),
+                payload.clone(),
+            )
+            .complete(&f.budget, &parallel)
+            .unwrap_or_else(|(_, err)| panic!("restore: {err:?}"));
+            assert_eq!(restored, pooled.body);
+            assert!(restored.admitted_to(&f.budget));
+            assert!(matches!(
+                verify_manifest(
+                    header.instance,
+                    &config,
+                    header,
+                    frame,
+                    &AllocationBudget::new(1 << 25),
+                    &parallel
+                ),
+                Err(AvailabilityError::ForeignBudget)
+            ));
+
+            // Manifest, first row, either side of the window and final parity row.
+            for position in [0, 1, 32, 33, 36] {
+                let mut corrupted = frame.as_slice().to_vec();
+                corrupted[4 + 36 * 32 + position * SIGNATURE_LEN] ^= 1;
+                for crypto in [&serial, &parallel] {
+                    assert!(matches!(
+                        verify_availability(header.instance, &config, header, &corrupted, crypto),
+                        Err(AvailabilityError::Signature)
+                    ));
+                }
+            }
+        }
+        assert_eq!(f.budget.reserved_bytes(), before);
+    }
+
+    #[test]
     fn local_author_stream_reuses_only_its_original_verified_body_and_codeword() {
         struct VerifyCount(BlsCrypto, Cell<usize>);
         impl Crypto for VerifyCount {

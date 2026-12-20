@@ -1,15 +1,128 @@
-//! Overlap the two large owning leaves of a previously checked parent.
+//! Overlap the two large owning leaves of a native parent.
 //!
-//! An ordinary read has already admitted this exact simple transfer frame.
-//! The prepared read still decodes every byte. Only its result leaf is
-//! independent of the payload's registry, signatures and funded children.
-//! The record walk remains the sole owner of order, errors and admission.
+//! On a first read, a resident simple transfer result can prove the precise
+//! bytes safe for speculative decoding. No graph or validation is borrowed.
+//! A prepared read can also have an exact prior ordinary comparison. Both
+//! modes still own every field, charge at the original position and verify
+//! the entire canonical frame before exposing the block.
 
 use std::sync::LazyLock;
 
-use super::{AllocationBudget, BlockResult};
+use super::{
+    AllocationBudget, BlockPayload, BlockResult, BlockSignatures, CommitCertificate, SignedBlock,
+};
 use crate::account::address::{ChainDiscriminantGuard, chain_discriminant};
-use norito::core::{self, DecodeBudgetContext, DecodeFlagsGuard, DecodeLimits};
+use crate::block::SharedSignedBlock;
+use norito::core::{
+    self, CanonicalField, DecodeBudgetContext, DecodeField, DecodeFlagsGuard, DecodeIntoError,
+    DecodeLimits, DecodeRecordFields, FieldDestination,
+};
+
+#[derive(Clone, Copy)]
+#[allow(
+    variant_size_differences,
+    reason = "copy the fixed digest out of the cache lock without an uncharged allocation"
+)]
+pub(crate) enum ResultOverlap<'a> {
+    Serial,
+    /// The complete current input matches the previously checked image.
+    Checked(&'a [u8], Option<iroha_crypto::Hash>),
+    /// Only the exact result field can enable speculation. An untrusted
+    /// length prefix, height or header is never sufficient.
+    Compare(&'a SharedSignedBlock),
+}
+
+// The generated positional record walk and ordinary owning leaves are the
+// same as OwnedFields. The only extra state is a candidate for field two.
+struct Ordinary<'a> {
+    bytes: &'a [u8],
+    resident: &'a SharedSignedBlock,
+    result: Option<Candidate<'a>>,
+}
+
+impl FieldDestination for Ordinary<'_> {
+    type Error = std::convert::Infallible;
+}
+
+impl DecodeField<0, BlockSignatures> for Ordinary<'_> {
+    type Value = BlockSignatures;
+    fn decode_field(
+        &mut self,
+        field: CanonicalField<'_, BlockSignatures>,
+    ) -> Result<Self::Value, DecodeIntoError<Self::Error>> {
+        Ok(field.decode_owned()?)
+    }
+}
+
+impl DecodeField<1, BlockPayload> for Ordinary<'_> {
+    type Value = BlockPayload;
+    fn decode_field(
+        &mut self,
+        field: CanonicalField<'_, BlockPayload>,
+    ) -> Result<Self::Value, DecodeIntoError<Self::Error>> {
+        let Some(tail) = after_payload(self.bytes, field.bytes()) else {
+            return Ok(field.decode_owned()?);
+        };
+        let (payload, result) =
+            alongside_payload(tail, ResultOverlap::Compare(self.resident), || {
+                field.decode_owned()
+            });
+        let payload = payload?;
+        self.result = result;
+        Ok(payload)
+    }
+}
+
+impl DecodeField<2, Option<BlockResult>> for Ordinary<'_> {
+    type Value = Option<BlockResult>;
+    fn decode_field(
+        &mut self,
+        field: CanonicalField<'_, Option<BlockResult>>,
+    ) -> Result<Self::Value, DecodeIntoError<Self::Error>> {
+        if let Some(result) = self.result.take().and_then(|r| r.admit(field.bytes())) {
+            return Ok(Some(result));
+        }
+        Ok(field.decode_owned()?)
+    }
+}
+
+impl DecodeField<3, Option<CommitCertificate>> for Ordinary<'_> {
+    type Value = Option<CommitCertificate>;
+    fn decode_field(
+        &mut self,
+        field: CanonicalField<'_, Option<CommitCertificate>>,
+    ) -> Result<Self::Value, DecodeIntoError<Self::Error>> {
+        Ok(field.decode_owned()?)
+    }
+}
+
+// ArchiveView still checks the signed block's exact schema, padding,
+// payload-derived limits, advertised layout and complete consumption. The
+// parent call site uses the same final canonical comparison on both paths.
+pub(in crate::block) fn decode_ordinary(
+    view: core::ArchiveView<'_>,
+    resident: &SharedSignedBlock,
+) -> Result<SignedBlock, norito::Error> {
+    view.decode_exact_with::<SignedBlock, _, _>(|bytes| {
+        let mut destination = Ordinary {
+            bytes,
+            resident,
+            result: None,
+        };
+        let ((signatures, payload, result, commit_certificate), used) =
+            SignedBlock::decode_fields(bytes, &mut destination)
+                .map_err(DecodeIntoError::into_codec)?;
+        Ok((
+            SignedBlock {
+                signatures,
+                payload,
+                result,
+                commit_certificate,
+            },
+            used,
+        ))
+    })
+}
 
 // One temporary counter per running worker, across all stores. An optional
 // worker cannot consume the original reader's pool or wait for capacity.
@@ -34,9 +147,31 @@ impl<'a> Candidate<'a> {
         limits: DecodeLimits,
         charges: DecodeBudgetContext,
         discriminant: u16,
+        overlap: ResultOverlap<'_>,
     ) -> Option<Self> {
         let _discriminant = ChainDiscriminantGuard::enter(discriminant);
         let _flags = DecodeFlagsGuard::enter(core::default_encode_flags());
+        match overlap {
+            ResultOverlap::Serial => return None,
+            ResultOverlap::Checked(_, _) => {}
+            ResultOverlap::Compare(resident) => {
+                // This optional check runs outside every decoder budget. An
+                // altered field cannot introduce arbitrary trigger decoders
+                // on a worker. It returns to the original serial leaf.
+                let result = resident.result.as_ref()?;
+                if !result.axt_envelopes.is_empty()
+                    || !result
+                        .outputs
+                        .iter()
+                        .all(crate::block::payload::simple_network_success)
+                {
+                    return None;
+                }
+                let mut end = 0;
+                let field = core::framed_field::<Option<BlockResult>>(tail, &mut end).ok()?;
+                norito::codec::verify_exact_payload(&resident.result, field.bytes()).ok()?;
+            }
+        }
         let (bytes, value) = charges.with(|| {
             let mut end = 0;
             let field = core::framed_field::<Option<BlockResult>>(tail, &mut end).ok()?;
@@ -73,14 +208,35 @@ impl<'a> Candidate<'a> {
 
 /// Join before leaving the payload callback, including on failure. Neither
 /// a worker failure nor its speculative quota can displace a payload error.
-pub(super) fn alongside_payload<R>(
-    tail: &[u8],
+pub(super) fn alongside_payload<'a, R>(
+    tail: &'a [u8],
+    overlap: ResultOverlap<'_>,
     payload: impl FnOnce() -> R,
-) -> (R, Option<Candidate<'_>>) {
+) -> (R, Option<Candidate<'a>>) {
+    schedule(tail, overlap, payload, &WORKERS)
+}
+
+fn schedule<'a, R>(
+    tail: &'a [u8],
+    overlap: ResultOverlap<'_>,
+    payload: impl FnOnce() -> R,
+    workers: &AllocationBudget,
+) -> (R, Option<Candidate<'a>>) {
     let Some(limits) = core::active_decode_limits_remaining() else {
         return (payload(), None);
     };
-    let Ok(charges) = DecodeBudgetContext::try_new_owned(limits, &WORKERS) else {
+    // A damaged first read may have an expensive payload even though the
+    // resident result matches. Bound each of the two speculative decoders
+    // independently. The original row still debits the complete actual cost
+    // and falls back to the serial decoder if either envelope is too small.
+    let limits = DecodeLimits::new(
+        limits.max_sequence_elements(),
+        limits.max_field_bytes(),
+        limits.max_total_elements(),
+        limits.max_total_allocated_bytes().min(64 * 1024 * 1024),
+        limits.max_nesting_depth(),
+    );
+    let Ok(charges) = DecodeBudgetContext::try_new_owned(limits, workers) else {
         return (payload(), None);
     };
     let discriminant = chain_discriminant();
@@ -88,7 +244,7 @@ pub(super) fn alongside_payload<R>(
         let handle = std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn_scoped(scope, move || {
-                Candidate::decode(tail, limits, charges, discriminant)
+                Candidate::decode(tail, limits, charges, discriminant, overlap)
             });
         let value = payload();
         let candidate = handle.ok().and_then(|worker| worker.join().ok()).flatten();
@@ -120,6 +276,39 @@ mod tests {
         (bytes, framed)
     }
 
+    #[cfg(feature = "transparent_api")]
+    #[test]
+    fn parent_result_requires_exact_result_bytes_before_speculation() {
+        let (bytes, framed) = result_field();
+        let mut block = crate::block::output_test_support::proposal(1);
+        let (result, used) = core::decode_field_canonical::<Option<BlockResult>>(&bytes).unwrap();
+        assert_eq!(used, bytes.len());
+        block.result = result;
+        let budget = AllocationBudget::new(SharedSignedBlock::allocation_layout().size());
+        let resident = SharedSignedBlock::try_new(block, &budget).unwrap();
+        let limits = norito::canonical_decode_limits(1024 * 1024);
+        let candidate = |input: &[u8]| {
+            Candidate::decode(
+                input,
+                limits,
+                DecodeBudgetContext::new(limits),
+                chain_discriminant(),
+                ResultOverlap::Compare(&resident),
+            )
+            .map(|r| r.value)
+        };
+        assert_eq!(candidate(&framed), resident.result);
+        let mut other = resident.result.clone();
+        other.as_mut().unwrap().committed_fragment_count = 1;
+        let mut changed = framed[..framed.len() - bytes.len()].to_vec();
+        changed.extend_from_slice(&other.encode());
+        assert_eq!(changed.len(), framed.len());
+        assert!(candidate(&changed).is_none());
+        assert!(candidate(&framed[..framed.len() - 1]).is_none());
+        drop(resident);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
     #[test]
     fn parent_result_debits_the_same_original_quotas_only_at_the_result() {
         let (bytes, framed) = result_field();
@@ -138,11 +327,23 @@ mod tests {
         assert!(expected.max_total_allocated_bytes() < limits.max_total_allocated_bytes());
         let parallel = DecodeBudgetContext::new(limits);
         parallel.with(|| {
-            let (payload, candidate) = alongside_payload(tail, || {
-                assert_eq!(core::active_decode_limits_remaining(), Some(limits));
-                42
-            });
+            // Concurrent tests can use both process-wide slots. Exercise the
+            // identical scheduler with a dedicated exact counter reservation.
+            let workers = AllocationBudget::new(DecodeBudgetContext::allocation_layout().size());
+            let (payload, candidate) = schedule(
+                tail,
+                ResultOverlap::Checked(&framed, None),
+                || {
+                    assert_eq!(core::active_decode_limits_remaining(), Some(limits));
+                    42
+                },
+                &workers,
+            );
             assert_eq!(payload, 42);
+            let (payload, busy) =
+                schedule(tail, ResultOverlap::Checked(&framed, None), || 43, &workers);
+            assert_eq!(payload, 43);
+            assert!(busy.is_none());
             assert_eq!(core::active_decode_limits_remaining(), Some(limits));
             let mut end = 0;
             let field = core::framed_field::<Option<BlockResult>>(tail, &mut end).unwrap();
@@ -162,6 +363,7 @@ mod tests {
                 limits,
                 DecodeBudgetContext::new(limits),
                 chain_discriminant(),
+                ResultOverlap::Checked(&framed, None),
             )
             .unwrap()
         };
@@ -191,6 +393,7 @@ mod tests {
                 limits,
                 DecodeBudgetContext::new(limits),
                 chain_discriminant(),
+                ResultOverlap::Checked(&framed, None),
             )
             .is_none()
         );

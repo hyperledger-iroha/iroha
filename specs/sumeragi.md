@@ -3910,6 +3910,19 @@ row commitment must match. Only that exact verified reconstruction can become im
 `AvailableBody`. A portable proof reader may use `verify_availability` and `verify_payload`
 with caller-owned scratch; those borrowed checks cannot manufacture native custody.
 
+**Native row scheduling.** The node's availability worker can share the State pipeline
+pool for independent row digests and individual BLS signature checks. It verifies the
+manifest signature before scheduling row signatures. For tables of at least six rows,
+the worker joins up to 32 indices at a time in fixed stack storage. Authoring and
+restoration use the same schedule for hashes when the codeword spans at least 256 KiB.
+Missing results are computed locally. The caller consumes results and reports the
+first error in signed index order. Signing and its retry prefix stay sequential.
+The Core event loop, owners without a pool, nested worker calls and ML-DSA signature
+checks run serially. Native and caller-funded verifiers can borrow a parsed BLS point
+from their own proof-of-possession credentials only for a byte-identical public key.
+Every signature still undergoes individual verification. Scheduling leaves the signed
+layout, frame, original allocation owner, row quorum and custody checks unchanged.
+
 **Worker and persistence contract.**
 
 1. `AuthorPayload` retains the original funded nonempty builder payload and exact header/config.

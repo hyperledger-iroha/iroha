@@ -388,9 +388,23 @@ fn ordered_paid_windows_resume_from_actual_burns_across_parallel_and_window_boun
             })
             .collect(),
     );
-    let replay = || {
+    // Real static-verification receipts let the unmetered execution recheck
+    // every envelope on the pool. Two displaced receipts must still take the
+    // signature verification path and agree with scalar execution without receipts.
+    let mut receipts: Vec<_> = source
+        .network_entrypoints()
+        .map(|input| {
+            let TransactionEntrypoint::External(tx) = input else {
+                unreachable!()
+            };
+            crate::block::valid::VerifiedSignature::verify_for_test(tx)
+        })
+        .collect();
+    receipts.swap(log, rejection);
+    let replay = |checks| {
         HITS.set([0; 2]);
         let (mut block, _recording) = recorded_network_block(&state, &source);
+        block.retain_network_signatures(checks);
         execute(&mut block, &source).unwrap();
         for index in 0..count {
             let result = &network_row(&block, index).result;
@@ -429,10 +443,10 @@ fn ordered_paid_windows_resume_from_actual_burns_across_parallel_and_window_boun
     };
     let scalar = norito::core::with_decode_limits_scope(
         norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 256),
-        replay,
+        || replay(Vec::new()),
     );
     assert_eq!(HITS.get(), [0; 2]);
-    let parallel = replay();
+    let parallel = replay(receipts);
     assert_eq!(HITS.get(), [count - prefix - 2; 2]);
     assert_eq!(parallel.0.len(), scalar.0.len());
     for (index, (actual, expected)) in parallel.0.iter().zip(&scalar.0).enumerate() {
