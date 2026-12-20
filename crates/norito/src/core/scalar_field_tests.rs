@@ -204,6 +204,110 @@ fn scalar_fields_round_trip_their_extreme_values() {
 }
 
 #[test]
+fn scalar_prefixes_and_archives_preserve_wire_bits_and_bounds() {
+    fn check<T>(value: T, wire: &[u8])
+    where
+        T: SerializePayload + for<'de> DeserializePayload<'de> + for<'de> DecodeFromSlice<'de>,
+    {
+        let width = wire.len();
+        // Compare bytes so signed zero and NaN payloads must survive every decoder.
+        let assert_wire = |value: T| {
+            let mut encoded = Vec::new();
+            serialize_to_buffer(&value, &mut encoded).expect("encode scalar");
+            assert_eq!(encoded, wire);
+        };
+        assert_eq!(value.encoded_len_hint(), Some(width));
+        assert_eq!(value.encoded_len_exact(), Some(width));
+        assert_wire(value);
+        assert_wire(T::__norito_scalar(wire).expect("decode exact scalar"));
+
+        let mut parent = vec![0xa5];
+        parent.extend_from_slice(wire);
+        parent.push(0x5a);
+        let tail = &parent[1..];
+        let (decoded, used) = T::decode_from_slice(tail).expect("decode scalar prefix");
+        assert_eq!(used, width);
+        assert_wire(decoded);
+        assert!(matches!(
+            T::__norito_scalar(tail),
+            Err(Error::LengthMismatch)
+        ));
+
+        let archived = Archived::<T>::start_of(tail);
+        with_payload_ctx(&parent, || {
+            assert_wire(T::try_deserialize(archived).expect("decode archived scalar"));
+            assert_eq!(payload_ctx_max_access(), Some(1 + width));
+            assert_wire(T::deserialize(archived));
+        });
+        let short = &wire[..width - 1];
+        assert!(matches!(
+            T::decode_from_slice(short),
+            Err(Error::LengthMismatch)
+        ));
+        assert!(matches!(
+            T::__norito_scalar(short),
+            Err(Error::LengthMismatch)
+        ));
+        // The marker still addresses the complete value, but the context ends one byte early.
+        with_payload_ctx(&parent[..width], || {
+            assert!(matches!(
+                T::try_deserialize(archived),
+                Err(Error::LengthMismatch)
+            ));
+        });
+    }
+
+    check(-2_i8, &[0xfe]);
+    check(0x1234_u16, &[0x34, 0x12]);
+    check(-2_i16, &[0xfe, 0xff]);
+    check(0x1234_5678_u32, &[0x78, 0x56, 0x34, 0x12]);
+    check(-2_i32, &[0xfe, 0xff, 0xff, 0xff]);
+    check(
+        0x0123_4567_89ab_cdef_u64,
+        &[0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01],
+    );
+    check(i64::MIN, &i64::MIN.to_le_bytes());
+    check(u128::MAX - 1, &(u128::MAX - 1).to_le_bytes());
+    check(i128::MIN, &i128::MIN.to_le_bytes());
+    check(-0.0_f32, &0x8000_0000_u32.to_le_bytes());
+    check(-0.0_f64, &0x8000_0000_0000_0000_u64.to_le_bytes());
+    check(f32::from_bits(0xffc1_2345), &0xffc1_2345_u32.to_le_bytes());
+    check(
+        f64::from_bits(0x7ff8_0123_4567_89ab),
+        &0x7ff8_0123_4567_89ab_u64.to_le_bytes(),
+    );
+    check(NonZeroU16::MIN, &1_u16.to_le_bytes());
+    check(NonZeroU32::MIN, &1_u32.to_le_bytes());
+    check(NonZeroU64::MIN, &1_u64.to_le_bytes());
+    check(true, &[1]);
+    check('あ', &[0x42, 0x30, 0, 0]);
+    check(123_usize, &123_u64.to_le_bytes());
+    check(-123_isize, &(-123_i64).to_le_bytes());
+}
+
+#[test]
+fn scalar_prefixes_validate_the_first_value_before_trailing_bytes() {
+    assert!(matches!(
+        bool::decode_from_slice(&[2, 0]),
+        Err(Error::InvalidTag { .. })
+    ));
+    let surrogate = char::decode_from_slice(&[0, 0xd8, 0, 0, 1]);
+    assert!(matches!(surrogate, Err(Error::Message(message)) if message == "invalid char"));
+    assert!(matches!(
+        NonZeroU16::decode_from_slice(&[0; 3]),
+        Err(Error::InvalidNonZero)
+    ));
+    assert!(matches!(
+        NonZeroU32::decode_from_slice(&[0; 5]),
+        Err(Error::InvalidNonZero)
+    ));
+    assert!(matches!(
+        NonZeroU64::decode_from_slice(&[0; 9]),
+        Err(Error::InvalidNonZero)
+    ));
+}
+
+#[test]
 fn a_value_error_takes_precedence_over_a_long_scalar_field() {
     // Two bytes in a Boolean field: the invalid tag is reported, not the length.
     assert!(matches!(

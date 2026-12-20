@@ -133,6 +133,7 @@ application.proofs_query_post	POST	/v1/proofs/query	public	canonical_signed_body
 application.ram_lfe_program_policies_get	GET	/v1/ram-lfe/program-policies	public	torii_default	public	read	http	feature(app_api)	true	true	false	false
 application.ram_lfe_programs_by_program_id_execute_post	POST	/v1/ram-lfe/programs/{program_id}/execute	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 application.ram_lfe_receipts_verify_post	POST	/v1/ram-lfe/receipts/verify	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
+application.ram_lfe_taira_affine_post	POST	/v1/ram-lfe/taira/affine	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 application.repo_agreements_get	GET	/v1/repo/agreements	public	torii_default	public	read	http	feature(app_api)	true	true	false	false
 application.repo_agreements_query_post	POST	/v1/repo/agreements/query	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 application.roles_get	GET	/v1/roles	public	optional_canonical_account_signature	dataspace_visible	read	http	feature(app_api)	true	true	false	true
@@ -416,6 +417,7 @@ fees.quote	POST	/v1/fees/quote	public	canonical_account_signature	authenticated_
 game.capabilities	GET	/v1/games/capabilities	public	torii_default	public	read	http	always	true	true	false	false
 game.sessions.get	GET	/v1/games/sessions/{session_id}	public	torii_default	public	read	http	always	true	true	false	false
 game.sessions.list	GET	/v1/games/sessions	public	torii_default	public	read	http	always	true	true	false	false
+game.sessions.proof	GET	/v1/games/sessions/{session_id}/proof	public	torii_default	public	read	http	always	true	true	false	true
 game.verifications.get	GET	/v1/games/verifications/{verification_id}	public	torii_default	public	read	http	always	false	false	false	false
 game_partition.export_proof.read	GET	/v1/game-partitions/{world}/exports/{receipt}/proof	public	torii_default	public	read	http	always	true	false	false	false
 game_partition.state.read	GET	/v1/game-partitions/{world}/state	public	torii_default	public	read	http	always	true	false	false	false
@@ -577,6 +579,11 @@ private_settlement.phase.certificates_get	GET	/v1/nexus/private-settlements/legs
 private_settlement.phase.commit_vote	POST	/v1/nexus/private-settlements/phases/commit-votes	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true
 private_settlement.phase.prepare_vote	POST	/v1/nexus/private-settlements/phases/prepare-votes	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true
 private_settlement.test_network.state_commitment	GET	/v1/nexus/private-settlements/test-network/state-commitment	diagnostic	identity_bound_signature	validator_roster_member	read	http	feature(test-network-private-settlement-route-control)	false	false	false	true
+private_swap.availability.share	POST	/v1/nexus/private-swaps/availability-shares	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true
+private_swap.bundle	POST	/v1/nexus/private-swaps/bundle	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+private_swap.phase.commit_vote	POST	/v1/nexus/private-swaps/commit-votes	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true
+private_swap.phase.prepare_vote	POST	/v1/nexus/private-swaps/prepare-votes	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true
+private_swap.pool	POST	/v1/nexus/private-swaps/pool	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 proof.read	GET	/v1/proofs/{id}	public	torii_default	public	read	http	feature(app_api)	true	true	false	false
 proof.retention	GET	/v1/proofs/retention	operator	operator_signature	operator	read	http	always	true	true	false	true
 protocol.content.read	GET	/v1/content/{bundle}/{*path}	protocol	manifest_conditional_content	public	read	http	feature(app_api)	false	true	false	false
@@ -693,6 +700,7 @@ sorafs.provider_discovery.read	GET	/v1/sorafs/providers/{provider_id}/discovery/
 sorafs.publication.prepare	POST	/v1/sorafs/publish/prepare	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 sorafs.publication.proof	POST	/v1/sorafs/publish/proof	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 sorafs.publish_source.stage	POST	/v1/sorafs/publish/source	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true
+sorafs.repair.plan	POST	/v1/sorafs/repair/plan	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 sorafs.repair.source	POST	/v1/sorafs/repair/source	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 sorafs.replication_order.list	GET	/v1/sorafs/replication	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 sorafs.reputation_event.list	GET	/v1/sorafs/reputation/events	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true

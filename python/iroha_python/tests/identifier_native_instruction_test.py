@@ -134,6 +134,22 @@ def test_identifier_draft_roundtrips_canonical_instruction_frames() -> None:
         assert Instruction.from_norito_bytes(frame).to_norito_bytes() == frame
 
 
+def test_identifier_registration_keeps_exact_keyword_only_chain_context() -> None:
+    args = ("email#retail", _ACCOUNT, "email_address", "email_retail")
+    direct = Instruction.register_identifier_policy(*args, chain_discriminant=753, note="retail")
+    draft = _draft().register_identifier_policy(
+        "email#retail", "email_address", "email_retail", note="retail"
+    )
+    assert direct.wire_id() == "identity::RegisterIdentifierPolicy"
+    assert direct.to_norito_bytes() == draft.instructions[0].to_norito_bytes()
+    bound = direct.register_identifier_policy(*args, chain_discriminant=753, note="retail")
+    assert bound.to_norito_bytes() == direct.to_norito_bytes()
+    with pytest.raises(TypeError):
+        Instruction.register_identifier_policy(*args, 753)
+    with pytest.raises(TypeError, match="exact integer"):
+        Instruction.register_identifier_policy(*args, chain_discriminant=True)
+
+
 def test_invalid_policy_or_receipt_leaves_draft_unchanged() -> None:
     draft = _draft()
     for fields in (

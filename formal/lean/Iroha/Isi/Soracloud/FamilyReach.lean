@@ -25,7 +25,7 @@ theorem Good.rest {s s' : State} (h : Good s) (hi : Inv s') (hs : s.seq ≤ s'.s
     e3 ▸ h.models⟩
 
 theorem service_step {w w' : W} {d : Deployment} {e : ServiceEvent} (h : Good w.fam)
-    (hw : w'.fam = w.fam.commitService d e) (hle : w.fam.seq ≤ e.seq) (hd : d.fhe = []) :
+    (hw : w'.fam = w.fam.commitService d e) (hle : w.fam.seq ≤ e.seq) (hd : w.fam.svc.taira = false → d.fhe = []) :
     Good w'.fam ∧ w.fam.seq ≤ w'.fam.seq := by
   rw [hw]
   exact ⟨h.rest (h.inv.service hle hd) hle rfl rfl rfl, hle⟩
@@ -43,37 +43,40 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
   cases hs with
   | setConfig h' =>
     obtain ⟨_, _, n, hn, d, hd, b, _, g, _, _, _, _, _, rfl⟩ := (Materials.SetConfig.ok ..).1 h'
-    have hf : d.fhe = [] := h.inv.fhe.get hd
+    have hf := h.inv.fhe.get hd
     exact service_step h rfl (next_le hn) hf
   | deleteConfig h' =>
     obtain ⟨_, _, n, hn, d, hd, b, _, g, _, _, _, _, _, rfl⟩ := (Materials.DeleteConfig.ok ..).1 h'
-    have hf : d.fhe = [] := h.inv.fhe.get hd
+    have hf := h.inv.fhe.get hd
     exact service_step h rfl (next_le hn) hf
   | setSecret h' =>
     obtain ⟨_, _, _, n, hn, d, hd, b, _, g, _, _, _, _, _, rfl⟩ := (Materials.SetSecret.ok ..).1 h'
-    have hf : d.fhe = [] := h.inv.fhe.get hd
+    have hf := h.inv.fhe.get hd
     exact service_step h rfl (next_le hn) hf
   | deleteSecret h' =>
     obtain ⟨_, _, _, n, hn, d, hd, b, _, g, _, _, _, _, _, rfl⟩ := (Materials.DeleteSecret.ok ..).1 h'
-    have hf : d.fhe = [] := h.inv.fhe.get hd
+    have hf := h.inv.fhe.get hd
     exact service_step h rfl (next_le hn) hf
   | deploy h' =>
     obtain ⟨_, _, _, _, n, hn, cg, _, sg, _, _, l, _, v, _, _, _, s, hs, _, rfl⟩ := (Deploy.ok ..).1 h'
     obtain ⟨_, e2, e3, e4, e5, e6⟩ := Deploy.place_frame hs
-    exact ⟨h.rest (h.inv.admitted ⟨e2, e3, e4, e5, e6⟩ (next_le hn) rfl) (next_le hn) e4 e5 e6,
+    exact ⟨h.rest (h.inv.admitted ⟨e2, e3, e4, e5, e6⟩ (next_le hn) (fun _ => rfl)) (next_le hn) e4 e5 e6,
       next_le hn⟩
   | upgrade h' =>
     obtain ⟨_, d, hd, q, hq, rfl⟩ := (Upgrade.ok ..).1 h'
     obtain ⟨_, _, _, _, _, _, _, hn, _, _, _, _, _, _, _, _, _, hs, _⟩ := hq
     obtain ⟨_, e2, e3, e4, e5, e6⟩ := Upgrade.place_frame hs
-    have hf : d.fhe = [] := h.inv.fhe.get hd
+    have hf := h.inv.fhe.get hd
     exact ⟨h.rest (h.inv.admitted (d := q.row _ d) ⟨e2, e3, e4, e5, e6⟩ (next_le hn) hf)
       (next_le hn) e4 e5 e6, next_le hn⟩
   | rollback h' =>
-    obtain ⟨_, _, d, hd, _, _, cur, _, b, _, _, _, _, p, _, n, hn, l, _, v, _, _, _, rfl⟩ :=
+    obtain ⟨_, _, d, hd, _, _, cur, _, b, _, _, _, _, p, _, n, hn, l, _, v, _, _, _, placed, hs, rfl⟩ :=
       (Rollback.ok ..).1 h'
-    have hf : d.fhe = [] := h.inv.fhe.get hd
-    exact service_step h rfl (next_le hn) hf
+    have hf := h.inv.fhe.get hd
+    obtain ⟨_, hseq, hsvc, hhf, ha, hm⟩ := Upgrade.place_frame hs
+    have hle : w.fam.seq ≤ placed.seq := by rw [hseq]; exact next_le hn
+    refine ⟨h.rest (Inv.placed ?_ hseq hsvc hhf ha hm) hle hhf ha hm, hle⟩
+    exact h.inv.service (next_le hn) hf
   | rollout h' =>
     obtain ⟨_, _, _, _, _, d, hd, _, _, _, r, _, _, n, hn, q, hq, b, _, _, _, rfl⟩ := (Advance.ok ..).1 h'
     refine service_step h rfl (next_le hn) ?_
@@ -103,15 +106,30 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
     obtain ⟨_, _, _, _, n, hn, _, d, _, _, _, b, _, _, _, es, _, _, rfl⟩ := (StateMutation.ok ..).1 h'
     exact ⟨h.rest ⟨h.inv.fresh.grow (next_le hn) (added (f := ServiceEvent.seq) (Nat.le_refl _))
       keep keep keep keep keep keep, h.inv.fhe⟩ (next_le hn) rfl rfl rfl, next_le hn⟩
+  | registerFhe h' =>
+    obtain ⟨_, _, _, _, ht, _, _, _, _, n, hn, _, _, _, _, _, _, _, _, _, rfl⟩ :=
+      (Fhe.Register.ok ..).1 h'
+    exact service_step h rfl (next_le hn) (fun hp => by simp [ht] at hp)
+  | rotateFhe h' =>
+    obtain ⟨_, _, _, _, ht, _, _, _, _, n, hn, _, _, _, _, _, _, _, _, _, rfl⟩ :=
+      (Fhe.Rotate.ok ..).1 h'
+    exact service_step h rfl (next_le hn) (fun hp => by simp [ht] at hp)
+  | runFhe h' =>
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, n, hn, _, _, _, _, _, _, _, _, rfl⟩ :=
+      (Fhe.Run.ok ..).1 h'
+    exact ⟨h.rest ⟨h.inv.fresh.grow (next_le hn) (added (f := ServiceEvent.seq) (Nat.le_refl _))
+      keep keep keep keep keep keep, h.inv.fhe⟩ (next_le hn) rfl rfl rfl, next_le hn⟩
   | revokeFhe h' =>
-    refine absurd h' (Fhe.Revoke.refused_when_empty fun d hd => h.inv.fhe.get hd)
+    obtain ⟨_, _, _, _, _, n, hn, _, _, _, _, _, _, _, _, _, rfl⟩ := (Fhe.Revoke.ok ..).1 h'
+    exact service_step h rfl (next_le hn) (fun hp =>
+      absurd h' (Fhe.Revoke.refused_when_empty fun _ hd => h.inv.fhe.get hd hp))
   | decryption h' =>
     obtain ⟨_, _, _, n, hn, d, _, _, _, b, _, _, _, _, _, _, rfl⟩ := (Decryption.ok ..).1 h'
     exact ⟨h.rest ⟨h.inv.fresh.grow (next_le hn) (added (f := ServiceEvent.seq) (Nat.le_refl _))
       keep keep keep keep keep keep, h.inv.fhe⟩ (next_le hn) rfl rfl rfl, next_le hn⟩
   | advertise h' =>
     obtain ⟨_, _, _, _, _, _, s, hs, rfl⟩ := (InrouHost.Advertise.ok ..).1 h'
-    obtain ⟨_, e2, e3, e4, e5, e6⟩ := reconcile_frame hs
+    obtain ⟨_, e2, e3, e4, e5, e6⟩ := InrouHost.Advertise.frame hs
     exact place_step h rfl e2 e3 e4 e5 e6
   | withdraw h' =>
     obtain ⟨_, _, _, _, s, hs, rfl⟩ := (InrouHost.Withdraw.ok ..).1 h'
@@ -139,12 +157,14 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
       have hc : w' = w := hc
       rw [hc]; exact ⟨h, Nat.le_refl _⟩
     | changed l₁ rolled =>
-      obtain ⟨st, _, l', _, n, hn, _, _, b, _, _, rfl⟩ := hc
-      have hf : d.fhe = [] := h.inv.fhe.get hd
-      exact service_step h rfl (next_le hn) hf
+      obtain ⟨st, _, l', _, n, hn, _, _, b, _, _, hosts, _, rfl⟩ := hc
+      have hf := h.inv.fhe.get hd
+      have hi := h.inv.service (d := LeaseUsage.row d l')
+        (e := LeaseUsage.event (LeaseUsage.row d l') rolled n w.fam.env.height) (next_le hn) hf
+      exact ⟨h.rest (hi.placed rfl rfl rfl rfl rfl) (next_le hn) rfl rfl rfl, next_le hn⟩
   | setRuntime h' =>
     obtain ⟨_, _, _, d, _, _, b, _, _, rfl⟩ := (Receipts.SetRuntime.ok ..).1 h'
-    exact ⟨h.rest (h.inv.quiet rfl rfl rfl rfl rfl rfl rfl rfl rfl) (Nat.le_refl _) rfl rfl rfl,
+    exact ⟨h.rest (h.inv.quiet rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl) (Nat.le_refl _) rfl rfl rfl,
       Nat.le_refl _⟩
   | receipt h' =>
     obtain ⟨_, _, _, _, _, _, d, _, _, b, _, _, _, n, hn, rfl⟩ := (Receipts.RecordReceipt.ok ..).1 h'
@@ -168,7 +188,7 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
           (Agent.Request.ok ..).1 h'
         exact ⟨rfl, rfl⟩
       | approve h' =>
-        obtain ⟨_, _, _, n, _, r, _, _, _, q, _, _, _, _, l, _, _, t, _, _, _, rfl⟩ :=
+        obtain ⟨_, _, _, n, _, r, _, _, _, q, _, _, _, _, l, _, _, _, t, _, _, _, rfl⟩ :=
           (Agent.Approve.ok ..).1 h'
         exact ⟨rfl, rfl⟩
       | enqueue h' =>
@@ -210,10 +230,10 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
       obtain ⟨_, _, _, n, _, d, _, _, r, _, _, _, rfl⟩ := (Model.RegisterWeight.ok ..).1 h'
       exact ⟨⟨hi, h.hf, h.agents.frame rfl hle, h.jobs, hc⟩, hle⟩
     | promote h' =>
-      obtain ⟨_, _, _, _, n, _, d, _, g, _, _, v, _, rfl⟩ := (Model.Promote.ok ..).1 h'
+      obtain ⟨_, _, _, _, n, _, d, _, g, _, _, v, _, _, rfl⟩ := (Model.Promote.ok ..).1 h'
       exact ⟨⟨hi, h.hf, h.agents.frame rfl hle, h.jobs, hc⟩, hle⟩
     | rollback h' =>
-      obtain ⟨_, _, _, _, n, _, d, _, g, _, _, _, rfl⟩ := (Model.Rollback.ok ..).1 h'
+      obtain ⟨_, _, _, _, n, _, d, _, g, _, _, v, _, _, _, rfl⟩ := (Model.Rollback.ok ..).1 h'
       exact ⟨⟨hi, h.hf, h.agents.frame rfl hle, h.jobs, hc⟩, hle⟩
     | upload h' =>
       obtain ⟨_, _, _, _, _, _, _, v, hv, rfl⟩ := (Uploaded.Register.ok ..).1 h'
@@ -226,7 +246,7 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
       obtain ⟨_, _, _, n, _, m, _, d, _, u, _, _, _, _, _, _, rfl⟩ := (Uploaded.Finalize.ok ..).1 h'
       exact ⟨⟨hi, h.hf, h.agents.frame rfl hle, h.jobs, hc⟩, hle⟩
   | other =>
-    exact ⟨h.rest (h.inv.quiet rfl rfl rfl rfl rfl rfl rfl rfl rfl) (Nat.le_refl _) rfl rfl rfl,
+    exact ⟨h.rest (h.inv.quiet rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl) (Nat.le_refl _) rfl rfl rfl,
       Nat.le_refl _⟩
 
 inductive Reach (w₀ : W) : W → Prop
@@ -250,9 +270,10 @@ theorem Reach.unused_key {w₀ w : W} (h : Reach w₀ w) (h₀ : Good w₀.fam) 
   rw [(State.next_eq hn).2]
   exact Nat.lt_succ_of_le this
 
-/-- No policy ever becomes revocable: revocation is refused in every reachable state. -/
-theorem Reach.no_revocation {w₀ w w' : W} (h : Reach w₀ w) (h₀ : Good w₀.fam) {a x} :
+/-- No policy ever becomes revocable on production chains. -/
+theorem Reach.no_revocation {w₀ w w' : W} (h : Reach w₀ w) (h₀ : Good w₀.fam)
+    (hp : w.fam.svc.taira = false) {a x} :
     (Fhe.Revoke.exec a x).run w ≠ .ok ((), w') :=
-  Fhe.Revoke.refused_when_empty fun _ hd => (h.good h₀).1.inv.fhe.get hd
+  Fhe.Revoke.refused_when_empty fun _ hd => (h.good h₀).1.inv.fhe.get hd hp
 
 end Iroha.Isi.Soracloud

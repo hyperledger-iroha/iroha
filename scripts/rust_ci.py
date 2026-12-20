@@ -19,6 +19,7 @@ import argparse
 import fnmatch
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -45,6 +46,7 @@ sys.modules[_DOCS_SPEC.name] = KOTODAMA_DOCS
 _DOCS_SPEC.loader.exec_module(KOTODAMA_DOCS)
 DEFAULT_MANIFEST = ROOT / "ci" / "rust_lanes.toml"
 CHECK_NAMES = ("clippy", "build", "test", "doc")
+LANE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 # Keep execution ownership intact while fitting its four checks into hosted jobs.
 EXECUTION_JOB_GROUPS = {
     "execution-model": {"iroha_data_model", "iroha_data_model_derive",
@@ -354,6 +356,11 @@ def load_lane_manifest(path: Path = DEFAULT_MANIFEST) -> LaneManifest:
         raise ClassificationError("lane manifest must define at least one lane")
     lanes: dict[str, tuple[str, ...]] = {}
     for lane, settings in raw_lanes.items():
+        # Workflow matrices use these keys in cache and artifact names.
+        if not LANE_NAME.fullmatch(lane):
+            raise ClassificationError(
+                f"lane name must match {LANE_NAME.pattern}: {lane!r}"
+            )
         if not isinstance(settings, dict):
             raise ClassificationError(f"lane {lane!r} must be a table")
         packages = settings.get("packages")
@@ -528,37 +535,43 @@ def validate_manifest(
         raise ClassificationError("; ".join(errors))
 
 
-def reverse_dependencies(
-    metadata: dict[str, Any], packages: dict[str, WorkspacePackage]
-) -> dict[str, set[str]]:
-    """Project Cargo's reverse graph onto workspace owners, keeping external paths."""
+def impacted_packages(
+    seeds: set[str], metadata: dict[str, Any], packages: dict[str, WorkspacePackage]
+) -> set[str]:
+    """Follow library and build edges through every package, including external crates.
+
+    A dev-only dependency can affect its owner's tests, but it does not become
+    part of the library consumed by downstream packages. A separate normal
+    path to that same owner must still propagate.
+    """
 
     by_id = {package.package_id: package.name for package in packages.values()}
-    reverse: dict[str, set[str]] = {name: set() for name in packages}
     resolve = metadata.get("resolve")
     if not isinstance(resolve, dict) or not isinstance(resolve.get("nodes"), list):
         raise ClassificationError(
             "full Cargo metadata with a dependency resolve graph is required"
         )
-    resolved_reverse: dict[str, set[str]] = defaultdict(set)
+    reverse: dict[str, set[str]] = defaultdict(set)
+    tests: dict[str, set[str]] = defaultdict(set)
     for node in resolve["nodes"]:
         for dependency in node.get("deps", ()):
-            resolved_reverse[dependency["pkg"]].add(node["id"])
-    for package_id, name in by_id.items():
-        visited = {package_id}
-        queue = deque(sorted(resolved_reverse.get(package_id, ())))
-        while queue:
-            dependent_id = queue.popleft()
-            if dependent_id in visited:
-                continue
-            visited.add(dependent_id)
-            dependent_name = by_id.get(dependent_id)
-            if dependent_name is not None:
-                reverse[name].add(dependent_name)
-                # The classifier's workspace closure continues from this owner.
-                continue
-            queue.extend(sorted(resolved_reverse.get(dependent_id, ())))
-    return reverse
+            kinds = dependency.get("dep_kinds", ())
+            dev_only = kinds and all(kind.get("kind") == "dev" for kind in kinds)
+            edges = tests if dev_only else reverse
+            edges[dependency["pkg"]].add(node["id"])
+
+    visited = {packages[name].package_id for name in seeds}
+    queue = deque(visited)
+    affected = set(visited)
+    while queue:
+        package = queue.popleft()
+        affected.update(tests.get(package, ()))
+        for owner in reverse.get(package, ()):
+            if owner not in visited:
+                visited.add(owner)
+                affected.add(owner)
+                queue.append(owner)
+    return {by_id[package] for package in affected if package in by_id}
 
 
 def _normalize_changed_path(raw_path: str) -> str:
@@ -593,20 +606,6 @@ def _owning_package(
     return max(candidates)[1]
 
 
-def _closure(seeds: set[str], reverse: dict[str, set[str]]) -> set[str]:
-    """Return seeds plus every transitive workspace reverse dependency."""
-
-    impacted = set(seeds)
-    queue = deque(sorted(seeds))
-    while queue:
-        package = queue.popleft()
-        for dependent in sorted(reverse.get(package, ())):
-            if dependent not in impacted:
-                impacted.add(dependent)
-                queue.append(dependent)
-    return impacted
-
-
 def classify_paths(
     changed_paths: Iterable[str],
     *,
@@ -619,7 +618,6 @@ def classify_paths(
 
     packages = workspace_packages(metadata, root=root)
     validate_manifest(manifest, packages)
-    reverse = reverse_dependencies(metadata, packages)
     normalized_paths = tuple(
         sorted({_normalize_changed_path(path) for path in changed_paths})
     )
@@ -670,7 +668,7 @@ def classify_paths(
 
     if full:
         seed_packages = set(packages)
-    impacted = _closure(seed_packages, reverse)
+    impacted = impacted_packages(seed_packages, metadata, packages)
     package_lane = manifest.package_lane
     # Ordinary foundation-only changes retain every binary-free reverse
     # dependant, while node-launching checks belong to the explicit full tier.

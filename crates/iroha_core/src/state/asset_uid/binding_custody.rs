@@ -1,7 +1,7 @@
 //! Transaction-owned binding account decoding before a fixed UID may escape.
 use super::*;
 use crate::execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error};
-use iroha_allocation::{AllocatorRefusal, PrepaidSharedError};
+use iroha_allocation::{AllocatorRefusal, ChargedBufferError, PrepaidSharedError};
 use iroha_data_model::asset::uid::{
     AssetUidBindingDecodeError, decode_asset_uid_binding_with_owned_controls,
 };
@@ -13,7 +13,7 @@ pub mod retry;
 type DecodeError = OwnedPreparedDecodeError<AssetUidBindingDecodeError>;
 
 /// Preserve each original leaf/control refusal before formatting malformed State.
-fn decode_attempt(error: DecodeError) -> ExecutionAttemptError<Error> {
+pub(super) fn decode_attempt(error: DecodeError) -> ExecutionAttemptError<Error> {
     match error {
         OwnedPreparedDecodeError::Admission(original) => {
             ExecutionAttemptError::Deferred(original.into())
@@ -23,12 +23,30 @@ fn decode_attempt(error: DecodeError) -> ExecutionAttemptError<Error> {
                 reject(format!("invalid asset UID state: {error}"))
             })
         }
+        OwnedPreparedDecodeError::Decode(PreparedDecodeError::Destination(
+            AssetUidBindingDecodeError::Allocation(original),
+        )) => match original {
+            ChargedBufferError::Admission(original) => {
+                ExecutionAttemptError::Deferred(original.into())
+            }
+            original @ ChargedBufferError::Allocator { .. } => ExecutionAttemptError::Deferred(
+                AllocatorRefusal::try_from(original)
+                    .expect("matched physical UID policy refusal")
+                    .into(),
+            ),
+        },
         OwnedPreparedDecodeError::Decode(PreparedDecodeError::Scope(
             PreparedDecodeScopeError::Allocation(original @ PrepaidSharedError::Allocator { .. }),
         )) => ExecutionAttemptError::Deferred(
             AllocatorRefusal::try_from(original)
                 .expect("matched physical UID binding control refusal")
                 .into(),
+        ),
+        OwnedPreparedDecodeError::Decode(
+            PreparedDecodeError::Scope(_)
+            | PreparedDecodeError::Destination(AssetUidBindingDecodeError::Invariant(_)),
+        ) => ExecutionAttemptError::Deferred(
+            ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
         ),
         error => {
             ExecutionAttemptError::Rejected(reject(format!("invalid asset UID state: {error}")))
@@ -48,7 +66,7 @@ pub(super) fn binding_uid_with_owner(
     let binding = crate::state::canonical_text_digest::lookup(
         world.smart_contract_state(),
         BINDING_ROOT,
-        || binding_key(definition, account),
+        || super::super::asset_context_keys::uid_binding_text(definition, account),
     );
     let budget = owner.sccp_committee_generations.allocation_budget();
     if let Some(original) = owner.uid_binding_execution.as_ref() {
@@ -56,7 +74,7 @@ pub(super) fn binding_uid_with_owner(
         // missing previously retained row even if the entire root disappeared.
         return original
             .read(
-                binding.as_ref().map(|(path, bytes)| (path, *bytes)),
+                binding.as_ref().map(|(path, row)| (path.as_ref(), *row)),
                 definition,
                 account,
                 budget,

@@ -945,8 +945,8 @@ fn ordering_is_preserved_across_roundtrip() {
     assert_eq!(instrs, rt_sorted);
 }
 include!("default_registry_tail_test.rs");
-/// SCCP v1 instruction registration (`specs/sccp.md` §4): every instruction boxes, carries its
-/// `iroha.instruction.v1::sccp::<Name>` wire id and round-trips through the default registry.
+/// Every SCCP v1 baseline and governed instruction boxes and round-trips through
+/// the default registry with its exact wire identity (`specs/sccp.md` §4).
 pub mod sccp_instruction_enum {
     use super::RegistryGuard;
     use crate::{
@@ -955,9 +955,10 @@ pub mod sccp_instruction_enum {
             Instruction, InstructionBox,
             sccp::{
                 AcceptSccpPausePanelSeatV1, AdvanceSccpLightClientV1, EndorseSccpFastPauseV1,
-                InitializeSccpV1, ProveSccpForgedMintV1, RecordSccpMessage,
-                ReportSccpLightClientEquivocationV1, SettleSccpV1, SubmitSccpForgeryEvidenceV1,
-                SubmitSccpInboundMessageV1, SubmitSccpOutboundVoidV1,
+                FundSccpReconciliationV1, InitializeSccpV1, ProveSccpForgedMintV1,
+                ProveSccpRotationV1, RecordSccpMessage, ReportSccpLightClientEquivocationV1,
+                SettleSccpV1, SubmitSccpForgeryEvidenceV1, SubmitSccpInboundMessageV1,
+                SubmitSccpOutboundVoidV1,
             },
         },
         sccp::{
@@ -1119,6 +1120,30 @@ pub mod sccp_instruction_enum {
                 "iroha.instruction.v1::sccp::EndorseSccpFastPauseV1",
                 endorse_pause().into(),
             ),
+            (
+                FundSccpReconciliationV1::WIRE_ID,
+                FundSccpReconciliationV1 {
+                    network: SccpNetworkV1::EthereumMainnet,
+                    revision: 3,
+                    quarantine_certificate_id: [7; 32],
+                    opened_at_ms: 4,
+                    expected_liability: 5,
+                    amount: Numeric::new(1_u64, 9),
+                }
+                .into(),
+            ),
+            (
+                ProveSccpRotationV1::WIRE_ID,
+                ProveSccpRotationV1 {
+                    network: SccpNetworkV1::EthereumMainnet,
+                    revision: 3,
+                    proof: submit_void().proof,
+                    header: [4; 221],
+                    result_body: [5; 32],
+                    anchor: submit_forgery().anchor,
+                }
+                .into(),
+            ),
         ]
     }
 
@@ -1126,7 +1151,7 @@ pub mod sccp_instruction_enum {
     fn sccp_instructions_use_their_v1_wire_ids() {
         let registry = crate::instruction_registry::default();
         let samples = boxed_samples();
-        assert_eq!(samples.len(), 11, "the complete SCCP v1 instruction set");
+        assert_eq!(samples.len(), 13, "the complete SCCP v1 instruction set");
         for (wire_id, instruction) in &samples {
             let type_name = Instruction::id(&**instruction);
             assert!(
@@ -1292,6 +1317,8 @@ pub mod sccp_instruction_enum {
                 "iroha.instruction.v1::sccp::ProveSccpForgedMintV1",
                 "iroha.instruction.v1::sccp::AcceptSccpPausePanelSeatV1",
                 "iroha.instruction.v1::sccp::EndorseSccpFastPauseV1",
+                "iroha.sccp.fund_reconciliation.v1",
+                "iroha.sccp.prove_rotation.v1",
             ]
         );
     }

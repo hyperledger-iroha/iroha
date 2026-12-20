@@ -4,7 +4,14 @@
 //! provider-advert cache for every request. It is not a second content-ownership database: approved
 //! manifests and completed replication orders remain the sole authority, while adverts only supply
 //! current peer connectivity metadata.
-use crate::{SharedAppState, sorafs::ProviderAdvertCache};
+use crate::{
+    SharedAppState,
+    sorafs::{
+        ProviderAdvertCache,
+        admission::{ProviderAdmissionAdvertError, verify_advert_against_envelope},
+        discovery::ProviderAdvertValidationPolicy,
+    },
+};
 use axum::{
     body::Body,
     extract::{Path, RawQuery, State},
@@ -17,9 +24,16 @@ use axum::{
     },
     response::Response,
 };
-use iroha_core::state::{StateView, WorldReadOnly};
-use iroha_data_model::sorafs::pin_registry::ManifestRootCid;
-use iroha_logger::{debug, warn};
+use iroha_core::{
+    query::{
+        provider_admission::with_finalized_provider_admission_records,
+        signer_finality::certified_block_v1,
+    },
+    state::{State as CoreState, StateReadOnly, StateView, WorldReadOnly},
+    sumeragi::certified_chain::CertifiedChain,
+};
+use iroha_data_model::sorafs::{capacity::ProviderId, pin_registry::ManifestRootCid};
+use iroha_logger::warn;
 use mv::storage::StorageReadOnly;
 use norito::json::{self, Map, Value};
 use sorafs_manifest::{
@@ -27,11 +41,15 @@ use sorafs_manifest::{
 };
 pub(crate) use sorafs_orchestrator::routing_authority::RoutingAuthorityCache;
 use sorafs_orchestrator::routing_authority::{
-    FinalizedStateIdentityV1, RoutingAuthorityError, RoutingAuthoritySource,
-    build_routing_authority_projection,
+    FinalizedStateIdentityV1, RoutingAuthorityError, RoutingAuthorityProjection,
+    RoutingAuthoritySource, build_routing_authority_projection,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Weak},
+};
 use time::{Month, OffsetDateTime, Weekday};
+use tokio::sync::RwLock;
 use url::{Host as UrlHost, Url};
 const JSON_RESULT_LIMIT: usize = 100;
 const NDJSON_RESULT_LIMIT: usize = 1_024;
@@ -43,9 +61,6 @@ const MAX_FILTER_TERM_BYTES: usize = 63;
 const MAX_ACCEPT_BYTES: usize = 1_024;
 const MAX_ACCEPT_RANGES: usize = 32;
 const MAX_ENDPOINT_BYTES: usize = 512;
-const POSITIVE_CACHE_TTL_SECS: u64 = 300;
-const NEGATIVE_CACHE_TTL_SECS: u64 = 15;
-const STALE_CACHE_TTL_SECS: u64 = 86_400;
 const CONTENT_TYPE_JSON: &str = "application/json";
 const CONTENT_TYPE_NDJSON: &str = "application/x-ndjson";
 const PROTOCOL_TORII_HTTP_RANGE: &str = "transport-sorafs-http-range";
@@ -71,42 +86,13 @@ pub(crate) async fn handle_get_routing_providers(
         Ok(value) => value,
         Err(error) => return routing_error_response(error),
     };
-    let now = unix_now_secs();
-    let (authority, cache_outcome) = state
-        .sorafs_routing_authority_cache
-        .get_or_rebuild(|| CommittedRoutingAuthoritySource::new(state.state.view()))
-        .await;
-    state
-        .telemetry
-        .with_metrics(|metrics| metrics.inc_sorafs_routing_authority_cache(cache_outcome.label()));
-    let authority = match authority {
-        Ok(value) => value,
-        Err(error) => return routing_error_response(map_authority_error(error)),
-    };
-    let Some(cache) = state.sorafs_cache() else {
-        return routing_error_response(RoutingError::DiscoveryUnavailable);
-    };
-    let mut cache_guard = cache.write().await;
-    if cache_guard.prune_stale(now).is_err() {
-        return routing_error_response(RoutingError::DiscoveryUnavailable);
-    }
-    let cache_guard = tokio::sync::RwLockWriteGuard::downgrade(cache_guard);
-    let provider_ids = authority
-        .providers_for_content(&content_cid)
-        .cloned()
-        .unwrap_or_default();
-    let peers = match resolve_authorized_peers(&provider_ids, &cache_guard, now, &filters) {
-        Ok(value) => value,
-        Err(error) => return routing_error_response(error),
-    };
-    drop(cache_guard);
-    debug!(
-        route = "providers",
-        representation = representation.label(),
-        result_count = peers.len(),
-        "served admission-bound delegated-routing result"
-    );
-    routing_success_response("Providers", peers, representation, now)
+    serve_lookup(
+        state,
+        Lookup::Providers(content_cid),
+        filters,
+        representation,
+    )
+    .await
 }
 /// Serve `GET /routing/v1/peers/{peer_id}`.
 pub(crate) async fn handle_get_routing_peers(
@@ -123,45 +109,183 @@ pub(crate) async fn handle_get_routing_peers(
         Ok(value) => value,
         Err(error) => return routing_error_response(error),
     };
-    let canonical_peer_id = match parse_peer_id(&peer_id) {
+    let requested_key = match parse_peer_id(&peer_id) {
         Ok(value) => value,
         Err(error) => return routing_error_response(error),
     };
-    let now = unix_now_secs();
-    let (authority, cache_outcome) = state
-        .sorafs_routing_authority_cache
-        .get_or_rebuild(|| CommittedRoutingAuthoritySource::new(state.state.view()))
-        .await;
-    state
-        .telemetry
-        .with_metrics(|metrics| metrics.inc_sorafs_routing_authority_cache(cache_outcome.label()));
-    let authority = match authority {
-        Ok(value) => value,
-        Err(error) => return routing_error_response(map_authority_error(error)),
-    };
+    serve_lookup(state, Lookup::Peer(requested_key), filters, representation).await
+}
+
+#[derive(Clone, Copy)]
+enum Lookup {
+    Providers(ManifestRootCid),
+    // A valid, unsupported multihash is a lookup with no possible match.
+    Peer(Option<[u8; 32]>),
+}
+
+impl Lookup {
+    fn providers(self, authority: &RoutingAuthorityProjection) -> Option<&BTreeMap<[u8; 32], u64>> {
+        match self {
+            Self::Providers(cid) => authority.providers_for_content(&cid),
+            Self::Peer(Some(_)) => Some(authority.all_providers()),
+            Self::Peer(None) => None,
+        }
+    }
+
+    fn matches(self, advert: &ProviderAdvertV1) -> bool {
+        match self {
+            Self::Providers(_) => true,
+            Self::Peer(Some(key)) => advert.signature.public_key.as_slice() == key.as_slice(),
+            Self::Peer(None) => false,
+        }
+    }
+}
+
+/// Keep one fingerprint and the exact grant expiry per relevant admitted identity. Neither complete advert bytes nor
+/// the full projection need to survive the worker or a suspension of the request task.
+type AdvertSelection = BTreeMap<[u8; 32], ([u8; super::discovery::FINGERPRINT_LEN], u64)>;
+
+struct RoutedResponse {
+    response: Response,
+    authority: Weak<RoutingAuthorityProjection>,
+    lookup: Lookup,
+    selected: AdvertSelection,
+    checked_at: u64,
+    expires_at: Option<u64>,
+}
+
+async fn serve_lookup(
+    state: SharedAppState,
+    lookup: Lookup,
+    filters: RoutingFilters,
+    representation: Representation,
+) -> Response {
     let Some(cache) = state.sorafs_cache() else {
         return routing_error_response(RoutingError::DiscoveryUnavailable);
     };
-    let mut cache_guard = cache.write().await;
-    if cache_guard.prune_stale(now).is_err() {
+    let Ok(permit) = crate::acquire_query_admission(state.as_ref(), true).await else {
+        return routing_error_response(RoutingError::AuthorityCapacityExceeded);
+    };
+    let worker = state.clone();
+    let adverts = cache.clone();
+    let task = crate::panic_recovery::spawn_blocking_recoverable(move || {
+        // Retain admission for physical work, including after request cancellation.
+        let _permit = permit;
+        let (authority, outcome) = worker
+            .sorafs_routing_authority_cache
+            .get_or_rebuild(|| CommittedRoutingAuthoritySource::new(worker.state.view()));
+        worker
+            .telemetry
+            .with_metrics(|metrics| metrics.inc_sorafs_routing_authority_cache(outcome.label()));
+        let authority = authority.map_err(map_authority_error)?;
+        let wrapper = match lookup {
+            Lookup::Providers(_) => "Providers",
+            Lookup::Peer(_) => "Peers",
+        };
+        let (mut peers, selected, checked_at) =
+            resolve_authorized_peers(&worker.state, &authority, lookup, &adverts, &filters)?;
+        peers.truncate(representation.result_limit());
+        let expires_at = peers.iter().map(|peer| peer.expires_at).min();
+        let response = routing_success_response(wrapper, peers, representation, checked_at);
+        // Admission verification and encoding may have overlapped a revocation, a
+        // supplemental order or loss of durable history. Reopen the exact certified cut.
+        let tip = authority.identity();
+        let ledger_seconds =
+            require_current_cut(&worker.state, tip).map_err(map_authority_error)?;
+        if expires_at.is_some_and(|expiry| ledger_seconds >= expiry) {
+            return Err(RoutingError::DiscoveryUnavailable);
+        }
+        Ok(RoutedResponse {
+            response,
+            authority: Arc::downgrade(&authority),
+            lookup,
+            selected,
+            checked_at,
+            expires_at,
+        })
+    });
+    let routed = match crate::panic_recovery::join_recoverable(task).await {
+        Ok(Ok(routed)) => routed,
+        Ok(Err(error)) => return routing_error_response(error),
+        Err(_) => return routing_error_response(RoutingError::AuthorityCorrupt),
+    };
+    // No await, disk access or admission walk after the last freshness check.
+    let Some(authority) = routed.authority.upgrade() else {
+        return routing_error_response(RoutingError::DiscoveryUnavailable);
+    };
+    // Compare the whole matching set, including any newly arrived duplicate
+    // key. A change to an unrelated peer cannot stale a peer-specific lookup.
+    let current = cache.try_read().is_ok_and(|guard| {
+        guard.can_project_routes(&state.state)
+            && selected_adverts(&guard, &authority, routed.lookup)
+                .is_ok_and(|selection| selection == routed.selected)
+    });
+    if !current || !routed.is_current(&state.state, unix_now_secs()) {
         return routing_error_response(RoutingError::DiscoveryUnavailable);
     }
-    let cache_guard = tokio::sync::RwLockWriteGuard::downgrade(cache_guard);
-    let mut peers =
-        match resolve_authorized_peers(authority.all_providers(), &cache_guard, now, &filters) {
-            Ok(value) => value,
-            Err(error) => return routing_error_response(error),
-        };
-    peers.retain(|peer| peer.id == canonical_peer_id);
-    drop(cache_guard);
-    debug!(
-        route = "peers",
-        representation = representation.label(),
-        result_count = peers.len(),
-        "served admission-bound delegated-routing result"
-    );
-    routing_success_response("Peers", peers, representation, now)
+    routed.response
 }
+
+impl RoutedResponse {
+    fn is_current(&self, state: &CoreState, now: u64) -> bool {
+        now >= self.checked_at
+            && self.expires_at.is_none_or(|expiry| now < expiry)
+            && self.authority.upgrade().is_some_and(|authority| {
+                state.latest_block_hash_fast().map(|hash| *hash.as_ref())
+                    == authority.identity().block_hash()
+            })
+    }
+}
+
+/// Membership in the ordered block hashes is sufficient for older completion anchors.
+/// Authenticate the tip itself from Kura on each request, including projection cache hits.
+fn certified_cut(
+    view: &StateView<'_>,
+) -> Result<(FinalizedStateIdentityV1, u64), RoutingAuthorityError> {
+    let unavailable = RoutingAuthorityError::InvalidFinalizedIdentity;
+    let height = u64::try_from(view.height()).map_err(|_| unavailable)?;
+    let hash = *view.latest_block_hash().ok_or(unavailable)?.as_ref();
+    let identity = FinalizedStateIdentityV1::new(height, Some(hash))?;
+    let chain = CertifiedChain::new(view).map_err(|_| unavailable)?;
+    let block = certified_block_v1(&chain, height, hash).map_err(|_| unavailable)?;
+    if view.authenticated_query_ledger_time_ms() != Some(block.block_time_ms()) {
+        return Err(unavailable);
+    }
+    Ok((identity, block.block_time_ms() / 1_000))
+}
+
+fn require_current_cut(
+    state: &CoreState,
+    expected: FinalizedStateIdentityV1,
+) -> Result<u64, RoutingAuthorityError> {
+    let (tip, seconds) = certified_cut(&state.view())?;
+    if tip != expected {
+        return Err(RoutingAuthorityError::StaleFinalizedIdentity);
+    }
+    Ok(seconds)
+}
+
+/// Return the certified placement authority before advert filtering for an in-process fixture.
+///
+/// # Errors
+/// Refuses an uncertified, changed or malformed routing cut.
+#[cfg(feature = "test-fixtures")]
+pub fn certified_providers_for_content_for_testing(
+    state: &CoreState,
+    content: &ManifestRootCid,
+) -> Result<BTreeSet<[u8; 32]>, RoutingAuthorityError> {
+    let (authority, _) = RoutingAuthorityCache::default()
+        .get_or_rebuild(|| CommittedRoutingAuthoritySource::new(state.view()));
+    let authority = authority?;
+    let now = require_current_cut(state, authority.identity())?.max(unix_now_secs());
+    Ok(authority
+        .providers_for_content(content)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, until)| (*until > now).then_some(*id))
+        .collect())
+}
+
 struct CommittedRoutingAuthoritySource<'state> {
     state_view: StateView<'state>,
 }
@@ -172,13 +296,7 @@ impl<'state> CommittedRoutingAuthoritySource<'state> {
 }
 impl RoutingAuthoritySource for CommittedRoutingAuthoritySource<'_> {
     fn finalized_identity(&self) -> Result<FinalizedStateIdentityV1, RoutingAuthorityError> {
-        let height = u64::try_from(self.state_view.height())
-            .map_err(|_| RoutingAuthorityError::InvalidFinalizedIdentity)?;
-        let block_hash = self
-            .state_view
-            .latest_block_hash()
-            .map(|hash| *hash.as_ref());
-        FinalizedStateIdentityV1::new(height, block_hash)
+        certified_cut(&self.state_view).map(|(tip, _)| tip)
     }
     fn build_projection(
         &self,
@@ -189,8 +307,27 @@ impl RoutingAuthoritySource for CommittedRoutingAuthoritySource<'_> {
     > {
         build_routing_authority_projection(
             identity,
+            self.state_view
+                .authenticated_query_ledger_time_ms()
+                .ok_or(RoutingAuthorityError::InvalidFinalizedIdentity)?
+                / 1_000,
             self.state_view.world().pin_manifests().iter(),
             self.state_view.world().replication_orders().iter(),
+            |height| {
+                let index = usize::try_from(height.checked_sub(1)?).ok()?;
+                self.state_view
+                    .block_hashes()
+                    .get(index)
+                    .map(|hash| *hash.as_ref())
+            },
+            |pin, order| {
+                iroha_core::smartcontracts::isi::sorafs::routing_loss(
+                    self.state_view.world(),
+                    pin,
+                    order,
+                )
+                .map_err(|_| RoutingAuthorityError::Corrupt)
+            },
         )
     }
 }
@@ -209,12 +346,6 @@ enum Representation {
     Ndjson,
 }
 impl Representation {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Json => "json",
-            Self::Ndjson => "ndjson",
-        }
-    }
     const fn result_limit(self) -> usize {
         match self {
             Self::Json => JSON_RESULT_LIMIT,
@@ -505,33 +636,159 @@ impl RoutingPeer {
         Value::Object(map)
     }
 }
-fn resolve_authorized_peers(
-    provider_ids: &BTreeSet<[u8; 32]>,
+fn selected_adverts(
     cache: &ProviderAdvertCache,
+    authority: &RoutingAuthorityProjection,
+    lookup: Lookup,
+) -> Result<AdvertSelection, RoutingError> {
+    let Some(providers) = lookup.providers(authority) else {
+        return Ok(AdvertSelection::new());
+    };
+    select_fingerprints(
+        providers,
+        lookup,
+        cache
+            .records()
+            .map(|record| (record.advert(), *record.fingerprint())),
+    )
+}
+
+/// Scan the bounded advert set once. The public key filters work only. Every
+/// matching provider still needs its own signature and current native admission.
+fn select_fingerprints<'a>(
+    providers: &BTreeMap<[u8; 32], u64>,
+    lookup: Lookup,
+    records: impl IntoIterator<
+        Item = (
+            &'a ProviderAdvertV1,
+            [u8; super::discovery::FINGERPRINT_LEN],
+        ),
+    >,
+) -> Result<AdvertSelection, RoutingError> {
+    let mut selected = AdvertSelection::new();
+    for (index, (advert, fingerprint)) in records.into_iter().enumerate() {
+        if index >= super::admission::MAX_ADMISSION_ENVELOPES {
+            return Err(RoutingError::AdvertCapacityExceeded);
+        }
+        let id = advert.body.provider_id;
+        if lookup.matches(advert)
+            && let Some(&until) = providers.get(&id)
+            && selected.insert(id, (fingerprint, until)).is_some()
+        {
+            return Err(RoutingError::AdvertCorrupt);
+        }
+    }
+    Ok(selected)
+}
+
+fn resolve_authorized_peers(
+    state: &Arc<CoreState>,
+    authority: &RoutingAuthorityProjection,
+    lookup: Lookup,
+    cache: &RwLock<ProviderAdvertCache>,
+    filters: &RoutingFilters,
+) -> Result<(Vec<RoutingPeer>, AdvertSelection, u64), RoutingError> {
+    let (selection, policy) = {
+        // Wait only before opening the State view. All checks with a live view
+        // use immediate reads and drop the guard before any cryptography or I/O.
+        let guard = cache.blocking_read();
+        if !guard.can_project_routes(state) {
+            return Err(RoutingError::DiscoveryUnavailable);
+        }
+        (
+            selected_adverts(&guard, authority, lookup)?,
+            guard.validation_policy(),
+        )
+    };
+    let now = unix_now_secs();
+    if now == 0 {
+        return Err(RoutingError::DiscoveryUnavailable);
+    }
+    if selection.is_empty() {
+        return Ok((Vec::new(), selection, now));
+    }
+    let view = state.view();
+    if view.latest_block_hash().map(|hash| *hash.as_ref()) != authority.identity().block_hash()
+        || u64::try_from(view.height()).ok() != Some(authority.identity().height())
+    {
+        return Err(RoutingError::DiscoveryUnavailable);
+    }
+    let peers = admitted_peers(&view, &selection, &policy, cache, now, filters)?;
+    Ok((peers, selection, now))
+}
+
+fn admitted_peers(
+    view: &StateView<'_>,
+    selection: &AdvertSelection,
+    policy: &ProviderAdvertValidationPolicy,
+    cache: &RwLock<ProviderAdvertCache>,
     now: u64,
     filters: &RoutingFilters,
 ) -> Result<Vec<RoutingPeer>, RoutingError> {
-    resolve_advert_peers(
-        provider_ids.iter().filter_map(|provider_id| {
-            cache
-                .record_by_provider(provider_id)
-                .map(|record| (*provider_id, record.advert()))
-        }),
-        now,
-        filters,
-    )
+    // A missing, revoked or expired provider is ineligible. An unavailable
+    // original or an exhausted cumulative allowance invalidates the whole read.
+    with_finalized_provider_admission_records(view, now, |ledger_ms, admission| {
+        let expiry_time = now.max(ledger_ms / 1_000);
+        resolve_peers(
+            selection.iter().map(|(id, fp)| (*id, fp)),
+            filters,
+            |id, (fingerprint, retention)| {
+                // Local time can cross retention while the certified tip is idle.
+                if expiry_time >= *retention {
+                    return Ok(None);
+                }
+                let advert = {
+                    let guard = cache
+                        .try_read()
+                        .map_err(|_| RoutingError::DiscoveryUnavailable)?;
+                    let record = guard
+                        .unverified_record_for_native_proof(&id)
+                        .filter(|record| record.fingerprint() == fingerprint)
+                        .ok_or(RoutingError::DiscoveryUnavailable)?;
+                    record.advert().clone()
+                };
+                if advert.issued_at > now || expiry_time >= advert.expires_at {
+                    return Ok(None);
+                }
+                policy
+                    .verify_signed_candidate(&advert, now)
+                    .map_err(|_| RoutingError::AdvertCorrupt)?;
+                let Some(record) = admission(ProviderId::new(id))
+                    .map_err(|_| RoutingError::DiscoveryUnavailable)?
+                else {
+                    return Ok(None);
+                };
+                match verify_advert_against_envelope(&advert, &record) {
+                    Ok(()) => {}
+                    Err(
+                        ProviderAdmissionAdvertError::Digest(_)
+                        | ProviderAdmissionAdvertError::BodyDigestMismatch { .. },
+                    ) => return Err(RoutingError::AdvertCorrupt),
+                    // A rotated admission can invalidate a previously admitted advert.
+                    Err(_) => return Ok(None),
+                }
+                let Some(mut peer) = RoutingPeer::from_advert(&advert, now)? else {
+                    return Ok(None);
+                };
+                peer.expires_at = peer
+                    .expires_at
+                    .min(record.envelope().retention_epoch)
+                    .min(*retention);
+                Ok(Some(peer))
+            },
+        )
+    })
+    .map_err(|_| RoutingError::DiscoveryUnavailable)?
 }
-fn resolve_advert_peers<'a, I>(
-    adverts: I,
-    now: u64,
+
+fn resolve_peers<T>(
+    candidates: impl IntoIterator<Item = ([u8; 32], T)>,
     filters: &RoutingFilters,
-) -> Result<Vec<RoutingPeer>, RoutingError>
-where
-    I: IntoIterator<Item = ([u8; 32], &'a ProviderAdvertV1)>,
-{
+    mut authenticate: impl FnMut([u8; 32], T) -> Result<Option<RoutingPeer>, RoutingError>,
+) -> Result<Vec<RoutingPeer>, RoutingError> {
     let mut by_peer_id: BTreeMap<String, RoutingPeer> = BTreeMap::new();
-    for (provider_id, advert) in adverts {
-        let Some(peer) = RoutingPeer::from_advert(advert, now)? else {
+    for (provider_id, candidate) in candidates {
+        let Some(peer) = authenticate(provider_id, candidate)? else {
             continue;
         };
         if peer.provider_id != provider_id {
@@ -629,18 +886,7 @@ fn routing_success_response(
 ) -> Response {
     let result_limit = representation.result_limit();
     peers.truncate(result_limit);
-    let has_results = !peers.is_empty();
     let last_modified = peers.iter().map(|peer| peer.issued_at).max().unwrap_or(now);
-    let max_age = if has_results {
-        peers
-            .iter()
-            .map(|peer| peer.expires_at.saturating_sub(now))
-            .min()
-            .unwrap_or(POSITIVE_CACHE_TTL_SECS)
-            .min(POSITIVE_CACHE_TTL_SECS)
-    } else {
-        NEGATIVE_CACHE_TTL_SECS
-    };
     let (content_type, body) = match representation {
         Representation::Json => {
             let mut map = Map::new();
@@ -678,12 +924,10 @@ fn routing_success_response(
         ACCESS_CONTROL_ALLOW_METHODS,
         HeaderValue::from_static("GET, OPTIONS"),
     );
-    let cache_control = format!(
-        "public, max-age={max_age}, stale-while-revalidate={STALE_CACHE_TTL_SECS}, stale-if-error={STALE_CACHE_TTL_SECS}"
-    );
-    if let Ok(value) = HeaderValue::from_str(&cache_control) {
-        response.headers_mut().insert(CACHE_CONTROL, value);
-    }
+    // A new certified cut can withdraw an assignment before the advert expires.
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Ok(value) = HeaderValue::from_str(&http_date(last_modified)) {
         response.headers_mut().insert(LAST_MODIFIED, value);
     }
@@ -991,14 +1235,15 @@ fn parse_content_cid(value: &str) -> Result<ManifestRootCid, RoutingError> {
     };
     ManifestRootCid::try_from_slice(&bytes).map_err(|_| RoutingError::InvalidContentCid)
 }
+const ED25519_PEER_PREFIX: &[u8] = &[0x00, 0x24, 0x08, 0x01, 0x12, 0x20];
 fn peer_id_from_ed25519_key(public_key: [u8; 32]) -> String {
     // libp2p public-key protobuf: field 1 (Ed25519 enum), field 2 (32 bytes).
     let mut multihash = Vec::with_capacity(38);
-    multihash.extend_from_slice(&[0x00, 0x24, 0x08, 0x01, 0x12, 0x20]);
+    multihash.extend_from_slice(ED25519_PEER_PREFIX);
     multihash.extend_from_slice(&public_key);
     canonical_peer_id_from_multihash(&multihash)
 }
-fn parse_peer_id(value: &str) -> Result<String, RoutingError> {
+fn parse_peer_id(value: &str) -> Result<Option<[u8; 32]>, RoutingError> {
     if value.is_empty() || value.len() > MAX_PATH_IDENTIFIER_BYTES {
         return Err(if value.len() > MAX_PATH_IDENTIFIER_BYTES {
             RoutingError::IdentifierTooLarge
@@ -1016,7 +1261,9 @@ fn parse_peer_id(value: &str) -> Result<String, RoutingError> {
     if canonical_peer_id_from_multihash(&multihash) != value {
         return Err(RoutingError::InvalidPeerId);
     }
-    Ok(value.to_owned())
+    Ok(multihash
+        .strip_prefix(ED25519_PEER_PREFIX)
+        .and_then(|bytes| bytes.try_into().ok()))
 }
 fn peer_multihash_from_cid(cid: &[u8]) -> Result<Vec<u8>, RoutingError> {
     if cid.len() < 3 || cid[0] != 1 || cid[1] != 0x72 {
@@ -1291,8 +1538,18 @@ mod tests {
         ProviderAdvertBodyV1, ProviderCapabilityRangeV1, QosHints, RendezvousTopic,
         SignatureAlgorithm, StreamBudgetV1, TransportHintV1,
     };
-    use std::sync::Arc;
     const NOW: u64 = 1_700_000_100;
+
+    fn resolve_advert_peers<'a>(
+        adverts: impl IntoIterator<Item = ([u8; 32], &'a ProviderAdvertV1)>,
+        now: u64,
+        filters: &RoutingFilters,
+    ) -> Result<Vec<RoutingPeer>, RoutingError> {
+        resolve_peers(adverts, filters, |_, advert| {
+            RoutingPeer::from_advert(advert, now)
+        })
+    }
+
     fn sample_cid(seed: u8) -> ManifestRootCid {
         ManifestRootCid::from_blake3_digest([seed.max(1); 32]).expect("canonical root CID")
     }
@@ -1448,6 +1705,7 @@ mod tests {
         let error = parse_content_cid("é").expect_err("non-ASCII CID must be rejected");
         let response = routing_error_response(error);
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
         let cid = sample_cid(0xA6);
         let encoded = format!("b{}", encode_base32_lower(cid.as_bytes()));
         assert_eq!(parse_content_cid(&encoded), Ok(cid));
@@ -1493,7 +1751,7 @@ mod tests {
     #[test]
     fn peer_id_parser_accepts_only_canonical_base32_cid_v1() {
         let canonical = peer_id_from_ed25519_key([0xA5; 32]);
-        assert_eq!(parse_peer_id(&canonical), Ok(canonical.clone()));
+        assert_eq!(parse_peer_id(&canonical), Ok(Some([0xA5; 32])));
         let cid = decode_base32_lower(&canonical[1..]).expect("decode canonical peer CID");
         let multihash = &cid[2..];
         let legacy = encode_base58btc(multihash);
@@ -1694,9 +1952,13 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            resolve_advert_peers(std::iter::empty(), NOW, &RoutingFilters::default())
-                .unwrap()
-                .is_empty()
+            resolve_advert_peers(
+                std::iter::empty::<([u8; 32], &ProviderAdvertV1)>(),
+                NOW,
+                &RoutingFilters::default()
+            )
+            .unwrap()
+            .is_empty()
         );
         let advert = sample_advert(provider, 1, false);
         assert_eq!(
@@ -1774,12 +2036,7 @@ mod tests {
         assert_eq!(response.headers()[CONTENT_TYPE], CONTENT_TYPE_JSON);
         assert_eq!(response.headers()[VARY], "Accept");
         assert_eq!(response.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], "*");
-        assert!(
-            response.headers()[CACHE_CONTROL]
-                .to_str()
-                .unwrap()
-                .contains("max-age=300")
-        );
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
         assert!(response.headers().contains_key(LAST_MODIFIED));
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let value: Value = json::from_slice(&body).unwrap();
@@ -1797,6 +2054,7 @@ mod tests {
             NOW,
         );
         assert_eq!(response.headers()[CONTENT_TYPE], CONTENT_TYPE_NDJSON);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let lines = std::str::from_utf8(&body)
             .unwrap()
@@ -1809,16 +2067,12 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn empty_results_use_short_negative_cache_ttl_and_spec_error_shape() {
+    async fn empty_results_and_errors_are_never_cached() {
         let response = routing_success_response("Providers", Vec::new(), Representation::Json, NOW);
-        assert!(
-            response.headers()[CACHE_CONTROL]
-                .to_str()
-                .unwrap()
-                .contains("max-age=15")
-        );
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
         let response = routing_error_response(RoutingError::InvalidContentCid);
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let value: Value = json::from_slice(&body).unwrap();
         assert_eq!(value.get("Code").and_then(Value::as_u64), Some(422));
@@ -1863,22 +2117,264 @@ mod tests {
         );
     }
     #[test]
-    fn empty_cache_is_deny_all_for_authorized_provider_ids() {
-        let cache = ProviderAdvertCache::new(
+    fn cached_authority_requires_durable_finality_and_recovers_after_read_failure() {
+        use iroha_core::{
+            kura::Kura,
+            query::store::LiveQueryStore,
+            state::World,
+            sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+        };
+        use sorafs_orchestrator::routing_authority::RoutingAuthorityCacheOutcome;
+
+        let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000))
+            .expect("certified fixture");
+        let cache = RoutingAuthorityCache::default();
+        let project = |state: &CoreState| {
+            cache.get_or_rebuild(|| CommittedRoutingAuthoritySource::new(state.view()))
+        };
+        assert_eq!(
+            project(chain.state()).0,
+            Err(RoutingAuthorityError::InvalidFinalizedIdentity),
+            "genesis alone has no certified successor"
+        );
+        chain.commit_at(2_000, Vec::new());
+        let mut unavailable = CoreState::new_with_chain_and_network_id_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+            "sumeragi-certified-test-chain".parse().unwrap(),
+            chain.network_id(),
+        );
+        for height in 1..=chain.height() {
+            unavailable.push_block_hash_for_testing(chain.committed(height).block_hash());
+        }
+        // The hash journal alone cannot create a cache entry, nor can it use a
+        // successful entry from the exact same coordinates when Kura is unavailable.
+        assert_eq!(
+            project(&unavailable).0,
+            Err(RoutingAuthorityError::InvalidFinalizedIdentity)
+        );
+        let (projection, outcome) = project(chain.state());
+        let projection = projection.unwrap();
+        assert_eq!(outcome, RoutingAuthorityCacheOutcome::Rebuild);
+        assert_eq!(
+            project(&unavailable).0,
+            Err(RoutingAuthorityError::InvalidFinalizedIdentity)
+        );
+        let (restored, outcome) = project(chain.state());
+        assert_eq!(outcome, RoutingAuthorityCacheOutcome::Hit);
+        assert!(Arc::ptr_eq(&projection, &restored.unwrap()));
+        let tip = projection.identity();
+        assert!(require_current_cut(&unavailable, tip).is_err());
+        assert!(require_current_cut(chain.state(), tip).is_ok());
+        #[cfg(feature = "test-fixtures")]
+        assert!(
+            certified_providers_for_content_for_testing(chain.state(), &sample_cid(5))
+                .unwrap()
+                .is_empty()
+        );
+
+        let adverts = ProviderAdvertCache::new(
             [CapabilityType::ToriiGateway],
             Arc::new(crate::sorafs::AdmissionRegistry::empty([0xA1; 32])),
         );
-        assert!(
-            resolve_authorized_peers(
-                &BTreeSet::from([[0xB1; 32]]),
-                &cache,
+        let pending = RoutedResponse {
+            response: routing_success_response(
+                "Providers",
+                vec![sample_peer(1)],
+                Representation::Json,
                 NOW,
-                &RoutingFilters::default()
-            )
-            .unwrap()
-            .is_empty()
+            ),
+            authority: Arc::downgrade(&projection),
+            lookup: Lookup::Providers(sample_cid(5)),
+            selected: AdvertSelection::new(),
+            checked_at: NOW,
+            expires_at: Some(NOW + 5),
+        };
+        assert!(pending.is_current(chain.state(), NOW));
+        assert!(!pending.is_current(chain.state(), NOW - 1));
+        assert!(!pending.is_current(chain.state(), NOW + 5));
+        assert!(
+            selected_adverts(&adverts, &projection, pending.lookup)
+                .unwrap()
+                .is_empty()
+        );
+        chain.commit_at(3_000, Vec::new());
+        assert_eq!(
+            require_current_cut(chain.state(), tip),
+            Err(RoutingAuthorityError::StaleFinalizedIdentity)
+        );
+        assert!(!pending.is_current(chain.state(), NOW));
+        assert_eq!(
+            project(chain.state()).1,
+            RoutingAuthorityCacheOutcome::Rebuild
         );
     }
+
+    #[test]
+    fn peer_prefilter_checks_every_matching_identity_and_nothing_else() {
+        let a = sample_advert([1; 32], 5, false);
+        let other = sample_advert([2; 32], 6, false);
+        let collision = sample_advert([3; 32], 5, false);
+        let unrelated_pin = sample_advert([4; 32], 5, false);
+        let providers = BTreeMap::from([[1; 32], [2; 32], [3; 32]].map(|id| (id, NOW + 10)));
+        let lookup = Lookup::Peer(parse_peer_id(&peer_id_from_ed25519_key([5; 32])).unwrap());
+        let selected = |other_fingerprint, a_fingerprint| {
+            select_fingerprints(
+                &providers,
+                lookup,
+                [
+                    (&other, other_fingerprint),
+                    (&a, a_fingerprint),
+                    (&unrelated_pin, [4; 32]),
+                ],
+            )
+            .unwrap()
+        };
+        let original = selected([9; 32], [8; 32]);
+        assert_eq!(original, BTreeMap::from([([1; 32], ([8; 32], NOW + 10))]));
+        assert_eq!(original, selected([7; 32], [8; 32]));
+        assert_ne!(original, selected([9; 32], [7; 32]));
+        let duplicates = select_fingerprints(
+            &providers,
+            lookup,
+            [(&collision, [3; 32]), (&other, [2; 32]), (&a, [8; 32])],
+        )
+        .unwrap();
+        assert_ne!(original, duplicates);
+        let mut checked = Vec::new();
+        let result = resolve_peers(duplicates, &RoutingFilters::default(), |provider, _| {
+            checked.push(provider);
+            RoutingPeer::from_advert(if provider == [1; 32] { &a } else { &collision }, NOW)
+        });
+        assert_eq!(checked, [[1; 32], [3; 32]]);
+        assert_eq!(result, Err(RoutingError::PeerIdentityEquivocation));
+        let limit = super::super::admission::MAX_ADMISSION_ENVELOPES;
+        assert_eq!(
+            select_fingerprints(
+                &providers,
+                lookup,
+                std::iter::repeat_n((&other, [0; 32]), limit + 1)
+            ),
+            Err(RoutingError::AdvertCapacityExceeded)
+        );
+        let sha = canonical_peer_id_from_multihash(&[&[0x12, 32][..], &[3; 32]].concat());
+        assert_eq!(parse_peer_id(&sha), Ok(None));
+        assert!(!Lookup::Peer(None).matches(&a));
+    }
+
+    #[test]
+    fn candidate_failure_discards_previously_resolved_peers() {
+        let candidates = [([1; 32], true), ([2; 32], false)];
+        let result = resolve_peers(candidates, &RoutingFilters::default(), |_, available| {
+            available
+                .then(|| Some(sample_peer(1)))
+                .ok_or(RoutingError::DiscoveryUnavailable)
+        });
+        assert_eq!(result, Err(RoutingError::DiscoveryUnavailable));
+        let response = routing_error_response(result.unwrap_err());
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    }
+
+    #[test]
+    fn signed_routing_candidate_uses_current_native_evidence_and_detects_revocation() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use iroha_core::smartcontracts::isi::sorafs_provider_admission::test_fixture::ProviderAdmissionTestFixtureV1;
+        let now = unix_now_secs();
+        let mut fixture = ProviderAdmissionTestFixtureV1::new_at(now - 10);
+        fixture.admit();
+        let registry = Arc::new(crate::sorafs::AdmissionRegistry::from_state(Arc::clone(
+            fixture.state(),
+        )));
+        let mut advert: ProviderAdvertV1 = norito::decode_from_bytes(include_bytes!(
+            "../../../../fixtures/sorafs_manifest/provider_admission/advert_v1.to"
+        ))
+        .unwrap();
+        advert.network_id = *registry.network_id();
+        advert.body = fixture.envelope().advert_body.clone();
+        advert.issued_at = now - 1;
+        advert.expires_at = now + 60;
+        let signing = SigningKey::from_bytes(&[0x21; 32]);
+        advert.signature.public_key = signing.verifying_key().as_bytes().to_vec();
+        advert.signature.signature = signing
+            .sign(&advert.signature_payload_bytes().unwrap())
+            .to_bytes()
+            .to_vec();
+        let provider = *fixture.provider().as_bytes();
+        let mut cache = ProviderAdvertCache::new(
+            advert.body.capabilities.iter().map(|cap| cap.cap_type),
+            registry,
+        );
+        let policy = cache.validation_policy();
+        cache
+            .commit_prepared(policy.prepare(advert.clone(), now).unwrap(), now)
+            .unwrap();
+        assert!(cache.can_project_routes(fixture.state()));
+        let mut bad = advert.clone();
+        bad.signature.signature[0] ^= 1;
+        assert!(policy.verify_signed_candidate(&bad, now).is_err());
+        let selected = AdvertSelection::from([(
+            provider,
+            (
+                *cache.record_by_provider(&provider).unwrap().fingerprint(),
+                now + 90,
+            ),
+        )]);
+        let cache = RwLock::new(cache);
+        let resolve =
+            |fixture: &ProviderAdmissionTestFixtureV1, selection: &AdvertSelection, at: u64| {
+                admitted_peers(
+                    &fixture.state().view(),
+                    selection,
+                    &policy,
+                    &cache,
+                    at,
+                    &RoutingFilters::default(),
+                )
+            };
+        let peers = resolve(&fixture, &selected, now).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].provider_id, provider);
+        assert_eq!(peers[0].expires_at, now + 60);
+        assert!(resolve(&fixture, &selected, now + 60).unwrap().is_empty());
+        let mut short_pin = selected.clone();
+        short_pin.get_mut(&provider).unwrap().1 = now + 2;
+        assert_eq!(
+            resolve(&fixture, &short_pin, now).unwrap()[0].expires_at,
+            now + 2
+        );
+        assert!(resolve(&fixture, &short_pin, now + 2).unwrap().is_empty());
+        let changed = AdvertSelection::from([(provider, ([0; 32], now + 2))]);
+        assert_eq!(
+            resolve(&fixture, &changed, now),
+            Err(RoutingError::DiscoveryUnavailable)
+        );
+        let guard = cache.try_write().unwrap();
+        assert_eq!(
+            resolve(&fixture, &selected, now),
+            Err(RoutingError::DiscoveryUnavailable)
+        );
+        drop(guard);
+        fixture.revoke();
+        assert!(resolve(&fixture, &selected, now).unwrap().is_empty());
+        fixture.commit(|_| {}, false);
+        assert_eq!(
+            resolve(&fixture, &selected, now),
+            Err(RoutingError::DiscoveryUnavailable)
+        );
+    }
+
+    #[test]
+    fn empty_cache_is_deny_all_for_authorized_provider_ids() {
+        let providers = BTreeMap::from([([0xB1; 32], NOW + 10)]);
+        assert!(
+            select_fingerprints(&providers, Lookup::Providers(sample_cid(3)), [])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn error_responses_never_reflect_attacker_controlled_identifiers() {
         let response = routing_error_response(RoutingError::InvalidPeerId);

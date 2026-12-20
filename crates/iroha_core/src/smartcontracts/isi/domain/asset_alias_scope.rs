@@ -1332,9 +1332,26 @@ pub(crate) fn register_account(
         // The account row stores no controller: the one the registration reveals is
         // written to the controller record (write 2 of `specs/account_id_commitment.md`
         // section 7.1).
-        let controller = register.object().controller().cloned();
+        let controller = register.object().controller();
         let account: Account = register.object().clone().build(authority);
-        precheck_register_account(state_transaction, &account, controller.as_ref())?;
+        if record_gas == RegistrationRecordGas::SccpRefund {
+            // A refund can restore only this sender from its retained record. Borrow it
+            // for all binding, canonical size, key, admission and backend checks. The
+            // account row stores no controller and there is no record write below.
+            if controller.is_some()
+                || account.id() != authority
+                || account.id().class() != iroha_data_model::account::AccountClass::Multisig
+            {
+                return Err(
+                    iroha_data_model::isi::error::AccountAdmissionError::AccountControllerMismatch
+                        .into(),
+                );
+            }
+            let retained = state_transaction.world.account_controller(account.id());
+            precheck_register_account(state_transaction, &account, retained)?;
+        } else {
+            precheck_register_account(state_transaction, &account, controller)?;
+        }
         if account.id().class() == iroha_data_model::account::AccountClass::Multisig
             && record_gas != RegistrationRecordGas::SccpRefund
         {
@@ -1469,7 +1486,7 @@ pub(crate) fn register_account(
                 "Account label already registered".to_owned().into(),
             ));
         }
-        if let Some(controller) = controller.as_ref() {
+        if let Some(controller) = controller {
             // Records persist, so only a missing record is written and charged.
             if record_gas == RegistrationRecordGas::Reserved
                 && state_transaction
@@ -3341,39 +3358,39 @@ fn ensure_revealed_controller_admitted(
     let invalid = |reason: String| -> Error {
         AccountAdmissionError::InvalidAccountController(reason).into()
     };
-    let keys: Vec<&PublicKey> = match controller {
-        AccountController::Single(key) => vec![key],
+    let members = match controller {
+        AccountController::Single(_) => &[][..],
         AccountController::Multisig(multisig) => {
-            iroha_data_model::account::MultisigPolicy::from_serialized(
-                multisig.version(),
-                multisig.threshold(),
-                multisig.members().to_vec(),
-            )
-            .map_err(|error| invalid(error.to_string()))?;
             multisig
-                .members()
-                .iter()
-                .map(|member| member.public_key())
-                .collect()
+                .validate_canonical()
+                .map_err(|error| invalid(error.to_string()))?;
+            multisig.members()
         }
     };
-    let mut algorithms = Vec::with_capacity(keys.len());
-    for key in keys {
-        let algorithm = key.try_algorithm().map_err(|error| {
-            invalid(format!(
-                "account controller public key is malformed: {error}"
-            ))
-        })?;
-        algorithms.push(algorithm);
+    // Read the immutable compact tags in place. Preserve validation before policy
+    // and policy before local availability without collecting keys or algorithms.
+    let algorithms = controller
+        .single_signatory()
+        .into_iter()
+        .chain(members.iter().map(|member| member.public_key()))
+        .map(|key| {
+            key.try_algorithm().map_err(|error| {
+                invalid(format!(
+                    "account controller public key is malformed: {error}"
+                ))
+            })
+        });
+    for algorithm in algorithms.clone() {
+        algorithm?;
     }
-    for algorithm in &algorithms {
-        if let Some(disallowed) = algorithm_if_disallowed(*algorithm, policy.allowed_algorithms()) {
+    for algorithm in algorithms.clone() {
+        if let Some(disallowed) = algorithm_if_disallowed(algorithm?, policy.allowed_algorithms()) {
             return Err(AccountAdmissionError::AlgorithmNotAllowed(disallowed).into());
         }
     }
     for algorithm in algorithms {
         if let Err(original) =
-            algorithm.require_implementation(iroha_crypto::CryptoOperation::ParsePublicKey)
+            algorithm?.require_implementation(iroha_crypto::CryptoOperation::ParsePublicKey)
         {
             return Err(state_transaction.world.attempt_error_to_instruction_error(
                 crate::execution_attempt::ExecutionAttemptError::Deferred(

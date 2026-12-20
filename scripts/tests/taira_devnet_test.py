@@ -377,6 +377,13 @@ def executable(path: Path, body: bytes = b"current binary\n") -> Path:
     return path
 
 
+STAGED_GUEST_FILES = {
+    "vmlinux": b"x86_64-kernel",
+    "rootfs.ext4": b"x86_64-rootfs",
+    "initrd.img": b"x86_64-initrd",
+}
+
+
 def fake_inrou_operator_preseed_receipt(
     command: tuple[str, ...],
 ) -> dict[str, object]:
@@ -434,7 +441,7 @@ def fake_inrou_operator_preseed_receipt(
             {
                 "manifest_digest_blake3": stage["guest_manifest_digest_hex"],
                 "payload_digest_blake3": "6" * 64,
-                "content_length": 6,
+                "content_length": sum(map(len, STAGED_GUEST_FILES.values())),
                 "store_count": module.PEER_COUNT,
             },
             {
@@ -531,7 +538,7 @@ class FakeRuntime:
         self.git_diff = ""
         self.git_untracked = ""
         self.validator_git_head = self.git_head
-        self.validator_target_triple = "aarch64-unknown-linux-gnu"
+        self.validator_target_triple = "x86_64-unknown-linux-gnu"
         self.client_git_head = self.git_head
         self.height = 1
         self.peer_public_keys = tuple(
@@ -794,7 +801,7 @@ class FakeRuntime:
             "bundle_hash": "a" * 63 + "b",
             "bundle_content_cid": "b" + "a" * 58,
             "bundle_manifest_digest_hex": "1" * 64,
-            "guest_isa": "aarch64",
+            "guest_isa": "x86_64",
             "guest_payload_dir": str(module.INROU_STAGE_GUEST_PAYLOAD),
             "guest_manifest_file": str(module.INROU_STAGE_GUEST_MANIFEST),
             "guest_content_cid": "b" + "b" * 58,
@@ -1089,7 +1096,7 @@ class FakeRuntime:
                     "rustc 1.93.1 (test)\n"
                     "binary: rustc\n"
                     "commit-hash: " + "f" * 40 + "\n"
-                    "host: aarch64-unknown-linux-gnu\n"
+                    "host: x86_64-unknown-linux-gnu\n"
                     "release: 1.93.1\n"
                     "LLVM version: 21.1.0\n"
                 ),
@@ -1237,7 +1244,7 @@ class FakeRuntime:
                     for value in placement_values
                 ]
             manifests = stage / "manifests"
-            guest = stage / module.INROU_STAGE_GUEST_PAYLOAD / "aarch64"
+            guest = stage / module.INROU_STAGE_GUEST_PAYLOAD / "x86_64"
             discovery = stage / module.INROU_STAGE_DISCOVERY_PAYLOAD
             manifests.mkdir(parents=True, mode=0o700)
             guest.mkdir(parents=True, mode=0o700)
@@ -1262,7 +1269,7 @@ class FakeRuntime:
                 stage / module.INROU_STAGE_GUEST_MANIFEST: b"guest-manifest",
                 stage / module.INROU_STAGE_DISCOVERY_MANIFEST: b"discovery-manifest",
                 stage / module.INROU_STAGE_DISCOVERY_DOCUMENT: b"public",
-                guest / "kernel": b"kernel",
+                **{guest / name: data for name, data in STAGED_GUEST_FILES.items()},
             }
             for path, payload in staged_files.items():
                 path.write_bytes(payload)
@@ -1521,7 +1528,7 @@ class TairaDevnetTests(unittest.TestCase):
         )
         self.process_ops_patch.start()
         self.target_dir = self.root / "target"
-        self.rust_target = "aarch64-unknown-linux-gnu"
+        self.rust_target = "x86_64-unknown-linux-gnu"
         self.bin_dir = (
             self.target_dir / self.rust_target / module.TAIRA_BUILD_PROFILE
         )
@@ -1941,10 +1948,10 @@ class TairaDevnetTests(unittest.TestCase):
             ):
                 module.run_command(["missing-tool"])
 
-    def test_inrou_host_preflight_requires_linux_aarch64_root_and_kvm(self) -> None:
+    def test_inrou_host_preflight_requires_linux_x86_64_root_and_kvm(self) -> None:
         REAL_REQUIRE_INROU_QUALIFICATION_HOST(
             system="Linux",
-            machine="aarch64",
+            machine="x86_64",
             effective_uid=0,
             kvm_probe=lambda path: (
                 self.assertEqual(path, Path("/dev/kvm"))
@@ -1954,9 +1961,9 @@ class TairaDevnetTests(unittest.TestCase):
         )
         cases = (
             ("Darwin", "arm64", 0, module.LINUX_KVM_API_VERSION, "requires Linux"),
-            ("Linux", "x86_64", 0, module.LINUX_KVM_API_VERSION, "Linux AArch64"),
-            ("Linux", "aarch64", 501, module.LINUX_KVM_API_VERSION, "uid 0"),
-            ("Linux", "aarch64", 0, module.LINUX_KVM_API_VERSION - 1, "API version"),
+            ("Linux", "aarch64", 0, module.LINUX_KVM_API_VERSION, "Linux x86_64"),
+            ("Linux", "x86_64", 501, module.LINUX_KVM_API_VERSION, "uid 0"),
+            ("Linux", "x86_64", 0, module.LINUX_KVM_API_VERSION - 1, "API version"),
         )
         for system, machine, effective_uid, api_version, error in cases:
             with self.subTest(error=error):
@@ -1971,7 +1978,7 @@ class TairaDevnetTests(unittest.TestCase):
         with self.assertRaisesRegex(module.DevnetError, "cannot use /dev/kvm"):
             REAL_REQUIRE_INROU_QUALIFICATION_HOST(
                 system="Linux",
-                machine="aarch64",
+                machine="x86_64",
                 effective_uid=0,
                 kvm_probe=lambda _path: (_ for _ in ()).throw(PermissionError("denied")),
                 identity_probe=lambda: None,
@@ -2026,7 +2033,7 @@ class TairaDevnetTests(unittest.TestCase):
         with self.assertRaisesRegex(module.DevnetError, "NSS identity drift"):
             REAL_REQUIRE_INROU_QUALIFICATION_HOST(
                 system="Linux",
-                machine="aarch64",
+                machine="x86_64",
                 effective_uid=0,
                 identity_probe=lambda: (_ for _ in ()).throw(
                     module.DevnetError("NSS identity drift")
@@ -2038,10 +2045,10 @@ class TairaDevnetTests(unittest.TestCase):
     def test_nonqualified_host_is_rejected_before_bundle_or_build(self) -> None:
         runtime = FakeRuntime()
         self.host_preflight_mock.side_effect = module.DevnetError(
-            "Taira Inrou V1 qualification requires Linux AArch64"
+            "Taira Inrou V1 qualification requires Linux x86_64"
         )
 
-        with self.assertRaisesRegex(module.DevnetError, "Linux AArch64"):
+        with self.assertRaisesRegex(module.DevnetError, "Linux x86_64"):
             module.up(self.up_args(), run=runtime.run, request=runtime.request)
 
         self.assertEqual(runtime.commands, [])
@@ -4541,10 +4548,20 @@ class TairaDevnetTests(unittest.TestCase):
             1,
         )
 
+    def test_stage_rejects_foreign_guest_even_with_an_x86_64_receipt(self) -> None:
+        runtime = FakeRuntime()
+        module.up(self.up_args(), run=runtime.run, request=runtime.request)
+        stage = self.root / "state" / "network" / module.INROU_STAGE_DIRECTORY
+        guest = stage / module.INROU_STAGE_GUEST_PAYLOAD
+        module.require_inrou_stage(stage)
+        (guest / "x86_64").rename(guest / "aarch64")
+        with self.assertRaisesRegex(module.DevnetError, "guest stage has the wrong fixed layout"):
+            module.require_inrou_stage(stage)
+
     def test_check_rejects_live_target_identity_drift_before_inrou_probe(self) -> None:
         runtime = FakeRuntime()
         module.up(self.up_args(), run=runtime.run, request=runtime.request)
-        runtime.validator_target_triple = "x86_64-unknown-linux-gnu"
+        runtime.validator_target_triple = "aarch64-unknown-linux-gnu"
         state = self.root / "state"
         args = module.parser().parse_args(
             ["--dir", str(state), "check", "--timeout-seconds", "1"]
@@ -5860,7 +5877,7 @@ class TairaDevnetTests(unittest.TestCase):
             return subprocess.CompletedProcess(
                 values,
                 0,
-                "rustc 1.93.1 (test)\nhost: aarch64-unknown-linux-gnu\n",
+                "rustc 1.93.1 (test)\nhost: x86_64-unknown-linux-gnu\n",
                 "",
             )
 
@@ -6347,7 +6364,7 @@ class TairaDevnetTests(unittest.TestCase):
                 "taira_native_edge_completion.py",
                 "taira_native_nginx_apply.py",
                 "taira_native_nginx_check.py",
-                "taira_native_validator_forwarding.py",
+                "taira_native_validator_routes.py",
                 "taira_source_store.py",
                 "taira_native_test_inventory.py",
                 "taira_release.py",
@@ -6382,7 +6399,7 @@ class TairaDevnetTests(unittest.TestCase):
                 "taira_native_nginx_apply_test.py",
                 "taira_native_nginx_check_test.py",
                 "taira_native_runtime_build_test.py",
-                "taira_native_validator_forwarding_test.py",
+                "taira_native_validator_routes_test.py",
                 "taira_parliament_campaign_daemons.py",
                 "taira_public_identity_defaults_test.py",
                 "taira_release_priority_partition_test.py",

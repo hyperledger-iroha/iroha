@@ -50,12 +50,15 @@ def next (s : State) (x : Args) (d : Deployment) (r : Rollout) (n : Nat) :
 def event (d' : Deployment) (action : ServiceAction) (old n height : Nat) : ServiceEvent :=
   { d'.event action n height with fromVersion := some old, rollout := d'.last }
 
+def targetAllowed (manager : Bool) (cur b : Bundle) (q : Deployment × ServiceAction) : Bool :=
+  (if q.2 = .rollback then Upgrade.termsAllowed manager cur b else true) && q.1.matches b
+
 def exec (a : AccountId) (x : Args) : Prog State Unit := do
-  requirePerm a manage
+  let w ← view
+  require (serviceOp w a x.service .release) .unauthorized
   require (x.signed a) .verification
   require (x.fmtOk && decide ((x.promote.getD 0) ≤ 100)) .malformed
   require (x.healthy == x.promote.isSome) .malformed
-  let w ← view
   let d ← expect (w.fam.deployment x.service) .notFound
   let cur ← expect (w.fam.activeBundle d) .notFound
   require (cur.runtime != .inrou) .policy
@@ -64,17 +67,18 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   let n ← expect w.fam.next .policy
   let q ← expect (next w.fam x d r n) .policy
   let b ← expect (w.fam.svc.revisions q.1.service q.1.version) .notFound
-  require (q.1.matches b) .malformed
+  require (targetAllowed (w.authz.holds a manage) cur b q) .malformed
   require (event q.1 q.2 d.version n w.fam.env.height).valid .malformed
   setFam (w.fam.commitService q.1 (event q.1 q.2 d.version n w.fam.env.height))
 
 def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
-  w.authz.holds a manage = true ∧ x.signed a = true ∧ x.fmtOk = true ∧ x.promote.getD 0 ≤ 100 ∧
+  serviceOp w a x.service .release = true ∧ x.signed a = true ∧ x.fmtOk = true ∧ x.promote.getD 0 ≤ 100 ∧
   x.healthy = x.promote.isSome ∧ ∃ d, w.fam.deployment x.service = some d ∧
   ∃ cur, w.fam.activeBundle d = some cur ∧ (cur.runtime != .inrou) = true ∧
   ∃ r, d.active = some r ∧ r.created = x.handle ∧ ∃ n, w.fam.next = some n ∧
   ∃ q, next w.fam x d r n = some q ∧ ∃ b, w.fam.svc.revisions q.1.service q.1.version = some b ∧
-  q.1.matches b = true ∧ (event q.1 q.2 d.version n w.fam.env.height).valid = true ∧
+  targetAllowed (w.authz.holds a manage) cur b q = true ∧
+  (event q.1 q.2 d.version n w.fam.env.height).valid = true ∧
   w' = { w with fam := w.fam.commitService q.1 (event q.1 q.2 d.version n w.fam.env.height) }
 
 theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔ Step a x w w' := by
@@ -83,7 +87,7 @@ theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔ Step a x w w' 
 theorem within (a x) : (exec a x).Within Effects.tables := by unfold exec; effects
 
 theorem authority {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
-    w.authz.holds a manage = true ∧ x.signed a = true :=
+    serviceOp w a x.service .release = true ∧ x.signed a = true :=
   ⟨((ok ..).1 h).1, ((ok ..).1 h).2.1⟩
 
 /-- What one accepted step does to the rollout: the identity never changes, a healthy step never
@@ -152,7 +156,11 @@ theorem finished {a x} {w w' : W} {d : Deployment} (hd : w.fam.deployment x.serv
 
 isi "soracloud::AdvanceSoracloudRollout" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::AdvanceSoracloudRollout {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_rollout_provenance(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn project_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_process_generation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",

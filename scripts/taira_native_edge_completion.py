@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Complete native Taira edge custody as a direct authenticated Rust child.
 
-Requires Darwin, Python 3.11+, the four embedded owner helpers, and inherited
+Requires OVH Linux x86_64, Python 3.11+, the four embedded owner helpers, and inherited
 public descriptors retained by the independently guarded native dispatcher.
 There are no environment overrides, SSH routes or private configuration reads.
-Rust verifies signatures and the ordered cross-host proof before admitting a
+Rust verifies signatures and the ordered proof from both custodians before admitting a
 child. This helper rechecks its actual parent, held lock, exact public inputs,
 irreversible proof fence and native publication before every owned effect.
 --inspect-request-fd performs the maintained read-only owner observation only.
@@ -32,7 +32,7 @@ JOURNAL_SCHEMA = "iroha.taira.public-reset.native-edge-completion-journal.v1"
 PROGRESS_SCHEMA = "iroha.taira.public-reset.native-edge-progress.v1"
 FENCE_SCHEMA = "iroha.taira.public-reset.native-edge-global-proof.v1"
 SOURCE_NAMES = ("taira_native_nginx_check.py", "taira_native_nginx_apply.py",
-                "taira_native_validator_forwarding.py", "taira_native_edge_completion.py")
+                "taira_native_validator_routes.py", "taira_native_edge_completion.py")
 IDENTITY_KEYS = {"device", "inode", "uid", "gid", "mode", "links", "size", "mtime_ns", "ctime_ns"}
 BINDING_KEYS = {"operation_id", "inventory_sha256", "authorization_sha256", "authorization_nonce",
                 "host_pair_sha256", "host_identity_sha256", "custody_root"}
@@ -219,18 +219,54 @@ def native_custodian_anchor(packet):
         raise
 
 
-def kernel_executable_path(pid):
-    """Observe the actual Darwin executable, rather than any mapped text file."""
-    import ctypes
-    need(sys.platform == "darwin", "native_darwin_parent_required")
-    library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-    function = library.proc_pidpath
-    function.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-    function.restype = ctypes.c_int
-    buffer = ctypes.create_string_buffer(4096)
-    result = function(pid, buffer, len(buffer))
-    need(0 < result < len(buffer), "native_parent_executable_unavailable")
-    return os.fsdecode(buffer.value)
+def native_target():
+    """The admitted OVH edge runs on the validators' x86_64 Linux machine."""
+    return sys.platform == "linux" and os.uname().machine == "x86_64"
+
+
+def kernel_executable_path(pid, expected_fd=None):
+    """Join the Linux kernel's running image to its name and inherited descriptor."""
+    need(native_target() and type(pid) is int and pid > 0, "native_linux_process_required")
+    image = f"/proc/{pid}/exe"
+    # Follow this kernel-owned procfs link only. Readlink alone can name a
+    # different executable following a replacement or an intervening exec.
+    try:
+        fd = os.open(image, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        try:
+            running = os.fstat(fd)
+            path = path_value(os.readlink(image))
+            need(stat.S_ISREG(running.st_mode)
+                 and os.path.samestat(running, os.stat(image))
+                 and os.path.samestat(running, os.stat(path, follow_symlinks=False))
+                 and (expected_fd is None or os.path.samestat(running, os.fstat(expected_fd))),
+                 "native_process_image_changed")
+            return str(path)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        raise RuntimeError("native_process_image_unavailable") from error
+
+
+def ovh_native_edge(hosts):
+    """Require one pinned Linux machine and two separate software custodians."""
+    fields(hosts, {"schema", "provider", "validator_guest", "native_edge"}, "native_host_pair_fields")
+    validator, edge = hosts["validator_guest"], hosts["native_edge"]
+    need(hosts["schema"] == "iroha.taira.public-reset.host-pair.v1" and hosts["provider"] == "ovh"
+         and all(host["platform"]["os"] == "linux" and host["platform"]["arch"] == "x86_64"
+                 for host in (validator, edge))
+         and validator["endpoint"]["hostname"] == "51.161.218.175"
+         and validator["endpoint"]["port"] == 2222
+         and all(validator["endpoint"][key] == edge["endpoint"][key]
+                 for key in ("hostname", "port", "known_host_line_sha256", "host_identity_sha256")),
+         "ovh_host_binding")
+    user = edge["endpoint"]["user"]
+    need(validator["endpoint"]["user"] == "root" and isinstance(user, str)
+         and user not in {"root", "ubuntu"} and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", user)
+         and all(type(validator[key]) is int and validator[key] == 0
+                 and type(edge[key]) is int and edge[key] > 0 for key in ("owner_uid", "owner_gid"))
+         and all(validator[key] != edge[key] for key in ("custody_root", "guard_sha256", "capture_public_key")),
+         "ovh_custodian_separation")
+    return edge
 
 
 def source_closure():
@@ -294,16 +330,18 @@ def verify_native_custody(custody):
              "operation_directory_changed")
     finally:
         os.close(current)
-    fields(packet["parent"], {"pid", "uid", "started", "executable"}, "native_parent_fields")
+    fields(packet["parent"], {"pid", "uid", "start_ticks", "boot_id", "executable"}, "native_parent_fields")
     parent = packet["parent"]
     need(type(parent["pid"]) is int and parent["pid"] == os.getppid() and parent["pid"] > 1
          and type(parent["uid"]) is int and parent["uid"] == os.geteuid()
-         and isinstance(parent["started"], str)
-         and re.fullmatch(r"[A-Za-z0-9: ]{20,32}", parent["started"]) is not None,
+         and type(parent["start_ticks"]) is int and 0 < parent["start_ticks"] < 2**64
+         and isinstance(parent["boot_id"], str)
+         and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", parent["boot_id"]),
          "native_parent_changed")
     need(parent["executable"]["reference"]["file"]["path"] == self.anchor["dispatcher_path"]
          and parent["executable"]["reference"]["sha256"] == self.anchor["guard"]["dispatcher_sha256"]
-         and kernel_executable_path(parent["pid"]) == self.anchor["dispatcher_path"],
+         and kernel_executable_path(parent["pid"], descriptor_value(parent["executable"]["fd"]))
+         == self.anchor["dispatcher_path"],
          "independent_native_parent_required")
     if not self.parent_digest_verified:
         retained_public(parent["executable"], limit=512 * 1024 * 1024, executable=True)
@@ -314,9 +352,9 @@ def verify_native_custody(custody):
     need(closure == packet["helper_source_closure_sha256"], "helper_closure_changed")
     self.sources = sources
     owner = owner_modules(sources)
-    expected = dict(pid=parent["pid"], uid=parent["uid"], started=parent["started"],
+    expected = dict(pid=parent["pid"], uid=parent["uid"], start_ticks=parent["start_ticks"], boot_id=parent["boot_id"],
                     executable=parent["executable"]["reference"]["file"]["path"])
-    need(owner.observe_master(expected) == expected, "native_parent_changed")
+    need(owner.observe_master(expected) == expected and os.getppid() == parent["pid"], "native_parent_changed")
     for name, expected_path in (
             ("lock", self.path / "operation.lock"),
             ("host_lock", Path(self.anchor["custody_root"]) / "taira-edge/host-operation.lock")):
@@ -349,7 +387,7 @@ class Admission:
             "guard", "inventory", "authorization", "progress", "checkpoints", "fence", "plan"},
             "completion_admission_fields")
         need(packet["schema"] == ADMISSION_SCHEMA and packet["action"] in {"rollback", "seal", "cleanup"}
-             and sys.platform == "darwin", "native_completion_admission")
+             and native_target(), "native_completion_admission")
         for key in ("operation_id", "authorization_nonce"):
             hex_value(packet[key], 32, "completion_operation_identity")
         for key in BINDING_KEYS - {"operation_id", "authorization_nonce", "custody_root"}:
@@ -398,9 +436,8 @@ class Admission:
         guard = self.anchor["guard"]
         fields(guard, {"schema", "host_slug", "service_root", "state_root", "trusted_key_sha256",
                        "dispatcher_path", "dispatcher_sha256", "upload_parent"}, "host_guard_fields")
-        native = inventory["hosts"]["native_edge"]
-        need(inventory["hosts"]["provider"] == "macstadium-dublin"
-             and inventory["authorization_nonce"] == packet["authorization_nonce"]
+        native = ovh_native_edge(inventory["hosts"])
+        need(inventory["authorization_nonce"] == packet["authorization_nonce"]
              and packet["inventory"]["reference"]["sha256"] == packet["inventory_sha256"]
              and native["owner_uid"] == os.geteuid() and native["owner_gid"] == os.getegid()
              and native["custody_root"] == packet["custody_root"]
@@ -443,7 +480,7 @@ class Admission:
              "completion_plan_schema")
         owner.validate_plan(self.plan["nginx"])
         plan = self.plan["nginx"]
-        need(plan["host_kind"] == "macos", "completion_publication_binding")
+        need(plan["host_kind"] == "linux", "completion_publication_binding")
         effect = self.plan["publication_effect"]
         fields(effect, {"kind", "value"}, "publication_effect_fields")
         if effect["kind"] == "publisher_rolled_back":
@@ -598,7 +635,7 @@ class AdoptionAdmission:
         fields(packet, ADOPTION_BINDING_KEYS | {"schema", "parent", "host_lock", "lock", "guard", "request",
             "authorization", "trusted_key", "progress", "plan", "source_plan", "lease", "publication", "opaque_journals"},
             "adoption_admission_fields")
-        need(packet["schema"] == ADOPTION_PREFIX + "admission.v1" and sys.platform == "darwin",
+        need(packet["schema"] == ADOPTION_PREFIX + "admission.v1" and native_target(),
              "native_adoption_admission")
         for key in ("operation_id", "authorization_nonce"):
             hex_value(packet[key], 32, "adoption_operation_identity")
@@ -644,10 +681,8 @@ class AdoptionAdmission:
              and all(request[key] == packet[key] for key in
                      ("operation_id", "authorization_nonce", "helper_source_closure_sha256")),
              "adoption_request_binding")
-        fields(request["hosts"], {"schema", "provider", "validator_guest", "native_edge"}, "adoption_host_pair_fields")
-        native, guard = request["hosts"]["native_edge"], self.anchor["guard"]
-        need(request["hosts"]["provider"] == "macstadium-dublin"
-             and native["owner_uid"] == os.geteuid() and native["owner_gid"] == os.getegid()
+        native, guard = ovh_native_edge(request["hosts"]), self.anchor["guard"]
+        need(native["owner_uid"] == os.geteuid() and native["owner_gid"] == os.getegid()
              and native["custody_root"] == packet["custody_root"]
              and native["endpoint"]["host_identity_sha256"] == packet["host_identity_sha256"]
              and native["guard_sha256"] == packet["guard"]["reference"]["sha256"]
@@ -703,7 +738,7 @@ class AdoptionAdmission:
              and self.plan["publication"] == packet["publication"]["reference"], "adoption_plan_binding")
         owner.validate_plan(self.plan["nginx"])
         plan = self.plan["nginx"]
-        need(plan["operation_id"] == packet["operation_id"] and plan["host_kind"] == "macos"
+        need(plan["operation_id"] == packet["operation_id"] and plan["host_kind"] == "linux"
              and plan["publication"] == {"kind": "create"}
              and plan["candidate"]["sha256"] == self.plan["publication"]["sha256"]
              and self.plan["publication"]["file"]["path"] == str(

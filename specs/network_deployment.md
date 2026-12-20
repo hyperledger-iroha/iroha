@@ -638,9 +638,13 @@ The controller and the agent must share `agent_protocol`. They do not need to sh
 
 ## 5. Scenario flows
 
-### S1-A. Public Taira first deploy from zero (the restore)
+### S1-A. Proposed multi-host Taira deployment
 
-**Current state.** Taira has returned 502 since 2026-09-15. The height-3598 ledger on the MacStadium guest cannot be decoded by current code. That guest is not in the definition, so the tool never touches it, and it stays as a forensic archive until it is decommissioned by hand.
+The following design assumes a new, empty network. The live Taira deployment
+uses a single OVH Linux host for four validators and nginx. Its
+[public reset workflow](runbooks/sumeragi_taira_reset.md) preserves the
+incumbent history and requires a signed cutover. The steps below do not
+apply to that occupied host.
 
 **One-time prerequisites, outside the tool:**
 - Four Linux validator hosts (x86_64 or aarch64) with systemd, `nginx` and `openssl`. Each needs at least 4 vCPU, 8 GiB RAM and 60 GiB disk, and KVM if Inrou is on.
@@ -1635,9 +1639,9 @@ Line estimates count new or moved production lines. Tests are extra: about 12k l
 - TODOs: `run_release_pipeline.py` consumes the xtask bundle; the Bootle/Lantern broker and `kagami privacy-bootstrap *-taira-v1` become profile-driven.
 - Exit: no reference to deleted commands remains in the repository, and the full workspace test suite passes.
 
-**P9. Release and the single Taira restore.**
+**P9. Proposed multi-host Taira release.**
 - A staging rehearsal on remote hosts: fresh generation, rolling upgrade, coordinated upgrade, reset, S2a and S2b.
-- `iroha network apply networks/taira.toml --release <release>` creates generation 1 on 4 separate hosts plus the edge, with Inrou on. The retired MacStadium ledger is not touched.
+- `iroha network apply networks/taira.toml --release <release>` creates generation 1 on 4 separate hosts plus the edge, with Inrou on. The existing OVH deployment and its ledger stay outside this exercise.
 - Commit `networks/taira.card.toml`.
 - Re-register the customer dataspaces that used to be baked into genesis (is, dpn, paynet, sbp, cbuae, is2, cbsi) with `iroha dataspace apply dataspaces/<name>.toml`, committee = network. Each owner account gets its `[[grant]]` line first, so no dataspace is ever missing from the released network.
 - Exit: Taira is live and all customer dataspaces are registered. `iroha network verify https://taira.sora.org --full` and `iroha dataspace status` pass for each of them.

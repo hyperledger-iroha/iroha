@@ -1,6 +1,7 @@
 //! Governance helpers (app API convenience). Build/submit governance transactions.
 mod anonymous_ballot;
 mod anonymous_parliament;
+pub(crate) use anonymous_parliament::{read_attempt, sortition_intent};
 mod audit;
 mod deploy;
 pub mod parliament;

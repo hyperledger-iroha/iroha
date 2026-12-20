@@ -295,6 +295,39 @@ async fn retired_native_prefix_cannot_reacquire_capacity_ahead_of_waiting_origin
 }
 
 #[tokio::test]
+async fn wrong_terminal_locator_cannot_pin_or_close_a_different_carrier() {
+    let (ledger, source, identities) = fixture();
+    let identity = identities[&3];
+    let instruction = ledger.instruction.lock().unwrap().unwrap();
+    ledger
+        .begin_test_bound_observation(identity.signed_transaction_hash, instruction, None, None)
+        .unwrap();
+    assert!(matches!(
+        ledger.select_carrier_identity(&identity).await.unwrap(),
+        CarrierSelection::Pending {
+            inspected: 0,
+            target: 0
+        }
+    ));
+    *source.selected.lock().unwrap() = Some(identity.signed_transaction_hash);
+    let wrong = ledger.carrier_block(&identity, 2).await.unwrap();
+    assert!(ledger.carrier_evidence(&wrong, &identity).is_err());
+    let restarted = reopen(&ledger);
+    assert!(applied(observe(&restarted, &identity).await, 3));
+    assert_eq!(
+        source
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, h)| *h)
+            .collect::<Vec<_>>(),
+        [1, 2, 3],
+        "a corrected locator must continue the exact carrier's authenticated prefix"
+    );
+}
+
+#[tokio::test]
 async fn pending_carrier_progress_does_not_retain_all_destination_history() {
     let (ledger, _, identities) = fixture();
     let identity = identities[&TIP];

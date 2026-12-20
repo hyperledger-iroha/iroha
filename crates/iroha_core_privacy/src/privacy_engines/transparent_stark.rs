@@ -377,6 +377,17 @@ pub trait PolynomialAirFieldV1: Copy {
     fn mul(self, rhs: Self) -> Self;
     /// Multiply by a base-field constant without changing the evaluation field.
     fn mul_base(self, rhs: GoldilocksFieldV1) -> Self;
+    /// Evaluate the little-endian bit packing polynomial on at most 64 cells.
+    /// Cells can be arbitrary field evaluations. Booleanity is a separate constraint.
+    fn pack_bits_v1(cells: &[Self]) -> Self {
+        assert!(cells.len() <= u64::BITS as usize);
+        cells
+            .iter()
+            .enumerate()
+            .fold(Self::ZERO, |sum, (i, &cell)| {
+                sum.add(cell.mul_base(GoldilocksFieldV1(1_u64 << i)))
+            })
+    }
     /// Sum canonical product differences in increasing public index order.
     /// Each tuple contributes `a*b - c*d`; the default preserves scalar/Fp4
     /// arithmetic, while base-field implementations may use exact wider sums.
@@ -412,6 +423,17 @@ impl PolynomialAirFieldV1 for GoldilocksFieldV1 {
     }
     fn mul_base(self, rhs: GoldilocksFieldV1) -> Self {
         Self::mul(self, rhs)
+    }
+    #[inline]
+    fn pack_bits_v1(cells: &[Self]) -> Self {
+        assert!(cells.len() <= u64::BITS as usize);
+        // Even with maximal u64 cells the sum is at most (2^64 - 1)^2.
+        // Accumulate every cell in public order, then reduce once.
+        let packed = cells
+            .iter()
+            .enumerate()
+            .fold(0_u128, |sum, (i, cell)| sum + (u128::from(cell.0) << i));
+        Self::reduce(packed)
     }
     fn sum_product_differences_v1(
         length: usize,
@@ -3090,6 +3112,29 @@ mod tests {
             PrivacyRuntimeProtocolIdV1::PqMaspStarkV1,
             b"aggregate-test-profile-v1",
         );
+    #[test]
+    fn packed_air_cells_match_scalar_weights_in_both_fields() {
+        use GoldilocksFieldV1 as F;
+        fn check<A: PolynomialAirFieldV1 + Eq + core::fmt::Debug>(cells: &[A]) {
+            for width in 0..=64 {
+                // Horner evaluation is independent of both shift-based implementations.
+                let expected = cells[..width]
+                    .iter()
+                    .rev()
+                    .fold(A::ZERO, |acc, &cell| acc.add(acc).add(cell));
+                assert_eq!(A::pack_bits_v1(&cells[..width]), expected, "width {width}");
+            }
+        }
+        let max = F(GOLDILOCKS_MODULUS_V1 - 1);
+        check(&[max; 64]);
+        let mixed: [F; 64] =
+            core::array::from_fn(|i| [F::ZERO, F::ONE, max, F(37 + i as u64)][i % 4]);
+        check(&mixed);
+        check(&mixed.map(|cell| {
+            GoldilocksFp4V1::from_coefficients([cell, max, cell.add(F::ONE), F::ONE]).unwrap()
+        }));
+    }
+
     #[test]
     fn fp4_dot_matches_the_term_by_term_fold_including_maximal_limbs() {
         fn fold(coefficients: &[GoldilocksFp4V1], values: &[GoldilocksFieldV1]) -> GoldilocksFp4V1 {

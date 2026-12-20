@@ -120,7 +120,7 @@ impl SccpLcDeltaV1 {
     }
 }
 
-/// Stored data of the network that `InitializeLightClient` deletes before it installs
+/// Stored data of the network that `InitializeLightClient` deletes before activation
 /// (§4.13.2, §4.14.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SccpLcPurgeV1 {
@@ -137,9 +137,9 @@ pub enum SccpLcPurgeV1 {
     DiscardUnvetted,
 }
 
-/// What `InitializeLightClient` writes (§4.13.2, §4.14.3), in order: apply [`Self::purge`],
-/// record [`Self::superseded_sets`], then write the light client, [`Self::sets`] and
-/// [`Self::checkpoints`] (replacing any same-key entry).
+/// Result of `InitializeLightClient` (§4.13.2, §4.14.3). The detached memory model
+/// applies [`Self::purge`] immediately. Core stages a frozen replacement and deletes its
+/// predecessor's unvetted history in bounded steps before allowing proofs or advances.
 ///
 /// [`super::initialize_light_client`] builds it from the stored state and the expectation;
 /// [`super::verify_bootstrap`] alone, which sees no stored state, returns the safe
@@ -446,9 +446,8 @@ impl SccpLcMemoryStateV1 {
         Self::default()
     }
 
-    /// Install an initial state exactly as core applies `InitializeLightClient`: apply the
-    /// purge, record the supersessions, then write the light client (replacing any previous
-    /// one), its sets and its checkpoints.
+    /// Model the final state after successful activation. This detached store applies
+    /// the whole purge synchronously and preserves existing Parliament pins.
     pub fn install(&mut self, network: SccpNetworkV1, initial: &SccpLcInitialStateV1) {
         if initial.purge == SccpLcPurgeV1::DiscardUnvetted {
             self.sets.retain(|(stored, _), _| *stored != network);
@@ -466,8 +465,14 @@ impl SccpLcMemoryStateV1 {
             self.sets.insert((network, set.set_id), set.clone());
         }
         for checkpoint in &initial.checkpoints {
-            self.checkpoints
-                .insert((network, checkpoint.data.source_height), *checkpoint);
+            let key = (network, checkpoint.data.source_height);
+            if self
+                .checkpoints
+                .get(&key)
+                .is_none_or(|stored| stored.origin != SccpLcCheckpointOriginV1::Parliament)
+            {
+                self.checkpoints.insert(key, *checkpoint);
+            }
         }
     }
 

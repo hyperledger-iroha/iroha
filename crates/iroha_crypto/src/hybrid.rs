@@ -332,6 +332,7 @@ pub struct HybridKeyPair {
 }
 impl HybridKeyPair {
     /// Move an already checked secret owner after authenticated checkpoint recovery.
+    #[cfg(feature = "bls")]
     pub(crate) fn from_checkpoint_secret(secret: HybridSecretKey) -> Self {
         Self { secret }
     }

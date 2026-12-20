@@ -19,6 +19,7 @@ from iroha_python.address import (
 from iroha_python.crypto import NetworkId
 from iroha_torii_client.account_id_commitment import AccountIdBytes
 from iroha_python.validator_staking import (
+    StakingAssetIdV1,
     StakingAssetScopeV1,
     StakingEpochAuthorizationV1,
     StakingMonetaryBondV1,
@@ -126,6 +127,24 @@ def test_staking_preconditions_bind_real_xor_and_exact_tenure():
             replace(_plan(), valid_until_height=bad)
 
 
+def test_staking_transfers_and_fee_claims_require_whole_xor_minor_units():
+    minor = KotodamaQuantity("0.000000001")
+    sub_minor = KotodamaQuantity("1.0000000001")
+    assert sub_minor.scale == 10
+    rows = ("monetary_plan", "monetary_bond_plan", "monetary_unbond_plan", "monetary_slash_plan")
+    for name in rows:
+        plan = _plan(name)
+        valid = replace(plan, amount=minor)
+        assert StakingMonetaryPlanV1.from_norito(valid.to_norito()) == valid
+        with pytest.raises(ValueError, match="invalid staking monetary plan"):
+            replace(plan, amount=sub_minor)
+    reward = _claim()
+    valid_reward = replace(reward, fee_claim=replace(reward.fee_claim, amount=minor))
+    assert StakingRewardClaimPlanV1.from_norito(valid_reward.to_norito()) == valid_reward
+    with pytest.raises(ValueError, match="invalid fee reward custody or amount"):
+        replace(reward.fee_claim, amount=sub_minor)
+
+
 def test_scoped_assets_require_the_rust_data_space_id_layout():
     # Rust asset_balance_scope_dataspace_encoding_shape.
     scope = StakingAssetScopeV1(42)
@@ -133,12 +152,15 @@ def test_scoped_assets_require_the_rust_data_space_id_layout():
     plan = _plan()
     for identifier in (0, 42, (1 << 64) - 1):
         selected = StakingAssetScopeV1(identifier)
-        scoped = replace(
-            plan,
-            source_asset=replace(plan.source_asset, scope=selected),
-            destination_asset=replace(plan.destination_asset, scope=selected),
-        )
-        assert StakingMonetaryPlanV1.from_norito(scoped.to_norito()) == scoped
+        source = replace(plan.source_asset, scope=selected)
+        destination = replace(plan.destination_asset, scope=selected)
+        assert StakingAssetIdV1.from_norito(source.to_norito()) == source
+        with pytest.raises(ValueError, match="invalid staking monetary plan"):
+            replace(plan, source_asset=source, destination_asset=destination)
+        fields = _fields(plan.to_norito())
+        fields[2:4] = [source.to_norito(), destination.to_norito()]
+        with pytest.raises(ValueError, match="invalid staking monetary plan"):
+            StakingMonetaryPlanV1.from_norito(_record(fields))
     tag = (1).to_bytes(4, "little")
     raw = (42).to_bytes(8, "little")
     for malformed in (raw, _record([raw[:-1]]), _record([raw + b"0"]), _record([raw, b""])):
@@ -244,7 +266,7 @@ def test_staking_exact_fields_and_shared_account_owner_reject_alternate_layouts(
     plan = _plan()
     bytes_ = plan.to_norito()
     assert bytes_[0] == 37
-    with pytest.raises(ValueError, match="canonical"):
+    with pytest.raises(DecodeError, match="non-canonical varint"):
         StakingMonetaryPlanV1.from_norito(b"\xa5\0" + bytes_[1:])
     parts = _fields(bytes_)
     parts[5] = (4).to_bytes(4, "little")

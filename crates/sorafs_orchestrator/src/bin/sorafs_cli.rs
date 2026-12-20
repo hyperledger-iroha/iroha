@@ -6,6 +6,8 @@ mod deploy_da;
 mod deploy_prepared;
 #[path = "sorafs_cli/deploy_publication.rs"]
 mod deploy_publication;
+#[path = "sorafs_cli/fetch_context.rs"]
+mod fetch_context;
 #[path = "sorafs_cli/fetch_spool.rs"]
 mod fetch_spool;
 #[path = "sorafs_cli/pdp.rs"]
@@ -1648,6 +1650,7 @@ fn taikai_bundle(raw_args: Vec<String>) -> Result<(), String> {
     let mut segment_start_pts: Option<u64> = None;
     let mut segment_duration: Option<u32> = None;
     let mut wallclock_unix_ms: Option<u64> = None;
+    let mut da_chunk_size = sorafs_car::taikai::DEFAULT_DA_CHUNK_SIZE;
     let mut manifest_hash_hex: Option<String> = None;
     let mut storage_ticket_hex: Option<String> = None;
     let mut ingest_latency_ms: Option<u32> = None;
@@ -1716,6 +1719,10 @@ fn taikai_bundle(raw_args: Vec<String>) -> Result<(), String> {
                     value,
                     "sorafs_cli taikai bundle",
                 )?);
+            }
+            "--da-chunk-size" => {
+                da_chunk_size =
+                    parse_u32_arg("--da-chunk-size", value, "sorafs_cli taikai bundle")?;
             }
             "--manifest-hash" => manifest_hash_hex = Some(value.to_string()),
             "--storage-ticket" => storage_ticket_hex = Some(value.to_string()),
@@ -1838,6 +1845,7 @@ fn taikai_bundle(raw_args: Vec<String>) -> Result<(), String> {
         envelope_out: &envelope_path,
         indexes_out: indexes_out.as_deref(),
         ingest_metadata_out: ingest_metadata_out.as_deref(),
+        da_chunk_size,
         manifest_hash: manifest_digest,
         storage_ticket,
         event_id: TaikaiEventId::new(event_name),
@@ -2005,6 +2013,7 @@ fn render_taikai_summary_value(inputs: &TaikaiBundleInputs, summary: &BundleSumm
     insert_value!(ingest["segment_start_pts"] = inputs.segment_start_pts);
     insert_value!(ingest["segment_duration"] = inputs.segment_duration);
     insert_value!(ingest["wallclock_unix_ms"] = inputs.wallclock_unix_ms);
+    insert_value!(ingest["da_chunk_size"] = summary.da_chunk_size);
     insert_value!(ingest["manifest_hash"] = inputs.manifest_hash_hex.clone());
     insert_value!(ingest["storage_ticket"] = inputs.storage_ticket_hex.clone());
     if let Some(latency) = inputs.ingest_latency_ms {
@@ -3012,7 +3021,8 @@ fn usage() -> String {
   sorafs_cli da-recover --gateway=URL [--gateway=URL...] --cid=BASE32 --manifest-hash=HEX --output=PATH
   sorafs_cli deploy (--payload=PATH | --da-source=TICKET_DIRECTORY | --prepared-package=PATH --prepared-package-blake3-hex=HEX32) --client-config=PATH --finality-checkpoint=PATH [--provider-url=URL...] [--client-deadline-secs=N] [--stage-providers=N] [--torii-url=URL] [--name=NAME] [--out-dir=PATH] [--gateway-base-url=URL] [--no-peer-discovery] [--summary-out=PATH]
   sorafs_cli car pack --input=PATH --car-out=PATH [--chunker-handle=HANDLE] [--plan-out=PATH] [--summary-out=PATH]
-  sorafs_cli manifest build --summary=PATH --manifest-out=PATH [--manifest-json-out=PATH] [--pin-min-replicas=N] [--pin-storage-class=hot|warm|cold] [--pin-retention-epoch=EPOCH] [--metadata key=value]
+  sorafs_cli manifest build --summary=PATH --manifest-out=PATH --pin-retention-epoch=UNIX_SECS [--manifest-json-out=PATH] [--pin-min-replicas=N] [--pin-storage-class=hot|warm|cold] [--metadata key=value]
+    Offline manifests require a positive absolute retention epoch beyond the intended replication deadline. Deploy derives a future expiry for immediate publication; stored artifacts do not refresh their expiry.
   sorafs_cli manifest submit --manifest=PATH --torii-url=URL --network-id=NETWORK_ID (--chunk-plan=PATH | --chunk-digest-sha3=HEX) --authority=ACCOUNT [--network-prefix=U16] (--private-key=KEY | --private-key-file=PATH) [--alias-namespace=NS --alias-name=NAME --alias-proof=PATH] [--successor-of=HEX] [--summary-out=PATH] [--response-out=PATH]
   sorafs_cli manifest proposal --manifest=PATH (--chunk-plan=PATH | --chunk-digest-sha3=HEX) --proposal-out=PATH [--successor-of=HEX] [--alias-hint=TEXT]
   sorafs_cli manifest retire-instruction --manifest-digest-hex=HEX32 [--reason=TEXT]
@@ -3029,7 +3039,7 @@ fn usage() -> String {
   sorafs_cli por export --torii-url=URL --out=PATH [--start-epoch=N --end-epoch=N] [--limit=N] [--max-bytes=N] [--cursor=OPAQUE]
   sorafs_cli por report --torii-url=URL --week=YYYY-Www [--format=markdown|json]
   sorafs_cli proxy set-mode --orchestrator-config=PATH --mode=bridge|metadata-only [--json-out=PATH] [--config-out=PATH] [--dry-run]
-  sorafs_cli taikai bundle --payload=PATH --car-out=PATH --envelope-out=PATH --event-id=NAME --stream-id=NAME --rendition-id=NAME --track-kind=video|audio|data --codec=CODEC --bitrate-kbps=KBPS --segment-sequence=N --segment-start-pts=N --segment-duration=N --wallclock-unix-ms=N --manifest-hash=HEX --storage-ticket=HEX [--indexes-out=PATH] [--ingest-metadata-out=PATH] [--summary-out=PATH] [--resolution=WxH] [--audio-layout=mono|stereo|5.1|7.1|custom:<label>] [--ingest-latency-ms=N] [--live-edge-drift-ms=N] [--ingest-node-id=ID] [--metadata-json=PATH]
+  sorafs_cli taikai bundle --payload=PATH --car-out=PATH --envelope-out=PATH --event-id=NAME --stream-id=NAME --rendition-id=NAME --track-kind=video|audio|data --codec=CODEC --bitrate-kbps=KBPS --segment-sequence=N --segment-start-pts=N --segment-duration=N --wallclock-unix-ms=N --manifest-hash=HEX --storage-ticket=HEX [--da-chunk-size=BYTES] [--indexes-out=PATH] [--ingest-metadata-out=PATH] [--summary-out=PATH] [--resolution=WxH] [--audio-layout=mono|stereo|5.1|7.1|custom:<label>] [--ingest-latency-ms=N] [--live-edge-drift-ms=N] [--ingest-node-id=ID] [--metadata-json=PATH]
   sorafs_cli moderation validate-repro --manifest=PATH [--format=json|norito]
   sorafs_cli moderation validate-corpus --manifest=PATH [--format=json|norito]
   sorafs_cli moderation registry-serve --state=PATH [--listen=HOST:PORT] [--max-body-bytes=N] [--snapshot-limit=N]
@@ -3072,12 +3082,12 @@ fn reputation_usage() -> String {
 }
 fn fetch_usage() -> String {
     "Usage:
-  sorafs_cli fetch --plan=PATH --manifest-id=HEX --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [additional --provider entries...] [--chunker-handle=HANDLE] [--manifest-envelope=BASE64] [--manifest-report=PATH|-] [--manifest-cid=HEX] [--client-id=ID] [--telemetry-region=REGION] [--rollout-phase=canary|ramp|default] [--transport-policy=soranet-first|soranet-strict|direct-only] [--transport-policy-override=soranet-first|soranet-strict|direct-only] [--anonymity-policy=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--anonymity-policy-override=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--write-mode=read-only|upload-pq-only] [--scoreboard-out=PATH] [--scoreboard-now=UNIX_SECS] [--telemetry-source-label=LABEL] [--profile=warm|cold] [--orchestrator-config=PATH] [--output=PATH] [--json-out=PATH] [--local-proxy-mode=bridge|metadata-only] [--local-proxy-norito-spool=PATH] [--local-proxy-manifest-out=PATH] [--max-peers=N] [--retry-budget=N] [--expected-cache-version=VERSION]"
+  sorafs_cli fetch --plan=PATH --manifest-id=HEX --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [additional --provider entries...] [--chunker-handle=HANDLE] [--manifest-envelope=BASE64] [--manifest-report=PATH|-] [--manifest-cid=HEX] [--client-id=ID] [--telemetry-region=REGION] [--rollout-phase=canary|ramp|default] [--transport-policy=soranet-first|soranet-strict|direct-only] [--transport-policy-override=soranet-first|soranet-strict|direct-only] [--anonymity-policy=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--anonymity-policy-override=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--write-mode=read-only|upload-pq-only] [--scoreboard-out=PATH] [--scoreboard-now=UNIX_SECS] [--telemetry-source-label=LABEL] [--profile=warm|cold] [--orchestrator-config=PATH] [--output=PATH] [--json-out=PATH] [--local-proxy-mode=bridge|metadata-only] [--local-proxy-norito-spool=PATH] [--local-proxy-manifest-out=PATH] [--max-peers=N] [--retry-budget=N] [--expected-cache-version=VERSION]\n\n--manifest-envelope carries the exact council-approval JSON in canonical base64. --manifest-cid is lowercase hex of the canonical 36-byte CIDv1. --manifest-report derives the CID from the digest-bound manifest_b64."
         .to_string()
 }
 fn taikai_usage() -> String {
     "Usage:
-  sorafs_cli taikai bundle --payload=PATH --car-out=PATH --envelope-out=PATH --event-id=NAME --stream-id=NAME --rendition-id=NAME --track-kind=video|audio|data --codec=CODEC --bitrate-kbps=KBPS --segment-sequence=N --segment-start-pts=N --segment-duration=N --wallclock-unix-ms=N --manifest-hash=HEX --storage-ticket=HEX [--indexes-out=PATH] [--ingest-metadata-out=PATH] [--summary-out=PATH] [--resolution=WxH] [--audio-layout=mono|stereo|5.1|7.1|custom:<label>] [--ingest-latency-ms=N] [--live-edge-drift-ms=N] [--ingest-node-id=ID] [--metadata-json=PATH]"
+  sorafs_cli taikai bundle --payload=PATH --car-out=PATH --envelope-out=PATH --event-id=NAME --stream-id=NAME --rendition-id=NAME --track-kind=video|audio|data --codec=CODEC --bitrate-kbps=KBPS --segment-sequence=N --segment-start-pts=N --segment-duration=N --wallclock-unix-ms=N --manifest-hash=HEX --storage-ticket=HEX [--da-chunk-size=BYTES] [--indexes-out=PATH] [--ingest-metadata-out=PATH] [--summary-out=PATH] [--resolution=WxH] [--audio-layout=mono|stereo|5.1|7.1|custom:<label>] [--ingest-latency-ms=N] [--live-edge-drift-ms=N] [--ingest-node-id=ID] [--metadata-json=PATH]"
         .to_string()
 }
 #[derive(Clone, Copy)]
@@ -3334,11 +3344,11 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
         } else if let Some(rest) = arg.strip_prefix("--chunker-handle=") {
             chunker_handle_hint = Some(rest.trim().to_string());
         } else if let Some(rest) = arg.strip_prefix("--manifest-envelope=") {
-            manifest_envelope = Some(rest.trim().to_string());
+            manifest_envelope = Some(rest.to_string());
         } else if let Some(rest) = arg.strip_prefix("--manifest-report=") {
             manifest_report_source = Some(JsonSource::from_arg(rest)?);
         } else if let Some(rest) = arg.strip_prefix("--manifest-cid=") {
-            manifest_cid_hex = Some(rest.trim().to_ascii_lowercase());
+            manifest_cid_hex = Some(rest.to_string());
         } else if let Some(rest) = arg.strip_prefix("--expected-cache-version=") {
             let trimmed = rest.trim();
             if trimmed.is_empty() {
@@ -3369,7 +3379,9 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
                 "`--transport-policy` must be one of soranet-first|soranet-strict|direct-only"
                     .to_string()
             })?;
-            transport_policy = Some(parsed);
+            if transport_policy.replace(parsed).is_some() {
+                return Err("duplicate --transport-policy".into());
+            }
         } else if let Some(rest) = arg.strip_prefix("--anonymity-policy=") {
             if rest.is_empty() {
                 return Err("`--anonymity-policy` must not be empty".into());
@@ -3386,7 +3398,9 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
             let parsed = WriteModeHint::parse(rest).ok_or_else(|| {
                 "`--write-mode` must be one of read-only|upload-pq-only".to_string()
             })?;
-            write_mode = Some(parsed);
+            if write_mode.replace(parsed).is_some() {
+                return Err("duplicate --write-mode".into());
+            }
         } else if let Some(rest) = arg.strip_prefix("--transport-policy-override=") {
             if rest.is_empty() {
                 return Err("`--transport-policy-override` must not be empty".into());
@@ -3395,7 +3409,9 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
                 "`--transport-policy-override` must be one of soranet-first|soranet-strict|direct-only"
                     .to_string()
             })?;
-            transport_policy_override = Some(parsed);
+            if transport_policy_override.replace(parsed).is_some() {
+                return Err("duplicate --transport-policy-override".into());
+            }
         } else if let Some(rest) = arg.strip_prefix("--anonymity-policy-override=") {
             if rest.is_empty() {
                 return Err("`--anonymity-policy-override` must not be empty".into());
@@ -3431,9 +3447,13 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
                 "`--profile` must be one of warm|cold for `sorafs_cli fetch`".to_string()
             })?;
             cache_profile = Some(parsed);
-        } else if let Some(rest) = arg.strip_prefix("--orchestrator-config=") {
-            orchestrator_config_source = Some(JsonSource::from_arg(rest)?);
-        } else if let Some(rest) = arg.strip_prefix("--policy=") {
+        } else if let Some(rest) = arg
+            .strip_prefix("--orchestrator-config=")
+            .or_else(|| arg.strip_prefix("--policy="))
+        {
+            if orchestrator_config_source.is_some() {
+                return Err("duplicate --orchestrator-config".into());
+            }
             orchestrator_config_source = Some(JsonSource::from_arg(rest)?);
         } else if let Some(rest) = arg.strip_prefix("--output=") {
             output_path = Some(PathBuf::from(rest));
@@ -3469,12 +3489,12 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
             }
             let normalized = trimmed.to_ascii_lowercase();
             match normalized.as_str() {
-                "public" | "authenticated" => {
+                "public" => {
                     local_proxy_kaigi_policy_override = Some(normalized);
                 }
                 _ => {
                     return Err(
-                        "`--local-proxy-kaigi-policy` must be `public` or `authenticated`".into(),
+                        "`--local-proxy-kaigi-policy` must be `public` for file delivery".into(),
                     );
                 }
             }
@@ -3490,17 +3510,27 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
             ));
         }
     }
+    let mut orchestrator_config = if let Some(source) = orchestrator_config_source {
+        let value = source.read()?;
+        orchestrator_config_from_json(&value)
+            .map_err(|err| format!("failed to parse orchestrator config JSON: {err}"))?
+    } else {
+        OrchestratorConfig::default()
+    };
+    // Refuse before a CLI flag can overwrite a stricter requirement in the file.
+    if orchestrator_config.requires_established_route()
+        || transport_policy
+            .unwrap_or_default()
+            .requires_established_route(transport_policy_override, write_mode.unwrap_or_default())
+    {
+        return Err(sorafs_orchestrator::OrchestratorError::EstablishedRouteRequired.to_string());
+    }
     let plan_source = plan_source
         .ok_or_else(|| "missing required `--plan=PATH` for `sorafs_cli fetch`".to_string())?;
     let manifest_id_hex = manifest_id_hex
         .ok_or_else(|| "missing required `--manifest-id=HEX` for `sorafs_cli fetch`".to_string())?;
     if manifest_id_hex.len() != 64 || !manifest_id_hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("`--manifest-id` must be a 32-byte hex string".to_string());
-    }
-    if let Some(cid) = &manifest_cid_hex
-        && (cid.len() != 64 || !cid.chars().all(|c| c.is_ascii_hexdigit()))
-    {
-        return Err("`--manifest-cid` must be a 32-byte hex string".to_string());
     }
     if provider_inputs.is_empty() {
         return Err("provide at least one `--provider` entry".to_string());
@@ -3510,33 +3540,21 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
     } else {
         None
     };
-    if let Some(report) = manifest_report.as_ref() {
-        if manifest_envelope.is_none()
-            && let Some(encoded) = report.get("manifest_b64").and_then(Value::as_str)
-            && !encoded.trim().is_empty()
-        {
-            manifest_envelope = Some(encoded.trim().to_string());
-        }
-        if manifest_cid_hex.is_none()
-            && let Some(cid) = report.get("manifest_id_hex").and_then(Value::as_str)
-        {
-            manifest_cid_hex = Some(cid.trim().to_ascii_lowercase());
-        }
-    }
     let plan_json = plan_source.read()?;
     let plan_with_handle = build_plan_from_specs(&plan_json, chunker_handle_hint.as_deref())?;
     let plan = plan_with_handle.plan;
     let chunker_handle = plan_with_handle.chunker_handle;
-    let gateway_config = GatewayFetchConfig {
-        manifest_id_hex: manifest_id_hex.clone(),
-        chunker_handle: chunker_handle.clone(),
-        manifest_envelope_b64: manifest_envelope.clone(),
-        client_id: client_id.clone(),
-        expected_manifest_cid_hex: manifest_cid_hex.clone(),
-        blinded_cid_b64: None,
-        salt_epoch: None,
-        expected_cache_version: expected_cache_version.clone(),
-    };
+    let mut gateway_config = fetch_context::gateway_config(
+        &manifest_id_hex,
+        &chunker_handle,
+        &sorafs_car::compute_chunk_plan_digest_sha3(&plan.chunks),
+        manifest_envelope.as_deref(),
+        manifest_cid_hex.as_deref(),
+        manifest_report.as_ref(),
+    )?;
+    gateway_config.client_id = client_id.clone();
+    gateway_config.expected_cache_version = expected_cache_version.clone();
+    let manifest_cid_hex = gateway_config.expected_manifest_cid_hex.clone();
     let context = GatewayFetchContext::new(gateway_config.clone(), provider_inputs.clone())
         .map_err(|err| format!("failed to construct gateway context: {err}"))?;
     let context_providers = context.providers();
@@ -3577,13 +3595,6 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
         })
         .collect();
     let telemetry_snapshot = TelemetrySnapshot::default();
-    let mut orchestrator_config = if let Some(source) = orchestrator_config_source {
-        let value = source.read()?;
-        orchestrator_config_from_json(&value)
-            .map_err(|err| format!("failed to parse orchestrator config JSON: {err}"))?
-    } else {
-        OrchestratorConfig::default()
-    };
     if let Some(path) = scoreboard_out {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -3647,26 +3658,6 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
                 extension: Some("norito".to_string()),
             });
         }
-        if matches!(proxy_cfg.proxy_mode, ProxyMode::Bridge) && proxy_cfg.kaigi_bridge.is_none() {
-            proxy_cfg.kaigi_bridge = Some(ProxyKaigiBridgeConfig {
-                spool_dir: DEFAULT_LOCAL_PROXY_BRIDGE_SPOOL_DIR.to_string(),
-                extension: Some("norito".to_string()),
-                room_policy: Some("public".to_string()),
-            });
-        }
-        if let Some(policy) = local_proxy_kaigi_policy_override.clone() {
-            let bridge = proxy_cfg
-                .kaigi_bridge
-                .get_or_insert_with(|| ProxyKaigiBridgeConfig {
-                    spool_dir: DEFAULT_LOCAL_PROXY_BRIDGE_SPOOL_DIR.to_string(),
-                    extension: Some("norito".to_string()),
-                    room_policy: None,
-                });
-            bridge.room_policy = Some(policy);
-            if bridge.extension.is_none() {
-                bridge.extension = Some("norito".to_string());
-            }
-        }
         if let Some(spool) = local_proxy_kaigi_spool_override.clone() {
             let bridge = proxy_cfg
                 .kaigi_bridge
@@ -3680,12 +3671,19 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
                 bridge.extension = Some("norito".to_string());
             }
         }
-    } else if local_proxy_mode_override.is_some() || local_proxy_spool_override.is_some() {
-        return Err("`--local-proxy-mode`, `--local-proxy-norito-spool`, `--local-proxy-kaigi-spool`, and `--local-proxy-kaigi-policy` require `local_proxy` in the orchestrator config".to_string());
-    } else if local_proxy_kaigi_spool_override.is_some()
+        if let Some(policy) = local_proxy_kaigi_policy_override {
+            let bridge = proxy_cfg
+                .kaigi_bridge
+                .as_mut()
+                .ok_or("Kaigi file delivery requires an explicit Kaigi spool directory")?;
+            bridge.room_policy = Some(policy);
+        }
+    } else if local_proxy_mode_override.is_some()
+        || local_proxy_spool_override.is_some()
+        || local_proxy_kaigi_spool_override.is_some()
         || local_proxy_kaigi_policy_override.is_some()
     {
-        return Err("`--local-proxy-kaigi-spool` and `--local-proxy-kaigi-policy` require `local_proxy` in the orchestrator config".to_string());
+        return Err("`--local-proxy-mode`, `--local-proxy-norito-spool`, `--local-proxy-kaigi-spool`, and `--local-proxy-kaigi-policy` require `local_proxy` in the orchestrator config".to_string());
     }
     let local_proxy_snapshot = orchestrator_config.local_proxy.clone();
     if local_proxy_manifest_out.is_some() {
@@ -3825,12 +3823,9 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
             }
             if let Some(bridge) = proxy_cfg.kaigi_bridge.as_ref() {
                 insert_value!(obj["local_proxy_kaigi_spool"] = bridge.spool_dir.clone());
-                let policy = bridge
-                    .room_policy
-                    .as_deref()
-                    .unwrap_or("public")
-                    .to_string();
-                insert_value!(obj["local_proxy_kaigi_policy"] = policy);
+                if let Some(policy) = bridge.room_policy.as_ref() {
+                    insert_value!(obj["local_proxy_kaigi_policy"] = policy.clone());
+                }
             }
         }
     }
@@ -11568,6 +11563,29 @@ mod manifest_tests {
         };
     }
     #[test]
+    fn manifest_build_requires_positive_absolute_retention_before_output() {
+        let temp = TempDir::new().unwrap();
+        let root = canonical_temp_path(&temp);
+        let manifest = root.join("manifest.to");
+        let json = root.join("manifest.json");
+        let arguments = vec![
+            format!("--summary={}", root.join("absent-summary.json").display()),
+            format!("--manifest-out={}", manifest.display()),
+            format!("--manifest-json-out={}", json.display()),
+        ];
+        let missing = manifest_build(arguments.clone()).unwrap_err();
+        assert!(missing.contains("missing required `--pin-retention-epoch=UNIX_SECS`"));
+        let mut zero = arguments;
+        zero.push("--pin-retention-epoch=0".to_owned());
+        assert!(
+            manifest_build(zero)
+                .unwrap_err()
+                .contains("positive absolute Unix seconds")
+        );
+        assert!(!manifest.exists());
+        assert!(!json.exists());
+    }
+    #[test]
     fn write_text_creates_parent_and_writes_bytes() {
         let temp = TempDir::new().expect("tempdir");
         let temp_path = temp.path().canonicalize().expect("canonical tempdir");
@@ -14012,6 +14030,11 @@ fn manifest_build(raw_args: Vec<String>) -> Result<(), String> {
                 let epoch: u64 = value
                     .parse()
                     .map_err(|err| format!("invalid --pin-retention-epoch value: {err}"))?;
+                if epoch == 0 {
+                    return Err(
+                        "--pin-retention-epoch must be positive absolute Unix seconds".to_owned(),
+                    );
+                }
                 pin_retention_epoch = Some(epoch);
             }
             "--metadata" => {
@@ -14032,6 +14055,10 @@ fn manifest_build(raw_args: Vec<String>) -> Result<(), String> {
     })?;
     let manifest_out = manifest_out.ok_or_else(|| {
         "missing required `--manifest-out=PATH` for `sorafs_cli manifest build`".to_string()
+    })?;
+    let pin_retention_epoch = pin_retention_epoch.ok_or_else(|| {
+        "missing required `--pin-retention-epoch=UNIX_SECS` for `sorafs_cli manifest build`"
+            .to_owned()
     })?;
     let summary_json = summary_source.read()?;
     let summary_obj = summary_json
@@ -14087,7 +14114,7 @@ fn manifest_build(raw_args: Vec<String>) -> Result<(), String> {
     let pin_policy = PinPolicy {
         min_replicas: pin_min_replicas.unwrap_or(1),
         storage_class: pin_storage_class.unwrap_or_default(),
-        retention_epoch: pin_retention_epoch.unwrap_or(86_400),
+        retention_epoch: pin_retention_epoch,
     };
     let mut builder = ManifestBuilder::new()
         .root_cid(root_cid)

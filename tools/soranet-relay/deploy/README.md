@@ -6,7 +6,7 @@ operators and integrators; review and harden them for your own environment
 before production use.
 
 Current source fails closed before opening the relay QUIC listener pending
-complete transport qualification with patched quinn-proto 0.11.18. Complete
+complete transport qualification with patched quinn-proto 0.11.19. Complete
 the tracked transport requalification before deploying these manifests;
 dependency fixes alone do not authorize removing the endpoint guard.
 

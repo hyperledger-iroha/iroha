@@ -39,8 +39,9 @@ use iroha_data_model::{
             SetMusubiRegistryPolicyV1, SetMusubiReleaseYankV1,
         },
         private_settlement::{
-            AbortAtomicPrivateSettlementV1, ActivatePrivateSettlementPoolV1,
-            FinalizeAtomicPrivateSettlementV1, RegisterAtomicPrivateSettlementPrepareV1,
+            AbortAtomicPrivateSettlementV1, ActivatePaddedPrivateSettlementPoolV1,
+            ActivatePrivateSettlementPoolV1, FinalizeAtomicPrivateSettlementV1,
+            RegisterAtomicPrivateSettlementPrepareV1, RotatePaddedPrivateSettlementPoolPolicyV1,
         },
         settlement::{
             DvpIsi, FundFxCorridorEscrow, FxCorridorPolicy, FxCorridorPolicyRegistry, PvpIsi,
@@ -2101,6 +2102,12 @@ fn instruction_settlement_dataspace_target_with_stack(
     if let Some(activation) = any.downcast_ref::<ActivatePrivateSettlementPoolV1>() {
         return Ok(Some(activation.route.dataspace_id));
     }
+    if let Some(padded) = any.downcast_ref::<ActivatePaddedPrivateSettlementPoolV1>() {
+        return Ok(Some(padded.activation.route.dataspace_id));
+    }
+    if let Some(padded) = any.downcast_ref::<RotatePaddedPrivateSettlementPoolPolicyV1>() {
+        return Ok(Some(padded.rotation.route.dataspace_id));
+    }
     if any
         .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
         .is_some()
@@ -2317,6 +2324,12 @@ fn instruction_settlement_dataspace_target_with_world_and_stack<W: WorldReadOnly
     }
     if let Some(activation) = any.downcast_ref::<ActivatePrivateSettlementPoolV1>() {
         return Ok(Some(activation.route.dataspace_id));
+    }
+    if let Some(padded) = any.downcast_ref::<ActivatePaddedPrivateSettlementPoolV1>() {
+        return Ok(Some(padded.activation.route.dataspace_id));
+    }
+    if let Some(padded) = any.downcast_ref::<RotatePaddedPrivateSettlementPoolPolicyV1>() {
+        return Ok(Some(padded.rotation.route.dataspace_id));
     }
     if any
         .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
@@ -9365,13 +9378,7 @@ fn account_matches_literal_or_encoded(
     use iroha_data_model::account::address::AccountAddress;
     match AccountAddress::parse_encoded(pattern, None).and_then(|address| address.to_account_id()) {
         Ok(parsed) => Ok(parsed == *authority),
-        Err(error) => {
-            if cfg!(all(test, sumeragi_core_mutation = "HC40")) && error.is_decode_resource_limit()
-            {
-                return Ok(false);
-            }
-            account_pattern_refusal(error)
-        }
+        Err(error) => account_pattern_refusal(error),
     }
 }
 /// Only a completed parse refusal rules out a match. A missing key parser or
@@ -9379,6 +9386,9 @@ fn account_matches_literal_or_encoded(
 pub(crate) fn account_pattern_refusal(
     error: iroha_data_model::account::address::AccountAddressError,
 ) -> Result<bool, ExecutionDeferred> {
+    if cfg!(all(test, sumeragi_core_mutation = "HC40")) && error.is_decode_resource_limit() {
+        return Ok(false);
+    }
     crate::execution_attempt::account_address_refusal(error).map_or(Ok(false), Err)
 }
 fn account_matches(
@@ -10349,7 +10359,7 @@ mod sccp_routing_tests {
         let samples = SampleInstructions::all();
         assert_eq!(
             samples.len(),
-            11,
+            13,
             "the complete current SCCP instruction surface"
         );
         for (index, instruction) in samples.iter().enumerate() {

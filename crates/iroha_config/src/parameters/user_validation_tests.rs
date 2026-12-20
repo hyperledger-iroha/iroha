@@ -928,6 +928,9 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
         .expect("deterministic private key");
         let private_key = key_pair.private_key().clone();
         let canonical_private_key = ExposedPrivateKey(private_key.clone()).to_string();
+        let resolver = KeyPair::try_from_seed(vec![0x5a; 32], Algorithm::MlDsa87)
+            .expect("deterministic RAM-LFE signer");
+        let canonical_resolver_key = ExposedPrivateKey(resolver.private_key().clone()).to_string();
         let mut config = load_user_root(base_table());
         config.snapshot.signing_private_key = Some(private_key.clone());
         config.network.soranet_vpn.operator_account_id =
@@ -938,9 +941,9 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
         config.torii.ram_lfe = Some(super::ToriiRamLfe {
             programs: vec![super::ToriiRamLfeProgram {
                 program_id: "phone_retail".to_owned(),
-                secret_hex: "01020304".parse().expect("valid RAM-LFE secret"),
+                secret_hex: "01020304".repeat(8).parse().expect("valid RAM-LFE secret"),
                 hidden_program_hex: iroha_crypto::default_bfv_programmed_hidden_program(),
-                signer_private_key: private_key,
+                signer_private_key: resolver.private_key().clone(),
                 receipt_ttl_ms: None,
             }],
         });
@@ -964,6 +967,10 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
         for (subtree, debug) in debug_outputs {
             assert!(debug.contains("REDACTED"), "{subtree}: {debug}");
             assert!(
+                !debug.contains(&canonical_resolver_key),
+                "{subtree} leaked the resolver key"
+            );
+            assert!(
                 !debug.contains(&canonical_private_key),
                 "{subtree} leaked canonical private-key material: {debug}"
             );
@@ -979,6 +986,10 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
             ("actual RAM-LFE", format!("{:?}", actual.torii.ram_lfe)),
         ] {
             assert!(debug.contains("REDACTED"), "{subtree}: {debug}");
+            assert!(
+                !debug.contains(&canonical_resolver_key),
+                "{subtree} leaked the resolver key"
+            );
             assert!(
                 !debug.contains(&canonical_private_key),
                 "{subtree} leaked canonical private-key material: {debug}"

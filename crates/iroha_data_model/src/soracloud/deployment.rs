@@ -384,7 +384,7 @@ pub struct SoraServiceDeploymentStateV1 {
     /// Most recent rollout observation for the service.
     #[norito(required)]
     pub last_rollout: Option<SoraServiceRolloutStateV1>,
-    /// Authoritative hosted-service lease and prepaid economics, when this
+    /// Authoritative hosted-service lease and operator quota, when this
     /// deployment targets the HTTP service plane.
     #[norito(required)]
     pub service_lease: Option<SoraServiceLeaseStateV1>,
@@ -591,7 +591,7 @@ impl SoraServiceDeploymentStateV1 {
     }
     /// Validate that this authoritative state is bound to one exact active bundle.
     ///
-    /// Accumulated prepayment, deposit, and lease bounds intentionally remain
+    /// Cumulative quota ceilings, declared thresholds and lease bounds remain
     /// stateful across upgrades. Replica capacity, quota, unit prices, and the
     /// complete lease-volume shape are instead immutable inputs to accounting
     /// and must match the currently active admitted manifest exactly.
@@ -764,7 +764,7 @@ impl SoraServiceDeploymentStateV1 {
             .status_at(current_height, self.accounted_storage_bytes()?)
             .map(Some)
     }
-    /// Effective remaining prepaid runtime balance at the observed block height.
+    /// Effective remaining runtime quota at the observed block height.
     ///
     /// # Errors
     /// Returns a bounded-domain accounting error.

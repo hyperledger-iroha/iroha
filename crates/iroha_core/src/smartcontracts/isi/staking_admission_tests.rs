@@ -560,6 +560,105 @@ fn pending_rebind_requires_network_bound_replacement_peer_consent() {
 }
 
 #[test]
+fn missed_readiness_reentry_requires_fresh_owner_and_same_peer_consent() {
+    use crate::state::validator_committee::tests::{fixture_with_native_selection, outcome};
+    use iroha_crypto::SignatureOf;
+
+    let state = setup_state();
+    // The renewal reads the committed parent. Hydration must find the exact
+    // signed body for every hash before the successor overlay can open.
+    let leader = checked_keypair();
+    let mut hashes = Vec::with_capacity(20);
+    let mut history = state.block_hashes.block();
+    for height in 1..=20 {
+        let parent = ValidBlock::new_dummy_and_modify_header(leader.private_key(), |header| {
+            header.set_height(NonZeroU64::new(height).unwrap());
+            header.set_prev_block_hash(hashes.last().copied());
+        })
+        .commit_unchecked(crate::block::reserve_block_for_tests())
+        .unpack(|_| {});
+        let hash = parent.as_ref().hash();
+        state.kura().store_block(parent.into_shared()).unwrap();
+        history.push_for_tests(hash);
+        hashes.push(hash);
+    }
+    history.commit_for_tests();
+    let mut successor = block_header_with_height(21);
+    successor.set_prev_block_hash(hashes.last().copied());
+    let mut block = state.block(successor);
+    let mut stx = block.transaction_for_callback_testing();
+    let network = *stx.network_id();
+    let mut fixture = fixture_with_native_selection(4, network, hashes[8], [0x31; 32]);
+    let key = KeyPair::try_from_seed(vec![1; 32], Algorithm::BlsNormal).unwrap();
+    let peer = PeerId::new(key.public_key().clone());
+    let index = fixture
+        .transition
+        .preparation
+        .committee
+        .iter()
+        .position(|seat| seat.validator == peer)
+        .unwrap();
+    fixture.transition.readiness.remove(index);
+    fixture.transition.outcome = Some(outcome(&fixture, false));
+    crate::state::validator_committee::verify_progress(&fixture.world.view(), &fixture.transition)
+        .unwrap();
+    stx.world
+        .validator_committee_transitions
+        .insert(2, fixture.transition);
+    let owner = ALICE_ID.clone();
+    let id = (LaneId::SINGLE, owner.clone());
+    let waiting = PublicLaneValidatorRecord {
+        lane_id: LaneId::SINGLE,
+        validator: owner.clone(),
+        peer_id: peer.clone(),
+        stake_account: owner.clone(),
+        total_stake: 1_000_u64.into(),
+        self_stake: 1_000_u64.into(),
+        metadata: Metadata::default(),
+        status: PublicLaneValidatorStatus::AwaitingReadiness(2),
+        activation_height: 1,
+        election_exit_height: None,
+        deactivation_height: None,
+    };
+    stx.world
+        .public_lane_validators
+        .insert(id.clone(), waiting.clone());
+    assert!(validator_tenure_contains_height(&waiting, 31).unwrap());
+    assert!(!validator_election_eligible_at_height(&waiting, 31));
+    let renew = |cutoff| {
+        let consent = PublicLanePeerBindingAuthorization::renew_readiness(
+            network,
+            owner.clone(),
+            peer.clone(),
+            1,
+            cutoff,
+        );
+        RebindPublicLaneValidatorPeer::new(
+            LaneId::SINGLE,
+            owner.clone(),
+            peer.clone(),
+            SignatureOf::try_new(key.private_key(), &consent).unwrap(),
+        )
+    };
+    let ordinary = rebind_for_test(&stx, LaneId::SINGLE, &owner, &peer, &key);
+    assert!(ordinary.execute(&owner, &mut stx).is_err());
+    assert!(renew(hashes[18]).execute(&owner, &mut stx).is_err());
+    assert!(
+        renew(hashes[19])
+            .execute(&gen_account_in("nexus").0, &mut stx)
+            .is_err()
+    );
+    assert_eq!(stx.world.public_lane_validators.get(&id), Some(&waiting));
+    renew(hashes[19]).execute(&owner, &mut stx).unwrap();
+    let active = stx.world.public_lane_validators.get(&id).unwrap();
+    assert!(validator_election_eligible_at_height(active, 31));
+    assert_eq!(active.status, PublicLaneValidatorStatus::Active);
+    assert_eq!(active.peer_id, waiting.peer_id);
+    assert_eq!(active.activation_height, waiting.activation_height);
+    assert!(renew(hashes[19]).execute(&owner, &mut stx).is_err());
+}
+
+#[test]
 fn global_candidate_without_authenticated_schedule_fails_before_any_write() {
     let state = setup_state();
     let mut block = state.block(block_header_with_height(2));
@@ -734,7 +833,7 @@ fn participant_exit_and_unbonds_keep_reserved_custody_until_liability_ends() {
         validator_peer_id(&validator),
         validator.clone(),
         2000_u64.into(),
-        Metadata::default(),
+        delegation_fixture_terms(),
         fixture_registration_plan(&stx, lane_id, &validator, Quantity::from(2000_u64)),
     )
     .execute(&validator, &mut stx)
@@ -751,7 +850,7 @@ fn participant_exit_and_unbonds_keep_reserved_custody_until_liability_ends() {
         validator: validator.clone(),
         staker: delegator.clone(),
         amount: 100_u64.into(),
-        metadata: Metadata::default(),
+        metadata: delegation_fixture_terms(),
     }
     .execute(&delegator, &mut stx)
     .expect("delegation is admitted before the exit request");

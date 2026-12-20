@@ -9,7 +9,8 @@
 //! by the unchanged generation and a fresh, separately identified future attempt.
 //! In the complete rotation a departing seven-seat voter schedules its full bond for release and
 //! its operator then double-signs: the honest daemons admit the proof and slash one tenth of the
-//! pending principal to the signed sink. The remainder is withdrawn only after replacement and
+//! pending principal to the signed sink. The same owner separately nominates a returning
+//! validator. Its nomination and the slashed remainder are withdrawn only after replacement and
 //! liability expiry; every process then restarts and proves paid progress and consumed-plan
 //! rejection. A focused five-process case qualifies the same double-sign on a voter that stays
 //! bonded. Every validator boot and its original required broker must close successfully. Its
@@ -153,33 +154,121 @@ fn committee_read_retry_delay(error: &iroha::Error, remaining: Duration) -> Opti
     (delay < remaining).then_some(delay)
 }
 
-/// Retry only an explicitly refused public read; submitted transactions are never replayed.
+/// A ready future can finish its last poll after the timer expires. Check both
+/// sides of the read so that such a response cannot authorize the next step.
+async fn committee_observation_until<T>(
+    deadline: Instant,
+    read: impl Future<Output = T>,
+) -> Result<T> {
+    ensure!(
+        Instant::now() < deadline,
+        "committee status exceeded its original read deadline"
+    );
+    let response = tokio::time::timeout_at(deadline.into(), read)
+        .await
+        .wrap_err("committee status exceeded its original read deadline")?;
+    ensure!(
+        Instant::now() < deadline,
+        "committee status exceeded its original read deadline"
+    );
+    Ok(response)
+}
+
+#[tokio::test]
+async fn committee_observation_rejects_expired_dispatch_and_late_ready_response() -> Result<()> {
+    let mut dispatched = false;
+    assert!(
+        committee_observation_until(Instant::now(), async { dispatched = true })
+            .await
+            .is_err()
+    );
+    assert!(!dispatched);
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let late = committee_observation_until(deadline, async {
+        dispatched = true;
+        // Model a synchronous final poll that cannot yield to the outer timer.
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    })
+    .await;
+    assert!(dispatched && late.is_err());
+    assert_eq!(
+        committee_observation_until(Instant::now() + WAIT, async { SELECTION }).await?,
+        SELECTION
+    );
+    Ok(())
+}
+
+/// Retry only a rate-limited read. An in-time API refusal is observable data,
+/// while a missed deadline must never count as an expected refusal.
+async fn committee_read_until<T>(
+    deadline: Instant,
+    mut read: impl AsyncFnMut() -> iroha::Result<T>,
+) -> Result<iroha::Result<T>> {
+    loop {
+        let result = committee_observation_until(deadline, read()).await?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Err(error) = &result
+            && let Some(delay) = committee_read_retry_delay(error, remaining)
+        {
+            sleep(delay).await;
+            continue;
+        }
+        return Ok(result);
+    }
+}
+
 async fn read_validator_committee(
     client: &Client,
     target_epoch: u64,
 ) -> Result<iroha::data_model::nexus::ValidatorCommitteeStatusV1> {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        let result = tokio::time::timeout_at(
-            deadline,
-            client
-                .client()
-                .nexus()
-                .validator_committee(Some(target_epoch)),
-        )
+    let deadline = Instant::now() + WAIT;
+    let bounded = client.client().with_request_deadline(deadline);
+    Ok(committee_read_until(deadline, async || {
+        bounded
+            .nexus()
+            .validator_committee(Some(target_epoch))
+            .await
+    })
+    .await??)
+}
+
+#[tokio::test]
+async fn staking_read_distinguishes_timely_refusal_from_expired_observation() -> Result<()> {
+    let refusal = |status| iroha::Error::Api {
+        operation: "nexus.staking.prepare",
+        error: Box::new(iroha::ApiError::new(
+            status,
+            iroha_torii_shared::STAKING_PREPARATION_REFUSED_CODE,
+            "no funded reward entitlement is available to claim",
+        )),
+    };
+    let mut polls = 0;
+    let timely = committee_read_until(Instant::now() + WAIT, async || {
+        polls += 1;
+        Err::<(), _>(refusal(if polls == 1 { 429 } else { 409 }))
+    })
+    .await?;
+    assert_eq!(polls, 2);
+    assert_eq!(timely.unwrap_err().http_status(), Some(409));
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let late = committee_read_until(deadline, async || {
+        polls += 1;
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        Err::<(), _>(refusal(409))
+    })
+    .await;
+    assert_eq!(polls, 3);
+    assert!(late.is_err());
+    assert!(
+        committee_read_until(deadline, async || {
+            polls += 1;
+            Ok(())
+        })
         .await
-        .wrap_err("committee status exceeded its original read deadline")?;
-        match result {
-            Ok(status) => return Ok(status),
-            Err(error) => {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let Some(delay) = committee_read_retry_delay(&error, remaining) else {
-                    return Err(error.into());
-                };
-                sleep(delay).await;
-            }
-        }
-    }
+        .is_err()
+    );
+    assert_eq!(polls, 3);
+    Ok(())
 }
 
 #[test]
@@ -502,6 +591,7 @@ async fn prove_retained_successor_after_restart(
     })
     .await
     .wrap_err("restarted retained-generation finality worker failed")?;
+    verify_committee_observation(&chain, &restarted, cancelled, CUTOFF)?;
     let successor = chain
         .last()
         .ok_or_else(|| eyre!("retained generation did not certify its successor"))?;
@@ -518,25 +608,64 @@ async fn prove_retained_successor_after_restart(
             && current == &boundary.next,
         "restarted successor must use the exact retained generation and ordered original four seats"
     );
-    let block = successor.block();
+    verify_paid_successor(
+        &chain,
+        cutoff,
+        &cancelled.eligibility.xor_asset_definition_id,
+        Some(&transaction),
+    )?;
+    let fresh = read_validator_committee(admin, 3).await?;
+    verify_committee_observation(&chain, &fresh, replacement, TARGET_FIRST)?;
+    ensure!(
+        fresh.selected.as_ref().is_some_and(|row| {
+            row.transition.preparation == *replacement && row.transition.outcome.is_none()
+        }),
+        "retained-generation restart must preserve the exact fresh E+3 preparation"
+    );
+    Ok(())
+}
+
+/// Match the actual fee debit and signed input in a certified single-input block.
+fn verify_paid_input(
+    proof: &CertifiedBlock,
+    xor: &AssetDefinitionId,
+    submitted: Option<&SignedTransaction>,
+    rejection: Option<&str>,
+) -> Result<()> {
+    let block = proof.block();
+    let Some(input @ TransactionEntrypoint::External(transaction)) = block.network_entrypoint_at(0)
+    else {
+        return Err(eyre!("missing external paid work"));
+    };
     ensure!(
         block.network_entrypoint_count() == 1
-            && matches!(block.network_entrypoint_at(0),
-                Some(TransactionEntrypoint::External(input)) if input == &transaction),
-        "retained successor must execute exactly the newly signed paid input"
+            && submitted.is_none_or(|expected| transaction == expected),
+        "expected exactly the newly signed paid input"
     );
     let (_, output) = block
         .network_output_at(0)
-        .ok_or_else(|| eyre!("retained successor lost its paid Network output"))?;
+        .ok_or_else(|| eyre!("paid input lost its paid Network output"))?;
+    match (&output.result.0, rejection) {
+        (Ok(_), None) => {}
+        (Err(error), Some(reason)) if format!("{error:?}").contains(reason) => {}
+        _ => {
+            return Err(eyre!(
+                "unexpected paid execution outcome at height {}",
+                proof.height()
+            ));
+        }
+    }
     let receipt = output
         .result
         .nexus_fee_receipt()
-        .ok_or_else(|| eyre!("retained successor omitted actual fee settlement"))?;
+        .ok_or_else(|| eyre!("paid input omitted actual fee settlement"))?;
+    receipt
+        .validate_for_network_input(input, proof.height())
+        .map_err(|error| eyre!(error))?;
     ensure!(
-        output.result.0.is_ok()
-            && receipt.source_id == *Hash::from(transaction.hash_as_entrypoint()).as_ref()
-            && receipt.block_height == TARGET_FIRST
-            && receipt.fee_asset_id == cancelled.eligibility.xor_asset_definition_id
+        receipt.source_id == *Hash::from(transaction.hash_as_entrypoint()).as_ref()
+            && receipt.block_height == proof.height()
+            && receipt.fee_asset_id == *xor
             && receipt.debit_source
                 == iroha::data_model::nexus::FeeDebitSource::Account(
                     transaction.authority().clone()
@@ -546,16 +675,101 @@ async fn prove_retained_successor_after_restart(
                 iroha::data_model::block::consensus::NexusFeeSettlementV1::Burn
             )
             && !receipt.fee_amount.is_zero(),
-        "retained-generation progress must settle its separate actual XOR fee"
-    );
-    let fresh = read_validator_committee(admin, 3).await?;
-    ensure!(
-        fresh.selected.as_ref().is_some_and(|row| {
-            row.transition.preparation == *replacement && row.transition.outcome.is_none()
-        }),
-        "retained-generation restart must preserve the exact fresh E+3 preparation"
+        "progress must settle its separate actual XOR fee"
     );
     Ok(())
+}
+
+/// Join independently verified prefixes by certified result and compare the
+/// complete authorization, ordered roster, generation and installed beacon.
+fn verify_paid_successor(
+    chain: &[CertifiedBlock],
+    cutoff: &CertifiedBlock,
+    xor: &AssetDefinitionId,
+    submitted: Option<&SignedTransaction>,
+) -> Result<()> {
+    let index = usize::try_from(cutoff.height())?;
+    let successor = chain
+        .get(index)
+        .ok_or_else(|| eyre!("missing paid boundary successor"))?;
+    let boundary = cutoff
+        .commitment()
+        .schedule
+        .boundary
+        .as_ref()
+        .ok_or_else(|| eyre!("missing certified epoch boundary"))?;
+    ensure!(
+        index > 0
+            && chain[index - 1].id() == cutoff.id()
+            && chain[index - 1].block_hash() == cutoff.block_hash()
+            && successor.height() == cutoff.height() + 1
+            && successor.commitment().schedule.current == boundary.next,
+        "paid successor does not extend the exact certified epoch decision"
+    );
+    verify_paid_input(successor, xor, submitted, None)
+}
+
+/// Honest peers may store different exact quorums for the same certified result.
+/// Match the status attachment byte-for-byte against its own peer's verified prefix.
+fn verify_selection_attachment(
+    local_chain: &[CertifiedBlock],
+    selecting: &CertifiedBlock,
+    attachment: &NativeFinalityArtifact,
+) -> Result<()> {
+    let local = local_chain
+        .iter()
+        .find(|block| block.height() == selecting.height())
+        .ok_or_else(|| eyre!("missing local selecting certificate"))?;
+    ensure!(
+        local.id() == selecting.id() && local.block_hash() == selecting.block_hash(),
+        "committee selection differs across certified histories"
+    );
+    let artifact = NativeFinalityArtifact::from_block(local.block(), finality_limits())
+        .map_err(|error| eyre!(error))?;
+    ensure!(
+        &artifact == attachment,
+        "committee status must retain the exact local selecting certificate"
+    );
+    Ok(())
+}
+
+/// The status can predate the end of a retrieved prefix. Match both local
+/// artifacts at their own heights, including observations made before a paid successor.
+fn verify_committee_observation(
+    chain: &[CertifiedBlock],
+    status: &iroha::data_model::nexus::ValidatorCommitteeStatusV1,
+    frozen: &ValidatorCommitteePreparationV1,
+    observed: u64,
+) -> Result<()> {
+    let at = |height| {
+        chain
+            .iter()
+            .find(|block| block.height() == height)
+            .ok_or_else(|| eyre!("missing certified observation height {height}"))
+    };
+    let selecting = at(frozen.selection_height)?;
+    let latest = at(observed)?;
+    let selected = status
+        .selected
+        .as_ref()
+        .ok_or_else(|| eyre!("missing selected committee"))?;
+    ensure!(
+        status.network_id == frozen.network_id
+            && status.target_epoch == frozen.target_epoch
+            && selected.transition.preparation == *frozen
+            && NativeFinalityArtifact::from_block(latest.block(), finality_limits())
+                .map_err(|error| eyre!(error))?
+                == status.latest_finality,
+        "committee observation differs from its certified tip or frozen target"
+    );
+    verify_selection_attachment(chain, selecting, &selected.selecting_finality)?;
+    iroha_core::validator_committee_evidence::validate_validator_committee_selection_binding_v1(
+        &selected.transition,
+        selecting,
+        latest,
+        frozen.target_epoch,
+    )
+    .map_err(|error| eyre!(error))
 }
 
 fn ranked_target(
@@ -714,7 +928,7 @@ fn admit_candidates(
             peer_id: operator.peer.clone(),
             stake_account: operator.account.clone(),
             initial_stake: 2_000_u64.into(),
-            metadata: Metadata::default(),
+            metadata: committee_staking::nomination_terms()?,
             monetary_plan: PublicLaneMonetaryPlanV1 {
                 network_scope: PublicLaneMonetaryScopeV1::Network(network_id),
                 valid_until_height: SELECTION - 1,
@@ -793,9 +1007,17 @@ async fn advance_to_height_with_workload(
     target: u64,
     workload: Option<&rotation_payments::CustomerWorkload>,
 ) -> Result<()> {
-    advance_progress_window(network, voters, target, target, 0, workload)
-        .await
-        .map(|_| ())
+    advance_progress_window(
+        network,
+        voters,
+        target,
+        target,
+        0,
+        workload,
+        Instant::now() + WAIT,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Wait for every voter at the checkpoint while preserving the signed progress sequence.
@@ -806,9 +1028,9 @@ async fn advance_progress_window(
     target: u64,
     mut tick: u64,
     workload: Option<&rotation_payments::CustomerWorkload>,
+    deadline: Instant,
 ) -> Result<u64> {
     let peers = exact_process_roster(network, voters)?;
-    let deadline = Instant::now() + WAIT;
     let clients = peers
         .iter()
         .map(|peer| peer.client().client().clone())
@@ -1182,6 +1404,19 @@ fn finality_chain_from_proofs(
     Ok((journal, blocks))
 }
 
+fn verify_frozen_target(
+    next: &iroha::data_model::sumeragi::epoch::ValidatorEpochAuthorizationV1,
+    target: &ValidatorCommitteePreparationV1,
+) -> Result<()> {
+    ensure!(
+        (next.epoch, next.first_height, next.last_height)
+            == (target.target_epoch, target.first_height, target.last_height)
+            && next.transition_id == target.transition_id().map_err(|error| eyre!(error))?,
+        "boundary does not decide its frozen E+2 target"
+    );
+    Ok(())
+}
+
 // Both the original fresh reader and the growing journal run the same complete
 // native verifier. Earlier rows never acquire authority from being retained.
 fn authenticate_finality_journal(
@@ -1220,6 +1455,51 @@ fn authenticate_finality_journal(
         },
     )
     .map_err(|error| eyre!(error))?;
+    // Native journal verification authenticates each result and its parent.
+    // Also join the two distinct boundary certificates for every attempt,
+    // including later decisions while the slash liability runs down.
+    let mut frozen: Option<&ValidatorCommitteePreparationV1> = None;
+    for block in &blocks {
+        let schedule = &block.commitment().schedule;
+        let Some(boundary) = &schedule.boundary else {
+            continue;
+        };
+        let next = &boundary.next.authorization;
+        if let Some(target) = frozen {
+            target
+                .validate_against_preparing_authorization(&schedule.current.authorization)
+                .map_err(|error| eyre!(error))?;
+            verify_frozen_target(next, target)?;
+            match next.decision {
+                ValidatorEpochDecisionV1::Activate => {
+                    let session = target.beacon_session_id().map_err(|error| eyre!(error))?;
+                    ensure!(
+                        next.authority_generation == target.authority_generation
+                            && boundary.next.committee == target.committee
+                            && matches!(&next.beacon, iroha::data_model::sumeragi::epoch::BeaconEpochBindingV1::Installed(binding)
+                            if binding.session_id == session),
+                        "activation substituted the frozen generation, roster or beacon"
+                    );
+                }
+                ValidatorEpochDecisionV1::RetainAndCancel => {
+                    ensure!(
+                        boundary.next.committee == schedule.current.committee
+                            && next.authority_generation
+                                == schedule.current.authorization.authority_generation
+                            && next.beacon == schedule.current.authorization.beacon,
+                        "cancellation changed incumbent custody"
+                    );
+                }
+                _ => return Err(eyre!("pending target lacks a certified disposition")),
+            }
+        } else {
+            ensure!(
+                next.decision == ValidatorEpochDecisionV1::Retain,
+                "committee decision lacks a preceding selection certificate"
+            );
+        }
+        frozen = boundary.preparation.as_ref();
+    }
     ensure!(
         Instant::now() < deadline,
         "committee proof verification deadline elapsed"
@@ -1465,6 +1745,37 @@ struct PreparedRotation {
     dkg: DisposableRotationDkgOutput,
 }
 
+/// Bind a certified activation to the actual successful offline ceremony.
+#[cfg(unix)]
+fn verify_activation(
+    next: &iroha::data_model::sumeragi::epoch::ValidatorEpochContextV1,
+    frozen: &ValidatorCommitteePreparationV1,
+    prepared: &PreparedRotation,
+) -> Result<()> {
+    use iroha::data_model::sumeragi::epoch::BeaconEpochBindingV1;
+    let session = prepared.dkg.public_session.record();
+    let auth = &next.authorization;
+    ensure!(
+        auth.decision == ValidatorEpochDecisionV1::Activate
+            && auth.transition_id == frozen.transition_id().map_err(|error| eyre!(error))?
+            && auth.authority_generation == frozen.authority_generation
+            && auth.epoch == frozen.target_epoch
+            && auth.first_height == frozen.first_height
+            && auth.last_height == frozen.last_height
+            && next.committee == frozen.committee
+            && next
+                .committee
+                .iter()
+                .map(|seat| &seat.validator)
+                .eq(&prepared.target)
+            && matches!(&auth.beacon, BeaconEpochBindingV1::Installed(binding)
+                if binding.session_id == session.session_id
+                    && binding.transcript_hash == session.transcript_hash),
+        "certified activation differs from the frozen committee or its provisioned beacon"
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 fn genesis_current_custody(
     dkg: &DisposableGenesisDkgOutput,
@@ -1559,7 +1870,12 @@ fn prove_exact_target_readiness(
     output: &iroha_test_network::DisposableRotationSeatOutput,
     process: &NetworkPeer,
 ) -> Result<AdmitValidatorCommitteeSeatV1> {
-    let index = u32::from(output.signer_index - 1);
+    let index = u32::from(
+        output
+            .signer_index
+            .checked_sub(1)
+            .ok_or_else(|| eyre!("beacon share indices start at one"))?,
+    );
     let context = transition
         .readiness_context(index)
         .map_err(|error| eyre!(error))?;
@@ -1712,12 +2028,7 @@ async fn execute_rotation_preparation_with_workload(
     let latest = certified_chain
         .last()
         .ok_or_else(|| eyre!("missing observed native tip"))?;
-    ensure!(
-        NativeFinalityArtifact::from_block(latest.block(), finality_limits())
-            .map_err(|error| eyre!(error))?
-            == status.latest_finality,
-        "status source differs from authenticated native tip"
-    );
+    verify_committee_observation(&certified_chain, &status, preparation, observed)?;
     let current_roster = latest
         .commitment()
         .schedule
@@ -1923,6 +2234,7 @@ async fn execute_rotation_preparation_with_workload(
     .wrap_err("native custody evidence was not independently authorized")?;
     let mut prepared = Vec::with_capacity(target.len());
     let mut readiness_proofs = BTreeMap::new();
+    let mut submitted = Vec::with_capacity(target.len());
     for seat in &dkg.seats {
         if missing_custody == Some(&seat.validator) {
             fs::remove_file(&seat.pending_share_path)?;
@@ -1990,6 +2302,7 @@ async fn execute_rotation_preparation_with_workload(
         let admission = readiness_proofs
             .remove(&seat.validator)
             .ok_or_else(|| eyre!("prepared seat lost its exact public readiness proof"))?;
+        submitted.push(admission.readiness.clone());
         let owner = operators
             .get(&seat.validator)
             .ok_or_else(|| eyre!("prepared seat lacks a real owning operator"))?
@@ -2022,11 +2335,16 @@ async fn execute_rotation_preparation_with_workload(
         readiness_proofs.is_empty(),
         "target custody left an unsubmitted public readiness proof"
     );
+    submitted.sort_unstable_by_key(|proof| proof.validator_index);
     let readiness = read_validator_committee(&admin, target_epoch).await?;
     ensure!(
         readiness.selected.as_ref().is_some_and(|selected| {
-            selected.transition.readiness.len()
-                == target.len() - usize::from(missing_custody.is_some())
+            selected.transition.validate().is_ok()
+                && selected.transition.preparation == *preparation
+                && selected.transition.credentials == prepared_transition.credentials
+                && selected.transition.outcome.is_none()
+                && selected.transition.readiness == submitted
+                && submitted.len() == target.len() - usize::from(missing_custody.is_some())
         }),
         "on-chain seat readiness does not match actual provisioned target custody: epoch {target_epoch}, observer {}, expected {}, observed {:?}",
         admin.client().endpoint(),
@@ -2153,9 +2471,15 @@ async fn run_custody_or_activation_scenario(
         .map(iroha_test_network::NetworkPeer::id)
         .collect::<Vec<_>>();
     let survivors = if scenario == QualificationScenario::ActivateSevenThenReturnFour {
-        let survivors = first
+        // Include one consenting, newly registered operator for the nomination
+        // exit. The actual return roster still comes from the next paid election.
+        let nominee = first
             .target
             .iter()
+            .find(|peer| !genesis_voters.contains(*peer))
+            .ok_or_else(|| eyre!("the seven-seat election needs a new operator"))?;
+        let survivors = std::iter::once(nominee)
+            .chain(first.target.iter().filter(|peer| *peer != nominee))
             .take(4)
             .cloned()
             .collect::<BTreeSet<_>>();
@@ -2273,14 +2597,28 @@ async fn run_custody_or_activation_scenario(
             .is_some_and(|boundary| { boundary.preparation.as_ref() == Some(first_preparation) }),
         "the complete selected preparation must be frozen in the incumbent boundary QC"
     );
+    let xor = &first_preparation.eligibility.xor_asset_definition_id;
+    verify_paid_successor(&cutoff_chain, selection, xor, None)?;
+    let preparing = &selection
+        .commitment()
+        .schedule
+        .boundary
+        .as_ref()
+        .unwrap()
+        .next;
+    for block in &cutoff_chain[usize::try_from(SELECTION)?..] {
+        verify_equal_vote_context(block, genesis_voters)?;
+        ensure!(
+            block.commitment().schedule.current == *preparing,
+            "the entire preparation epoch must retain the selecting boundary's authority"
+        );
+    }
     let selection_status = read_validator_committee(admin, first_preparation.target_epoch).await?;
-    ensure!(
-        selection_status.selected.as_ref().is_some_and(|selected| {
-            NativeFinalityArtifact::from_block(selection.block(), finality_limits())
-                .is_ok_and(|artifact| artifact == selected.selecting_finality)
-        }),
-        "committee status must retain the exact authenticated selecting certificate"
-    );
+    let selected = selection_status
+        .selected
+        .as_ref()
+        .ok_or_else(|| eyre!("missing first transition"))?;
+    verify_committee_observation(&cutoff_chain, &selection_status, first_preparation, CUTOFF)?;
     let cutoff = cutoff_chain
         .last()
         .ok_or_else(|| eyre!("first cutoff lacks authenticated finality"))?;
@@ -2300,6 +2638,18 @@ async fn run_custody_or_activation_scenario(
                     .map_err(|error| eyre!(error))?,
         "first cutoff does not decide the exact frozen committee attempt"
     );
+    let terminal = &selected.transition;
+    terminal.validate().map_err(|error| eyre!(error))?;
+    ensure!(
+        terminal.preparation == *first_preparation
+            && terminal.outcome.as_ref() == Some(decision)
+            && terminal.credentials.as_ref().is_some_and(|credentials| {
+                credentials.beacon.session_id == first.dkg.public_session.record().session_id
+                    && credentials.beacon.transcript_hash
+                        == first.dkg.public_session.record().transcript_hash
+            }),
+        "terminal transition must match the selected attempt, DKG and certified disposition"
+    );
     if let Some(withheld) = missing {
         ensure!(
             decision.decision == ValidatorEpochDecisionV1::RetainAndCancel
@@ -2313,12 +2663,7 @@ async fn run_custody_or_activation_scenario(
                     == genesis_voters.iter().collect::<BTreeSet<_>>(),
             "one genuinely absent target custodian must force certified four-seat retention"
         );
-        let progress = read_validator_committee(admin, 2).await?;
-        let transition = &progress
-            .selected
-            .as_ref()
-            .ok_or_else(|| eyre!("terminal status lost the frozen attempt"))?
-            .transition;
+        let transition = terminal;
         ensure!(
             transition.readiness.len() == first.target.len() - 1
                 && !transition.readiness.iter().any(|row| {
@@ -2330,7 +2675,24 @@ async fn run_custody_or_activation_scenario(
                 && transition.outcome.as_ref() == Some(decision),
             "certified retention must name exactly the missing target custody seat"
         );
-        return prove_retained_successor_after_restart(
+        let next = snapshot
+            .preparation
+            .as_ref()
+            .ok_or_else(|| eyre!("remaining eligible pool must support the next draw"))?;
+        let available = pool
+            .iter()
+            .filter(|peer| *peer != &withheld)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            next.committee
+                .iter()
+                .map(|seat| seat.validator.clone())
+                .collect::<BTreeSet<_>>()
+                == ranked_target(next, &available, scenario.selected_seats()),
+            "a missing seat must skip the next draw without weakening the retained committee"
+        );
+        prove_retained_successor_after_restart(
             network,
             admin,
             genesis_voters,
@@ -2338,7 +2700,77 @@ async fn run_custody_or_activation_scenario(
             cutoff,
             signed_genesis_hash,
         )
-        .await;
+        .await?;
+        // A fresh same-peer consent is valid only for the certified cancellation.
+        // Keep the original paid successor and submit this separately after restart.
+        let owner = operators
+            .get(&withheld)
+            .ok_or_else(|| eyre!("missing withheld operator"))?;
+        let activation = if genesis_voters.contains(&withheld) {
+            1
+        } else {
+            TARGET_FIRST
+        };
+        let consent =
+            iroha::data_model::isi::staking::PublicLanePeerBindingAuthorization::renew_readiness(
+                network.network_id(),
+                owner.account.clone(),
+                withheld.clone(),
+                activation,
+                cutoff.block_hash(),
+            );
+        let renew = iroha::data_model::isi::staking::RebindPublicLaneValidatorPeer::new(
+            LaneId::SINGLE,
+            owner.account.clone(),
+            withheld,
+            SignatureOf::try_new(owner.consensus_key.private_key(), &consent)?,
+        );
+        let applied =
+            committee_staking::submit_signed(&owner.client, renew.clone().into(), true).await?;
+        let replay = committee_staking::submit_signed(&owner.client, renew.into(), false).await?;
+        let (_, renewed) = read_on_dedicated_thread({
+            let admin = admin.clone();
+            let network_id = network.network_id();
+            move || {
+                read_contiguous_finality_chain(
+                    &admin,
+                    network_id,
+                    signed_genesis_hash,
+                    TARGET_FIRST + 2,
+                    root_scope,
+                )
+            }
+        })
+        .await
+        .wrap_err("readiness renewal history worker failed")?;
+        verify_paid_successor(&renewed, cutoff, xor, None)?;
+        for (block, transaction, rejection) in [
+            (&renewed[usize::try_from(TARGET_FIRST)?], &applied, None),
+            (
+                &renewed[usize::try_from(TARGET_FIRST + 1)?],
+                &replay,
+                Some("replacement peer signature does not authorize"),
+            ),
+        ] {
+            verify_equal_vote_context(block, genesis_voters)?;
+            ensure!(
+                block.commitment().schedule.current == snapshot.next,
+                "renewal changed the retained authority"
+            );
+            verify_paid_input(block, xor, Some(transaction), rejection)?;
+        }
+        for (epoch, frozen) in [(2, first_preparation), (3, next)] {
+            let status = read_validator_committee(admin, epoch).await?;
+            verify_committee_observation(&renewed, &status, frozen, TARGET_FIRST + 2)?;
+            ensure!(
+                status.selected.as_ref().is_some_and(|row| {
+                    row.transition.preparation == *frozen
+                        && row.transition.outcome.as_ref() == (epoch == 2).then_some(decision)
+                }),
+                "readiness renewal changed a certified selection or cancellation"
+            );
+        }
+        return Ok(());
     }
     ensure!(
         decision.decision == ValidatorEpochDecisionV1::Activate
@@ -2352,7 +2784,18 @@ async fn run_custody_or_activation_scenario(
                 == first.target,
         "complete seven-seat custody must activate as one certified boundary effect"
     );
+    verify_activation(&snapshot.next, first_preparation, &first)?;
     advance_to_height(network, &first.target, TARGET_FIRST).await?;
+    // Progress waits for the current voters. The original admin ingress
+    // may now be an observer. Read through a voter on both paid rosters.
+    let survivor = survivors
+        .as_ref()
+        .and_then(BTreeSet::first)
+        .ok_or_else(|| eyre!("missing return voter for history reads"))?;
+    let ingress = exact_process_roster(network, std::slice::from_ref(survivor))?[0];
+    let admin = &rebind_blocking_client(admin, |builder| {
+        builder.torii_url = ingress.client().client().endpoint().clone();
+    });
     let (_, activated_chain) = read_on_dedicated_thread({
         let admin = admin.clone();
         let network_id = network.network_id();
@@ -2368,6 +2811,7 @@ async fn run_custody_or_activation_scenario(
     })
     .await
     .wrap_err("seven-seat activation finality worker failed")?;
+    verify_paid_successor(&activated_chain, cutoff, xor, None)?;
     let seven = activated_chain
         .last()
         .ok_or_else(|| eyre!("seven-seat activation lacks finality"))?;
@@ -2413,7 +2857,9 @@ async fn run_custody_or_activation_scenario(
         .map(|seat| seat.validator.clone())
         .collect::<BTreeSet<_>>();
     ensure!(
-        return_preparation.selection_height == CUTOFF
+        snapshot.preparation.as_ref() == Some(&return_preparation)
+            && return_preparation.eligibility == first_preparation.eligibility
+            && return_preparation.selection_height == CUTOFF
             && return_preparation.target_epoch == 3
             && return_preparation.first_height == TARGET_LAST + 1
             && return_preparation.authority_generation == 2
@@ -2437,13 +2883,19 @@ async fn run_custody_or_activation_scenario(
         signed_genesis_hash,
     )
     .await?;
+    let nominee = return_target
+        .difference(genesis_voters)
+        .next()
+        .and_then(|peer| operators.get(peer))
+        .ok_or_else(|| eyre!("the nomination requires an opted-in returning validator"))?;
+    let nomination = lifecycle.schedule_nomination_exit(nominee).await?;
     // The departing voter's operator double-signs while its whole bond is pending release.
     // The one candidate the election never seated lends its stopped process's transport.
     let unseated = pool
         .difference(&seven_set)
         .next()
         .ok_or_else(|| eyre!("candidate pool has no unseated process"))?;
-    lifecycle
+    let offence = lifecycle
         .double_sign_while_unbonding(network, admin, &first.target, unseated, SLASHING_DELAY)
         .await?;
     let seven_current = prepared_current_custody(&first.prepared)?;
@@ -2464,7 +2916,7 @@ async fn run_custody_or_activation_scenario(
         second.target.len() == 4 && second.prepared.len() == 4,
         "return attempt must prove all four target custodians"
     );
-    lifecycle.verify_retained_after_restart().await?;
+    Box::pin(lifecycle.verify_retained_after_restart(network, &offence)).await?;
     let second_cutoff = TARGET_LAST;
     advance_to_height(network, &first.target, second_cutoff).await?;
     let (_, return_chain) = read_on_dedicated_thread({
@@ -2526,6 +2978,7 @@ async fn run_custody_or_activation_scenario(
                 == second.target,
         "seven-seat exact quorum did not certify the independently prepared four-seat return"
     );
+    verify_activation(&return_snapshot.next, &return_preparation, &second)?;
     let four_first = second_cutoff + 1;
     advance_to_height(network, &second.target, four_first).await?;
     let (_, four_chain) = read_on_dedicated_thread({
@@ -2543,6 +2996,32 @@ async fn run_custody_or_activation_scenario(
     })
     .await
     .wrap_err("four-seat return finality worker failed")?;
+    verify_paid_successor(&four_chain, return_boundary, xor, None)?;
+    let terminal = read_validator_committee(admin, 3).await?;
+    let selected = terminal
+        .selected
+        .as_ref()
+        .ok_or_else(|| eyre!("missing return transition"))?;
+    verify_selection_attachment(&four_chain, cutoff, &selected.selecting_finality)?;
+    verify_committee_observation(&four_chain, &terminal, &return_preparation, four_first)?;
+    selected
+        .transition
+        .validate()
+        .map_err(|error| eyre!(error))?;
+    ensure!(
+        selected.transition.preparation == return_preparation
+            && selected.transition.outcome.as_ref() == Some(return_decision)
+            && selected
+                .transition
+                .credentials
+                .as_ref()
+                .is_some_and(|credentials| {
+                    credentials.beacon.session_id == second.dkg.public_session.record().session_id
+                        && credentials.beacon.transcript_hash
+                            == second.dkg.public_session.record().transcript_hash
+                }),
+        "four-seat activation must reproduce the original selection and target session"
+    );
     let four = four_chain
         .last()
         .ok_or_else(|| eyre!("four-seat return lacks finality"))?;
@@ -2556,7 +3035,15 @@ async fn run_custody_or_activation_scenario(
             == 2,
         "4→7→4 did not complete the second authenticated signing generation"
     );
-    Box::pin(lifecycle.complete_withdrawal(network, &second.target, &return_target)).await?;
+    Box::pin(lifecycle.complete_withdrawal(
+        network,
+        admin,
+        &second.target,
+        &return_target,
+        nomination,
+        &offence,
+    ))
+    .await?;
     Ok(())
 }
 
@@ -2617,6 +3104,9 @@ async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<(
         "staking must use real genesis-pinned XOR"
     );
     npos.validate().map_err(|error| eyre!(error))?;
+    let eligibility =
+        iroha::data_model::nexus::ValidatorElectionPolicyV1::from_npos_parameters(&npos)
+            .map_err(|error| eyre!(error))?;
     let builder = NetworkBuilder::new()
         .with_peers(4)
         .with_max_validator_capacity(7)
@@ -2848,6 +3338,7 @@ async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<(
             .collect::<BTreeSet<_>>();
         ensure!(
             preparation.network_id == network_id
+                && preparation.eligibility == eligibility
                 && preparation.selection_epoch == 0
                 && preparation.selection_height == SELECTION
                 && preparation.target_epoch == 2
@@ -3038,6 +3529,96 @@ fn exact_quorum_uses_only_three_f_plus_one_equal_vote_geometry() {
 }
 
 #[test]
+fn frozen_target_binds_epoch_height_interval_and_transition_id() -> Result<()> {
+    use iroha::data_model::nexus::ValidatorCommitteeTransitionV1;
+    use norito::codec::DecodeAll as _;
+
+    let encoded = include_str!("../../fixtures/validator_staking/norito_v1.tsv")
+        .lines()
+        .find_map(|line| line.strip_prefix("committee_transition\t"))
+        .expect("committee transition fixture");
+    let bytes = hex::decode(encoded)?;
+    let transition = ValidatorCommitteeTransitionV1::decode_all(&mut bytes.as_slice())?;
+    let target = transition.preparation;
+    let mut next = transition.outcome.expect("activation fixture");
+    // The SDK wire fixture uses a placeholder ID. Bind it to this exact preparation.
+    next.transition_id = target.transition_id().map_err(|error| eyre!(error))?;
+    verify_frozen_target(&next, &target)?;
+    let mut changed = [next; 4];
+    changed[0].epoch = target.selection_epoch;
+    changed[1].first_height += 1;
+    changed[2].last_height -= 1;
+    changed[3].transition_id[0] ^= 1;
+    for other in changed {
+        assert!(verify_frozen_target(&other, &target).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn selection_attachment_binds_local_quorum_and_common_certified_result() -> Result<()> {
+    use iroha::data_model::block::CommitCertificate;
+    use iroha_core::{
+        state::{StateReadOnly as _, World},
+        sumeragi::{
+            finality::build_proof,
+            test_chain::{CertifiedTestChain, Signers, TestChainConfig},
+        },
+    };
+
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 10_000))
+        .map_err(|error| eyre!("native fixture startup failed: {error:?}"))?;
+    chain.commit_at(10_001, Vec::new());
+    let view = chain.state().view();
+    let deadline = Instant::now() + WAIT;
+    let (mut journal, original) = finality_chain_from_proofs(
+        view.chain_id(),
+        chain.network_id(),
+        chain.genesis().hash(),
+        2,
+        deadline,
+        |height| Ok(build_proof(&view, height.get())?),
+        chain.root_scope(),
+    )?;
+    let retained = &original[1];
+    let original_qc = retained.commit_qc().unwrap();
+    let other = chain.commit_qc(
+        2,
+        original_qc.block_hash,
+        original_qc.result,
+        Signers::LastThree,
+    );
+    assert_ne!(other.signers, original_qc.signers);
+    let mut block = journal.blocks[1]
+        .decode_block(finality_limits())
+        .map_err(|error| eyre!(error))?;
+    let certificate = block.commit_certificate().unwrap();
+    block.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
+        certificate.consensus_header().to_vec(),
+        norito::encode_canonical(&other)?,
+        certificate.result_preimage().to_vec(),
+        certificate.availability().to_vec(),
+    )));
+    let alternate = NativeFinalityArtifact::from_block(&block, finality_limits())
+        .map_err(|error| eyre!(error))?;
+    let first = std::mem::replace(&mut journal.blocks[1], alternate);
+    assert_ne!(first, journal.blocks[1]);
+    let local = authenticate_finality_journal(
+        &journal,
+        view.chain_id(),
+        chain.network_id(),
+        2,
+        deadline,
+        chain.root_scope(),
+    )?;
+    verify_selection_attachment(&local, retained, &journal.blocks[1])?;
+    assert!(verify_selection_attachment(&local[..1], retained, &journal.blocks[1]).is_err());
+    assert!(verify_selection_attachment(&local, retained, &first).is_err());
+    assert!(verify_selection_attachment(&original, &local[1], &journal.blocks[1]).is_err());
+    Ok(())
+}
+
+#[test]
 fn committee_history_public_proofs_require_the_exact_genesis_anchored_prefix() -> Result<()> {
     use iroha_core::{
         state::{StateReadOnly as _, World},
@@ -3079,6 +3660,10 @@ fn committee_history_public_proofs_require_the_exact_genesis_anchored_prefix() -
     let (journal, certified) = result?;
     assert_eq!(requested, [1, 2, 3]);
     assert_eq!(certified.len(), 3);
+    let xor = TAIRA_XOR.parse()?;
+    assert!(verify_paid_input(&certified[1], &xor, None, None).is_err());
+    assert!(verify_paid_successor(&certified, &certified[1], &xor, None).is_err());
+    assert!(verify_paid_successor(&certified, &certified[2], &xor, None).is_err());
     for (artifact, proof) in journal.blocks.iter().zip(&proofs) {
         assert_eq!(artifact.block_wire, proof.block_wire);
     }

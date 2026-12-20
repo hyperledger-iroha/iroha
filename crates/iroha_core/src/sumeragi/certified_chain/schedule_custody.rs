@@ -20,7 +20,7 @@ fn prefix_slot_bytes() -> Option<usize> {
 
 /// One genesis committee, the target and a gap, and the old and new
 /// three-slot prefixes. This also covers the reverse walk's two outcomes.
-pub(crate) fn retained_schedule_bytes() -> Option<usize> {
+pub(super) fn retained_schedule_bytes() -> Option<usize> {
     let committee = query_reader::maximum_committee_bytes()?;
     let prefix = committee
         .checked_mul(PREFIX_SLOTS)?
@@ -94,4 +94,17 @@ pub(super) fn check_outcome(outcome: &ScheduleOutcome) -> Check {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn committee_backing_accepts_the_limit_and_refuses_overflow() {
+        let maximum = query_reader::maximum_committee_bytes().unwrap();
+        check_committee(Some(maximum)).unwrap();
+        assert!(check_committee(None).is_err());
+        assert!(check_committee(Some(maximum + 1)).is_err());
+    }
 }

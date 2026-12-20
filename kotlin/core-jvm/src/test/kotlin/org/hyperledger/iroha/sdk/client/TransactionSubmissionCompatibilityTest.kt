@@ -29,6 +29,7 @@ import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder
 
 class TransactionSubmissionCompatibilityTest {
     @Test
@@ -248,6 +249,42 @@ class TransactionSubmissionCompatibilityTest {
     }
 
     @Test
+    fun `failure observers preserve entrypoint dispatch errors and staged transactions`() {
+        val staged = SignedTransaction(
+            byteArrayOf(34), ByteArray(64) { 2 }, TestEd25519Keys.witness(3), "staged",
+        )
+        for (status in listOf(null, 422)) {
+            val cause = IOException("reset")
+            val executor = SubmissionFailureExecutor(cause, synchronous = false, dispatchPost = true)
+            val queue = MemoryPendingQueue().apply { enqueue(staged) }
+            val observerError = IOException("telemetry unavailable")
+            val config = ClientConfig.builder()
+                .setBaseUri(URI.create("https://torii.example"))
+                .setPendingQueue(queue)
+                .addObserver(object : ClientObserver {
+                    override fun onFailure(request: TransportRequest, error: Throwable) {
+                        throw observerError
+                    }
+                })
+                .build()
+            HttpClientTransport(executor, config).use { client ->
+                val future = client.submitTransactionEntrypoint(byteArrayOf(1, 2, 3))
+                if (status == null) {
+                    executor.postResult.completeExceptionally(cause)
+                } else {
+                    executor.postResult.complete(TransportResponse.builder().setStatusCode(status).build())
+                }
+                val error = checkNotNull(assertFailsWith<CompletionException> { future.join() }.cause)
+                if (status == null) assertSame(cause, error)
+                else assertEquals(status, assertIs<ToriiApiException>(error).status)
+                assertSame(observerError, error.suppressed.single())
+                assertOnePostAttempt(executor, "/v1/pipeline/transaction-entrypoints", dispatched = true)
+                assertSame(staged, queue.drain().single())
+            }
+        }
+    }
+
+    @Test
     fun `cancelled transport future remains ambiguous after one signed dispatch`() {
         val transaction = sampleTransaction(33)
         val executor = SubmissionFailureExecutor(
@@ -457,12 +494,15 @@ class TransactionSubmissionCompatibilityTest {
             if (postResponses.isNotEmpty()) {
                 lastPostStatus = postResponses.removeFirst()
             }
-            return CompletableFuture.completedFuture(
-                TransportResponse.builder()
-                    .setStatusCode(lastPostStatus)
-                    .setBody(byteArrayOf())
-                    .build(),
-            )
+            val response = TransportResponse.builder().setStatusCode(lastPostStatus)
+            if (lastPostStatus == 202 && request.uri.path.endsWith("/v1/pipeline/transactions") &&
+                request.headers["Content-Type"]?.singleOrNull() == "application/x-norito"
+            ) {
+                val hash = SignedTransactionHasher.hashHex(SignedTransactionEncoder.decodeVersioned(request.body))
+                response.addHeader("x-iroha-entrypoint-hash", hash)
+                response.addHeader("x-iroha-signed-transaction-hash", hash)
+            }
+            return CompletableFuture.completedFuture(response.build())
         }
     }
 

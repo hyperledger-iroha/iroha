@@ -85,9 +85,9 @@ class RetainedReleaseTests(unittest.TestCase):
                                   identity=owner.identity(info), allocated_bytes=info.st_blocks * 512,
                                   parent_identity=owner.identity(self.bins.stat())[:2]))
         ref = lambda name: dict(path=str(self.root / name), sha256="a" * 64)
-        self.plan = dict(schema=owner.SCHEMA, provider="macstadium-dublin",
-            controller=dict(commit="b" * 40, signer="C" * 40), guest_ssh={}, backing_ssh={},
-            backing_path=str(self.root), deployment=ref("deployment.json"), current_inventory=ref("assembly94/inventory.json"),
+        self.plan = dict(schema=owner.SCHEMA, provider="ovh",
+            controller=dict(commit="b" * 40, signer="C" * 40), guest_ssh={}, edge_ssh={},
+            deployment=ref("deployment.json"), current_inventory=ref("assembly94/inventory.json"),
             units=[dict(path=f"/etc/systemd/system/iroha3d-taira-validator-{i}.service", sha256="d" * 64) for i in range(1, 5)],
             releases=[{name: ref(name + ".json") for name in ("inventory", "terminal", "binary_manifest", "source_manifest")}])
         self.deployment = dict(runtime_root=str(self.root))
@@ -518,22 +518,25 @@ class RetainedReleaseTests(unittest.TestCase):
         self.assertIn("/retained/binary", protected)
         self.assertEqual(probe.call_count, 4)
 
-    def test_backing_demand_mirrors_guest_then_adds_physical_reserve(self):
-        with patch.object(owner.sys, "platform", "darwin"), patch.object(owner, "send_frame") as send:
-            owner.remote(dict(operation="backing-capacity", path=str(self.root), bytes=owner.RESERVE + 1024))
-        result = send.call_args.args[1]
-        self.assertTrue(result["passed"])
-        self.assertEqual(result["filesystems"][0]["required_bytes"], owner.RESERVE * 2 + 1024)
+    def test_retirement_requires_ovh_deployment_and_validator_and_edge_bindings(self):
+        plan = self.plan
+        self.assertEqual(owner.validate_plan(plan)["provider"], "ovh")
+        for change in ({"provider": "macstadium-dublin"}, {"backing_path": "/old"}):
+            with self.assertRaisesRegex(ValueError, "closed approved plan"):
+                owner.validate_plan(dict(plan, **change))
+        value = dict(self.deployment, provider="ovh", guest_ssh={}, edge_ssh={},
+                     state_root="/state", config_root="/config", current={}, roles=[])
+        with patch.object(owner, "pin_json", return_value=value):
+            owner.deployment_projection(plan)
+        for change in ({"provider": "macstadium-dublin"}, {"backing_ssh": {}}, {"edge_ssh": {"other": 1}}):
+            with patch.object(owner, "pin_json", return_value=dict(value, **change)), self.assertRaisesRegex(
+                    ValueError, "route binding differs"):
+                owner.deployment_projection(plan)
 
-    def test_binary_backing_demand_has_its_own_fixed_operating_reserve(self):
-        with patch.object(owner.sys, "platform", "darwin"), patch.object(owner, "send_frame") as send:
-            owner.remote(dict(operation="binary-retirement-backing-capacity", path=str(self.root),
-                              bytes=owner.RETIRE_GUEST_RESERVE + 1024))
-        result = send.call_args.args[1]
-        self.assertTrue(result["passed"])
-        self.assertEqual(result["filesystems"][0]["required_bytes"],
-                         owner.RETIRE_GUEST_RESERVE + owner.RETIRE_BACKING_RESERVE + 1024)
-        self.assertEqual(owner.RESERVE, 256 * 1024**2, "archive/shared default is unchanged")
+    def test_retirement_refuses_non_ovh_architecture_before_assembly(self):
+        with patch.object(owner.sys, "platform", "linux"), patch.object(owner.platform, "machine", return_value="aarch64"), \
+             patch.object(owner.os, "geteuid", return_value=0), self.assertRaisesRegex(ValueError, "x86_64"):
+            owner.remote(dict(operation="retire"))
 
     def test_maximum_enforced_metadata_fits_each_binary_operating_reserve(self):
         maximum = copy.deepcopy(self.admission)
@@ -545,7 +548,6 @@ class RetainedReleaseTests(unittest.TestCase):
         plan, _ = owner.retirement_capacity(maximum, "0" * 64)
         self.assertEqual(plan["allocations"][0]["bytes"], 26_435_428)
         self.assertLess(plan["allocations"][0]["bytes"], owner.RETIRE_GUEST_RESERVE)
-        self.assertLess(plan["allocations"][0]["bytes"], owner.RETIRE_BACKING_RESERVE)
         maximum["rows"][0]["padding"] += "x"
         with self.assertRaisesRegex(ValueError, "intent exceeds"):
             owner.retirement_capacity(maximum, "0" * 64)

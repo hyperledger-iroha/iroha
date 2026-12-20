@@ -428,7 +428,7 @@ impl Inner {
             .any(|member| member.peer.public_key() == inputs.key_pair.public_key());
         let transactions = member.then(|| {
             Arc::new(QueueLaneTransactions::new(
-                record.lane,
+                record,
                 Arc::clone(&inputs.queue),
                 Arc::clone(&inputs.state),
                 iroha_primitives::time::TimeSource::new_system(),

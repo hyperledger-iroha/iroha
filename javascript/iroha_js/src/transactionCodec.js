@@ -1335,6 +1335,11 @@ function normalizeTransactionInputTail(
   rejectLegacyFeeMetadata(metadata);
   const feePayment = normalizeFeePayment(input.feePayment, authority);
   validateFeePayment?.(feePayment);
+  return { feePayment, metadata, ...normalizeTransactionTiming(input) };
+}
+
+/** Resolve timing once for the wire encoder and Nexus draft builders. */
+export function normalizeTransactionTiming(input) {
   const creationTimeMs = normalizeUnsigned(
     input.creationTimeMs ?? Date.now(),
     UINT64_MAX,
@@ -1349,7 +1354,7 @@ function normalizeTransactionInputTail(
   const nonce = normalizeOptionalUnsigned(input.nonce, UINT32_MAX, "nonce", {
     nonZero: true,
   });
-  return { feePayment, metadata, creationTimeMs, ttlMs, nonce };
+  return { creationTimeMs, ttlMs, nonce };
 }
 
 function encodeCanonicalInstructionBox(instruction, context, networkPrefix, authority) {

@@ -2,19 +2,9 @@
 
 use super::*;
 use crate::execution_attempt::{ExecutionAttemptError, ExecutionDeferred};
-use iroha_allocation::{
-    AllocationCharge, AllocationRefusal, AllocationReservation, ChargedBuffer, ChargedBufferError,
-};
-use iroha_data_model::asset::{AssetBalanceScope, AssetDefinitionId};
+use iroha_allocation::{AllocationRefusal, AllocationReservation, ChargedBufferError};
 use iroha_primitives::numeric::{ChargedQuantity, QuantityAccumulator, QuantityBackingError};
 use std::alloc::Layout;
-
-/// An asset identifier and the original charges of every nested account backing.
-/// Field order destroys the value before refunding its immutable clone's ledger.
-pub(in crate::smartcontracts::isi) struct FundedAssetId {
-    value: AssetId,
-    _charges: ChargedBuffer<AllocationCharge>,
-}
 
 fn refuse(message: &'static str) -> Error {
     Error::InvariantViolation(message.into())
@@ -38,55 +28,7 @@ pub(in crate::smartcontracts::isi) fn buffer_error(
     }
 }
 
-fn account_error(tx: &StateTransaction<'_, '_>, error: norito::core::DecodeAttemptError) -> Error {
-    tx.world.attempt_error_to_instruction_error(
-        crate::execution_attempt::canonical_decode_attempt_error(error, |_| {
-            refuse("invalid SCCP preflight account clone")
-        }),
-    )
-}
-
-/// Exact immutable account-clone geometry, inspected without allocating a prefix.
-#[derive(Clone, Copy)]
-pub(in crate::smartcontracts::isi) struct AccountClonePlan<'account> {
-    account: &'account AccountId,
-    count: usize,
-    bytes: usize,
-}
-
-impl<'account> AccountClonePlan<'account> {
-    pub(in crate::smartcontracts::isi) fn new(
-        tx: &StateTransaction<'_, '_>,
-        account: &'account AccountId,
-    ) -> Result<Self, Error> {
-        let mut count = Some(0_usize);
-        let mut bytes = Some(0_usize);
-        norito::core::classify_decode_attempt(|| {
-            account.for_each_admission_clone_layout(|layout| {
-                count = count.and_then(|value| value.checked_add(1));
-                bytes = bytes.and_then(|value| value.checked_add(layout.size()));
-            })
-        })
-        .map_err(|error| account_error(tx, error))?;
-        let count = count.ok_or_else(|| local(tx, AllocationRefusal::DemandOverflow))?;
-        let ledger = Layout::array::<AllocationCharge>(count)
-            .map_err(|_| local(tx, AllocationRefusal::DemandOverflow))?;
-        let bytes = bytes
-            .and_then(|value| value.checked_add(ledger.size()))
-            .ok_or_else(|| local(tx, AllocationRefusal::DemandOverflow))?;
-        Ok(Self {
-            account,
-            count,
-            bytes,
-        })
-    }
-
-    pub(in crate::smartcontracts::isi) fn bytes(&self) -> usize {
-        self.bytes
-    }
-}
-
-pub(in crate::smartcontracts::isi) fn add_preflight_demand(
+fn add_preflight_demand(
     tx: &StateTransaction<'_, '_>,
     demand: &mut usize,
     bytes: usize,
@@ -97,7 +39,7 @@ pub(in crate::smartcontracts::isi) fn add_preflight_demand(
     Ok(())
 }
 
-pub(in crate::smartcontracts::isi) fn reserve_preflight(
+fn reserve_preflight(
     tx: &StateTransaction<'_, '_>,
     bytes: usize,
 ) -> Result<AllocationReservation, Error> {
@@ -106,106 +48,6 @@ pub(in crate::smartcontracts::isi) fn reserve_preflight(
         .allocation_budget()
         .try_reserve_bytes(bytes)
         .map_err(|error| local(tx, error))
-}
-
-impl FundedAssetId {
-    pub(in crate::smartcontracts::isi) fn new(
-        tx: &StateTransaction<'_, '_>,
-        definition: &AssetDefinitionId,
-        account: &AccountId,
-        scope: AssetBalanceScope,
-    ) -> Result<Self, Error> {
-        let plan = AccountClonePlan::new(tx, account)?;
-        let mut reservation = reserve_preflight(tx, plan.bytes())?;
-        Self::from_reservation(tx, definition, plan, scope, &mut reservation)
-    }
-
-    pub(in crate::smartcontracts::isi) fn from_reservation(
-        tx: &StateTransaction<'_, '_>,
-        definition: &AssetDefinitionId,
-        plan: AccountClonePlan<'_>,
-        scope: AssetBalanceScope,
-        reservation: &mut AllocationReservation,
-    ) -> Result<Self, Error> {
-        let budget = tx.world.sccp_committee_generations.allocation_budget();
-        if !reservation.belongs_to(budget) {
-            return Err(local(
-                tx,
-                ivm::error::ExecutionDeferral::LocalInvariantViolation,
-            ));
-        }
-        // SPEC: §13.4 HC973 retains real account backing and charges but replaces
-        // only their original pool. Consume the original account slice so the
-        // same aggregate inventory still closes; quantities retain their pool.
-        #[cfg(all(test, sumeragi_core_mutation = "HC973"))]
-        {
-            let substituted = iroha_allocation::AllocationBudget::new(budget.limit_bytes());
-            let mut replacement = substituted
-                .try_reserve_bytes(plan.bytes())
-                .map_err(|error| local(tx, error))?;
-            let slice = Layout::from_size_align(plan.bytes(), 1)
-                .map_err(|_| local(tx, AllocationRefusal::DemandOverflow))?;
-            let unused = reservation
-                .try_split(slice)
-                .map_err(|_| refuse("SCCP preflight account reservation mismatch"))?;
-            drop(unused);
-            return Self::construct(tx, definition, plan, scope, &mut replacement);
-        }
-        #[cfg(not(all(test, sumeragi_core_mutation = "HC973")))]
-        Self::construct(tx, definition, plan, scope, reservation)
-    }
-
-    fn construct(
-        tx: &StateTransaction<'_, '_>,
-        definition: &AssetDefinitionId,
-        plan: AccountClonePlan<'_>,
-        scope: AssetBalanceScope,
-        reservation: &mut AllocationReservation,
-    ) -> Result<Self, Error> {
-        let before = reservation.remaining_bytes();
-        if before < plan.bytes() {
-            return Err(refuse("SCCP preflight account reservation mismatch"));
-        }
-        let mut charges = ChargedBuffer::from_reservation(plan.count, reservation).map_err(
-            |error| match error {
-                iroha_allocation::PrepaidBufferError::Allocation(error) => buffer_error(tx, error),
-                iroha_allocation::PrepaidBufferError::Reservation(_) => {
-                    refuse("SCCP preflight ledger mismatch")
-                }
-            },
-        )?;
-        let mut mismatch = false;
-        norito::core::classify_decode_attempt(|| {
-            plan.account.for_each_admission_clone_layout(|layout| {
-                if charges.as_slice().len() == plan.count {
-                    mismatch = true;
-                    return;
-                }
-                match reservation.try_split(layout) {
-                    Ok(charge) => charges.push_reserved(charge),
-                    Err(_) => mismatch = true,
-                }
-            })
-        })
-        .map_err(|error| account_error(tx, error))?;
-        if mismatch
-            || charges.as_slice().len() != plan.count
-            || before - reservation.remaining_bytes() != plan.bytes()
-        {
-            return Err(refuse("SCCP preflight account demand changed"));
-        }
-        let account =
-            norito::core::classify_decode_attempt(|| plan.account.try_clone_for_admission())
-                .map_err(|error| account_error(tx, error))?;
-        Ok(Self {
-            value: AssetId::with_scope(definition.clone(), account, scope),
-            _charges: charges,
-        })
-    }
-
-    pub(in crate::smartcontracts::isi) fn get(&self) -> &AssetId {
-        &self.value
-    }
 }
 
 fn quantity_layout(
@@ -223,9 +65,33 @@ fn materialize_quantity(
     reservation: &mut AllocationReservation,
 ) -> Result<ChargedQuantity, Error> {
     let budget = tx.world.sccp_committee_generations.allocation_budget();
+    if !reservation.belongs_to(budget) {
+        return Err(local(
+            tx,
+            ivm::error::ExecutionDeferral::LocalInvariantViolation,
+        ));
+    }
+    let layout = quantity_layout(tx, &value)?;
     let charge = reservation
-        .try_split(quantity_layout(tx, &value)?)
-        .map_err(|_| refuse("SCCP preflight quantity reservation mismatch"))?;
+        .try_split(layout)
+        .map_err(|_| local(tx, ivm::error::ExecutionDeferral::LocalInvariantViolation))?;
+    // SPEC: §13.4 HC973 moves a real, exact digit allocation to an equal-limit
+    // foreign pool. Consume the original slice so the aggregate still closes.
+    #[cfg(all(test, sumeragi_core_mutation = "HC973"))]
+    let substitute = iroha_allocation::AllocationBudget::new(budget.limit_bytes());
+    #[cfg(all(test, sumeragi_core_mutation = "HC973"))]
+    let (budget, charge) = {
+        drop(charge);
+        let mut replacement = substitute
+            .try_reserve_layouts([layout])
+            .map_err(|error| local(tx, error))?;
+        (
+            &substitute,
+            replacement
+                .try_split(layout)
+                .expect("exact substituted quantity"),
+        )
+    };
     ChargedQuantity::try_from_accumulator_charge(value, budget, charge).map_err(
         |(charge, error)| {
             drop(charge);
@@ -244,9 +110,11 @@ fn materialize_quantity(
 }
 
 /// Bounded immutable inputs prepared before recipient registration or pending writes.
+/// The definition, 50-byte account commitment and scope are inline. Only the
+/// individual and cumulative quantity digits require physical backing.
 pub(in crate::smartcontracts::isi::sccp) struct PreparedReleases {
-    escrow: FundedAssetId,
-    credits: [Option<(FundedAssetId, ChargedQuantity, ChargedQuantity)>; 2],
+    escrow: AssetId,
+    credits: [Option<(AssetId, ChargedQuantity, ChargedQuantity)>; 2],
 }
 
 impl PreparedReleases {
@@ -261,8 +129,7 @@ impl PreparedReleases {
         let route = store::routes::get(&*tx.world, &network)
             .ok_or_else(|| (0, refuse("SCCP route is not registered")))?;
         let definition = sccp_taira_xor_asset_definition_id();
-        let escrow_plan = AccountClonePlan::new(tx, &route.escrow).map_err(|error| (0, error))?;
-        let mut demand = escrow_plan.bytes();
+        let mut demand = 0;
         let mut plans = [None, None];
         let mut cumulative = QuantityAccumulator::zero();
         for (index, (to, value)) in credits.iter().flatten().enumerate() {
@@ -272,44 +139,32 @@ impl PreparedReleases {
                 cumulative
                     .try_add_accumulator(&amount)
                     .map_err(|_| refuse("SCCP release amount overflow"))?;
-                let account = AccountClonePlan::new(tx, to)?;
-                add_preflight_demand(tx, &mut demand, account.bytes())?;
                 add_preflight_demand(tx, &mut demand, quantity_layout(tx, &amount)?.size())?;
                 add_preflight_demand(tx, &mut demand, quantity_layout(tx, &cumulative)?.size())?;
-                Ok((account, amount, cumulative))
+                Ok((*to, amount, cumulative))
             })()
             .map_err(|error| (index, error))?;
             plans[index] = Some(plan);
         }
-        // SPEC: §13.4 HC982 constructs a real escrow prefix before aggregate admission.
+        // SPEC: §13.4 HC982 allocates the first real amount before full admission.
         #[cfg(all(test, sumeragi_core_mutation = "HC982"))]
-        let _premature_escrow =
-            FundedAssetId::new(tx, &definition, &route.escrow, AssetBalanceScope::Global)
-                .map_err(|error| (0, error))?;
-        // All account ledgers, nested keys and quantity digits are exact and
-        // immutable here. Refuse before constructing any refundable prefix.
-        let mut reservation = reserve_preflight(tx, demand).map_err(|error| (0, error))?;
-        let escrow = FundedAssetId::from_reservation(
-            tx,
-            &definition,
-            escrow_plan,
-            AssetBalanceScope::Global,
-            &mut reservation,
-        )
+        let _premature_amount = (|| {
+            let (_, first, _) = plans[0].expect("at least one occupied credit");
+            let mut prefix = reserve_preflight(tx, quantity_layout(tx, &first)?.size())?;
+            materialize_quantity(tx, first, &mut prefix)
+        })()
         .map_err(|error| (0, error))?;
+        // Admit all four possible magnitudes at once so no refundable prefix
+        // can wake this attempt when the remainder would exceed capacity.
+        let mut reservation = reserve_preflight(tx, demand).map_err(|error| (0, error))?;
+        let escrow = AssetId::new(definition.clone(), route.escrow.clone());
         let mut prepared = Self {
             escrow,
             credits: [None, None],
         };
         for (index, (account, amount, cumulative)) in plans.into_iter().flatten().enumerate() {
             let result = (|| {
-                let destination = FundedAssetId::from_reservation(
-                    tx,
-                    &definition,
-                    account,
-                    AssetBalanceScope::Global,
-                    &mut reservation,
-                )?;
+                let destination = AssetId::new(definition.clone(), account.clone());
                 let amount = materialize_quantity(tx, amount, &mut reservation)?;
                 let cumulative = materialize_quantity(tx, cumulative, &mut reservation)?;
                 Ok((destination, amount, cumulative))
@@ -333,9 +188,9 @@ impl PreparedReleases {
         let credits = self.credits.each_ref().map(|credit| {
             credit
                 .as_ref()
-                .map(|(id, amount, cumulative)| (id.get(), amount.get(), cumulative.get()))
+                .map(|(id, amount, cumulative)| (id, amount.get(), cumulative.get()))
         });
-        asset_isi::precheck_sccp_escrow_releases(tx, self.escrow.get(), &credits)
+        asset_isi::precheck_sccp_escrow_releases(tx, &self.escrow, &credits)
     }
 }
 
@@ -345,36 +200,30 @@ mod tests {
     use crate::smartcontracts::isi::sccp::test_support::{authority, funded_xor_state, header};
     use iroha_allocation::AllocationBudget;
 
-    // Even the multisignature controller is shared on an admission clone.
-    fn inline_multisig_holder() -> AccountId {
+    fn multisig_holder() -> AccountId {
         use crate::smartcontracts::isi::sccp::test_support::authority_key;
         use iroha_data_model::account::{MultisigMember, MultisigPolicy};
 
         let members = (1..=3)
             .map(|seed| MultisigMember::new(authority_key(seed), 1).unwrap())
             .collect();
-        let holder = AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap());
-        assert_eq!(account_bytes(&holder), 0);
-        holder
+        AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap())
     }
 
-    fn account_bytes(account: &AccountId) -> usize {
-        let mut count = 0;
-        let mut bytes = 0;
-        account
-            .for_each_admission_clone_layout(|layout| {
-                count += 1;
-                bytes += layout.size();
+    fn expected_bytes() -> usize {
+        [123, 123, u128::MAX - 123, u128::MAX]
+            .into_iter()
+            .map(|value| {
+                QuantityAccumulator::from_scaled_u128(value, SCCP_XOR_SCALE)
+                    .unwrap()
+                    .admission_layout()
+                    .unwrap()
+                    .size()
             })
-            .unwrap();
-        bytes + Layout::array::<AllocationCharge>(count).unwrap().size()
+            .sum()
     }
 
     #[test]
-    #[expect(
-        clippy::used_underscore_binding,
-        reason = "the test inspects the drop-only charge field that holds the escrow's backing"
-    )]
     fn bounded_inputs_keep_exact_original_charges_until_drop_and_unwind() {
         let _fixture_retirement_pin = crossbeam_epoch::pin();
         let holder = authority(1);
@@ -395,35 +244,20 @@ mod tests {
             .allocation_budget()
             .clone();
         let baseline = budget.reserved_bytes();
-        let quantity_bytes = [123, 123, u128::MAX - 123, u128::MAX]
-            .into_iter()
-            .map(|value| {
-                QuantityAccumulator::from_scaled_u128(value, SCCP_XOR_SCALE)
-                    .unwrap()
-                    .admission_layout()
-                    .unwrap()
-                    .size()
-            })
-            .sum::<usize>();
-        let expected = account_bytes(&route.escrow)
-            + account_bytes(&holder)
-            + account_bytes(&recipient)
-            + quantity_bytes;
+        let expected = expected_bytes();
         let foreign = AllocationBudget::new(budget.limit_bytes());
         let prepared = PreparedReleases::new(&tx, network, &credits)
             .unwrap()
             .unwrap();
-        assert!(
-            prepared.escrow._charges.belongs_to(&budget),
-            "HC973 preflight account backing must retain the original allocation pool"
-        );
-        for (id, amount, cumulative) in prepared.credits.iter().flatten() {
+        assert_eq!(prepared.escrow.account(), &route.escrow);
+        for ((id, amount, cumulative), account) in
+            prepared.credits.iter().flatten().zip([&holder, &recipient])
+        {
+            assert_eq!(id.account(), account);
             assert!(
-                id._charges.belongs_to(&budget),
-                "HC973 preflight account backing must retain the original allocation pool"
+                amount.belongs_to(&budget) && cumulative.belongs_to(&budget),
+                "HC973 preflight quantity backing must retain the original allocation pool"
             );
-            assert!(amount.belongs_to(&budget));
-            assert!(cumulative.belongs_to(&budget));
             assert!(!amount.belongs_to(&foreign));
         }
         assert_eq!(budget.reserved_bytes(), baseline + expected);
@@ -445,46 +279,65 @@ mod tests {
     }
 
     #[test]
-    fn physical_ledger_account_and_quantity_refusals_release_partial_inputs() {
+    fn physical_quantity_refusals_retire_each_partial_prefix_with_inline_identifiers() {
         let _fixture_retirement_pin = crossbeam_epoch::pin();
-        let holder = inline_multisig_holder();
-        let layout = QuantityAccumulator::from_scaled_u128(u128::MAX, SCCP_XOR_SCALE)
+        let holder = multisig_holder();
+        let recipient = authority(9);
+        let definition = sccp_taira_xor_asset_definition_id();
+        assert_eq!(
+            crate::test_allocations::allocations_during(|| {
+                std::hint::black_box(AssetId::new(definition.clone(), holder.clone()));
+                std::hint::black_box(AssetId::new(definition.clone(), recipient.clone()));
+            }),
+            0
+        );
+        let layout = QuantityAccumulator::from_scaled_u128(123, SCCP_XOR_SCALE)
             .unwrap()
             .admission_layout()
             .unwrap();
-        // Both the account and its zero-entry charge ledger are inline.
-        // Refuse the actual quantity backing after preparing the account.
-        assert_ne!(layout.size(), 0);
-        let state = funded_xor_state(&holder, 10_000_000_000);
-        let mut block = state.block(header(1));
-        let mut tx = block.transaction();
-        create_route_escrows(&mut tx).unwrap();
-        let budget = tx
-            .world
-            .sccp_committee_generations
-            .allocation_budget()
-            .clone();
-        let baseline = budget.reserved_bytes();
-        let (result, refused) = crate::test_allocations::refuse_one_layout_during(layout, || {
-            PreparedReleases::new(
-                &tx,
-                SccpNetworkV1::EthereumMainnet,
-                &[Some((&holder, u128::MAX)), None],
-            )
-        });
-        assert!(
-            refused,
-            "selected concrete backing must reach the allocator"
+        assert_eq!(
+            layout,
+            QuantityAccumulator::from_scaled_u128(246, SCCP_XOR_SCALE)
+                .unwrap()
+                .admission_layout()
+                .unwrap()
         );
-        assert!(result.is_err());
-        assert!(tx.is_execution_deferred());
-        let reason = tx.borrow_execution_deferral().unwrap();
-        assert!(reason.allocator_refusal().is_some() || reason.decode_refusal().is_some());
-        assert!(
-            reason.allocation_refusal().is_none(),
-            "physical failures have no fabricated pool wait"
-        );
-        assert_eq!(budget.reserved_bytes(), baseline);
+        for occurrence in 0..4 {
+            let state = funded_xor_state(&holder, 10_000_000_000);
+            let mut block = state.block(header(1));
+            let mut tx = block.transaction();
+            create_route_escrows(&mut tx).unwrap();
+            let budget = tx
+                .world
+                .sccp_committee_generations
+                .allocation_budget()
+                .clone();
+            let baseline = budget.reserved_bytes();
+            let (result, refused) = crate::test_allocations::refuse_layout_occurrence_during(
+                layout,
+                occurrence,
+                || {
+                    PreparedReleases::new(
+                        &tx,
+                        SccpNetworkV1::EthereumMainnet,
+                        &[Some((&holder, 123)), Some((&recipient, 123))],
+                    )
+                },
+            );
+            assert!(
+                refused,
+                "selected concrete backing must reach the allocator"
+            );
+            assert!(matches!(result, Err((index, _)) if index == occurrence / 2));
+            assert!(tx.is_execution_deferred());
+            let reason = tx.borrow_execution_deferral().unwrap();
+            assert!(reason.allocator_refusal().is_some());
+            assert!(
+                reason.allocation_refusal().is_none(),
+                "physical failures have no fabricated pool wait"
+            );
+            assert_eq!(budget.reserved_bytes(), baseline);
+        }
     }
 
     #[test]
@@ -522,10 +375,6 @@ mod tests {
         assert_eq!(budget.reserved_bytes(), baseline);
     }
     #[test]
-    #[expect(
-        clippy::used_underscore_binding,
-        reason = "the test inspects the drop-only charge field that holds the escrow's backing"
-    )]
     fn complete_release_inputs_refuse_without_refunding_an_admitted_prefix() {
         use iroha_allocation::release::ReleaseRegistration;
         use std::task::{Context, Poll, Waker};
@@ -543,20 +392,7 @@ mod tests {
         let mut tx = block.transaction();
         let network = SccpNetworkV1::EthereumMainnet;
         let credits = [Some((&holder, 123)), Some((&recipient, u128::MAX - 123))];
-        let route = store::routes::get(&*tx.world, &network).unwrap();
-        let expected = account_bytes(&route.escrow)
-            + account_bytes(&holder)
-            + account_bytes(&recipient)
-            + [123, 123, u128::MAX - 123, u128::MAX]
-                .into_iter()
-                .map(|value| {
-                    QuantityAccumulator::from_scaled_u128(value, SCCP_XOR_SCALE)
-                        .unwrap()
-                        .admission_layout()
-                        .unwrap()
-                        .size()
-                })
-                .sum::<usize>();
+        let expected = expected_bytes();
         let budget = tx
             .world
             .sccp_committee_generations
@@ -615,7 +451,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(budget.reserved_bytes(), before_retry + expected);
-        assert!(prepared.escrow._charges.belongs_to(&budget));
+        assert!(
+            prepared
+                .credits
+                .iter()
+                .flatten()
+                .all(|(_, amount, cumulative)| amount.belongs_to(&budget)
+                    && cumulative.belongs_to(&budget))
+        );
         assert!(!retry.is_execution_deferred());
         drop(prepared);
         assert_eq!(budget.reserved_bytes(), before_retry);
@@ -654,34 +497,17 @@ mod tests {
             .allocation_budget()
             .clone();
         let baseline = budget.reserved_bytes();
-        let route = store::routes::get(&*tx.world, &SccpNetworkV1::EthereumMainnet).unwrap();
-        // A native quantity layout may equal an account charge-ledger layout.
-        // Count only the real earlier matching allocations, then refuse the
-        // final cumulative magnitude rather than an unrelated first match.
-        let mut earlier = 0;
-        for account in [&route.escrow, &holder, &recipient] {
-            let mut count = 0;
-            account
-                .for_each_admission_clone_layout(|candidate| {
-                    count += 1;
-                    earlier += usize::from(candidate == layout);
-                })
-                .unwrap();
-            earlier += usize::from(Layout::array::<AllocationCharge>(count).unwrap() == layout);
-        }
-        let amount = QuantityAccumulator::from_scaled_u128(u128::MAX - 1, SCCP_XOR_SCALE).unwrap();
-        earlier += 3 * usize::from(amount.admission_layout().unwrap() == layout);
-        let (result, refused) =
-            crate::test_allocations::refuse_layout_occurrence_during(layout, earlier, || {
-                PreparedReleases::new(
-                    &tx,
-                    SccpNetworkV1::EthereumMainnet,
-                    &[
-                        Some((&holder, u128::MAX - 1)),
-                        Some((&recipient, u128::MAX - 1)),
-                    ],
-                )
-            });
+        // The three earlier inline-input quantities have a distinct layout.
+        let (result, refused) = crate::test_allocations::refuse_one_layout_during(layout, || {
+            PreparedReleases::new(
+                &tx,
+                SccpNetworkV1::EthereumMainnet,
+                &[
+                    Some((&holder, u128::MAX - 1)),
+                    Some((&recipient, u128::MAX - 1)),
+                ],
+            )
+        });
         assert!(
             refused,
             "the final cumulative quantity reaches its physical allocation"
@@ -699,67 +525,30 @@ mod tests {
     }
 
     #[test]
-    fn account_plan_constructor_preserves_foreign_short_and_overflow_ownership() {
+    fn quantity_constructor_preserves_foreign_short_and_overflow_ownership() {
         let _fixture_retirement_pin = crossbeam_epoch::pin();
-        let holder = inline_multisig_holder();
+        let holder = authority(1);
         let state = funded_xor_state(&holder, 10_000_000_000);
         let mut block = state.block(header(1));
+        let value = QuantityAccumulator::from_scaled_u128(123, SCCP_XOR_SCALE).unwrap();
+        let bytes = value.admission_layout().unwrap().size();
+        assert!(bytes > 0);
+        let foreign = AllocationBudget::new(bytes);
+        for substituted in [true, false] {
+            let tx = block.transaction();
+            let mut reservation = if substituted {
+                foreign.try_reserve_bytes(bytes).unwrap()
+            } else {
+                reserve_preflight(&tx, bytes - 1).unwrap()
+            };
+            let before = reservation.remaining_bytes();
+            assert!(materialize_quantity(&tx, value, &mut reservation).is_err());
+            assert_eq!(reservation.remaining_bytes(), before);
+            assert!(tx.is_execution_deferred());
+            drop(reservation);
+            assert_eq!(foreign.reserved_bytes(), 0);
+        }
         let tx = block.transaction();
-        let definition = sccp_taira_xor_asset_definition_id();
-        let plan = AccountClonePlan::new(&tx, &holder).unwrap();
-        assert_eq!(plan.bytes(), account_bytes(&holder));
-        let mut exact = reserve_preflight(&tx, plan.bytes()).unwrap();
-        let funded = FundedAssetId::from_reservation(
-            &tx,
-            &definition,
-            plan,
-            AssetBalanceScope::Global,
-            &mut exact,
-        )
-        .unwrap();
-        assert_eq!(funded.get().account(), &holder);
-        assert_eq!(exact.remaining_bytes(), 0);
-        assert!(!tx.is_execution_deferred());
-        drop(funded);
-        drop(exact);
-        let foreign = AllocationBudget::new(plan.bytes());
-        let mut reservation = foreign.try_reserve_bytes(plan.bytes()).unwrap();
-        assert!(
-            FundedAssetId::from_reservation(
-                &tx,
-                &definition,
-                plan,
-                AssetBalanceScope::Global,
-                &mut reservation
-            )
-            .is_err()
-        );
-        assert_eq!(reservation.remaining_bytes(), plan.bytes());
-        assert_eq!(foreign.reserved_bytes(), plan.bytes());
-        assert!(tx.is_execution_deferred());
-        drop(reservation);
-        assert_eq!(foreign.reserved_bytes(), 0);
-        // A zero-byte clone cannot be underfunded. Check that a plan
-        // claiming one ledger entry still refuses a short reservation
-        // before consuming any of the original pool.
-        let plan = AccountClonePlan {
-            count: 1,
-            bytes: Layout::new::<AllocationCharge>().size(),
-            ..plan
-        };
-        let mut short = reserve_preflight(&tx, plan.bytes() - 1).unwrap();
-        let before = short.remaining_bytes();
-        assert!(
-            FundedAssetId::from_reservation(
-                &tx,
-                &definition,
-                plan,
-                AssetBalanceScope::Global,
-                &mut short
-            )
-            .is_err()
-        );
-        assert_eq!(short.remaining_bytes(), before);
         let mut overflow = usize::MAX;
         assert!(add_preflight_demand(&tx, &mut overflow, 1).is_err());
         assert_eq!(overflow, usize::MAX);

@@ -668,6 +668,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn scoped_parliament_root_can_select_c10_and_kernel_lifecycle_in_either_order() {
+        let catalog = release_catalog().unwrap();
+        let (_, scoped, published) = candidate_scoped(catalog);
+        let (parliament, definitions) = activate_family(catalog, &scoped, &published, 300);
+        let c10 = additions::IVM_C10.module;
+        let kernel = additions::RUNTIME_LIFECYCLE.module;
+        let bridge = additions::CONTRACT_LIFECYCLE.module;
+        let mut results = Vec::new();
+        for modules in [[c10, kernel, bridge], [kernel, bridge, c10]] {
+            let mut current = parliament.clone();
+            let mut known = definitions.clone();
+            assert!(!ivm_c10::selected(&current));
+            assert!(!crate::runtime::migration::lifecycle_installed(&current));
+            assert!(
+                catalog
+                    .activation(bridge, &current, &known, network(), 350, [1; 32])
+                    .is_err()
+            );
+            for (index, module) in modules.into_iter().enumerate() {
+                let height = 400 + index as u64 * 100;
+                let change = catalog
+                    .activation(module, &current, &known, network(), height, [1; 32])
+                    .unwrap_or_else(|error| panic!("{module}: {error}"));
+                assert_eq!(change.root, RootScopeV1::Universal);
+                assert_eq!(change.predecessor, current.id().unwrap());
+                let applied = change.apply(&current, &known).unwrap();
+                for (id, descriptor) in applied.published {
+                    assert_eq!(descriptor, catalog.definitions[&id]);
+                    assert!(known.insert(id, descriptor).is_none());
+                }
+                let next = applied.selection;
+                next.check_closure(&known).unwrap();
+                ivm_c10::validate_transition(&current, &next).unwrap();
+                require_production_support(&next).unwrap();
+                assert_eq!(catalog.unsupported(&next), None);
+                assert_eq!(next.restrictions, parliament.restrictions);
+                assert_eq!(next.kernel, scoped.kernel);
+                assert_eq!(next.commitment_profile, scoped.commitment_profile);
+                assert_eq!(ivm_c10::selected(&next), modules[..=index].contains(&c10));
+                assert_eq!(
+                    crate::runtime::migration::lifecycle_installed(&next),
+                    modules[..=index].contains(&kernel)
+                );
+                eprintln!(
+                    "N14_DRAFT root=universal module={module} predecessor={} successor={}",
+                    change.predecessor, change.successor
+                );
+                current = next;
+            }
+            results.push(current);
+        }
+        assert_eq!(results[0], results[1]);
+    }
+
+    #[test]
     fn node_draft_uses_definitions_published_but_inactive_at_the_scoped_cut() {
         let catalog = release_catalog().unwrap();
         let (_, previous, published) = candidate_scoped(catalog);

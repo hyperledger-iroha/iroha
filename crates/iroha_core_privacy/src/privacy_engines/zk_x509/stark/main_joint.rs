@@ -676,7 +676,7 @@ impl MainJointVerifierDeepV1<'_> {
     }
 
     /// Authenticate both the complete MAIN/cross composition and the original
-    /// FRI that binds all31 key plus24 translated auxiliary openings.
+    /// FRI that binds all 36 key-plan and 24 translated auxiliary openings.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn finish_v1(
         mut self,

@@ -89,6 +89,7 @@ _RULES = {
     "executorPrepareCall": (EXECUTOR, "StateExecutor", "fn prepare_with_origin( &mut self, block: &AvailableBody, commit_qc:"),
     "executorParentApplied": (EXECUTOR, EXECUTOR_WORKER, "fn parent_applied("),
     "executorPublicationPending": (EXECUTOR, EXECUTOR_WORKER, "fn publication_pending("),
+    "executorPublicationHashes": (kura_append.WITNESSED, "WitnessedBlock", "pub(super) fn publication_hashes("),
     "executorStage": (kura_append.STORE, "Staging", "pub fn stage("),
     "executorAdmission": (EXECUTOR, None, "fn require_body_admission("),
     "executorCall": (EXECUTOR, "StateExecutor", "fn call<T>("),
@@ -362,6 +363,7 @@ _WIRING = {
     "syncDir": (RECORDS, None, "pub fn sync_dir("),
     "syncFile": (f"{FS}/lib.rs", None, "pub fn sync_file_before_rename("),
     "appleSync": (f"{FS}/apple_sync.rs", None, "pub(crate) fn before_rename("),
+    "appleBarrierOrFlush": (f"{FS}/apple_sync.rs", None, "fn barrier_or_flush("),
     "appleBarrier": (f"{FS}/apple_sync.rs", None, "fn barrier(file:"),
 }
 
@@ -400,6 +402,8 @@ _ARMS = {
     "feedbackHalted": ("handleCore", "if self.halted.is_some() {"),
     "feedbackRecovery": ("handleCore", "Event::PublicationRecoveryRequired { height } => {"),
     "executorPrepareDispatch": ("executorServe", "Request::Prepare(block, qc, origin, reply) => {"),
+    "executorPreparePending": ("executorPrepareInner", "if let Some(pending) = &self.pending_commit {"),
+    "executorAcquireJournal": ("executorPrepareInner", "if hashes.is_none() {"),
     "executorResultMismatch": ("executorPrepareInner", "if live.result != qc.result {"),
     "executorEncodeParts": ("executorPrepareInner", """for (slot, part) in [
         (header_wire, super::commitment::CertificatePart::Header(block.header()),),

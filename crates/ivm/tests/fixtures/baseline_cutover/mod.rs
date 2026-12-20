@@ -4,8 +4,7 @@
 //! an old artifact or account into a running node.
 use norito::core::{Header, crc64_fallback};
 
-#[path = "../../../../iroha_data_model/tests/fixtures/abi_v1_hash.rs"]
-mod golden;
+use crate::abi_v1_fixture;
 
 pub(crate) fn source(mut original: String) -> String {
     for row in include_str!("accounts.tsv").lines() {
@@ -27,7 +26,7 @@ pub(crate) fn rebind(mut artifact: Vec<u8>) -> Vec<u8> {
     if artifact.get(17..49) != Some(old) {
         return artifact;
     }
-    let current = golden::abi_v1_hash();
+    let current = abi_v1_fixture::abi_v1_hash();
     artifact[17..49].copy_from_slice(&current);
     if artifact.get(49..53) == Some(b"CNTR") {
         let len = u32::from_le_bytes(artifact[53..57].try_into().unwrap()) as usize;

@@ -33,6 +33,11 @@ impl SensitiveBytes {
         Self(bytes)
     }
 
+    #[cfg(any(feature = "runtime", test))]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+
     #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
     fn scrub(&mut self) {
         let initialized_len = self.0.len();
@@ -450,8 +455,11 @@ mod tests {
     #[test]
     fn sensitive_bytes_debug_is_redacted_and_scrub_is_explicit() {
         let mut allocation = Vec::with_capacity(64);
-        allocation.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        allocation.resize(4, 0);
         let mut bytes = SensitiveBytes::from_vec(allocation);
+        bytes
+            .as_mut_slice()
+            .copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
         let debug = format!("{bytes:?}");
         assert!(debug.contains("redacted:4 bytes"));
         assert!(!debug.contains("222, 173, 190, 239"));

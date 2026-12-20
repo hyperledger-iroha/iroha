@@ -190,10 +190,28 @@ pub fn register_peer_for_account(
     seed_validator_consensus_key(stx, &peer, ConsensusKeyStatus::Active);
     peer
 }
-/// The consensus peer of a test validator: the peer of its account's one key.
-///
-/// Every staking test takes a validator's peer from here: the key that made the
-/// validator's sample account (an account ID holds no key).
+/// Register an independent lane peer from the key held by its fixture owner.
+pub(crate) fn register_participant_peer_for_key(
+    stx: &mut StateTransaction<'_, '_>,
+    owner: &AccountId,
+    key: &KeyPair,
+) -> PeerId {
+    let public_key = owner
+        .bind_signer_key(key.public_key())
+        .expect("participant key must belong to the fixture account");
+    let peer = PeerId::new(public_key.clone());
+    assert!(
+        stx.world
+            .consensus_keys_by_pk
+            .get(&public_key.to_string())
+            .is_none(),
+        "participant must use a fresh consensus key"
+    );
+    let _ = stx.world.peers.push(peer.clone());
+    seed_participant_consensus_key(stx, &peer);
+    peer
+}
+/// Resolve a sample validator's peer from the key that made its account.
 fn validator_peer_id(account: &AccountId) -> iroha_model_base::peer::PeerId {
     iroha_model_base::peer::PeerId::from(
         iroha_test_samples::sample_account_key(account)

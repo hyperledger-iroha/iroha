@@ -14,13 +14,11 @@ fn push_committed_test_block_hash(state: &mut Arc<State>, height: u64) -> Result
         NonZeroU64::new(height).ok_or_else(|| eyre::eyre!("block height must be non-zero"))?,
         view.latest_block_hash(),
         None,
-        0,
+        height.checked_mul(100).expect("test block timestamp"),
         0,
     );
     drop(view);
-    Arc::get_mut(state)
-        .ok_or_else(|| eyre::eyre!("test state must be uniquely owned while advancing height"))?
-        .push_block_hash_for_testing(header.hash());
+    state.append_committed_block_header_for_tests(header);
     Ok(())
 }
 

@@ -442,7 +442,7 @@ key.
 
 Facts it records about the current tree:
 
-- 81 instructions are registered in these families. Twelve operations have no
+- 90 instructions are registered in these families. Twelve operations have no
   instruction. Seven travel another way: a complete IVM proof is a separate
   executable variant, the ordinary FASTPQ artifact is produced and checked
   only by the node that proves it, RAM-LFE execution is a Torii route, the
@@ -490,25 +490,31 @@ Facts it records about the current tree:
   AXT FASTPQ proof is the fee-sponsor vault allocation. The accepted HKDF
   RAM-LFE backend has no consumer, and identifier claims rest on a resolver
   signature.
-- Fourteen operations have an `implemented` verifier. For ten a default test
-  calls it. For two only an ignored or feature-gated test does: RaceV1
-  verification and Kaigi usage recording with a proof. For two none does:
-  game settlement and committee validation of a settlement leg. Among the
-  twelve protocols no test calls the IVM private-note verifier, and the
-  default PQ-MASP test shows rejections only.
+- Sixteen operations have an `implemented` verifier. Thirteen cite default
+  tests. Recording Kaigi usage with a proof requires a feature-gated test.
+  Committee validation of a settlement leg and Ironwood proof submission
+  have no qualifying verifier test in the inventory. Among the twelve
+  protocols no test calls the IVM private-note verifier, and the default
+  PQ-MASP test shows rejections only.
+- Stock settlement replays authenticated public session history. Standalone
+  verification refuses Stock. The default settlement test exercises an
+  unfunded Stock session. RaceV1 tests verify a proof through the adapter
+  and reject a wrong profile through the registry. Settlement through the
+  history-bound RaceV1 verifier still lacks a successful test. Joining with
+  stakes or resources requires a qualified profile.
 - Kaigi creation and ending verify a host authorization proof in a private
   session, like joining and leaving. `VerifyProof` requires no relation: the
   circuit of the registered key selects it.
 - A contract can queue only `SubmitBallot` through the instruction bridge.
   The only other Kotodama bindings are the AXT builtins of the three AXT
   carriers.
-- World restore verifies no proof. It validates the RAM-LFE policies, the
+- World restore validates retained Stock history, the RAM-LFE policies, the
   six AXT counter, incarnation, budget and replay ledgers, the privacy
   consensus policy at the committed height, privacy activations and the
   qualification record, the persisted privacy and
   atomic-settlement state, the proof-tag and verifying-key indexes, identifier
   claims, the timed-OVN and Parliament records and the SoraCloud service
-  history; State construction rebuilds the proof-status index and validates
+  history. State construction rebuilds the proof-status index and validates
   standalone election state. The content of a verifying-key record is
   validated at use, not at restore.
 - Of 17 selection sites, a substituted Halo2 key, a generic STARK key under a
@@ -559,6 +565,9 @@ What the matrix records about the tree, each pinned by the checker:
 - FCMP++, PQ-MASP, Anonymous PGC and atomic-settlement pools are closed: no
   instruction moves a transparent unit for them. A wrongly accepted proof is
   hidden inflation confined to the pool.
+- Padded and unpadded settlement pool activation share the same issuance
+  checks. Policy rotation binds the selected padding class to the new
+  revision and preserves the pool frontier and replay state.
 - No pool has a turnstile counter or a committed supply cap. The genesis
   notes of a private-IVM pool are matched by no reserve deposit. The supply of
   an FCMP++, PQ-MASP or settlement pool is the hidden value of a genesis set
@@ -1379,13 +1388,18 @@ gap and masks the BIT STRING unused-bit gap (profile `a7d5eaa2`, whose
 diagnostic proofs verified likewise in 340 s and 456 s). Four key-plan blocks
 then join each certificate's and the CRL's `r` and `s`, parsed in the RFC
 adapter from the document's strict-DER `signatureValue`, to their P-256
-binding sinks; the compiled profile is now `82e3b93f`, with `a7d5eaa2`,
+binding sinks in profile `82e3b93f`, with `a7d5eaa2`,
 `dd803a10` and `cbf1bd12` as rejection fixtures, and its maximum proof is
 9,436,144 bytes; its diagnostic proofs verify likewise in 336 s and 330 s.
-The compiled profile then binds every verifier-derived fixed table by digest
-(profile `694620f9`, with `82e3b93f` as a rejection fixture); no constraint or
-proof byte changes. Unconstrained sibling ordinals and forged-proof controls
-remain open.
+Profile `694620f9` bound every verifier-derived fixed table by digest.
+The fixed-width wallet commitment changed only the Projection table digest
+in `e8688e55`. The [current profile](zk_x509_joint_private_relation.md#round-by-round-state-function-and-fiatshamir-lift)
+(`bcec5f69`) ties sibling ordinals to exact DER spans, counts the actual
+CRL entry nodes against the time census and forbids an empty optional
+list. It corrects the CA descriptor to name all 36 MAIN openings.
+The ordinal and grammar-rule gates share a quartic residue on disjoint
+fixed rows. The proof and work budgets are unchanged. Full forged-proof
+controls and current platform qualification remain open.
 
 The public presentation window has one definition, recorded in the
 [interval contract](zk_x509_presentation_interval.md): it starts at or after the
@@ -1399,18 +1413,25 @@ ownership challenge, accepts bounded owned witness inputs without a subject
 private key, and self-verifies the complete MAIN/CA proof. SDK statement builders,
 native bindings and paired-host enrollment/transport remain open. Release fixtures
 and process diagnostics remain test/evidence-only. Matching ordinary-build,
-full-proof and resource validation of this API remains required; preceding proof
-results do not qualify this source.
+full-proof and resource validation of this API remains required.
 
-The latest Linux CPU maximum uses q136 and produces 9,435,984 bytes under the
+The [macOS maximum diagnostic](../docs/validation/maximum_x509_macos.md)
+for `e8688e55` produced and independently replayed 9,436,144 bytes on a
+loaded M1 Ultra at four and sixteen workers. Both runs met the 12 GiB RSS
+limit and rejected wrong genesis, all 32 nonce-byte changes and corruption.
+Proving took 2,432.563 and 2,258.690 s respectively. The full children took
+2,485.837 and 2,306.811 s. Both missed the deadline and undivided-phase bound.
+Linux address-space and named-host qualification remain open.
+
+The retained Linux CPU maximum for `f5d2b994` uses q136 and produces 9,435,984 bytes under the
 unchanged 9,437,184-byte cap. Producer self-check, independent replay,
 wrong-genesis, all 32 nonce-byte substitutions and corruption controls pass.
 Actual native lifecycle certification and final source/executable custody pass.
 Kernel and sampled RSS independently meet 12 GiB, with hard/soft 32 GiB
-`RLIMIT_AS` enforced. Proving takes 1,364.449936 seconds and whole-child execution
-1,375.203277995 seconds against 300, so qualification remains failed. Attribution
-passes at 166 ppm; the separately requested undivided-phase bound fails at
-124,932 ppm against 10,000 ppm. Exact source/image, proof, resource and negative
+`RLIMIT_AS` enforced. Proving took 1,349.733843 seconds and whole-child execution
+1,360.171020488 seconds against 300. Attribution passed at 189 ppm and the
+separate undivided-phase bound failed at 122,991 ppm against 10,000 ppm.
+This predates the current 9,436,144-byte geometry. Exact source/image, proof, resource and negative
 evidence is recorded in the [Linux maximum validation](../docs/validation/maximum_x509_intel.md).
 Earlier failed runs remain preserved; this result does not explain their native
 observation failures or qualify a signed release or named performance host.
@@ -1423,8 +1444,8 @@ dynamic MAIN/CA/joint hash contexts and consumes a separate checked RNG prefix.
 Fixed schedule metadata stays unchanged. The earlier nonce-change candidate
 produced 9,412,944 bytes, with every nonce-byte mutation rejected. Authentic profile/proof/pre-aux values are
 regenerated and independently checked, and the four primary diagnostics pass.
-The merged descriptors enumerate the current 192 endpoint, 17 key/digest,
-20 SHA-union and 108 CA-link alpha phases, retaining the claim-free joint wire
+The current MAIN verifier uses 192 endpoint, 26 key/digest and public CRL,
+24 SHA-union and 108 CA-link alphas, retaining the claim-free joint wire
 and 39 RFC lookup relations. Their current profile pin and deterministic
 IO/Projection goldens bind the sole merged descriptor. Complete current-candidate
 qualification remains required; earlier descriptor passes do not qualify it.
@@ -1454,11 +1475,13 @@ quiet-host full-proof speedup is inferred.
 Full semantic, soundness, zero-knowledge, transcript and side-channel qualification
 remain open. Conditional classical-ROM/masking derivations do not establish
 adaptive shared-transcript simulation, quantum hiding, complete relation
-correspondence or resource compliance. X509 consensus use returns the typed
-`JointSecurityReductionIncomplete` failure: the concrete joint round-by-round
-theorem for both FRI domains, shared transcript challenges and correlated
-cross-domain openings, and its exact Fiat–Shamir work-security reduction,
-remain unfinished X.3 work. Component error arithmetic alone is insufficient.
+correspondence or resource compliance. The [X.3 argument](zk_x509_joint_private_relation.md#round-by-round-state-function-and-fiatshamir-lift)
+tracks weighted agreement through the two explicit terminals and gives a
+conditional classical reduction. It includes DER and P-256 multiplicities,
+partial commitments and a conditional serial hiding bound. Completing the
+bus census, checking concrete hash paths, establishing correlated opening
+privacy and bounding observable failures remain open. X509 consensus use returns the typed
+`JointSecurityReductionIncomplete` failure. Component error arithmetic alone is insufficient.
 Reviewer signatures, soundness/resource capture pins and unrelated protocol
 qualification are not runtime validity authority. Fixed parameters, current
 State, permissions, revocation, replay checks and resource ceilings remain

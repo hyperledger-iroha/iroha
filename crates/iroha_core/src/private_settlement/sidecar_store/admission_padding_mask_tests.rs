@@ -1,6 +1,7 @@
 //! The audit capsule padding class of fresh custody against the network mask in force.
 //!
-//! Pool governance commits only the digest of its audit policy. Committed-state entitlement
+//! Baseline pool governance commits only the digest of its audit policy. The governed
+//! successor also publishes its class at every revision. Committed-state entitlement
 //! judges the class of the policy that digest authenticates against the mask in force at the
 //! view it reads: at fresh admission, and again at the pre-write recheck over a fresh view.
 //! Pools here are activated and rotated through the native governance instruction handlers at
@@ -30,7 +31,7 @@ use crate::{
     },
     query::store::LiveQueryStore,
     smartcontracts::Execute,
-    state::{State, World},
+    state::{State, StorageReadOnly as _},
     sumeragi::test_chain::install_private_settlement_committee_lane_v1,
 };
 use iroha_crypto::{Algorithm, Hash, HashOf, HybridKeyPair, KeyPair};
@@ -38,7 +39,7 @@ use iroha_data_model::{
     NetworkId,
     account::AccountId,
     asset::AssetDefinitionId,
-    block::BlockHeader,
+    block::{BlockHeader, consensus::SumeragiRootScope},
     isi::private_settlement::{
         ActivatePrivateSettlementPoolV1, RotatePrivateSettlementPoolPolicyV1,
     },
@@ -302,7 +303,8 @@ impl MaskChainV1 {
     /// private-settlement policy.
     fn new(policy: PrivateSettlementPolicyV1) -> Self {
         let (authority, committee) = committee();
-        let mut world = World::default();
+        let mut world =
+            crate::sumeragi::lanes::routing::test_support::world(SumeragiRootScope::Global);
         install_private_settlement_committee_lane_v1(&mut world, &authority);
         world
             .set_parameter_for_testing(Parameter::Custom(
@@ -791,4 +793,234 @@ fn activation_and_rotation_into_an_excluded_class_install_and_rotation_out_admit
             "{label}: the lineage keeps every earlier revision"
         );
     }
+}
+
+/// The addition installs an empty table through the actual release selection.
+fn padded_chain(effective: u64) -> MaskChainV1 {
+    let chain = MaskChainV1::new(PrivateSettlementPolicyV1 {
+        current_limits: limits(&EVERY_CLASS),
+        pending_update: Some(PrivateSettlementPolicyUpdateV1 {
+            scheduled_at_height: 1,
+            effective_at_height: effective,
+            next_limits: limits(&[KIB16]),
+        }),
+        ..PrivateSettlementPolicyV1::protocol_default()
+    });
+    crate::runtime::activate_additions_for_testing(
+        &chain.state.world,
+        "iroha.private_settlement.padding.v1",
+    )
+    .expect("activate only the padding addition");
+    chain
+}
+
+#[test]
+fn private_settlement_padding_requires_the_selected_writers_and_governance_permission() {
+    use crate::smartcontracts::isi::execute_borrowed_instruction;
+    use iroha_data_model::isi::private_settlement::{
+        ActivatePaddedPrivateSettlementPoolV1, RotatePaddedPrivateSettlementPoolPolicyV1,
+    };
+
+    let first = restricted_governance(&audit_policy(1, KIB4), 1, 2);
+    let second = restricted_governance(&audit_policy(2, KIB16), 2, 3);
+    let activate = ActivatePaddedPrivateSettlementPoolV1 {
+        activation: activation(&first),
+        capsule_padding: KIB4,
+    };
+    let rotate = RotatePaddedPrivateSettlementPoolPolicyV1 {
+        rotation: rotation(&first, &second),
+        capsule_padding: KIB16,
+    };
+    let baseline = MaskChainV1::new(PrivateSettlementPolicyV1::protocol_default());
+    let mut block = baseline.state.block(header(2));
+    let mut tx = block.transaction();
+    tx.world
+        .add_account_permission(&ALICE_ID, Permission::from(CanEnactGovernance));
+    assert!(execute_borrowed_instruction(&activate.clone().into(), &ALICE_ID, &mut tx).is_err());
+    assert!(tx.world.private_settlement_governance.is_empty());
+    assert!(tx.world.private_settlement_padding.is_empty());
+    drop(tx);
+    drop(block);
+
+    let chain = padded_chain(4);
+    for (height, instruction) in [(2, activate.into()), (3, rotate.into())] {
+        let mut block = chain.state.block(header(height));
+        let mut tx = block.transaction();
+        let before = tx.world.private_settlement_padding.len();
+        assert!(
+            execute_borrowed_instruction(&instruction, &iroha_test_samples::BOB_ID, &mut tx)
+                .is_err()
+        );
+        assert_eq!(tx.world.private_settlement_padding.len(), before);
+        tx.world
+            .add_account_permission(&ALICE_ID, Permission::from(CanEnactGovernance));
+        execute_borrowed_instruction(&instruction, &ALICE_ID, &mut tx).unwrap();
+        if height == 2 {
+            // An activation has no predecessor, even at its own inclusion height.
+            let fake_retry = RotatePaddedPrivateSettlementPoolPolicyV1 {
+                rotation: rotation(&second, &first),
+                capsule_padding: KIB4,
+            };
+            fake_retry.rotation.validate().unwrap();
+            assert!(fake_retry.execute(&ALICE_ID, &mut tx).is_err());
+        }
+        assert_eq!(tx.world.private_settlement_padding.len(), before + 1);
+        tx.apply();
+        block.commit_world_overlay_for_testing().unwrap();
+    }
+    assert_eq!(
+        chain.governance().governance_digest,
+        second.governance_digest
+    );
+}
+
+#[test]
+fn private_settlement_padding_activation_at_boundary_and_exact_retry() {
+    use crate::smartcontracts::isi::execute_borrowed_instruction;
+    use iroha_data_model::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1;
+    let policy = audit_policy(1, KIB4);
+    let first = restricted_governance(&policy, 1, 2);
+    let request = ActivatePaddedPrivateSettlementPoolV1 {
+        activation: activation(&first),
+        capsule_padding: KIB4,
+    };
+    for already_installed in [false, true] {
+        let chain = padded_chain(3);
+        if already_installed {
+            chain.govern(2, request.clone());
+        } else {
+            chain.advance(2);
+        }
+        let mut block = chain.state.block(header(3));
+        let mut tx = block.transaction();
+        tx.world
+            .add_account_permission(&ALICE_ID, Permission::from(CanEnactGovernance));
+        // Both old envelopes must be refused while the new bindings are active.
+        assert!(
+            execute_borrowed_instruction(&activation(&first).into(), &ALICE_ID, &mut tx).is_err()
+        );
+        let next = restricted_governance(&audit_policy(2, KIB16), 2, 3);
+        assert!(
+            execute_borrowed_instruction(&rotation(&first, &next).into(), &ALICE_ID, &mut tx)
+                .is_err()
+        );
+        assert_eq!(
+            request.clone().execute(&ALICE_ID, &mut tx).is_ok(),
+            already_installed
+        );
+        if already_installed {
+            let mut substituted = request.clone();
+            substituted.capsule_padding = KIB16;
+            assert!(substituted.execute(&ALICE_ID, &mut tx).is_err());
+        }
+        let expected = usize::from(already_installed);
+        assert_eq!(tx.world.private_settlement_governance.len(), expected);
+        assert_eq!(tx.world.private_settlement_padding.len(), expected);
+        assert_eq!(tx.world.private_settlement_pools.len(), expected);
+        assert_eq!(tx.world.private_settlement_roots.len(), expected);
+    }
+}
+
+#[test]
+fn private_settlement_padding_rotation_keeps_archive_and_refusals_are_atomic() {
+    use iroha_data_model::{
+        isi::private_settlement::{
+            ActivatePaddedPrivateSettlementPoolV1, RotatePaddedPrivateSettlementPoolPolicyV1,
+        },
+        nexus::PrivateSettlementPaddingKeyV1,
+    };
+    let chain = padded_chain(4);
+    let origin = restricted_governance(&audit_policy(1, KIB16), 1, 2);
+    chain.govern(
+        2,
+        ActivatePaddedPrivateSettlementPoolV1 {
+            activation: activation(&origin),
+            capsule_padding: KIB16,
+        },
+    );
+    let old_policy = audit_policy(2, KIB256);
+    let second = restricted_governance(&old_policy, 2, 3);
+    chain.govern(
+        3,
+        RotatePaddedPrivateSettlementPoolPolicyV1 {
+            rotation: rotation(&origin, &second),
+            capsule_padding: KIB256,
+        },
+    );
+    let current = chain.governance();
+    let excluded = restricted_governance(&audit_policy(3, KIB4), 3, 4);
+    let permitted_policy = audit_policy(3, KIB16);
+    let permitted = restricted_governance(&permitted_policy, 3, 4);
+    let mut block = chain.state.block(header(4));
+    let mut tx = block.transaction();
+    tx.world
+        .add_account_permission(&ALICE_ID, Permission::from(CanEnactGovernance));
+    let head = tx
+        .world
+        .private_settlement_pools
+        .get(&pool_key())
+        .unwrap()
+        .clone();
+    for (predecessor, replacement, class) in
+        [(&second, &excluded, KIB4), (&origin, &permitted, KIB16)]
+    {
+        let result = RotatePaddedPrivateSettlementPoolPolicyV1 {
+            rotation: rotation(predecessor, replacement),
+            capsule_padding: class,
+        }
+        .execute(&ALICE_ID, &mut tx);
+        assert!(result.is_err());
+        assert_eq!(
+            tx.world.private_settlement_governance.get(&pool_key()),
+            Some(&current)
+        );
+        assert_eq!(
+            tx.world.private_settlement_pools.get(&pool_key()),
+            Some(&head)
+        );
+        assert_eq!(tx.world.private_settlement_padding.len(), 2);
+        assert_eq!(tx.world.private_settlement_roots.len(), 1);
+    }
+    let mut request = RotatePaddedPrivateSettlementPoolPolicyV1 {
+        rotation: rotation(&second, &permitted),
+        capsule_padding: KIB16,
+    };
+    request.clone().execute(&ALICE_ID, &mut tx).unwrap();
+    request.clone().execute(&ALICE_ID, &mut tx).unwrap();
+    let stale_retry = RotatePaddedPrivateSettlementPoolPolicyV1 {
+        rotation: rotation(&origin, &permitted),
+        capsule_padding: KIB16,
+    };
+    stale_retry.rotation.validate().unwrap();
+    assert!(stale_retry.execute(&ALICE_ID, &mut tx).is_err());
+    request.clone().execute(&ALICE_ID, &mut tx).unwrap();
+    request.capsule_padding = KIB4;
+    assert!(request.execute(&ALICE_ID, &mut tx).is_err());
+    assert_eq!(tx.world.private_settlement_padding.len(), 3);
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+    chain.height.set(4);
+    let installed = chain.governance();
+    let historical = installed.policy_revision_at(&old_policy, 3).unwrap();
+    let view = chain.state.view();
+    let world = view.world();
+    let old_key = PrivateSettlementPaddingKeyV1 {
+        pool: pool_key(),
+        revision: 2,
+    };
+    let row = world.private_settlement_padding.get(&old_key).unwrap();
+    assert_eq!(row.governance, historical);
+    assert_eq!(row.capsule_padding, KIB256);
+    assert!(world.private_settlement_padding_matches(pool_key(), historical, KIB256));
+    assert!(!world.private_settlement_padding_matches(pool_key(), historical, KIB16));
+    assert_eq!(
+        world
+            .private_settlement_pools
+            .get(&pool_key())
+            .unwrap()
+            .root(),
+        head.root()
+    );
+    drop(view);
+    assert_stored_and_signed(&chain, &chain.material(&permitted_policy, 4));
 }

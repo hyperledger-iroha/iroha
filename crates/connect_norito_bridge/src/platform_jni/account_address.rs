@@ -1,4 +1,4 @@
-//! JNI admission of account commitments and controller keys through the Rust data model.
+//! JNI validation of canonical account IDs and admission of controller keys through the Rust model.
 
 use super::{catch_unwind_to_java, read_java_byte_array_bounded, throw_java_illegal_state};
 use iroha_data_model::account::{
@@ -181,17 +181,17 @@ mod tests {
             iroha_crypto::KeyPair::try_from_seed(vec![0x42; 32], iroha_crypto::Algorithm::Ed25519)
                 .expect("Ed25519 seed");
         let (_, key) = pair.public_key().to_bytes();
-        admit_public_key(1, &key).unwrap();
+        admit_public_key(1, key).unwrap();
         assert_eq!(
-            admit_public_key(256, &key).unwrap_err().code(),
+            admit_public_key(256, key).unwrap_err().code(),
             "ERR_UNKNOWN_CURVE"
         );
         assert_eq!(
-            admit_public_key(-1, &key).unwrap_err().code(),
+            admit_public_key(-1, key).unwrap_err().code(),
             "ERR_UNKNOWN_CURVE"
         );
         assert_eq!(
-            admit_public_key(255, &key).unwrap_err().code(),
+            admit_public_key(255, key).unwrap_err().code(),
             "ERR_UNKNOWN_CURVE"
         );
         assert_eq!(
@@ -280,10 +280,33 @@ mod tests {
             vectors.push((curve, vec![0xff; if curve < 13 { 64 } else { 128 }]));
         }
         assert_eq!(vectors.len(), iroha_crypto::Algorithm::ALL.len() + 1);
+        for &algorithm in iroha_crypto::Algorithm::ALL {
+            let curve = CurveId::from_algorithm(algorithm).as_u8();
+            assert!(vectors.iter().any(|(id, _)| *id == curve), "{algorithm}");
+        }
         for (curve, key) in vectors {
+            let algorithm = CurveId::try_from(curve).unwrap().try_algorithm().unwrap();
+            let error = admit_public_key(i32::from(curve), &key).unwrap_err();
+            if let Err(expected) =
+                algorithm.require_implementation(iroha_crypto::CryptoOperation::ParsePublicKey)
+            {
+                assert_eq!(error.code(), "ERR_UNSUPPORTED_IMPLEMENTATION");
+                assert_eq!(error.capability(), Some(expected));
+            } else {
+                assert_eq!(error.code(), "ERR_INVALID_PUBLIC_KEY", "curve {curve}");
+                assert!(error.capability().is_none());
+            }
+            // Retired embedded-key addresses fail at the header even for a known curve.
+            let mut encoded = vec![2, if key.len() <= 255 { 0 } else { 2 }, curve];
+            if key.len() <= 255 {
+                encoded.push(u8::try_from(key.len()).unwrap());
+            } else {
+                encoded.extend_from_slice(&u16::try_from(key.len()).unwrap().to_be_bytes());
+            }
+            encoded.extend_from_slice(&key);
             assert_eq!(
-                admit_public_key(curve, &key).unwrap_err().code(),
-                "ERR_INVALID_PUBLIC_KEY",
+                validate_canonical_address(&encoded).unwrap_err().code(),
+                "ERR_INVALID_NORM_VERSION",
                 "curve {curve}"
             );
         }

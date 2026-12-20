@@ -1,21 +1,19 @@
-//! Privacy-preserving telemetry aggregation for the SoraNet relay runtime.
+//! Thresholded telemetry aggregation for the SoraNet relay runtime.
 //!
 //! The relay accumulates handshake, throttling, and capacity events into coarse-grained buckets so
-//! operators can observe health without retaining per-client metadata. Buckets are emitted once
-//! they satisfy the configured contribution thresholds; otherwise they surface as
-//! `soranet_privacy_bucket_suppressed` markers.
+//! operators can observe health without retaining client identifiers. Successful handshakes are
+//! observations. A single client can contribute repeatedly. These filters do not implement differential privacy.
 use crate::config::{
     PRIVACY_EVENT_BUFFER_MAX_CAPACITY_V1, PRIVACY_MAX_COMPLETED_BUCKETS_V1,
     PRIVACY_MAX_EXPECTED_SHARES_V1, PRIVACY_MAX_OPEN_BUCKETS_V1, PrivacyTelemetryConfig, RelayMode,
     is_canonical_gar_category_v1,
 };
-use blake3::Hasher as Blake3Hasher;
 use iroha_data_model::soranet::privacy_metrics::{
     SoranetPowFailureReasonV1, SoranetPrivacyEventActiveSampleV1,
-    SoranetPrivacyEventGarAbuseCategoryV1, SoranetPrivacyEventHandshakeFailureV1,
-    SoranetPrivacyEventHandshakeSuccessV1, SoranetPrivacyEventKindV1,
-    SoranetPrivacyEventThrottleV1, SoranetPrivacyEventV1, SoranetPrivacyEventVerifiedBytesV1,
-    SoranetPrivacyHandshakeFailureV1, SoranetPrivacyModeV1, SoranetPrivacyThrottleScopeV1,
+    SoranetPrivacyEventHandshakeFailureV1, SoranetPrivacyEventHandshakeSuccessV1,
+    SoranetPrivacyEventKindV1, SoranetPrivacyEventThrottleV1, SoranetPrivacyEventV1,
+    SoranetPrivacyEventVerifiedBytesV1, SoranetPrivacyHandshakeFailureV1, SoranetPrivacyModeV1,
+    SoranetPrivacyThrottleScopeV1,
 };
 use norito::json;
 use std::{
@@ -32,8 +30,15 @@ const RTT_BUCKET_BOUNDS_MS: &[u64] = &[
 ];
 /// Maximum encoded JSON retained transiently for one privacy event.
 const PRIVACY_EVENT_JSON_MAX_BYTES_V1: usize = 2 * 1024;
-/// Maximum distinct privacy-preserving GAR hashes retained in one bucket.
-const PRIVACY_GAR_CATEGORIES_PER_BUCKET_MAX_V1: usize = 256;
+/// Match the orchestrator's per-response limits even with a larger retention queue.
+const PRIVACY_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
+const PRIVACY_RESPONSE_MAX_LINES: usize = 4096;
+/// The live NDJSON feed has its own fixed release policy, independent of the local metrics window.
+const EVENT_WINDOW_SECS: u64 = 60;
+const EVENT_GROUP_SIZE: usize = 12;
+const ACTIVE_QUANTUM: u64 = 4;
+const BYTE_QUANTUM: u128 = 1 << 20;
+const COOLDOWN_QUANTUM_MS: u128 = 1_000;
 /// Conservative bound for the fixed-cardinality Prometheus snapshot.
 const PRIVACY_PROMETHEUS_MAX_BYTES_V1: usize = 128 * 1024;
 struct BoundedText {
@@ -81,7 +86,10 @@ fn bounded_event_queue(requested: usize) -> (usize, VecDeque<SoranetPrivacyEvent
 }
 fn drain_event_ndjson(events: &mut VecDeque<SoranetPrivacyEventV1>) -> String {
     let mut body = String::new();
-    while let Some(event) = events.pop_front() {
+    for _ in 0..PRIVACY_RESPONSE_MAX_LINES {
+        let Some(event) = events.pop_front() else {
+            break;
+        };
         let line = match json::to_json_bounded(&event, PRIVACY_EVENT_JSON_MAX_BYTES_V1) {
             Ok(line) => line,
             Err(error) => {
@@ -90,8 +98,10 @@ fn drain_event_ndjson(events: &mut VecDeque<SoranetPrivacyEventV1>) -> String {
             }
         };
         let additional = line.len().saturating_add(1);
-        if body.try_reserve(additional).is_err() {
-            events.clear();
+        if body.len().saturating_add(additional) > PRIVACY_RESPONSE_MAX_BYTES
+            || body.try_reserve(additional).is_err()
+        {
+            events.push_front(event);
             break;
         }
         body.push_str(&line);
@@ -109,7 +119,7 @@ fn recover_privacy_lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct PrivacyConfig {
     /// Bucket duration in seconds.
     pub bucket_secs: u64,
-    /// Minimum handshakes required before flushing a bucket.
+    /// Minimum accepted handshakes required before flushing a bucket.
     pub min_handshakes: u64,
     /// Maximum completed buckets retained in memory.
     pub max_completed_buckets: usize,
@@ -171,10 +181,40 @@ impl From<ThrottleScope> for SoranetPrivacyThrottleScopeV1 {
         }
     }
 }
-/// Bounded ring buffer of privacy events for downstream collectors.
+/// Bounded, redacted observations for live collectors. Never retain exact session measurements.
 pub struct PrivacyEventBuffer {
     max_events: usize,
-    events: Mutex<VecDeque<SoranetPrivacyEventV1>>,
+    events: Mutex<LiveEvents>,
+}
+struct LiveEvents {
+    minute: u64,
+    pending: VecDeque<SoranetPrivacyEventV1>,
+}
+impl LiveEvents {
+    fn advance(&mut self, minute: u64) {
+        if minute > self.minute {
+            self.pending.clear();
+            self.minute = minute;
+        }
+    }
+}
+
+/// Local ordering only. Group identical redacted observations without retaining arrival order.
+fn event_order(event: &SoranetPrivacyEventV1) -> (SoranetPrivacyModeV1, u8, u128) {
+    use SoranetPrivacyEventKindV1 as Kind;
+    let (kind, field) = match event.kind {
+        Kind::HandshakeSuccess(_) => (0, 0),
+        Kind::HandshakeFailure(failure) => (
+            1,
+            u128::from(failure.reason as u8) << 8
+                | u128::from(failure.pow_reason.map_or(0, |value| value as u8)),
+        ),
+        Kind::Throttle(throttle) => (2, u128::from(throttle.scope as u8)),
+        Kind::ActiveSample(sample) => (3, u128::from(sample.active_circuits)),
+        Kind::VerifiedBytes(proof) => (4, proof.bytes),
+        Kind::GarAbuseCategory(_) => (5, 0),
+    };
+    (event.mode, kind, field)
 }
 /// Bounded downgrade buffer used for orchestrator proxy remediation hooks.
 pub struct ProxyPolicyEventBuffer {
@@ -187,40 +227,45 @@ impl PrivacyEventBuffer {
         let (capacity, events) = bounded_event_queue(max_events);
         Self {
             max_events: capacity,
-            events: Mutex::new(events),
+            events: Mutex::new(LiveEvents {
+                minute: 0,
+                pending: events,
+            }),
         }
     }
+    /// Queue a success without handshake timing or per-session active counts.
     pub fn record_handshake_success(
         &self,
         mode: SoranetPrivacyModeV1,
         when: SystemTime,
-        rtt_ms: Option<u64>,
-        active_after: Option<u64>,
+        _rtt_ms: Option<u64>,
+        _active_after: Option<u64>,
     ) {
         let event = SoranetPrivacyEventV1 {
             timestamp_unix: unix_seconds(when),
             kind: SoranetPrivacyEventKindV1::HandshakeSuccess(
                 SoranetPrivacyEventHandshakeSuccessV1 {
-                    rtt_ms,
-                    active_circuits_after: active_after,
+                    rtt_ms: None,
+                    active_circuits_after: None,
                 },
             ),
             mode,
         };
         self.push(event);
     }
+    /// Queue only canonical failure classifications. They never qualify a release.
     pub fn record_handshake_failure(
         &self,
         mode: SoranetPrivacyModeV1,
         when: SystemTime,
         reason: SoranetPrivacyHandshakeFailureV1,
         pow_reason: Option<SoranetPowFailureReasonV1>,
-        rtt_ms: Option<u64>,
+        _rtt_ms: Option<u64>,
     ) {
         let payload = SoranetPrivacyEventHandshakeFailureV1 {
             reason,
             pow_reason,
-            rtt_ms,
+            rtt_ms: None,
         };
         if !payload.has_canonical_reason() {
             return;
@@ -232,6 +277,7 @@ impl PrivacyEventBuffer {
         };
         self.push(event);
     }
+    /// Queue one throttle observation for its fixed scope.
     pub fn record_throttle(
         &self,
         mode: SoranetPrivacyModeV1,
@@ -245,6 +291,7 @@ impl PrivacyEventBuffer {
         };
         self.push(event);
     }
+    /// Queue an active count rounded down to a multiple of four.
     pub fn record_active_sample(
         &self,
         mode: SoranetPrivacyModeV1,
@@ -254,13 +301,15 @@ impl PrivacyEventBuffer {
         let event = SoranetPrivacyEventV1 {
             timestamp_unix: unix_seconds(when),
             kind: SoranetPrivacyEventKindV1::ActiveSample(SoranetPrivacyEventActiveSampleV1 {
-                active_circuits,
+                active_circuits: active_circuits / ACTIVE_QUANTUM * ACTIVE_QUANTUM,
             }),
             mode,
         };
         self.push(event);
     }
+    /// Queue only whole MiB from an individual measurement.
     pub fn record_verified_bytes(&self, mode: SoranetPrivacyModeV1, when: SystemTime, bytes: u128) {
+        let bytes = bytes / BYTE_QUANTUM * BYTE_QUANTUM;
         if bytes == 0 {
             return;
         }
@@ -273,38 +322,93 @@ impl PrivacyEventBuffer {
         };
         self.push(event);
     }
-    pub fn record_gar_category(&self, mode: SoranetPrivacyModeV1, when: SystemTime, label: &str) {
-        let Some(category_hash) = gar_category_hash(label) else {
-            return;
-        };
-        let event = SoranetPrivacyEventV1 {
-            timestamp_unix: unix_seconds(when),
-            kind: SoranetPrivacyEventKindV1::GarAbuseCategory(
-                SoranetPrivacyEventGarAbuseCategoryV1 { category_hash },
-            ),
-            mode,
-        };
-        self.push(event);
+    /// GAR reports contribute only to the aggregate counter. V1 event payloads require a
+    /// stable, dictionary-searchable category hash, so no GAR observation enters this feed.
+    pub fn record_gar_category(
+        &self,
+        _mode: SoranetPrivacyModeV1,
+        _when: SystemTime,
+        _label: &str,
+    ) {
     }
-    /// Drain buffered events, serialising them as newline-delimited JSON.
+
+    /// Emit whole groups within the current minute. Expire leftovers at rollover so a
+    /// later poll cannot link them to an already finalized collection window.
     pub fn drain_ndjson(&self) -> String {
-        let mut guard = recover_privacy_lock(&self.events);
-        drain_event_ndjson(&mut guard)
+        self.drain_at(SystemTime::now())
     }
-    /// Return the number of buffered privacy events without draining them.
+
+    fn drain_at(&self, now: SystemTime) -> String {
+        let minute = bucket_index(now, EVENT_WINDOW_SECS);
+        let mut guard = recover_privacy_lock(&self.events);
+        guard.advance(minute);
+        if minute != guard.minute || guard.pending.len() < EVENT_GROUP_SIZE {
+            return String::new();
+        }
+        let mut body = String::new();
+        let events = guard.pending.make_contiguous();
+        events.sort_unstable_by_key(event_order);
+        let mut remaining = PRIVACY_RESPONSE_MAX_LINES;
+        let mut keep = 0;
+        let mut start = 0;
+        // Every release needs a fresh group of successful handshakes in the same mode.
+        // Event types and values are also thresholded, including typed PoW reasons.
+        let mut eligible_mode = None;
+        while start < events.len() {
+            let event = events[start];
+            let mut end = start + 1;
+            while end < events.len() && events[end] == event {
+                end += 1;
+            }
+            let count = end - start;
+            let success = matches!(event.kind, SoranetPrivacyEventKindV1::HandshakeSuccess(_));
+            let mut released = 0;
+            if (success || eligible_mode == Some(event.mode))
+                && count.min(remaining) >= EVENT_GROUP_SIZE
+            {
+                let Ok(line) = json::to_json_bounded(&event, PRIVACY_EVENT_JSON_MAX_BYTES_V1)
+                else {
+                    guard.pending.clear();
+                    return String::new();
+                };
+                let fits = (PRIVACY_RESPONSE_MAX_BYTES - body.len()) / (line.len() + 1);
+                released = count.min(remaining).min(fits) / EVENT_GROUP_SIZE * EVENT_GROUP_SIZE;
+                if success && released > 0 {
+                    eligible_mode = Some(event.mode);
+                }
+                remaining -= released;
+                if body.try_reserve((line.len() + 1) * released).is_err() {
+                    guard.pending.clear();
+                    return String::new();
+                }
+                for _ in 0..released {
+                    body.push_str(&line);
+                    body.push('\n');
+                }
+            }
+            events.copy_within(start + released..end, keep);
+            keep += count - released;
+            start = end;
+        }
+        guard.pending.truncate(keep);
+        body
+    }
+    /// Return the local queue length. Never include this in public metrics.
     pub fn queue_depth(&self) -> usize {
-        let guard = recover_privacy_lock(&self.events);
-        guard.len()
+        recover_privacy_lock(&self.events).pending.len()
     }
-    fn push(&self, event: SoranetPrivacyEventV1) {
+    fn push(&self, mut event: SoranetPrivacyEventV1) {
+        let minute = event.timestamp_unix / EVENT_WINDOW_SECS;
+        event.timestamp_unix = minute * EVENT_WINDOW_SECS;
         let mut guard = recover_privacy_lock(&self.events);
-        if self.max_events == 0 {
+        guard.advance(minute);
+        if minute != guard.minute || self.max_events == 0 {
             return;
         }
-        if guard.len() == self.max_events {
-            guard.pop_front();
+        if guard.pending.len() == self.max_events {
+            guard.pending.pop_front();
         }
-        guard.push_back(event);
+        guard.pending.push_back(event);
     }
 }
 impl ProxyPolicyEventBuffer {
@@ -316,10 +420,10 @@ impl ProxyPolicyEventBuffer {
             events: Mutex::new(events),
         }
     }
-    /// Record a downgrade event for downstream remediation hooks.
+    /// Preserve multiplicity for remediation, which uses receipt time to decide when to act.
     pub fn record_downgrade(&self, mode: SoranetPrivacyModeV1, when: SystemTime) {
         let event = SoranetPrivacyEventV1 {
-            timestamp_unix: unix_seconds(when),
+            timestamp_unix: bucket_index(when, EVENT_WINDOW_SECS) * EVENT_WINDOW_SECS,
             kind: SoranetPrivacyEventKindV1::HandshakeFailure(
                 SoranetPrivacyEventHandshakeFailureV1 {
                     reason: SoranetPrivacyHandshakeFailureV1::Downgrade,
@@ -369,7 +473,7 @@ struct CompletedBucket {
     stats: BucketSummary,
 }
 /// Summarised stats recorded for a completed bucket.
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone)]
 struct BucketSummary {
     handshake_success: u64,
     handshake_pow_rejects: u64,
@@ -383,11 +487,11 @@ struct BucketSummary {
     throttle_remote: u64,
     cooldown_millis_sum: u128,
     cooldown_count: u64,
-    active_avg: Option<f64>,
+    active_avg: Option<u64>,
     active_max: Option<u64>,
     bytes_verified: u128,
     rtt_percentiles: Vec<(String, u64)>,
-    gar_counts: BTreeMap<[u8; 8], u64>,
+    gar_reports: u64,
     suppressed: bool,
 }
 /// Lifetime counters and latest-bucket gauges exported with fixed label sets.
@@ -410,7 +514,7 @@ struct PrometheusState {
     cooldown_count: u64,
     bytes_verified: u128,
     gar_reports: u64,
-    latest_active_avg: Option<f64>,
+    latest_active_avg: Option<u64>,
     latest_active_max: Option<u64>,
     latest_rtt_millis: [u64; 3],
 }
@@ -432,7 +536,8 @@ struct BucketStats {
     rtt: LatencyHistogram,
     active: ActiveAccumulator,
     bytes_verified: u128,
-    gar_counts: BTreeMap<[u8; 8], u64>,
+    byte_samples: u64,
+    gar_reports: u64,
 }
 /// Histogram accumulator for RTT measurements.
 #[derive(Debug, Default)]
@@ -497,12 +602,15 @@ impl ActiveAccumulator {
             self.max = value;
         }
     }
-    fn summary(&self) -> (Option<f64>, Option<u64>) {
-        if self.samples == 0 {
+    fn summary(&self, minimum: u64) -> (Option<u64>, Option<u64>) {
+        if self.samples < minimum {
             return (None, None);
         }
-        let avg = (self.total as f64) / (self.samples as f64);
-        (Some(avg), Some(self.max))
+        let avg = u64::try_from(self.total / u128::from(self.samples)).unwrap_or(u64::MAX);
+        (
+            Some(avg / ACTIVE_QUANTUM * ACTIVE_QUANTUM),
+            Some(self.max / ACTIVE_QUANTUM * ACTIVE_QUANTUM),
+        )
     }
 }
 impl PrometheusState {
@@ -542,12 +650,7 @@ impl PrometheusState {
                 .saturating_add(stats.cooldown_millis_sum);
             self.cooldown_count = self.cooldown_count.saturating_add(stats.cooldown_count);
             self.bytes_verified = self.bytes_verified.saturating_add(stats.bytes_verified);
-            let gar_reports = stats
-                .gar_counts
-                .values()
-                .copied()
-                .fold(0_u64, u64::saturating_add);
-            self.gar_reports = self.gar_reports.saturating_add(gar_reports);
+            self.gar_reports = self.gar_reports.saturating_add(stats.gar_reports);
         }
         if self
             .latest_bucket
@@ -641,7 +744,7 @@ impl PrometheusState {
         let _ = writeln!(
             output,
             "soranet_privacy_active_circuits_avg{{mode=\"{mode}\"}} {}",
-            self.latest_active_avg.unwrap_or(0.0)
+            self.latest_active_avg.unwrap_or(0)
         );
         let _ = writeln!(
             output,
@@ -706,10 +809,10 @@ impl PrivacyAggregator {
         &self,
         when: SystemTime,
         reason: RejectReason,
-        rtt_millis: Option<u64>,
+        _rtt_millis: Option<u64>,
     ) {
         self.with_bucket(when, |bucket| {
-            bucket.record_handshake_failure(reason, rtt_millis);
+            bucket.record_handshake_failure(reason);
         });
     }
     /// Record a throttling decision scoped to the supplied category.
@@ -738,10 +841,12 @@ impl PrivacyAggregator {
         }
         self.with_bucket(when, |bucket| bucket.record_verified_bytes(bytes));
     }
-    /// Record a GAR abuse category using a privacy-preserving hash.
+    /// Count a valid GAR report without retaining its category or any stable hash.
     pub fn record_gar_category(&self, when: SystemTime, category: &str) {
-        if let Some(hash) = gar_category_hash(category) {
-            self.with_bucket(when, move |bucket| bucket.record_gar_category(hash));
+        if is_canonical_gar_category_v1(category) {
+            self.with_bucket(when, |bucket| {
+                bucket.gar_reports = bucket.gar_reports.saturating_add(1);
+            });
         }
     }
     /// Render Prometheus metrics for completed buckets as of the supplied timestamp.
@@ -796,8 +901,7 @@ impl PrivacyState {
             if !meets_delay && !force_flush {
                 break;
             }
-            let contributors = stats.handshake_events();
-            if meets_delay && contributors >= config.min_handshakes {
+            if meets_delay && stats.handshake_success >= config.min_handshakes {
                 ready.push((bucket_idx, false));
             } else if force_flush {
                 ready.push((bucket_idx, true));
@@ -805,7 +909,7 @@ impl PrivacyState {
         }
         for (bucket_idx, suppressed) in ready {
             if let Some(stats) = self.open.remove(&bucket_idx) {
-                let summary = stats.into_summary(suppressed);
+                let summary = stats.into_summary(suppressed, config.min_handshakes);
                 let completed = CompletedBucket {
                     start_bucket: bucket_idx,
                     stats: summary,
@@ -846,7 +950,7 @@ impl BucketStats {
             self.active.record(active);
         }
     }
-    fn record_handshake_failure(&mut self, reason: RejectReason, rtt_millis: Option<u64>) {
+    fn record_handshake_failure(&mut self, reason: RejectReason) {
         match reason {
             RejectReason::Pow => {
                 self.handshake_pow_rejects = self.handshake_pow_rejects.saturating_add(1);
@@ -860,9 +964,6 @@ impl BucketStats {
             RejectReason::Other => {
                 self.handshake_other_failures = self.handshake_other_failures.saturating_add(1);
             }
-        }
-        if let Some(millis) = rtt_millis {
-            self.rtt.observe(millis);
         }
     }
     fn record_throttle(&mut self, scope: ThrottleScope) {
@@ -898,62 +999,57 @@ impl BucketStats {
     }
     fn record_verified_bytes(&mut self, bytes: u128) {
         self.bytes_verified = self.bytes_verified.saturating_add(bytes);
+        self.byte_samples = self.byte_samples.saturating_add(1);
     }
-    fn record_gar_category(&mut self, hash: [u8; 8]) {
-        if let Some(entry) = self.gar_counts.get_mut(&hash) {
-            *entry = entry.saturating_add(1);
-        } else if self.gar_counts.len() < PRIVACY_GAR_CATEGORIES_PER_BUCKET_MAX_V1 {
-            self.gar_counts.insert(hash, 1);
+
+    fn into_summary(self, suppressed: bool, minimum: u64) -> BucketSummary {
+        // Drop sensitive values before putting a summary into the completed-bucket ring.
+        if suppressed {
+            return BucketSummary {
+                suppressed: true,
+                ..BucketSummary::default()
+            };
         }
-    }
-    fn handshake_events(&self) -> u64 {
-        self.handshake_success
-            .saturating_add(self.handshake_pow_rejects)
-            .saturating_add(self.handshake_downgrades)
-            .saturating_add(self.handshake_timeouts)
-            .saturating_add(self.handshake_other_failures)
-            .saturating_add(self.capacity_rejects)
-    }
-    fn into_summary(self, suppressed: bool) -> BucketSummary {
-        let Self {
-            handshake_success,
-            handshake_pow_rejects,
-            handshake_downgrades,
-            handshake_timeouts,
-            handshake_other_failures,
-            capacity_rejects,
-            throttle_congestion,
-            throttle_cooldown,
-            throttle_emergency,
-            throttle_remote,
-            throttle_cooldown_sum_millis,
-            throttle_cooldown_count,
-            rtt,
-            active,
-            bytes_verified,
-            gar_counts,
-        } = self;
-        let rtt_percentiles = rtt.percentiles();
-        let (active_avg, active_max) = active.summary();
+        let count = |value: u64| value / minimum * minimum;
+        let (active_avg, active_max) = self.active.summary(minimum);
+        let rtt_percentiles = if self.rtt.total >= minimum {
+            self.rtt.percentiles()
+        } else {
+            Vec::new()
+        };
+        let bytes_verified = if self.byte_samples >= minimum {
+            self.bytes_verified / BYTE_QUANTUM * BYTE_QUANTUM
+        } else {
+            0
+        };
+        // Keep sum and count paired. A partial group would bias the exported mean.
+        let (cooldown_millis_sum, cooldown_count) = if self.throttle_cooldown_count >= minimum {
+            (
+                self.throttle_cooldown_sum_millis / COOLDOWN_QUANTUM_MS * COOLDOWN_QUANTUM_MS,
+                self.throttle_cooldown_count,
+            )
+        } else {
+            (0, 0)
+        };
         BucketSummary {
-            handshake_success,
-            handshake_pow_rejects,
-            handshake_downgrades,
-            handshake_timeouts,
-            handshake_other_failures,
-            capacity_rejects,
-            throttle_congestion,
-            throttle_cooldown,
-            throttle_emergency,
-            throttle_remote,
-            cooldown_millis_sum: throttle_cooldown_sum_millis,
-            cooldown_count: throttle_cooldown_count,
+            handshake_success: count(self.handshake_success),
+            handshake_pow_rejects: count(self.handshake_pow_rejects),
+            handshake_downgrades: count(self.handshake_downgrades),
+            handshake_timeouts: count(self.handshake_timeouts),
+            handshake_other_failures: count(self.handshake_other_failures),
+            capacity_rejects: count(self.capacity_rejects),
+            throttle_congestion: count(self.throttle_congestion),
+            throttle_cooldown: count(self.throttle_cooldown),
+            throttle_emergency: count(self.throttle_emergency),
+            throttle_remote: count(self.throttle_remote),
+            cooldown_millis_sum,
+            cooldown_count,
             active_avg,
             active_max,
             bytes_verified,
             rtt_percentiles,
-            gar_counts,
-            suppressed,
+            gar_reports: count(self.gar_reports),
+            suppressed: false,
         }
     }
 }
@@ -966,23 +1062,15 @@ fn bucket_index(timestamp: SystemTime, bucket_secs: u64) -> u64 {
         .map(|duration| duration.as_secs() / bucket_secs)
         .unwrap_or(0)
 }
-fn gar_category_hash(category: &str) -> Option<[u8; 8]> {
-    if !is_canonical_gar_category_v1(category) {
-        return None;
-    }
-    let mut hasher = Blake3Hasher::new();
-    hasher.update(category.as_bytes());
-    let digest = hasher.finalize();
-    let mut truncated = [0u8; 8];
-    truncated.copy_from_slice(&digest.as_bytes()[..8]);
-    Some(truncated)
-}
 fn unix_seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default()
 }
 fn normalize_config(mut config: PrivacyConfig) -> PrivacyConfig {
+    if config.min_handshakes == 0 {
+        config.min_handshakes = PrivacyConfig::default().min_handshakes;
+    }
     if config.bucket_secs == 0 {
         config.bucket_secs = PrivacyConfig::default().bucket_secs;
     }
@@ -1056,7 +1144,10 @@ mod tests {
         poison(&events.events);
         events.record_handshake_success(mode, when, None, None);
         assert_eq!(events.queue_depth(), 1);
-        assert!(!events.drain_ndjson().is_empty());
+        assert!(
+            events.drain_at(when).is_empty(),
+            "a recovered lock must still suppress"
+        );
 
         let proxy = ProxyPolicyEventBuffer::new(2);
         poison(&proxy.events);
@@ -1087,7 +1178,7 @@ mod tests {
         aggregator.record_circuit_accepted(bucket_start, Some(42), Some(7));
         aggregator.record_throttle(bucket_start, ThrottleScope::Cooldown);
         aggregator.record_throttle_cooldown(bucket_start, Duration::from_millis(500));
-        aggregator.record_verified_bytes(bucket_start, 1_024);
+        aggregator.record_verified_bytes(bucket_start, BYTE_QUANTUM + 1_024);
         aggregator.record_gar_category(bucket_start, "abuse.spam");
         aggregator.record_active_sample(bucket_start, 9);
         let render_time = bucket_start + Duration::from_secs(bucket_secs.saturating_mul(2));
@@ -1106,7 +1197,7 @@ mod tests {
         );
         assert!(
             output.contains("soranet_privacy_gar_reports_total"),
-            "expected GAR hash counter in metrics: {output}"
+            "expected GAR report counter in metrics: {output}"
         );
     }
     #[test]
@@ -1148,7 +1239,7 @@ mod tests {
         assert!(
             output.contains("soranet_privacy_latest_bucket_start_unixtime{mode=\"entry\"} 180")
         );
-        assert!(output.contains("soranet_privacy_active_circuits_max{mode=\"entry\"} 9"));
+        assert!(output.contains("soranet_privacy_active_circuits_max{mode=\"entry\"} 8"));
         assert!(!output.contains("bucket_start=\""));
         assert!(!output.contains("category_hash=\""));
         assert!(!output.contains("first-category"));
@@ -1240,8 +1331,8 @@ mod tests {
         );
     }
     #[test]
-    fn event_buffer_serialises_ndjson() {
-        let buffer = PrivacyEventBuffer::new(4);
+    fn event_buffer_releases_only_fresh_redacted_groups_in_canonical_order() {
+        let buffer = PrivacyEventBuffer::new(128);
         let mode = SoranetPrivacyModeV1::Entry;
         let when = base_time();
         buffer.record_handshake_failure(
@@ -1261,50 +1352,97 @@ mod tests {
         assert_eq!(
             buffer.queue_depth(),
             0,
-            "non-canonical failures must be dropped"
+            "drop non-canonical failure reasons"
         );
-        buffer.record_handshake_success(mode, when, Some(12), Some(3));
-        buffer.record_handshake_failure(
-            mode,
-            when,
-            SoranetPrivacyHandshakeFailureV1::Pow,
-            Some(SoranetPowFailureReasonV1::SignatureInvalid),
-            Some(24),
-        );
+        for _ in 0..EVENT_GROUP_SIZE {
+            buffer.record_throttle(mode, when, SoranetPrivacyThrottleScopeV1::Emergency);
+            buffer.record_active_sample(mode, when, 19);
+            buffer.record_verified_bytes(mode, when, BYTE_QUANTUM + 1_234);
+            buffer.record_gar_category(mode, when, "policy.secret");
+            buffer.record_handshake_failure(
+                mode,
+                when,
+                SoranetPrivacyHandshakeFailureV1::Pow,
+                Some(SoranetPowFailureReasonV1::SignatureInvalid),
+                Some(123),
+            );
+            buffer.record_handshake_success(SoranetPrivacyModeV1::Exit, when, None, None);
+        }
         buffer.record_throttle(mode, when, SoranetPrivacyThrottleScopeV1::Congestion);
-        buffer.record_throttle(mode, when, SoranetPrivacyThrottleScopeV1::Emergency);
-        assert_eq!(buffer.queue_depth(), 4, "queue depth must not drain events");
-        let body = buffer.drain_ndjson();
-        let lines: Vec<&str> = body.trim_end().split('\n').collect();
-        assert_eq!(lines.len(), 4, "expected four NDJSON entries: {body}");
+        for _ in 1..EVENT_GROUP_SIZE {
+            buffer.record_handshake_success(mode, when, Some(73), Some(21));
+        }
+        let exit = buffer.drain_at(when);
+        assert_eq!(exit.lines().count(), EVENT_GROUP_SIZE);
+        assert!(!exit.contains("entry"), "modes cannot qualify each other");
+        assert!(buffer.drain_at(when).is_empty());
+        buffer.record_handshake_success(mode, when + Duration::from_secs(1), Some(74), Some(22));
+        let body = buffer.drain_at(when + Duration::from_secs(1));
+        let events: Vec<_> = body
+            .lines()
+            .map(|line| json::from_str::<SoranetPrivacyEventV1>(line).expect("valid typed NDJSON"))
+            .collect();
+        assert_eq!(events.len(), 5 * EVENT_GROUP_SIZE);
         assert!(
-            lines.iter().any(|line| line.contains("HandshakeSuccess")),
-            "handshake success should serialise into NDJSON: {body}"
-        );
-        assert!(
-            lines
+            events
                 .iter()
-                .any(|line| line.contains("\"pow_reason\":\"signature_invalid\"")),
-            "typed PoW reason should show up in NDJSON: {body}"
+                .all(|event| event.timestamp_unix == 960 && event.mode == mode)
         );
+        assert!(events.is_sorted_by_key(event_order));
+        for event in &events {
+            match event.kind {
+                SoranetPrivacyEventKindV1::HandshakeSuccess(data) => {
+                    assert_eq!(data.rtt_ms, None);
+                    assert_eq!(data.active_circuits_after, None);
+                }
+                SoranetPrivacyEventKindV1::HandshakeFailure(data) => {
+                    assert_eq!(data.rtt_ms, None);
+                    assert_eq!(
+                        data.pow_reason,
+                        Some(SoranetPowFailureReasonV1::SignatureInvalid)
+                    );
+                }
+                SoranetPrivacyEventKindV1::ActiveSample(data) => {
+                    assert_eq!(data.active_circuits, 16)
+                }
+                SoranetPrivacyEventKindV1::VerifiedBytes(data) => {
+                    assert_eq!(data.bytes, BYTE_QUANTUM)
+                }
+                SoranetPrivacyEventKindV1::Throttle(data) => {
+                    assert_eq!(data.scope, SoranetPrivacyThrottleScopeV1::Emergency)
+                }
+                SoranetPrivacyEventKindV1::GarAbuseCategory(_) => panic!("category disclosure"),
+            }
+        }
+        assert_eq!(buffer.queue_depth(), 1, "the singleton scope is suppressed");
+        assert!(buffer.drain_at(when).is_empty());
+        for _ in 1..EVENT_GROUP_SIZE {
+            buffer.record_throttle(mode, when, SoranetPrivacyThrottleScopeV1::Congestion);
+        }
         assert!(
-            !body.contains("\"detail\""),
-            "free-form detail must be absent: {body}"
+            buffer.drain_at(when).is_empty(),
+            "cannot reuse a released group"
         );
-        assert!(
-            lines.iter().any(|line| line.contains("Throttle")),
-            "throttle event should serialise into NDJSON: {body}"
-        );
-        assert!(
-            lines
-                .iter()
-                .filter(|line| line.contains("\"Throttle\""))
-                .any(|line| line.contains("\"emergency\"")),
-            "emergency throttle scope should be encoded explicitly: {body}"
-        );
-        assert!(buffer.drain_ndjson().is_empty(), "buffer should drain");
-        assert_eq!(buffer.queue_depth(), 0, "drain must empty the queue");
+        assert!(buffer.drain_at(when + Duration::from_secs(60)).is_empty());
+        buffer.record_handshake_success(mode, when, None, None);
+        assert_eq!(buffer.queue_depth(), 0, "expired windows cannot reopen");
     }
+
+    #[test]
+    fn event_capacity_smaller_than_a_group_never_releases() {
+        let buffer = PrivacyEventBuffer::new(EVENT_GROUP_SIZE - 1);
+        for _ in 0..2 * EVENT_GROUP_SIZE {
+            buffer.record_handshake_success(
+                SoranetPrivacyModeV1::Entry,
+                base_time(),
+                Some(7),
+                Some(5),
+            );
+        }
+        assert_eq!(buffer.queue_depth(), EVENT_GROUP_SIZE - 1);
+        assert!(buffer.drain_at(base_time()).is_empty());
+    }
+
     #[test]
     fn proxy_policy_buffer_emits_typed_downgrades_and_caps_queue() {
         let buffer = ProxyPolicyEventBuffer::new(2);
@@ -1331,40 +1469,70 @@ mod tests {
             "free-form detail must be absent: {body}"
         );
         assert_eq!(buffer.queue_depth(), 0, "drain must empty queue");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.contains("\"timestamp_unix\":960"))
+        );
         buffer.record_downgrade(mode, when);
-        buffer.record_downgrade(mode, when + Duration::from_secs(1));
-        buffer.record_downgrade(mode, when + Duration::from_secs(2));
+        buffer.record_downgrade(mode, when + Duration::from_secs(60));
+        buffer.record_downgrade(mode, when + Duration::from_secs(120));
         assert_eq!(buffer.queue_depth(), 2, "oldest downgrade must be evicted");
         let truncated = buffer.drain_ndjson();
         assert!(
-            !truncated.contains("\"timestamp_unix\":1000"),
+            !truncated.contains("\"timestamp_unix\":960"),
             "oldest downgrade should be dropped when capacity exceeded: {truncated}"
         );
         assert!(
-            truncated.contains("\"timestamp_unix\":1001")
-                && truncated.contains("\"timestamp_unix\":1002"),
+            truncated.contains("\"timestamp_unix\":1020")
+                && truncated.contains("\"timestamp_unix\":1080"),
             "newest downgrades must remain in buffer: {truncated}"
         );
     }
     #[test]
-    fn gar_hash_requires_canonical_bounded_input() {
-        let hash = gar_category_hash("policy.spam").expect("canonical hash generated");
-        assert_eq!(hash, gar_category_hash("policy.spam").expect("stable hash"));
-        assert!(gar_category_hash(" Policy.Spam ").is_none());
-        assert!(gar_category_hash(&"a".repeat(GAR_CATEGORY_MAX_BYTES_V1 + 1)).is_none());
+    fn both_admin_feeds_respect_the_collectors_response_envelope() {
+        let capacity = PRIVACY_RESPONSE_MAX_LINES + 2 * EVENT_GROUP_SIZE;
+        let buffer = PrivacyEventBuffer::new(capacity);
+        let proxy = ProxyPolicyEventBuffer::new(capacity);
+        let when = base_time();
+        let mode = SoranetPrivacyModeV1::Entry;
+        for _ in 0..capacity {
+            buffer.record_handshake_success(mode, when, None, None);
+            proxy.record_downgrade(mode, when);
+        }
+        let released = buffer.drain_at(when);
+        let count = released.lines().count();
+        assert!(count > 0 && count <= PRIVACY_RESPONSE_MAX_LINES);
+        assert_eq!(count % EVENT_GROUP_SIZE, 0);
+        assert!(released.len() <= PRIVACY_RESPONSE_MAX_BYTES);
+        assert_eq!(buffer.queue_depth(), capacity - count);
+        assert!(buffer.drain_at(when).lines().count() >= EVENT_GROUP_SIZE);
+        assert_eq!(buffer.queue_depth(), capacity % EVENT_GROUP_SIZE);
+        let alerts = proxy.drain_ndjson();
+        assert!(alerts.len() <= PRIVACY_RESPONSE_MAX_BYTES);
+        assert_eq!(alerts.lines().count(), PRIVACY_RESPONSE_MAX_LINES);
+        assert_eq!(
+            proxy.drain_ndjson().lines().count(),
+            capacity - PRIVACY_RESPONSE_MAX_LINES
+        );
     }
     #[test]
-    fn event_buffer_retains_only_fixed_size_gar_hashes() {
-        let buffer = PrivacyEventBuffer::new(1);
-        let raw_category = "policy.secret";
-        buffer.record_gar_category(SoranetPrivacyModeV1::Entry, base_time(), raw_category);
-        assert_eq!(buffer.queue_depth(), 1);
-        let body = buffer.drain_ndjson();
-        assert!(body.contains("category_hash"), "missing fixed hash: {body}");
-        assert!(
-            !body.contains(raw_category),
-            "raw category must never enter the retained event: {body}"
-        );
+    fn gar_is_counted_only_in_aggregate_and_never_retains_category_identifiers() {
+        let aggregator = PrivacyAggregator::new(PrivacyConfig {
+            min_handshakes: 1,
+            ..PrivacyConfig::default()
+        });
+        let when = base_time();
+        aggregator.record_circuit_accepted(when, None, None);
+        aggregator.record_gar_category(when, "policy.secret");
+        aggregator.record_gar_category(when, " Policy.Spam ");
+        aggregator.record_gar_category(when, &"a".repeat(GAR_CATEGORY_MAX_BYTES_V1 + 1));
+        let output = aggregator.render_prometheus(RelayMode::Entry, when + Duration::from_secs(60));
+        assert!(output.contains("soranet_privacy_gar_reports_total{mode=\"entry\"} 1"));
+        assert!(!output.contains("policy.secret") && !output.contains("category_hash"));
+        let buffer = PrivacyEventBuffer::new(128);
+        buffer.record_gar_category(SoranetPrivacyModeV1::Entry, when, "policy.secret");
+        assert_eq!(buffer.queue_depth(), 0);
     }
     #[test]
     fn converts_from_telemetry_config() {
@@ -1434,20 +1602,75 @@ mod tests {
         assert_eq!(aggregator.config.force_flush_buckets, 1);
     }
     #[test]
-    fn privacy_category_retention_is_bounded() {
-        let mut bucket = BucketStats::default();
-        for index in 0..=PRIVACY_GAR_CATEGORIES_PER_BUCKET_MAX_V1 {
-            bucket.record_gar_category(
-                u64::try_from(index)
-                    .expect("bounded category index fits u64")
-                    .to_be_bytes(),
-            );
-        }
+    fn rejected_attempts_cannot_release_metrics_and_suppressed_values_are_discarded() {
+        let aggregator = PrivacyAggregator::new(PrivacyConfig {
+            min_handshakes: 0,
+            force_flush_buckets: 1,
+            ..PrivacyConfig::default()
+        });
         assert_eq!(
-            bucket.gar_counts.len(),
-            PRIVACY_GAR_CATEGORIES_PER_BUCKET_MAX_V1
+            aggregator.config.min_handshakes,
+            PrivacyConfig::default().min_handshakes
         );
+        let when = base_time();
+        for _ in 1..aggregator.config.min_handshakes {
+            aggregator.record_circuit_accepted(when, Some(333), Some(123));
+        }
+        for _ in 0..100 {
+            for reason in [
+                RejectReason::Pow,
+                RejectReason::Timeout,
+                RejectReason::Downgrade,
+                RejectReason::Other,
+            ] {
+                aggregator.record_circuit_rejected(when, reason, Some(555));
+            }
+            aggregator.record_capacity_reject(when);
+            aggregator.record_verified_bytes(when, BYTE_QUANTUM);
+            aggregator.record_gar_category(when, "abuse.spam");
+        }
+        let output = aggregator.render_prometheus(RelayMode::Exit, when + Duration::from_secs(60));
+        assert!(output.contains("soranet_privacy_bucket_suppressed{mode=\"exit\"} 1"));
+        for label in ["circuit_events", "verified_bytes", "gar_reports"] {
+            assert!(!output.contains(label), "{output}");
+        }
+        let state = aggregator.state.lock().expect("state");
+        let summary = &state.completed.back().expect("closed").stats;
+        assert_eq!(summary.handshake_success, 0);
+        assert_eq!(summary.bytes_verified, 0);
+        assert!(summary.active_avg.is_none() && summary.rtt_percentiles.is_empty());
     }
+
+    #[test]
+    fn eligible_buckets_still_withhold_sparse_series_and_round_measurements() {
+        let aggregator = PrivacyAggregator::new(PrivacyConfig {
+            min_handshakes: 3,
+            ..PrivacyConfig::default()
+        });
+        let when = base_time();
+        aggregator.record_circuit_accepted(when, Some(98), Some(37));
+        for _ in 0..3 {
+            aggregator.record_circuit_accepted(when, None, None);
+            aggregator.record_circuit_rejected(when, RejectReason::Timeout, Some(50));
+            aggregator.record_verified_bytes(when, BYTE_QUANTUM + 123);
+            aggregator.record_throttle_cooldown(when, Duration::from_millis(543));
+        }
+        aggregator.record_gar_category(when, "policy.secret");
+        aggregator.record_throttle(when, ThrottleScope::Emergency);
+        let output = aggregator.render_prometheus(RelayMode::Entry, when + Duration::from_secs(60));
+        assert!(output.contains("kind=\"accepted\"} 3") && output.contains("kind=\"timeout\"} 3"));
+        assert!(!output.contains("gar_reports") && !output.contains("emergency"));
+        assert!(output.contains("verified_bytes_total{mode=\"entry\"} 3145728"));
+        assert!(output.contains("cooldown_millis_sum{mode=\"entry\"} 1000"));
+        let state = aggregator.state.lock().expect("state");
+        let summary = &state.completed.back().expect("closed").stats;
+        assert!(
+            summary.rtt_percentiles.is_empty(),
+            "failure RTT is excluded"
+        );
+        assert!(summary.active_avg.is_none() && summary.active_max.is_none());
+    }
+
     #[test]
     fn open_bucket_retention_stops_at_the_first_release_limit() {
         let aggregator = PrivacyAggregator::new(PrivacyConfig {

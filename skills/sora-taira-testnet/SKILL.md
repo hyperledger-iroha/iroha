@@ -35,8 +35,8 @@ files or committed documentation.
 
 ## Disposable deployment
 
-Before the first run on each native AArch64 Linux validator, install root-owned,
-single-link executable implementations at `/usr/bin/qemu-system-aarch64`,
+Before the first run on each native x86_64 Linux validator, install root-owned,
+single-link executable implementations at `/usr/bin/qemu-system-x86_64`,
 `/usr/bin/setpriv`, `/usr/bin/ldd`, `/usr/bin/bwrap`, `/usr/bin/nsenter`, and
 `/usr/bin/socat`. All listed entries except `socat` must be direct files.
 The packager authenticates every component of package-managed `socat`, dynamic
@@ -52,7 +52,7 @@ sudo -- python3 scripts/ci/package_inrou_runtime_v1.py
 The packager publishes only the previously absent
 `/opt/iroha/inrou-runtime-v1/{root,manifest.sha256}` and never replaces it. Its
 CLI exposes only canonical absolute `--qemu`, `--setpriv`, and `--ldd` source
-overrides; use the defaults for Taira AArch64. The host must also provide
+overrides; use the defaults for Taira x86_64. The host must also provide
 root-custodied `/usr/bin/qemu-img`, a supported standard-path `iptables`, KVM
 API 12, and unified cgroup-v2 `cpu`, `io`, `memory`, and `pids` controllers.
 The daemon's bounded startup probe verifies the remaining namespace, QEMU
@@ -97,7 +97,7 @@ lock, waits for parent stdin EOF, then emits the exact V1 `released`
 acknowledgment; the parent requires all three protocol events in that order.
 
 Treat `up` as the startup-boundary and guest-workload qualification command. It requires
-Linux/AArch64, uid 0, KVM API version 12, and the four canonical locked Inrou
+Linux/x86_64, uid 0, KVM API version 12, and the four canonical locked Inrou
 identities. Each daemon runs an artifact-free probe of the production machine
 type and host CPU under KVM, private namespaces, cgroup limits, anonymous QMP,
 QEMU user networking, the private loopback connector, and the owner firewall.
@@ -155,9 +155,16 @@ empty gitlink directory retains its exact indexed commit. Populated gitlinks or
 materialized symlink referents require an explicitly supported closure; never
 ignore them or relabel working-tree observations as a committed release.
 
-Build the public-reset evidence binary with the release profile, then admit the
-signed local inputs and all five read-only host targets from the Linux controller
-before starting mutation:
+Use the OVH x86_64 Linux host at `ubuntu@51.161.218.175` on port 2222.
+Pin one independently authenticated `[51.161.218.175]:2222 ssh-ed25519 …`
+line in an owner-only file shared by all five roles. If the offered key
+differs, stop and verify it through an independent operator channel.
+The signed endpoint user selects the effective account via `sudo -n`.
+Use `root` for the four validator units and a separate unprivileged service
+account for nginx. Reserve `ubuntu` for SSH login.
+
+Build the same-revision release CLI and admit the signed local inputs and
+all five roles from the Linux controller before mutation.
 
 ```bash
 cargo build --locked --profile release -p iroha_cli --bin iroha
@@ -178,8 +185,8 @@ journal, host lease, lock, progress or durable receipt. It does not load canary
 signing inputs, tokens or runtime stages. Each host uses the signed install
 timeout, and any host failure fails preflight. Apply repeats these host checks
 and is the live mutating operation. Apply requires explicit owner-private,
-runtime-only authorization, SSH, and canary inputs and every admitted host must
-already contain the trusted compiled dispatcher and reset guard. Never persist
+runtime-only authorization, SSH, and canary inputs and each account must
+already have its trusted compiled dispatcher and reset guard. Never persist
 those inputs in the repository or let the candidate provision its own host
 authority.
 

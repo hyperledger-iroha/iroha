@@ -1988,12 +1988,13 @@ fn inrou_preseed_requires_exact_active_validator_peer_bindings() {
     };
 
     let active_hosts = mock_active_inrou_hosts();
-    require_active_inrou_qualification_targets(&qualification, &active_hosts)
+    let targets = qualification.placement_targets();
+    require_active_inrou_qualification_targets(&targets, &active_hosts)
         .expect("every exact qualified validator/peer binding is active");
 
     let mut missing = active_hosts.clone();
     missing.pop();
-    let error = require_active_inrou_qualification_targets(&qualification, &missing)
+    let error = require_active_inrou_qualification_targets(&targets, &missing)
         .expect_err("a missing qualified validator must fail closed");
     assert!(
         error
@@ -2003,7 +2004,7 @@ fn inrou_preseed_requires_exact_active_validator_peer_bindings() {
 
     let mut wrong_peer = active_hosts.clone();
     wrong_peer[0].peer_id = wrong_peer[1].peer_id.clone();
-    let error = require_active_inrou_qualification_targets(&qualification, &wrong_peer)
+    let error = require_active_inrou_qualification_targets(&targets, &wrong_peer)
         .expect_err("an active validator bound to another peer must fail closed");
     assert!(
         error
@@ -2013,7 +2014,7 @@ fn inrou_preseed_requires_exact_active_validator_peer_bindings() {
 
     let mut reordered = active_hosts;
     reordered.reverse();
-    let error = require_active_inrou_qualification_targets(&qualification, &reordered)
+    let error = require_active_inrou_qualification_targets(&targets, &reordered)
         .expect_err("noncanonical active capability order must fail closed");
     assert!(
         error
@@ -2311,29 +2312,78 @@ fn inrou_preseed_release_requires_exact_eof_acknowledgment() {
     );
 }
 #[cfg(unix)]
+fn preseed_descendant_probe(root: &Path, leader: &str) -> (String, fs::File) {
+    use rustix::fs::{Mode, OFlags, open};
+
+    // A timer started by the helper can expire while the CLI is still checking
+    // its receipt. Instead, observe the lifetime of the descendant's stdout.
+    let pipe = root.join("descendant.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let reader = open(
+        &pipe,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("open descendant probe");
+    let path = pipe.to_str().expect("UTF-8 test path");
+    assert!(!path.contains('\''));
+    // Fork before publishing readiness. After the sentinel, only the sleeper
+    // holds a writer, independent of all three protocol descriptors.
+    let script = format!(
+        "#!/bin/sh\nexec 3>'{path}' || exit 1\n\
+         /bin/sleep 60 </dev/null >&3 2>/dev/null &\n\
+         printf x >&3\nexec 3>&-\n{leader}\n"
+    );
+    (script, reader.into())
+}
+
+#[cfg(unix)]
+fn assert_preseed_descendant_exited(mut reader: fs::File) {
+    use std::io::Read as _;
+
+    let mut byte = [0];
+    reader
+        .read_exact(&mut byte)
+        .expect("helper started its descendant");
+    assert_eq!(byte, [b'x']);
+    let deadline = Instant::now() + Duration::from_millis(1_500);
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => return,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            other => panic!("expected EOF after preseed descendant cleanup, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn inrou_preseed_drop_cleanup_is_bounded() {
     let _taira_chain = iroha::data_model::account::address::ChainDiscriminantGuard::enter(369);
-    let root = temp_dir("inrou_preseed_bounded_drop");
-    let survivor_marker = root.join("stalled-drop-descendant-survived");
-    let survivor_marker = survivor_marker
-        .to_str()
-        .expect("test survivor marker must be UTF-8");
-    assert!(!survivor_marker.contains('\''));
-    let script = format!(
+    let temp = tempfile::tempdir().expect("bounded drop fixture");
+    let root = temp.path();
+    let (script, reader) = preseed_descendant_probe(
+        root,
         concat!(
-            "#!/bin/sh\n",
             "printf '%s\\n' \"$IROHA_TEST_INROU_PRESEED_RECEIPT\"\n",
             "exec 1>&-\n",
-            "(exec 0<&- 1>&- 2>&-; /bin/sleep 1; /usr/bin/touch '{survivor_marker}') &\n",
             "/bin/sleep 60\n",
         ),
-        survivor_marker = survivor_marker,
     );
     let (helper, helper_digest) =
-        write_test_inrou_preseed_helper(&root, "stalled-drop-preseed-helper.sh", &script);
-    let config = test_inrou_preseed_config(&root, &helper, &helper_digest);
-    let artifact = test_inrou_preseed_artifact(&root, "stalled-drop");
+        write_test_inrou_preseed_helper(root, "stalled-drop-preseed-helper.sh", &script);
+    let config = test_inrou_preseed_config(root, &helper, &helper_digest);
+    let artifact = test_inrou_preseed_artifact(root, "stalled-drop");
     let mut session = start_inrou_operator_preseed_session(Some(&config), &[&artifact], 5)
         .expect("start stalled-drop helper")
         .expect("live stalled-drop preseed session");
@@ -2347,43 +2397,24 @@ fn inrou_preseed_drop_cleanup_is_bounded() {
         started.elapsed() < Duration::from_secs(5),
         "stalled preseed drop exceeded its bounded cleanup window"
     );
-    thread::sleep(Duration::from_millis(1_500));
-    assert!(
-        !Path::new(survivor_marker).exists(),
-        "drop cleanup left an owned preseed descendant alive"
-    );
+    assert_preseed_descendant_exited(reader);
 }
 #[cfg(unix)]
 #[test]
 fn inrou_preseed_cleanup_kills_descendant_after_group_leader_exit() {
     let _taira_chain = iroha::data_model::account::address::ChainDiscriminantGuard::enter(369);
-    let root = temp_dir("inrou_preseed_exited_leader_cleanup");
-    let survivor_marker = root.join("exited-leader-descendant-survived");
-    let survivor_marker = survivor_marker
-        .to_str()
-        .expect("test survivor marker must be UTF-8");
-    assert!(!survivor_marker.contains('\''));
-    let script = format!(
-        concat!(
-            "#!/bin/sh\n",
-            "(exec 0<&- 1>&- 2>&-; /bin/sleep 1; /usr/bin/touch '{survivor_marker}') &\n",
-            "exit 0\n",
-        ),
-        survivor_marker = survivor_marker,
-    );
+    let temp = tempfile::tempdir().expect("exited leader fixture");
+    let root = temp.path();
+    let (script, reader) = preseed_descendant_probe(root, "exit 0");
     let (helper, helper_digest) =
-        write_test_inrou_preseed_helper(&root, "exited-leader-preseed-helper.sh", &script);
-    let config = test_inrou_preseed_config(&root, &helper, &helper_digest);
-    let artifact = test_inrou_preseed_artifact(&root, "exited-leader-cleanup");
+        write_test_inrou_preseed_helper(root, "exited-leader-preseed-helper.sh", &script);
+    let config = test_inrou_preseed_config(root, &helper, &helper_digest);
+    let artifact = test_inrou_preseed_artifact(root, "exited-leader-cleanup");
 
     let _ = start_inrou_operator_preseed_session(Some(&config), &[&artifact], 1)
         .err()
         .expect("exited preseed leader must fail readiness");
-    thread::sleep(Duration::from_millis(1_500));
-    assert!(
-        !Path::new(survivor_marker).exists(),
-        "cleanup skipped the owned process group after reaping its leader"
-    );
+    assert_preseed_descendant_exited(reader);
 }
 #[cfg(unix)]
 #[test]
@@ -2602,8 +2633,8 @@ impl MockHttpServer {
     }
 
     fn start_with_mutation_transition(
-        routes: BTreeMap<String, MockHttpResponse>,
-        initial_routes: BTreeMap<String, MockHttpResponse>,
+        mut routes: BTreeMap<String, MockHttpResponse>,
+        mut initial_routes: BTreeMap<String, MockHttpResponse>,
         mutation_route: Option<String>,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP server");
@@ -2631,8 +2662,14 @@ impl MockHttpServer {
                             continue;
                         }
                         let path = request.path.clone();
-                        mutation_requested |= request.method == "POST"
-                            && mutation_route.as_deref() == Some(path.as_str());
+                        if request.method == "POST"
+                            && mutation_route.as_deref() == Some(path.as_str())
+                        {
+                            mutation_requested = true;
+                            if path == "/v1/soracloud/apps/deploy" {
+                                mock_commit_app_status(&mut routes, &request.body);
+                            }
+                        }
                         let fee_quote_response = mock_fee_quote_response(&request);
                         let pin_registration = mock_sorafs_pin_registration(&request);
                         let is_pin_registration =
@@ -2647,6 +2684,10 @@ impl MockHttpServer {
                             initial_routes.get(&path).or_else(|| routes.get(&path))
                         }
                         .cloned();
+                        // Read-only polling fixtures can return one stale snapshot per path.
+                        if mutation_route.is_none() {
+                            initial_routes.remove(&path);
+                        }
                         let pin_registration_response = configured_response
                             .as_ref()
                             .filter(|_| is_pin_registration)

@@ -380,6 +380,7 @@ fn node_handle_threads_repair_and_gc_config() {
         max_attempts: 6,
         worker_concurrency: 9,
         source: None,
+        recovery: None,
     };
     let actual_gc = iroha_config::parameters::actual::SorafsGc {
         enabled: true,
@@ -410,6 +411,7 @@ fn native_repair_config_fails_startup_outside_consensus_and_resource_bounds() {
         max_attempts: 1,
         worker_concurrency: 1,
         source: None,
+        recovery: None,
     };
     let mut invalid = Vec::new();
     let mut lease_too_small = baseline.clone();

@@ -8,6 +8,8 @@ smoke test ten times serially. It never retries a failed run. Output must name
 a new absolute directory outside the repository; evidence is retained with
 owner-only permissions, including failures. No inherited APS/Iroha test knobs
 are accepted. ``validate`` and :func:`validate_campaign` are read-only.
+The separate ``read_only_restart`` diagnostic uses the single-run evidence
+validators only. It cannot select or qualify a release campaign.
 
 The Rust harness verifies canonical SumeragiFinalityProof carriers through
 CertifiedPrefix from the configured signed genesis. Python checks their inventory,
@@ -118,13 +120,22 @@ HAPPY_DAY_EVIDENCE_NAMES = frozenset(
 COLD_ONE_CALL_EVIDENCE_NAMES = frozenset(EVIDENCE_NAMES | {"sdk-process-custody.json"}
     | {f"sdk-child-{index:02}{suffix}" for index in range(COLD_CHILD_COUNT)
        for suffix in (".norito", "-stdout.log", "-stderr.log")})
+_EXPERIMENTS = {
+    "smoke": (TEST_NAME, EVIDENCE_NAMES),
+    "happy_day": (HAPPY_DAY_TEST_NAME, HAPPY_DAY_EVIDENCE_NAMES),
+    "cold_one_call": (COLD_ONE_CALL_TEST_NAME, COLD_ONE_CALL_EVIDENCE_NAMES),
+    "read_only_restart": (
+        "nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_read_only_restart",
+        (EVIDENCE_NAMES - {"state-replay.json"}) | {"state-read-only.json"},
+    ),
+}
+_RESTART_KINDS = ("smoke", "cold_one_call", "read_only_restart")
 
 
 def selected_test(kind: str) -> str:
-    """Select one current exact acceptance entrypoint, never an alias."""
-    require(kind in ("smoke", "happy_day", "cold_one_call"), "unknown experiment kind")
-    return {"smoke": TEST_NAME, "happy_day": HAPPY_DAY_TEST_NAME,
-            "cold_one_call": COLD_ONE_CALL_TEST_NAME}[kind]
+    """Identify the exact ignored test that owns this experiment's evidence."""
+    require(kind in _EXPERIMENTS, "unknown experiment kind")
+    return _EXPERIMENTS[kind][0]
 
 
 CRYPTOGRAPHIC_SCOPE = (
@@ -266,12 +277,20 @@ def write_json(path: Path, value: Any) -> None:
 def outside_repo(path: Path, repo: Path) -> None:
     """Require an absolute canonical path outside the complete source checkout."""
     require(path.is_absolute() and path == path.resolve(), "output must be absolute and canonical")
-    require(path != repo and repo not in path.parents, "campaign evidence must be outside the repository")
+    require(path != repo and repo not in path.parents, "campaign output must be outside the repository")
+
+
+def validate_campaign_paths(repo: Path, output: Path, target: Path) -> None:
+    """Keep both the Cargo target and retained evidence outside the sealed tree."""
+    outside_repo(output, repo)
+    outside_repo(target, repo)
+    require(output not in target.parents and target not in output.parents and target != output,
+            "build and evidence directories must be disjoint")
 
 
 def validate_request(value: Any, commit: str, run: int, *, kind: str = "smoke") -> dict[str, Any]:
     """Bind a request to its explicitly selected experiment and exact intent."""
-    require(kind in ("smoke", "happy_day", "cold_one_call"), "unknown experiment kind")
+    require(kind in _EXPERIMENTS, "unknown experiment kind")
     request = fields(value, REQUEST_FIELDS, "request")
     require(type(request["version"]) is int and request["version"] == 1
             and request["protocol"] == PROTOCOL and request["kind"] == kind, "wrong experiment protocol/kind")
@@ -287,7 +306,7 @@ def validate_request(value: Any, commit: str, run: int, *, kind: str = "smoke") 
 
 def new_request(commit: str, run: int, *, kind: str = "smoke") -> dict[str, Any]:
     """Create fresh per-run network entropy before any process starts."""
-    require(kind in ("smoke", "happy_day", "cold_one_call"), "unknown experiment kind")
+    require(kind in _EXPERIMENTS, "unknown experiment kind")
     request = {"version": 1, "protocol": PROTOCOL, "kind": kind, "commit": commit,
                "seed": secrets.randbits(64), "run": run, "invocation_nonce": secrets.token_hex(32)}
     request["request_id"] = sha(canonical(request))
@@ -296,7 +315,6 @@ def new_request(commit: str, run: int, *, kind: str = "smoke") -> dict[str, Any]
 
 def terminal_success(output: str, *, kind: str = "smoke") -> None:
     """Require an executed exact test, excluding zero-test/ignored/skip successes."""
-    require(kind in ("smoke", "happy_day", "cold_one_call"), "unknown experiment kind")
     selected = selected_test(kind)
     terminals, owners_valid = native_accounting.serial_test_terminals(output)
     headers = list(native_accounting.TEST_RUNNING.finditer(output))
@@ -314,10 +332,51 @@ def terminal_success(output: str, *, kind: str = "smoke") -> None:
             "experiment lacks one ordered exact native header and success summary")
     require(re.search(r"\bskip(?:ped|ping)?\b|\bretrying\b|fresh startup attempt [2-9]", output,
                       re.IGNORECASE) is None, "smoke reported a skip or retry")
-    require(output.count(f"APS {kind} completed:") == 1, "missing unique Rust experiment completion")
+    completion = f"APS {kind} completed:"
+    require(output.count(completion) == 1, "missing unique Rust experiment completion")
     require(all(f"APS {other} completed:" not in output
-                for other in ("smoke", "happy_day", "cold_one_call") if other != kind),
+                for other in _EXPERIMENTS if other != kind),
             "another experiment completion was mixed into the stream")
+    # The exploratory one-second test also uses the happy_day request. The
+    # correctness harness emits its cadence on stderr before starting peers,
+    # sometimes immediately after the serial libtest owner on the same line.
+    cadence = re.search(rf"^(?:test {re.escape(selected)} \.\.\. )?APS_N3_CADENCE_MS 4000$",
+                        output, re.MULTILINE)
+    require(output.count("APS_N3_CADENCE_MS") == 1 and cadence is not None
+            and terminals[0][2] <= cadence.start() < output.index(completion) < summaries[0].start(),
+            "expected one exact 4000 ms correctness cadence before the selected test's completion")
+    if kind == "read_only_restart":
+        _read_only_restart_receipts(output)
+
+
+def _read_only_restart_receipts(output: str) -> tuple[list[dict[str, int]], int]:
+    """Parse the serial diagnostic markers without retaining the process log."""
+    require("phase=replay_validation" not in output, "read-only restart included a carrier retry")
+    markers = [line.removeprefix(f"test {selected_test('read_only_restart')} ... ")
+               for line in output.splitlines() if " restart verified:" in line or "APS read_only_restart completed:" in line]
+    require(len(markers) == PEER_COUNT + 1, "read-only restart requires 16 receipts and one completion")
+    receipts = []
+    for peer, line in enumerate(markers[:-1]):
+        row = re.fullmatch(r"APS read_only_restart restart verified: peer_index=([0-9]{1,2}) "
+                           r"before_pid=([1-9][0-9]{0,9}) after_pid=([1-9][0-9]{0,9})", line)
+        require(row is not None and row[1] == str(peer), "wrong read-only restart order or owner")
+        before = integer(int(row[2]), 1, 2**32 - 1, "restart before PID")
+        after = integer(int(row[3]), 1, 2**32 - 1, "restart after PID")
+        require(before != after, "read-only restart retained the original process")
+        receipts.append({"peer_index": peer, "before_pid": before, "after_pid": after})
+    require(all(len({row[key] for row in receipts}) == PEER_COUNT for key in ("before_pid", "after_pid")),
+            "read-only restart repeats a validator PID")
+    terminal = re.fullmatch(r"APS read_only_restart completed: participants=3 processes=16 restarted=16 "
+                            r"finalized_height=([1-9][0-9]{0,19})", markers[-1])
+    require(terminal is not None, "wrong read-only restart completion")
+    return receipts, integer(int(terminal[1]), 1, 2**64 - 1, "read-only final height")
+
+
+def _validate_read_only_restart_output(output: str, restarts: Any, finalized_height: int) -> None:
+    """Bind the terminal and each seat to the validated result and restart inventory."""
+    receipts, height = _read_only_restart_receipts(output)
+    require(receipts == restarts and height == finalized_height,
+            "read-only restart markers disagree with the retained result")
 
 
 def validate_process_closure(output: str) -> None:
@@ -343,10 +402,10 @@ def validate_process_closure(output: str) -> None:
 def validate_inventory(before: Any, after: Any, restarts: Any, validator_sha: str,
                        *, kind: str = "smoke") -> list[Any]:
     """Check identity/configuration and the process lifecycle selected by the experiment."""
-    require(kind in ("smoke", "happy_day", "cold_one_call"), "unknown experiment kind")
+    require(kind in _EXPERIMENTS, "unknown experiment kind")
     require(isinstance(before, list) and isinstance(after, list)
             and len(before) == len(after) == PEER_COUNT, "incomplete process inventory")
-    require((kind in ("smoke", "cold_one_call") and isinstance(restarts, list) and len(restarts) == PEER_COUNT)
+    require((kind in _RESTART_KINDS and isinstance(restarts, list) and len(restarts) == PEER_COUNT)
             or (kind == "happy_day" and restarts is None), "wrong experiment restart inventory")
     names = {"peer_index", "peer_id", "committee_index", "validator_index", "pid",
              "executable_sha256", "configuration_sha256"}
@@ -365,7 +424,7 @@ def validate_inventory(before: Any, after: Any, restarts: Any, validator_sha: st
                     "process executable/identity substitution")
         require(len(set(pids)) == 16, "process inventory repeats a PID")
     for index, (old, new) in enumerate(zip(before, after, strict=True)):
-        if kind in ("smoke", "cold_one_call"):
+        if kind in _RESTART_KINDS:
             record = fields(restarts[index], {"peer_index", "before_pid", "after_pid"}, "restart")
             require(integer(record["peer_index"], 0, 15, "restart peer index") == index
                     and integer(record["before_pid"], 1, 2**32 - 1, "restart before PID") == old["pid"]
@@ -399,26 +458,27 @@ def state_identity(observation: Any, peer: int, label: str) -> Any:
 def validate_states(evidence: dict[str, Any], finalized_height: int,
                     *, kind: str = "smoke") -> tuple[Any, Any]:
     """Require baseline financial state at every preparation stage and exact atomic deltas."""
-    require(kind in ("smoke", "happy_day", "cold_one_call"), "unknown experiment kind")
-    phases = STATE_PHASES + (tuple(f"restarted-{index:02}" for index in range(16)) if kind in ("smoke", "cold_one_call") else ())
+    require(kind in _EXPERIMENTS, "unknown experiment kind")
+    terminal = "read-only" if kind == "read_only_restart" else "replay"
+    phases = (*STATE_PHASES[:-1], terminal)
+    if kind in _RESTART_KINDS:
+        phases += tuple(f"restarted-{index:02}" for index in range(PEER_COUNT))
     vectors = {}
     for phase in phases:
         name = f"state-{phase}.json"
         snapshot = fields(evidence[name], {"label", "validators"}, name)
-        # The shared exact-carrier retry observer retains this label when its
-        # immutable snapshot is written as state-replay.json by either campaign.
+        # Only experiments that retry the carrier write the retry observer's label.
         expected_label = ("smoke-restarted" if phase.startswith("restarted-")
                           else "after-finalized-retry" if phase == "replay"
                           else f"smoke-{phase}")
         require(snapshot["label"] == expected_label and isinstance(snapshot["validators"], list)
                 and len(snapshot["validators"]) == 16, f"{name} omits/relabels validators")
         vectors[phase] = [state_identity(row, peer, name) for peer, row in enumerate(snapshot["validators"])]
-        if phase in ("finalized", "replay") or phase.startswith("restarted-"):
+        if phase in ("finalized", terminal) or phase.startswith("restarted-"):
             require(all(row["height"] >= finalized_height for row in snapshot["validators"]),
                     f"{name} predates finality")
-            if kind == "cold_one_call":
-                require(all(row["height"] == finalized_height for row in snapshot["validators"]),
-                        "cold case advanced beyond the final payment")
+            require(all(row["height"] == finalized_height for row in snapshot["validators"]),
+                    f"{name} advanced beyond the final payment")
     before, after = vectors["before"][0], vectors["finalized"][0]
     require(len(set(vectors["before"])) == len(set(vectors["finalized"])) == 1,
             "validators lack coherent before/finalized states")
@@ -436,13 +496,22 @@ def validate_states(evidence: dict[str, Any], finalized_height: int,
     for phase in STATE_PHASES[1:6]:
         require(all(release_runner._fault_ledger_attempt_identity(row) == baseline for row in vectors[phase]),
                 f"partial financial application during {phase}")
+    # Financial equality deliberately excludes staging. Independently replay the
+    # sponsor's replicated registration without requiring a fourth local vote.
+    registered = vectors["registered"][0][1]
+    require(registered != before[1], "sponsor's replicated Prepare commitment remained empty")
+    for phase in ("collecting", "audited", "prepared", "registered", "commit-certified"):
+        expected = (registered, 25) if phase in ("registered", "commit-certified") else (before[1], 0)
+        require(all((row[1], dict(row[3])["replicated_staged_locks"]) == expected
+                    for row in vectors[phase]), f"wrong replicated Prepare map during {phase}")
     for phase, vector in vectors.items():
-        if phase == "replay" or phase.startswith("restarted-"):
+        if phase == terminal or phase.startswith("restarted-"):
             require(all(row == after for row in vector), f"replay/restart changed financial state: {phase}")
     return before, after
 
 
-def validate_continuous(record: Any, peer: int, bundle: bytes, before: Any, after: Any) -> int:
+def validate_continuous(record: Any, peer: int, bundle: bytes, before: Any, after: Any,
+                        *, registered: str, finalized_height: int) -> int:
     """Recompute phase/response chains and bind every attempt to retained raw bytes."""
     row = fields(record, {"summary", "observations"}, "continuous evidence")
     summary = fields(row["summary"], {"peer_index", "check_count", "poll_failure_count",
@@ -456,12 +525,19 @@ def validate_continuous(record: Any, peer: int, bundle: bytes, before: Any, afte
             "continuous count/failure mismatch")
     classes = []
     seen_finalized = False
+    seen_registration = False
+    previous_height = 0
     previous_final_local = None
     baseline = release_runner._fault_ledger_attempt_identity(before)
     finalized_ledger = release_runner._fault_ledger_attempt_identity(after)
     for observation in observations:
         identity = state_identity(observation, peer, "continuous observation")
+        require(previous_height <= observation["height"] <= finalized_height,
+                "continuous state height regressed or exceeded the final payment")
+        previous_height = observation["height"]
         if release_runner._fault_ledger_attempt_identity(identity) == finalized_ledger:
+            require(previous_height == finalized_height,
+                    "continuous final state predates the verified receipt")
             previous_final_local = release_runner._validate_finalized_local_reconciliation(
                 identity, after, previous_final_local)
             seen_finalized = True
@@ -469,6 +545,8 @@ def validate_continuous(record: Any, peer: int, bundle: bytes, before: Any, afte
         else:
             require(not seen_finalized and release_runner._fault_ledger_attempt_identity(identity) == baseline,
                     "continuous partial application or rollback")
+            seen_registration = release_runner._validate_live_registration(
+                identity, empty=before[1], registered=registered, participants=3, seen=seen_registration)
             classes.append("baseline")
     require(classes[0] == "baseline" and classes[-1] == "finalized", "continuous stream lacks both endpoints")
     require(state_identity(observations[-1], peer, "continuous terminal") == after,
@@ -494,6 +572,7 @@ def validate_continuous(record: Any, peer: int, bundle: bytes, before: Any, afte
                 and phase["finalization_allowed"] is allowed and phase["checkpoint_control_bindings"] == [],
                 "wrong smoke observation phase contract")
         success = integer(phase["successful_observations"], 1, 10_000, "phase success count")
+        require(name != "preflight" or success >= 2, "missing live preflight poll after baseline")
         checkpoint = integer(phase["checkpoint_attempt"], 0, success - 1, "phase checkpoint")
         require(integer(phase["poll_failures"], 0, 0, "phase failures") == 0, "phase poll failed")
         encoded_name = name.encode("ascii")
@@ -742,6 +821,50 @@ def validate_smoke_result_heights(result: dict[str, Any]) -> tuple[int, int, int
     return activation, authority, finalized
 
 
+def privacy_digest(value: Any, label: str) -> bytes:
+    """Read the Norito one-field digest newtype with a nonzero 32-byte payload."""
+    require(isinstance(value, list) and len(value) == 1, f"invalid {label} wrapper")
+    byte_vector(value[0], label, minimum=32, maximum=32)
+    return bytes(value[0])
+
+
+def validate_smoke_delta(value: Any, commitment: dict[str, Any], bundle: str) -> None:
+    """Bind the two inputs and three encrypted outputs to one fresh note-funded pool."""
+    delta = fields(value, {"account_batch_digest", "version", "bundle_id", "leg_ordinal", "route",
+                           "pool_id", "asset_binding_commitment", "anchor_root", "anchor_epoch",
+                           "nullifiers", "output_commitments", "encrypted_outputs", "statement_digest",
+                           "proof_digest", "capsule_digest", "audit_policy_digest", "audit_key_epoch"},
+                   "private-note delta")
+    integer(delta["version"], 1, 1, "delta version")
+    # Each smoke network spends the activation notes once. A reused pool may
+    # have a later retained anchor and belongs to a different experiment.
+    integer(delta["anchor_epoch"], 1, 1, "smoke activation epoch")
+    privacy_digest(delta["anchor_root"], "smoke activation root")
+    integer(delta["audit_key_epoch"], 1, 2**64 - 1, "audit key epoch")
+    require(delta["account_batch_digest"] is None and delta["bundle_id"] == bundle,
+            "smoke requires the original private-note bundle")
+    privacy_digest(delta["pool_id"], "delta pool")
+    for name in ("asset_binding_commitment", "audit_policy_digest", "statement_digest",
+                 "proof_digest", "capsule_digest"):
+        protocol_hash(delta[name], name)
+    for name in ("pool_id", "asset_binding_commitment", "audit_policy_digest"):
+        require(canonical(delta[name]) == canonical(commitment.get(name)), f"delta {name} substitution")
+    for name, count in (("nullifiers", 2), ("output_commitments", 3)):
+        slots = delta[name]
+        require(isinstance(slots, list) and len(slots) == count
+                and len({privacy_digest(slot, name) for slot in slots}) == count,
+                f"incorrect smoke {name} slots")
+    encrypted = delta["encrypted_outputs"]
+    require(isinstance(encrypted, list) and len(encrypted) == 3, "incomplete encrypted outputs")
+    for output, expected in zip(encrypted, delta["output_commitments"]):
+        fields(output, {"recipient", "ephemeral_public_key", "commitment", "ciphertext"}, "encrypted output")
+        privacy_digest(output["recipient"], "recipient")
+        privacy_digest(output["ephemeral_public_key"], "ephemeral key")
+        require(canonical(output["commitment"]) == canonical(expected)
+                and isinstance(output["ciphertext"], str) and output["ciphertext"],
+                "encrypted output missing or out of order")
+
+
 def validate_certificates(evidence: dict[str, Any], result: dict[str, Any], identities: list[Any]) -> bytes:
     """Check the retained three participant authorities and full Prepare/Commit/receipt bindings."""
     receipt = fields(evidence["receipt.json"], {"version", "manifest", "authority_catalog", "legs",
@@ -749,6 +872,8 @@ def validate_certificates(evidence: dict[str, Any], result: dict[str, Any], iden
     barrier = fields(evidence["prepare-barrier.json"], {"version", "manifest", "authority_catalog", "deltas",
                         "prepare_certificates", "prepared_bundle_digest"}, "Prepare barrier")
     manifest = receipt["manifest"]
+    require("sponsor_policy" in manifest and manifest["sponsor_policy"] is None,
+            "smoke requires the single-key sponsor policy field")
     activation, authority, finalized = validate_smoke_result_heights(result)
     manifest_authority = integer(manifest["authority_context_height"], activation + 1, 2**64 - 1,
                                  "manifest authority height")
@@ -758,7 +883,7 @@ def validate_certificates(evidence: dict[str, Any], result: dict[str, Any], iden
             "receipt/Prepare authority or expiry window substitution")
     require(all(type(row["version"]) is int and row["version"] == 1 for row in (receipt, barrier, manifest))
             and receipt["finalized_height"] == result["finalized_height"]
-            and receipt["manifest"] == barrier["manifest"]
+            and canonical(receipt["manifest"]) == canonical(barrier["manifest"])
             and receipt["authority_catalog"] == barrier["authority_catalog"]
             and manifest["network_id"] == result["network_id"]
             and manifest["authority_context_height"] == result["authority_context_height"]
@@ -789,8 +914,9 @@ def validate_certificates(evidence: dict[str, Any], result: dict[str, Any], iden
             byte_vector(pop, "participant PoP", minimum=96, maximum=96)
         leg = fields(receipt["legs"][ordinal], {"delta", "prepare", "commit"}, "receipt leg")
         commitment = manifest["legs"][ordinal]
+        validate_smoke_delta(leg["delta"], commitment, manifest["bundle_id"])
         require(integer(commitment["ordinal"], 0, 2, "manifest leg ordinal") == ordinal and commitment["route"] == route
-                and leg["delta"] == barrier["deltas"][ordinal]
+                and canonical(leg["delta"]) == canonical(barrier["deltas"][ordinal])
                 and integer(leg["delta"]["leg_ordinal"], 0, 2, "delta leg ordinal") == ordinal and leg["delta"]["route"] == route
                 and leg["prepare"] == barrier["prepare_certificates"][ordinal]
                 and leg["commit"] == commits[ordinal], "leg certificate/delta/route substitution")
@@ -987,9 +1113,8 @@ def validate_cold_custody(evidence: dict[str, Any]) -> None:
 def validate_run(path: Path, request: dict[str, Any], validator_sha: str,
                  *, kind: str = "smoke") -> dict[str, Any]:
     """Validate the exact financial evidence population of the selected experiment."""
-    require(kind in ("smoke", "happy_day", "cold_one_call"), "unknown experiment kind")
-    evidence_names = {"smoke": EVIDENCE_NAMES, "happy_day": HAPPY_DAY_EVIDENCE_NAMES,
-                      "cold_one_call": COLD_ONE_CALL_EVIDENCE_NAMES}[kind]
+    require(kind in _EXPERIMENTS, "unknown experiment kind")
+    evidence_names = _EXPERIMENTS[kind][1]
     owner_path(path, directory=True)
     evidence_path = path / "evidence"
     owner_path(evidence_path, directory=True)
@@ -998,12 +1123,17 @@ def validate_run(path: Path, request: dict[str, Any], validator_sha: str,
         "authority_context_height", "finalized_height", "signed_rs16_observations", "continuous_checks",
         "passed", "artifacts"}, "Rust smoke result")
     validate_request(result["request"], request["commit"], request["run"], kind=kind)
-    require(result["request"] == request and result["request_sha256"] == sha(read_bytes(path / "request.json"))
+    request_raw = read_bytes(path / "request.json")
+    if kind == "read_only_restart":
+        retained = release_runner.strict_json_loads(request_raw.decode("utf-8"), "request.json")
+        require(validate_request(retained, request["commit"], request["run"], kind=kind) == request,
+                "retained diagnostic request differs from the selected invocation")
+    require(result["request"] == request and result["request_sha256"] == sha(request_raw)
             and type(result["version"]) is int and result["version"] == 1
             and result["protocol"] == PROTOCOL and result["kind"] == kind
             and result["passed"] is True, "unbound Rust result")
     for name, expected in (("participants", 3), ("processes", 16),
-                           ("restarted", 16 if kind in ("smoke", "cold_one_call") else 0), ("signed_rs16_observations", 16)):
+                           ("restarted", 16 if kind in _RESTART_KINDS else 0), ("signed_rs16_observations", 16)):
         require(type(result[name]) is int and result[name] == expected, f"wrong {name}")
     _activation, _authority, height = validate_smoke_result_heights(result)
     require({item.name for item in evidence_path.iterdir()} == evidence_names, "incomplete or extra experiment evidence files")
@@ -1027,19 +1157,28 @@ def validate_run(path: Path, request: dict[str, Any], validator_sha: str,
     validate_request(evidence["request.json"], request["commit"], request["run"], kind=kind)
     require(evidence["request.json"] == request, "Rust evidence replays another request")
     identities = validate_inventory(evidence["processes-before.json"], evidence["processes-after.json"],
-                                    evidence["restarts.json"] if kind in ("smoke", "cold_one_call") else None,
+                                    evidence["restarts.json"] if kind in _RESTART_KINDS else None,
                                     validator_sha, kind=kind)
     if kind == "cold_one_call":
         validate_cold_custody(evidence)
     bundle = validate_certificates(evidence, result, identities)
     validate_artifact_sizes(evidence)
     before, after = validate_states(evidence, height, kind=kind)
-    checks = sum(validate_continuous(evidence[f"continuous-{peer:02}.json"], peer, bundle, before, after)
-                 for peer in range(16))
+    terminal = evidence["state-read-only.json" if kind == "read_only_restart" else "state-replay.json"]
+    checks = 0
+    for peer in range(PEER_COUNT):
+        stream = evidence[f"continuous-{peer:02}.json"]
+        registered = evidence["state-registered.json"]["validators"][peer]
+        checks += validate_continuous(stream, peer, bundle, before, after,
+            registered=registered["replicated_staged_lock_commitment"], finalized_height=height)
+        # Bind both ends of the observer to the selected experiment's exact snapshots.
+        require(stream["observations"][0] == evidence["state-before.json"]["validators"][peer]
+                and stream["observations"][-1] == terminal["validators"][peer],
+                "continuous stream endpoints differ from the retained snapshots")
     require(integer(result["continuous_checks"], 48, 160_000, "total continuous checks") == checks,
             "aggregate continuous coverage mismatch")
     anchors = {validate_finality(evidence[f"finality-{phase}-{peer:02}.json"], result, identities)
-               for phase in (("before", "after") if kind in ("smoke", "cold_one_call") else ("before",)) for peer in range(16)}
+               for phase in (("before", "after") if kind in _RESTART_KINDS else ("before",)) for peer in range(16)}
     require(len(anchors) == 1, "peers/restarts disagree on finalized block header or committee")
     sources = {validate_transport(evidence[f"finality-before-transport-{peer:02}.json"],
         evidence_raw[f"finality-before-transport-{peer:02}.log"],
@@ -1252,11 +1391,8 @@ def run_campaign(repo: Path, output: Path, target: Path, commit: str, *, kind: s
     require(kind in ("smoke", "cold_one_call"), "use the separate happy-day owner for its campaign")
     selected = selected_test(kind)
     repo = repo.resolve(strict=True)
-    outside_repo(output, repo)
-    require(target.is_absolute() and target.resolve() == target, "target directory must be canonical")
+    validate_campaign_paths(repo, output, target)
     require(not target.exists() and not target.is_symlink(), "smoke requires a fresh build target directory")
-    require(output not in target.parents and target not in output.parents and target != output,
-            "build and evidence directories must be disjoint")
     output.mkdir(mode=0o700)
     owner_path(output, directory=True)
     try:
@@ -1372,7 +1508,7 @@ def validate_campaign(path: Path | str, *, expected_commit: str | None = None, k
             and campaign["passed"] is True and campaign["cryptographic_scope"] == CRYPTOGRAPHIC_SCOPE,
             "campaign is not a current completed smoke gate")
     repo, target = Path(campaign["repo"]), Path(campaign["target"])
-    outside_repo(path, repo)
+    validate_campaign_paths(repo, path, target)
     seal = campaign["source"]
     commit = digest(seal["commit"], "campaign commit", (40, 64))
     require(expected_commit is None or commit == expected_commit, "campaign uses another source commit")
@@ -1460,7 +1596,7 @@ def main(argv: list[str] | None = None) -> int:
     execute = commands.add_parser("run", help="build once and execute ten fresh real networks serially")
     execute.add_argument("--repo", type=Path, default=SCRIPT_DIR.parent)
     execute.add_argument("--output", type=Path, required=True, help="fresh canonical owner-only directory OUTSIDE the repository")
-    execute.add_argument("--target-dir", type=Path, required=True, help="fresh canonical build directory; prebuilt targets are rejected")
+    execute.add_argument("--target-dir", type=Path, required=True, help="fresh canonical build directory outside the repository")
     execute.add_argument("--commit", required=True, help="exact signed clean HEAD (full 40/64 lowercase hex)")
     validate = commands.add_parser("validate", help="read and revalidate all retained evidence without executing a network")
     validate.add_argument("campaign", type=Path)

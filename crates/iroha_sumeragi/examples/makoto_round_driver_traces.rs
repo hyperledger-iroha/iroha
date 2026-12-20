@@ -81,7 +81,7 @@
 //!   after the call; the lock is `<view>:<block>:<result>`; the timeout view is that of the last
 //!   record written or restored at the current height. `Z -` while crashed.
 //!
-//! Usage: `makoto_round_driver_traces <out-dir> [seeds] [first-seed] [scenario letters]`.
+//! Run with `cargo run -p iroha_sumeragi --features sim --example makoto_round_driver_traces -- <out-dir> [seeds] [first-seed] [scenario letters]`.
 
 use std::{
     cell::RefCell,

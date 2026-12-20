@@ -52,8 +52,9 @@ public struct NetworkId: Equatable, Hashable, Sendable, Codable, CustomStringCon
 
     /// Construct from the exact raw genesis-header hash bytes.
     public init(bytes: Data) throws {
+        // A Data slice keeps the original buffer's indices.
         guard bytes.count == Self.byteCount,
-              bytes[Self.byteCount - 1] & 1 == 1 else {
+              let marker = bytes.last, marker & 1 == 1 else {
             throw NetworkIdError.invalidRawBytes
         }
         let body = bytes.map { String(format: "%02X", $0) }.joined()

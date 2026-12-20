@@ -4,6 +4,9 @@ use std::{
     env, fs,
     path::{Component, Path, PathBuf},
 };
+#[cfg(all(feature = "dev-tools", feature = "norito-json"))]
+pub mod report;
+
 const VERGEN_GIT_SHA_ENV: &str = "VERGEN_GIT_SHA";
 const VERGEN_CARGO_FEATURES_ENV: &str = "VERGEN_CARGO_FEATURES";
 const VERGEN_CARGO_TARGET_TRIPLE_ENV: &str = "VERGEN_CARGO_TARGET_TRIPLE";

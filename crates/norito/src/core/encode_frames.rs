@@ -5,7 +5,7 @@ use std::io::Write;
 use super::{
     DecodeFlagsGuard, EncodeContextGuard, Encoder, Error, ExactLengthWriter, ExactSliceWriter,
     FramedPayloadWriter, Header, NoritoSerialize, SerializePayload, compact_len_used, crc64,
-    current_decode_flags_effective, default_encode_flags, encode_writers::LengthCountingWriter,
+    default_encode_flags, effective_layout_flags, encode_writers::LengthCountingWriter,
     encoded_frame_len, finalized_encode_flags, payload_padding_for, validate_layout_code,
 };
 
@@ -40,7 +40,7 @@ where
     T: NoritoSerialize,
     F: for<'w> FnOnce(&mut Encoder<'w>, usize) -> Result<(), Error>,
 {
-    let flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
+    let flags = effective_layout_flags();
     validate_layout_code(flags)?;
     if writer.in_place_frame_bytes().is_some() {
         return append_frame_in_place(value, writer, flags, prefix);
@@ -58,7 +58,7 @@ where
             .then_some(())
             .ok_or_else(|| Error::NonCanonicalEncoding);
     }
-    write_frame_to_writer_with_prefix(value, writer, flags, prefix)
+    write_typed_payload_frame_with_prefix::<T, T, _, _>(value, writer, flags, prefix)
 }
 
 /// Append `value`'s frame, preceded by `prefix`, to the encoder's own buffer.
@@ -152,9 +152,7 @@ where
         crc64(expected_payload),
     );
     header.set_layout_code(first_flags);
-    header.write(&mut *writer)?;
-    const ZEROS: [u8; 64] = [0; 64];
-    writer.write_all(&ZEROS[..padding])?;
+    header.write_padded(writer, padding)?;
     let second_guard = EncodeContextGuard::enter();
     let result = {
         let _flags = DecodeFlagsGuard::enter(base_flags);
@@ -257,12 +255,9 @@ where
         checksum,
     );
     header.set_layout_code(flags);
-    // Header and padding, on the stack: verification allocates nothing.
-    let mut head = [0_u8; Header::SIZE + 64];
-    if let Err(error) = header.write(&mut head[..Header::SIZE]) {
+    if let Err(error) = header.write_padded(&mut exact, padding) {
         return (Err(error), exact);
     }
-    exact.compare(&head[..header_len]);
     exact.skip_matched(payload_len);
     (Ok(()), exact)
 }
@@ -308,53 +303,32 @@ where
     if super::encode_work::thread_accounting_active() {
         let size = preflight()?;
         writer.write_all(prefix)?;
-        write_frame_to_writer_with_flags(value, writer, flags)?;
+        write_typed_payload_frame::<T, T, _>(value, writer, flags)?;
         return Ok(size);
     }
     let mut measured = false;
     let mut size = 0;
-    let result = write_frame_to_writer_with_prefix(value, writer, flags, |writer, frame_len| {
-        measured = true;
-        size = check_size(
-            frame_len
-                .checked_sub(header_len)
-                .ok_or(Error::LengthMismatch)?,
-        )?;
-        writer.write_all(prefix)?;
-        Ok(())
-    });
+    let result = write_typed_payload_frame_with_prefix::<T, T, _, _>(
+        value,
+        writer,
+        flags,
+        |writer, frame_len| {
+            measured = true;
+            size = check_size(
+                frame_len
+                    .checked_sub(header_len)
+                    .ok_or(Error::LengthMismatch)?,
+            )?;
+            writer.write_all(prefix)?;
+            Ok(())
+        },
+    );
     if result.is_err() && !measured {
         // A serializer can fail only on a byte destination. Preserve an earlier
         // length-only refusal in that case, before reporting the checksum-pass error.
         preflight()?;
     }
     result.map(|()| size)
-}
-
-pub(super) fn write_frame_to_writer_with_flags<T, W>(
-    value: &T,
-    writer: &mut W,
-    base_flags: u8,
-) -> Result<(), Error>
-where
-    T: NoritoSerialize,
-    W: Write + ?Sized,
-{
-    write_frame_to_writer_with_prefix(value, writer, base_flags, |_, _| Ok(()))
-}
-
-fn write_frame_to_writer_with_prefix<T, W, F>(
-    value: &T,
-    writer: &mut W,
-    base_flags: u8,
-    prefix: F,
-) -> Result<(), Error>
-where
-    T: NoritoSerialize,
-    W: Write + ?Sized,
-    F: FnOnce(&mut W, usize) -> Result<(), Error>,
-{
-    write_typed_payload_frame_with_prefix::<T, T, _, _>(value, writer, base_flags, prefix)
 }
 
 /// The nominal type supplies only its original frame identity and alignment;
@@ -488,14 +462,7 @@ where
         first_checksum,
     );
     header.set_layout_code(first_flags);
-    header.write(&mut *writer)?;
-    let mut padding = padding;
-    const ZEROS: [u8; 64] = [0; 64];
-    while padding != 0 {
-        let chunk = padding.min(ZEROS.len());
-        writer.write_all(&ZEROS[..chunk])?;
-        padding -= chunk;
-    }
+    header.write_padded(writer, padding)?;
 
     let second_guard = EncodeContextGuard::enter();
     let mut second_payload = FramedPayloadWriter::new(writer);

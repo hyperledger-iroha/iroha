@@ -272,13 +272,28 @@ pub async fn handler_post_da_parts(
             "DA upload targets a different network".into(),
         )));
     }
-    admission_snapshot_for_request(
-        &app,
-        &principal.account,
-        envelope.upload.lane_id,
-        envelope.upload.epoch,
-    )
-    .map_err(fail)?;
+    if let DaUploadAction::Finish(request) = &envelope.action {
+        let stream = DaUploadDescriptor::stream_for_request(request)
+            .map_err(|msg| fail((StatusCode::BAD_REQUEST, msg.to_owned())))?;
+        if stream != envelope.upload.stream_transaction {
+            return Err(fail((
+                StatusCode::FORBIDDEN,
+                "DA upload and signed stream differ".into(),
+            )));
+        }
+    }
+    let stream = if let Some(hash) = envelope.upload.stream_transaction {
+        Some((Arc::clone(&app), hash))
+    } else {
+        admission_snapshot_for_request(
+            &app,
+            &principal.account,
+            envelope.upload.lane_id,
+            envelope.upload.epoch,
+        )
+        .map_err(fail)?;
+        None
+    };
     let finishing = matches!(&envelope.action, DaUploadAction::Finish(_));
     // Bound restored request bodies through admission as well as during the disk read.
     let finish_permit = if finishing {
@@ -305,6 +320,16 @@ pub async fn handler_post_da_parts(
     let ttl = app.da_ingest.replay_cache_ttl;
     let outcome =
         run_da_ingest_compute_job(Arc::clone(&app.da_ingest_compute_inflight), move || {
+            // Authenticate the opening in the same bounded worker before touching staging.
+            if let Some((app, hash)) = stream {
+                taikai::stream::authenticate_upload(
+                    &app,
+                    &owner,
+                    envelope.upload.lane_id,
+                    envelope.upload.epoch,
+                    hash,
+                )?;
+            }
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(storage)?
@@ -367,6 +392,7 @@ mod tests {
             network_id: request.network_id,
             lane_id: request.lane_id,
             epoch: request.epoch,
+            stream_transaction: None,
             wire_bytes: 1,
             wire_hash: BlobDigest::from_hash(blake3_hash(&[1])),
         };
@@ -438,6 +464,7 @@ mod tests {
             network_id: original.network_id,
             lane_id: original.lane_id,
             epoch: original.epoch,
+            stream_transaction: None,
             wire_bytes: bytes.len() as u64,
             wire_hash: BlobDigest::from_hash(blake3_hash(&bytes)),
         };

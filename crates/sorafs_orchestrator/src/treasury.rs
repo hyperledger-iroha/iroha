@@ -1,10 +1,10 @@
 //! SoraNet relay payout accounting, dispute resolution, and dashboard tooling (SNNet-7a).
 //!
 //! This module builds on the reward engine exposed in `crate::incentives` and provides the
-//! treasury-facing workflow required by SNNet-7a: it converts epoch metrics into XOR transfers,
+//! treasury-facing workflow required by SNNet-7a: it converts verified closed epochs into XOR transfers,
 //! records ledger state per relay/epoch, manages dispute lifecycles, and emits dashboard-friendly
 //! aggregates for relay operators and oversight tooling.
-use crate::incentives::RelayRewardEngine;
+use crate::incentives::{EpochError, FinalizedRelayEpochV1, RelayRewardEngine};
 use hex::encode as hex_encode;
 use iroha_data_model::{
     account::AccountId,
@@ -46,19 +46,20 @@ pub struct RelayPayoutService {
 /// Batch input describing a relay payout to be processed.
 #[derive(Debug, Clone)]
 pub struct PayoutInput<'a> {
-    /// Metrics captured for the relay and epoch.
-    pub metrics: &'a RelayEpochMetricsV1,
+    /// Auditor-signed statement with all underlying measurement proofs.
+    pub report: &'a FinalizedRelayEpochV1,
     /// Bond ledger entry for the relay.
     pub bond_entry: &'a RelayBondLedgerEntryV1,
     /// Beneficiary account that receives the payout.
     pub beneficiary: AccountId,
-    /// Additional metadata propagated to the reward instruction.
-    pub metadata: Metadata,
+    /// Current Unix second at which the report is accepted.
+    pub now_unix: u64,
 }
 impl RelayPayoutService {
     /// Construct a new payout service from a reward engine and treasury ledger helper.
     #[must_use]
-    pub fn new(reward_engine: RelayRewardEngine, payout_ledger: RelayPayoutLedger) -> Self {
+    pub fn new(reward_engine: RelayRewardEngine) -> Self {
+        let payout_ledger = RelayPayoutLedger::new(reward_engine.config().treasury_account.clone());
         Self {
             reward_engine,
             payout_ledger,
@@ -206,17 +207,37 @@ impl RelayPayoutService {
             amount_arithmetic_errors,
         }
     }
-    /// Evaluate metrics/bonds and emit a reward instruction alongside a transfer.
+    /// Verify and settle a single closed epoch.
     pub fn process_epoch(
         &mut self,
-        metrics: &RelayEpochMetricsV1,
+        report: &FinalizedRelayEpochV1,
         bond_entry: &RelayBondLedgerEntryV1,
         beneficiary: AccountId,
-        metadata: Metadata,
+        now_unix: u64,
     ) -> Result<PayoutOutcome, PayoutServiceError> {
-        self.process_entry(metrics, bond_entry, beneficiary, metadata)
+        let (relay, epoch) = report.key();
+        if let Some(previous) = self.ledger.payout_record(relay, epoch) {
+            // Revalidate retries without recording another scoring event or metrics log entry.
+            let config = self.reward_engine.config();
+            let (_, digest) = report.verify(
+                &config.epoch_policy,
+                config.budget_approval_id.ok_or(EpochError::Trust)?,
+                now_unix,
+            )?;
+            if bond_entry != &config.payout_route(relay, epoch)?.bond
+                || beneficiary != previous.instruction.beneficiary
+                || recorded_digest(&previous.instruction)? != digest
+            {
+                return Err(PayoutServiceError::ConflictingEpoch);
+            }
+            return Err(RewardLedgerError::DuplicateEpoch { relay, epoch }.into());
+        }
+        let (instruction, metrics) =
+            self.reward_engine
+                .compute_reward(report, bond_entry, beneficiary, now_unix)?;
+        self.record_epoch(instruction, metrics)
     }
-    /// Evaluate metrics/bonds for a batch of relays and emit payout instructions.
+    /// Validate the complete batch and reject repeated relay epochs before updating the ledger.
     pub fn process_batch<'a, I>(
         &mut self,
         inputs: I,
@@ -224,43 +245,66 @@ impl RelayPayoutService {
     where
         I: IntoIterator<Item = PayoutInput<'a>>,
     {
-        let mut outcomes = Vec::new();
+        let mut pending = BTreeMap::new();
         for input in inputs {
-            outcomes.push(self.process_entry(
-                input.metrics,
-                input.bond_entry,
-                input.beneficiary,
-                input.metadata,
-            )?);
+            let (relay, epoch) = input.report.key();
+            if pending.contains_key(&(epoch, relay))
+                || self.ledger.payout_record(relay, epoch).is_some()
+            {
+                return Err(RewardLedgerError::DuplicateEpoch { relay, epoch }.into());
+            }
+            pending.insert((epoch, relay), input);
         }
+        // Stage the whole batch so a late invalid report or ledger error cannot leave
+        // a valid prefix recorded and therefore ineligible on a corrected retry.
+        let mut staged = self.clone();
+        let outcomes = pending
+            .into_values()
+            .map(|input| {
+                staged.process_epoch(
+                    input.report,
+                    input.bond_entry,
+                    input.beneficiary,
+                    input.now_unix,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.ledger = staged.ledger;
         Ok(outcomes)
     }
-    fn process_entry(
+    fn record_epoch(
         &mut self,
-        metrics: &RelayEpochMetricsV1,
-        bond_entry: &RelayBondLedgerEntryV1,
-        beneficiary: AccountId,
-        metadata: Metadata,
+        instruction: RelayRewardInstructionV1,
+        metrics: RelayEpochMetricsV1,
     ) -> Result<PayoutOutcome, PayoutServiceError> {
-        let instruction =
-            self.reward_engine
-                .compute_reward(metrics, bond_entry, beneficiary, metadata);
         let transfer = instruction.to_transfer_instruction(self.treasury_account());
         let snapshot = self
             .ledger
-            .record_reward(instruction.clone(), transfer.clone())
-            .map_err(PayoutServiceError::Ledger)?;
+            .record_reward(instruction.clone(), transfer.clone())?;
         Ok(PayoutOutcome {
             instruction,
+            metrics,
             transfer,
             ledger_snapshot: snapshot,
         })
     }
-    /// Record an externally supplied payout instruction.
-    pub fn record_reward(
+    /// Restore a previously accepted payout from trusted local ledger state.
+    /// This method never emits a transfer for submission.
+    pub fn restore_recorded_reward(
         &mut self,
         instruction: RelayRewardInstructionV1,
     ) -> Result<(), PayoutServiceError> {
+        let config = self.reward_engine.config();
+        if instruction.budget_approval_id != config.budget_approval_id
+            || instruction.payout_asset_id != config.policy.bond_asset_id
+            || instruction.beneficiary
+                != config
+                    .payout_route(instruction.relay_id, instruction.epoch)?
+                    .beneficiary
+        {
+            return Err(EpochError::Trust.into());
+        }
+        recorded_digest(&instruction)?;
         let transfer = instruction.to_transfer_instruction(self.treasury_account());
         self.ledger
             .record_reward(instruction, transfer)
@@ -468,6 +512,8 @@ impl RelayPayoutService {
 /// Outcome of a standard payout evaluation.
 #[derive(Debug, Clone)]
 pub struct PayoutOutcome {
+    /// Metrics reconstructed from the signed epoch.
+    pub metrics: RelayEpochMetricsV1,
     /// Reward instruction emitted by the incentive calculator.
     pub instruction: RelayRewardInstructionV1,
     /// Transfer instruction debiting the treasury account.
@@ -766,6 +812,12 @@ impl EarningsRow {
 /// Errors surfaced by the payout service.
 #[derive(Debug, Error)]
 pub enum PayoutServiceError {
+    /// The submitted relay epoch failed authentication or measurement verification.
+    #[error(transparent)]
+    Epoch(#[from] EpochError),
+    /// The ledger already contains a different reward for this relay epoch.
+    #[error("conflicting finalized reward for a recorded relay epoch")]
+    ConflictingEpoch,
     /// Dispute registry rejected the operation.
     #[error("dispute registry error: {0}")]
     Registry(#[from] DisputeRegistryError),
@@ -935,8 +987,10 @@ impl RewardLedgerEntry {
             .map_err(|_| RewardLedgerError::NumericOverflow)?;
         self.payouts.insert(epoch, record);
         self.epochs_recorded = self.epochs_recorded.saturating_add(1);
-        self.last_epoch = Some(epoch);
-        self.last_reward_score = Some(reward_score);
+        if self.last_epoch.is_none_or(|last| epoch > last) {
+            self.last_epoch = Some(epoch);
+            self.last_reward_score = Some(reward_score);
+        }
         Ok(())
     }
     fn apply_credit(
@@ -1317,6 +1371,20 @@ pub enum DisputeRegistryError {
     #[error("dispute {dispute_id} is already closed")]
     DisputeClosed { dispute_id: DisputeId },
 }
+fn recorded_digest(instruction: &RelayRewardInstructionV1) -> Result<[u8; 32], EpochError> {
+    let name = Name::from_str("finalized_epoch_digest").map_err(|_| EpochError::Trust)?;
+    let digest = instruction
+        .metadata
+        .get(&name)
+        .and_then(|value| value.try_into_any::<String>().ok())
+        .ok_or(EpochError::Trust)?;
+    let mut result = [0; 32];
+    hex::decode_to_slice(&digest, &mut result).map_err(|_| EpochError::Trust)?;
+    if result == [0; 32] || hex_encode(result) != digest {
+        return Err(EpochError::Trust);
+    }
+    Ok(result)
+}
 fn metadata_insert(metadata: &mut Metadata, key: &str, value: impl Into<Json>) {
     if let Ok(name) = Name::from_str(key) {
         metadata.insert(name, value);
@@ -1448,15 +1516,14 @@ mod relay_id_json {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::incentives::RewardConfig;
+    use crate::incentives::{RelayPayoutRouteV1, RewardConfig};
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::{
         account::AccountId,
         asset::{AssetDefinitionId, AssetId},
-        soranet::incentives::{RelayBondPolicyV1, RelayComplianceStatusV1},
+        soranet::incentives::RelayBondPolicyV1,
     };
     use iroha_model_base::domain::DomainId;
-    use iroha_model_base::metadata::Metadata;
     use iroha_model_base::name::Name;
     use std::sync::Arc;
     fn quantity(value: u32) -> Quantity {
@@ -1468,7 +1535,7 @@ mod tests {
         AssetDefinitionId::derive_from_components(domain, name)
     }
     fn budget_id() -> [u8; 32] {
-        [0xCC; 32]
+        reward_config().budget_digest().unwrap()
     }
     fn account_keypair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
@@ -1496,21 +1563,10 @@ mod tests {
             exit_capable: true,
         }
     }
-    fn metrics(epoch: u32, bandwidth: u128) -> RelayEpochMetricsV1 {
-        RelayEpochMetricsV1 {
-            relay_id: [0xAB; 32],
-            epoch,
-            uptime_seconds: 3600,
-            scheduled_uptime_seconds: 3600,
-            verified_bandwidth_bytes: bandwidth,
-            compliance: RelayComplianceStatusV1::Clean,
-            reward_score: 50,
-            confidence_floor_per_mille: 1_000,
-            measurement_ids: Vec::new(),
-            metadata: Metadata::default(),
-        }
+    fn metrics(epoch: u32, bandwidth: u128) -> FinalizedRelayEpochV1 {
+        crate::incentives::finalized::fixtures::report([0xAB; 32], epoch, bandwidth, budget_id())
     }
-    fn reward_engine() -> RelayRewardEngine {
+    fn reward_config() -> RewardConfig {
         let policy = RelayBondPolicyV1 {
             minimum_exit_bond: quantity(500),
             bond_asset_id: asset_id(),
@@ -1518,22 +1574,45 @@ mod tests {
             slash_penalty_basis_points: 100,
             activation_grace_epochs: 0,
         };
-        let config = RewardConfig {
+        let mut payout_routes: Vec<_> = (1_u8..=30)
+            .map(|epoch| RelayPayoutRouteV1 {
+                first_epoch: epoch.into(),
+                last_epoch: epoch.into(),
+                bond: bond_entry(1_000),
+                beneficiary: account(if epoch == 6 { 5 } else { epoch }),
+            })
+            .collect();
+        let mut alternate_bond = bond_entry(1_000);
+        alternate_bond.relay_id = [0xCD; 32];
+        payout_routes.push(RelayPayoutRouteV1 {
+            first_epoch: 20,
+            last_epoch: 20,
+            bond: alternate_bond,
+            beneficiary: account(16),
+        });
+        RewardConfig {
+            treasury_account: account(42),
+            payout_routes,
+            epoch_policy: crate::incentives::finalized::fixtures::policy(),
             policy,
             base_reward: quantity(100),
             uptime_weight_per_mille: 500,
             bandwidth_weight_per_mille: 500,
             compliance_penalty_basis_points: 0,
             bandwidth_target_bytes: 1_000,
-            budget_approval_id: Some(budget_id()),
+            budget_approval_id: None,
             metrics_log_path: None,
-        };
-        RelayRewardEngine::new(config).expect("valid reward config")
+        }
+    }
+    fn reward_engine() -> RelayRewardEngine {
+        let mut config = reward_config();
+        let digest = config.budget_digest().unwrap();
+        config.budget_approval_id = Some(digest);
+        RelayRewardEngine::new(config, digest).expect("valid reward config")
     }
     fn payout_service() -> (RelayPayoutService, AccountId) {
         let treasury = account(42);
-        let service =
-            RelayPayoutService::new(reward_engine(), RelayPayoutLedger::new(treasury.clone()));
+        let service = RelayPayoutService::new(reward_engine());
         (service, treasury)
     }
     #[test]
@@ -1551,12 +1630,73 @@ mod tests {
             .collect()
     }
     #[test]
+    fn independent_budget_pin_binds_authorities_scoring_and_payment_routes() {
+        let mut config = reward_config();
+        let approved = config.budget_digest().unwrap();
+        config.budget_approval_id = Some(approved);
+        assert!(RelayRewardEngine::new(config.clone(), approved).is_ok());
+        let substitutions: [fn(&mut RewardConfig); 5] = [
+            |cfg| cfg.epoch_policy.auditor = account_keypair(88).public_key().clone(),
+            |cfg| cfg.base_reward = quantity(200),
+            |cfg| cfg.treasury_account = account(88),
+            |cfg| cfg.payout_routes[0].beneficiary = account(88),
+            |cfg| cfg.payout_routes[0].bond = bond_entry(1_001),
+        ];
+        for substitute in substitutions {
+            let mut replaced = config.clone();
+            substitute(&mut replaced);
+            assert!(replaced.validate().is_err());
+            replaced.budget_approval_id = Some(replaced.budget_digest().unwrap());
+            assert!(replaced.validate().is_ok());
+            assert!(RelayRewardEngine::new(replaced, approved).is_err());
+        }
+        let mut overlap = config.clone();
+        overlap.payout_routes[0].last_epoch = 2;
+        assert!(overlap.budget_digest().is_err());
+        config.payout_routes[0].beneficiary = AccountId::new(config.epoch_policy.auditor.clone());
+        assert!(config.budget_digest().is_err());
+    }
+    #[test]
+    fn approved_report_cannot_be_redirected_or_replayed_to_another_beneficiary() {
+        let (mut service, _) = payout_service();
+        let epoch = metrics(1, 1_000);
+        let bond = bond_entry(1_000);
+        assert!(
+            service
+                .process_epoch(&epoch, &bond, account(2), 200_000)
+                .is_err()
+        );
+        assert!(
+            service
+                .process_epoch(&epoch, &bond_entry(1_001), account(1), 200_000)
+                .is_err()
+        );
+        assert!(
+            service
+                .process_epoch(&metrics(31, 1_000), &bond, account(1), 200_000)
+                .is_err()
+        );
+        assert!(service.ledger_snapshot(epoch.key().0).is_err());
+        let mut paid = service
+            .process_epoch(&epoch, &bond, account(1), 200_000)
+            .unwrap()
+            .instruction;
+        assert!(matches!(
+            service.process_epoch(&epoch, &bond_entry(1_001), account(1), 200_000),
+            Err(PayoutServiceError::ConflictingEpoch)
+        ));
+        paid.beneficiary = account(2);
+        let (mut restarted, _) = payout_service();
+        assert!(restarted.restore_recorded_reward(paid).is_err());
+        assert!(restarted.ledger_snapshot(epoch.key().0).is_err());
+    }
+    #[test]
     fn process_epoch_records_payout() {
         let (mut service, _) = payout_service();
         let metrics = metrics(1, 1_000);
         let bond = bond_entry(1_000);
         let outcome = service
-            .process_epoch(&metrics, &bond, account(1), Metadata::default())
+            .process_epoch(&metrics, &bond, account(1), 200_000)
             .expect("payout recorded");
         assert_eq!(outcome.instruction.payout_amount, quantity(100));
         assert_eq!(outcome.ledger_snapshot.total_paid, quantity(100));
@@ -1564,6 +1704,80 @@ mod tests {
             outcome.ledger_snapshot.net_paid,
             quantity(100).into_numeric()
         );
+    }
+    #[test]
+    fn process_batch_is_order_independent_and_rejects_conflicting_epochs_before_payment() {
+        let (mut service, _) = payout_service();
+        let bond = bond_entry(1_000);
+        let first = metrics(2, 900);
+        let conflict = metrics(2, 1_100);
+        let next = metrics(3, 1_200);
+        let input = |report| PayoutInput {
+            report,
+            bond_entry: &bond,
+            beneficiary: account(report.key().1 as u8),
+            now_unix: 200_000,
+        };
+        for batch in [[&first, &conflict], [&conflict, &first]] {
+            assert!(service.process_batch(batch.map(input)).is_err());
+            assert!(service.ledger_snapshot(first.key().0).is_err());
+        }
+        let mut wrong_bond = bond.clone();
+        wrong_bond.relay_id = [7; 32];
+        let mut late_error = input(&next);
+        late_error.bond_entry = &wrong_bond;
+        assert!(service.process_batch([input(&first), late_error]).is_err());
+        assert!(service.ledger_snapshot(first.key().0).is_err());
+        assert!(matches!(
+            service.process_epoch(&first, &wrong_bond, account(2), 200_000),
+            Err(PayoutServiceError::Epoch(EpochError::Relay))
+        ));
+        let outcomes = service
+            .process_batch([input(&next), input(&first)])
+            .unwrap();
+        assert_eq!(outcomes[0].instruction.epoch, 2);
+        assert_eq!(outcomes[1].instruction.epoch, 3);
+    }
+    #[test]
+    fn late_epochs_and_restart_keep_the_latest_score_and_exact_commitment() {
+        let (mut service, _) = payout_service();
+        let bond = bond_entry(1_000);
+        let last = metrics(3, 1_000);
+        let latest = service
+            .process_epoch(&last, &bond, account(3), 20_000)
+            .unwrap();
+        let earlier = service
+            .process_epoch(&metrics(1, 100), &bond, account(1), 20_000)
+            .unwrap();
+        assert_eq!(earlier.ledger_snapshot.last_epoch, Some(3));
+        assert_eq!(
+            earlier.ledger_snapshot.last_reward_score,
+            Some(latest.instruction.reward_score)
+        );
+
+        let (mut restarted, _) = payout_service();
+        let mut invalid = latest.instruction.clone();
+        invalid.metadata = Metadata::default();
+        assert!(restarted.restore_recorded_reward(invalid).is_err());
+        let mut other_budget = latest.instruction.clone();
+        other_budget.budget_approval_id = Some([0; 32]);
+        assert!(restarted.restore_recorded_reward(other_budget).is_err());
+        restarted
+            .restore_recorded_reward(earlier.instruction)
+            .unwrap();
+        restarted
+            .restore_recorded_reward(latest.instruction)
+            .unwrap();
+        assert!(matches!(
+            restarted.process_epoch(&last, &bond, account(3), 20_000),
+            Err(PayoutServiceError::Ledger(
+                RewardLedgerError::DuplicateEpoch { .. }
+            ))
+        ));
+        assert!(matches!(
+            restarted.process_epoch(&metrics(3, 1_001), &bond, account(3), 20_000),
+            Err(PayoutServiceError::ConflictingEpoch)
+        ));
     }
     #[test]
     fn process_batch_records_multiple_epochs() {
@@ -1574,24 +1788,24 @@ mod tests {
         let outcomes = service
             .process_batch([
                 PayoutInput {
-                    metrics: &first,
+                    report: &first,
                     bond_entry: &bond,
                     beneficiary: account(2),
-                    metadata: Metadata::default(),
+                    now_unix: 200_000,
                 },
                 PayoutInput {
-                    metrics: &second,
+                    report: &second,
                     bond_entry: &bond,
                     beneficiary: account(3),
-                    metadata: Metadata::default(),
+                    now_unix: 200_000,
                 },
             ])
             .expect("batch processed");
         assert_eq!(outcomes.len(), 2);
-        assert_eq!(outcomes[0].instruction.epoch, first.epoch);
-        assert_eq!(outcomes[1].instruction.epoch, second.epoch);
+        assert_eq!(outcomes[0].instruction.epoch, first.key().1);
+        assert_eq!(outcomes[1].instruction.epoch, second.key().1);
         let snapshot = service
-            .ledger_snapshot(first.relay_id)
+            .ledger_snapshot(first.key().0)
             .expect("ledger snapshot");
         assert_eq!(snapshot.epochs_recorded, 2);
         assert!(snapshot.net_paid > Numeric::zero());
@@ -1603,7 +1817,7 @@ mod tests {
         let bond = bond_entry(1_000);
         let beneficiary = account(2);
         service
-            .process_epoch(&metrics, &bond, beneficiary.clone(), Metadata::default())
+            .process_epoch(&metrics, &bond, beneficiary.clone(), 200_000)
             .expect("payout recorded");
         let dispute = service
             .file_dispute(
@@ -1657,7 +1871,7 @@ mod tests {
         let bond = bond_entry(1_000);
         let beneficiary = account(3);
         service
-            .process_epoch(&metrics, &bond, beneficiary.clone(), Metadata::default())
+            .process_epoch(&metrics, &bond, beneficiary.clone(), 200_000)
             .expect("payout recorded");
         let dispute = service
             .file_dispute(
@@ -1701,12 +1915,12 @@ mod tests {
         let metrics = metrics(4, 1_000);
         let bond = bond_entry(1_000);
         service
-            .process_epoch(&metrics, &bond, account(4), Metadata::default())
+            .process_epoch(&metrics, &bond, account(4), 200_000)
             .expect("payout recorded");
         let dispute = service
             .file_dispute(
-                metrics.relay_id,
-                metrics.epoch,
+                metrics.key().0,
+                metrics.key().1,
                 account(40),
                 quantity(101),
                 "incorrect measurement",
@@ -1741,7 +1955,7 @@ mod tests {
         );
         assert_eq!(
             service
-                .ledger_snapshot(metrics.relay_id)
+                .ledger_snapshot(metrics.key().0)
                 .expect("ledger remains readable")
                 .total_withheld,
             Quantity::zero()
@@ -1769,7 +1983,7 @@ mod tests {
         let metrics = metrics(4, 1_000);
         let bond = bond_entry(1_000);
         service
-            .process_epoch(&metrics, &bond, account(4), Metadata::default())
+            .process_epoch(&metrics, &bond, account(4), 200_000)
             .expect("payout recorded");
         let dispute = service
             .file_dispute(
@@ -1811,12 +2025,12 @@ mod tests {
         let bond = bond_entry(1_000);
         let metrics = metrics(18, 1_100);
         service
-            .process_epoch(&metrics, &bond, account(18), Metadata::default())
+            .process_epoch(&metrics, &bond, account(18), 200_000)
             .expect("payout recorded");
         let dispute = service
             .file_dispute(
-                metrics.relay_id,
-                metrics.epoch,
+                metrics.key().0,
+                metrics.key().1,
                 account(19),
                 quantity(80),
                 "measurement dispute",
@@ -1876,12 +2090,12 @@ mod tests {
         let bond = bond_entry(1_000);
         let metrics = metrics(19, 1_000);
         service
-            .process_epoch(&metrics, &bond, account(19), Metadata::default())
+            .process_epoch(&metrics, &bond, account(19), 200_000)
             .expect("payout recorded");
         let dispute = service
             .file_dispute(
-                metrics.relay_id,
-                metrics.epoch,
+                metrics.key().0,
+                metrics.key().1,
                 account(20),
                 quantity(40),
                 "rejection test",
@@ -1906,10 +2120,10 @@ mod tests {
         let (mut service, treasury) = payout_service();
         let bond = bond_entry(1_000);
         service
-            .process_epoch(&metrics(5, 800), &bond, account(5), Metadata::default())
+            .process_epoch(&metrics(5, 800), &bond, account(5), 200_000)
             .expect("payout recorded");
         service
-            .process_epoch(&metrics(6, 600), &bond, account(5), Metadata::default())
+            .process_epoch(&metrics(6, 600), &bond, account(5), 200_000)
             .expect("second payout recorded");
         let dispute = service
             .file_dispute(
@@ -1949,10 +2163,10 @@ mod tests {
         let (mut service, _) = payout_service();
         let bond = bond_entry(1_000);
         service
-            .process_epoch(&metrics(10, 900), &bond, account(10), Metadata::default())
+            .process_epoch(&metrics(10, 900), &bond, account(10), 200_000)
             .expect("epoch recorded");
         service
-            .process_epoch(&metrics(11, 1_200), &bond, account(11), Metadata::default())
+            .process_epoch(&metrics(11, 1_200), &bond, account(11), 200_000)
             .expect("epoch recorded");
         let exports = expected_exports(&service);
         let report = service.reconcile_ledger(&exports);
@@ -1968,10 +2182,10 @@ mod tests {
         let (mut service, _) = payout_service();
         let bond = bond_entry(1_000);
         service
-            .process_epoch(&metrics(12, 1_000), &bond, account(12), Metadata::default())
+            .process_epoch(&metrics(12, 1_000), &bond, account(12), 200_000)
             .expect("epoch recorded");
         service
-            .process_epoch(&metrics(13, 1_050), &bond, account(13), Metadata::default())
+            .process_epoch(&metrics(13, 1_050), &bond, account(13), 200_000)
             .expect("epoch recorded");
         let mut exports = expected_exports(&service);
         let missing = exports.pop().expect("at least one export");
@@ -1989,7 +2203,7 @@ mod tests {
         let (mut service, _) = payout_service();
         let bond = bond_entry(1_000);
         service
-            .process_epoch(&metrics(14, 1_000), &bond, account(14), Metadata::default())
+            .process_epoch(&metrics(14, 1_000), &bond, account(14), 200_000)
             .expect("epoch recorded");
         let mut exports = expected_exports(&service);
         let mut unexpected = exports[0].clone();
@@ -2005,7 +2219,7 @@ mod tests {
         let (mut service, _) = payout_service();
         let bond = bond_entry(1_000);
         service
-            .process_epoch(&metrics(15, 1_000), &bond, account(15), Metadata::default())
+            .process_epoch(&metrics(15, 1_000), &bond, account(15), 200_000)
             .expect("epoch recorded");
         let mut exports = expected_exports(&service);
         exports[0].amount = quantity(999);
@@ -2025,7 +2239,7 @@ mod tests {
         let (mut service, _) = payout_service();
         let bond = bond_entry(1_000);
         service
-            .process_epoch(&metrics(16, 1_000), &bond, account(16), Metadata::default())
+            .process_epoch(&metrics(16, 1_000), &bond, account(16), 200_000)
             .expect("epoch recorded");
         let mut exports = expected_exports(&service);
         let too_wide = "340282366920938463463374607431768211456"
@@ -2065,10 +2279,12 @@ mod tests {
         let bond = bond_entry(1_000);
         let relay_account = account(16);
         let relay_id = [0xCD; 32];
-        let mut metric = metrics(20, 1_200);
-        metric.relay_id = relay_id;
+        let mut bond = bond;
+        bond.relay_id = relay_id;
+        let metric =
+            crate::incentives::finalized::fixtures::report(relay_id, 20, 1_200, budget_id());
         service
-            .process_epoch(&metric, &bond, relay_account.clone(), Metadata::default())
+            .process_epoch(&metric, &bond, relay_account.clone(), 200_000)
             .expect("epoch recorded");
         let credit_dispute = service
             .file_dispute(
@@ -2159,13 +2375,13 @@ mod tests {
         let bond = bond_entry(1_000);
         let metrics = metrics(30, 1_500);
         let outcome = service
-            .process_epoch(&metrics, &bond, account(30), Metadata::default())
+            .process_epoch(&metrics, &bond, account(30), 200_000)
             .expect("epoch recorded");
         let instruction = outcome.instruction.clone();
-        let mut replay_service =
-            RelayPayoutService::new(reward_engine(), RelayPayoutLedger::new(treasury));
+        let mut replay_service = RelayPayoutService::new(reward_engine());
+        assert_eq!(replay_service.treasury_account(), &treasury);
         replay_service
-            .record_reward(instruction.clone())
+            .restore_recorded_reward(instruction.clone())
             .expect("replay succeeds");
         let original_snapshot = service
             .ledger_snapshot(instruction.relay_id)

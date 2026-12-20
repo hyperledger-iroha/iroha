@@ -159,9 +159,11 @@ isi "iroha.asset.fi.link.set.v1" where
     "crates/iroha_core/src/state/asset_fi.rs::pub fn link(",
     "crates/iroha_core/src/state/asset_fi.rs::pub(super) fn fi_with_owner(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn attestation(",
-    "crates/iroha_core/src/state/asset_uid.rs::pub(super) fn member_policy_with_owner(",
-    "crates/iroha_core/src/state/asset_uid.rs::fn policy_with_owner(",
-    "crates/iroha_core/src/state/asset_uid/binding_custody.rs::pub(super) fn binding_uid_with_owner(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub fn member_policy(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub fn binding(",
+    "crates/iroha_core/src/state/asset_uid.rs::fn validate_binding(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub fn policy(",
+    "crates/iroha_data_model/src/asset/uid.rs::fn validate_uid_shape(",
     "crates/iroha_data_model/src/asset/uid.rs::pub fn validate_shape(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn encode<"]
   model := setLink

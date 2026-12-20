@@ -46,6 +46,13 @@ accepts the same kind of decoder as `decode_error_envelope`, a
 reports `code`, `error_message` and `details` on its submission errors; they
 never change whether an outcome counts as definitive.
 
+The one-shot sender requires the complete HTTP 202 receipt to arrive before
+the transport deadline. If supplied, a single `Content-Length` must match
+the receipt bytes. Expiry before dispatch raises
+`TransactionSubmissionNotDispatchedError`. An expired or inconsistent response
+after dispatch raises `AmbiguousTransactionSubmissionError`. Reconcile its
+`hash_hex` before taking further action.
+
 Collections: `domains`, `accounts`, `asset_definitions`, `nfts`, `rwas`,
 `transactions`, `repo_agreements`, `subscription_plans`, `subscriptions`,
 `contract_activity`, `contract_events`, `accounts.assets(id)`,
@@ -193,7 +200,9 @@ operational-health surface; its queue and historical lane telemetry must not be
 treated as consensus-authoritative state.
 
 Typed public pipeline metadata keeps every lifecycle kind and both exact read
-scopes visible. `PipelineTransactionStatusResponse.is_authoritatively_applied`
+scopes visible. `block_height` must be a positive unsigned 64-bit integer when
+present. State-resolved `Applied` responses require this height.
+`PipelineTransactionStatusResponse.is_authoritatively_applied`
 is the sole finality-success helper: it is true only for `Applied` with
 `scope == "global"` and `resolved_from == "state"`. `Committed`, local results,
 and queue/cache observations are not successful finality.
@@ -205,6 +214,13 @@ the same exact spelling, as do contract entrypoint hashes.
 The shared Torii mock returns missing pipeline status as an HTTP 404 JSON
 `ErrorEnvelope` bound to the requested hash and scope. Omitted scope means
 `global`; explicit `local` and `global` lookups retain their exact scope.
+
+The mock generates synthetic hashes and leaves signed transaction bytes
+unparsed. For an SDK submission test, first POST `{"hash":"<lowercase hex>"}`
+to `/__mock__/pipeline/config` using the locally computed transaction hash.
+This sets the identity for the next submission only. The default success
+scenario advances through `Queued`, `Approved` and `Committed` to state-resolved
+`Applied`. The mock receipt signature is synthetic.
 
 ## Caller-trusted unsigned drafts
 
@@ -421,6 +437,11 @@ in its JSON form (`{"kind": "Single", "payload": "<key multihash>"}` or
 requires it to bind the draft authority, even when a separate off-chain key
 authenticates the request.
 
+Both fee endpoints require HTTPS. The client rejects redirects, a reported
+response URL that differs from the prepared request URL, and an HTTP 200
+carrying `x-iroha-reject-code`. Quote validation uses the authority and fee
+selection sent to Torii even if a signing callback edits the caller's draft.
+
 For sponsorship, `unsigned_payload["fee_payment"]` must name the exact program
 and non-zero immutable revision. Verify that `quote["intent"]` preserves the
 payer, program/revision, and gas bound, replace only that field, then sign and
@@ -468,6 +489,10 @@ proof reads require the exact validator operator identity; capsule reads and
 approval submission require the exact governed auditor identity. Bundle status
 and receipt reads are public and expose only the protocol allowlist.
 
+Committee and retained proof responses carry `proof` as a standard padded
+Base64 string. The client enforces the 8 MiB decoded proof limit and the
+32 MiB response limit, and passes the original JSON to native verification.
+
 For a retained leg, prepare a `RETAINED_PROOF` request with the final manifest
 and its complete availability certificate, or a `RETAINED_CAPSULE` request
 that also includes the current audit policy. Point the client at the committee
@@ -486,6 +511,15 @@ Signed custody remains readable through its retention height after admissions cl
 deployment has passed the independent audit or production qualification gates.
 
 ## SORA Parliament V1
+
+For anonymous Parliament, use
+`client.draft_anonymous_parliament_instruction_v1(kind, instruction, expected_frame=frame, canonical_auth=auth)`
+with `attempts`, `transitions` or `credentials`. Send only the public instruction
+JSON. The wire ID and compact Norito bytes must match the wallet's independently
+derived instruction (for enrollment, `registration.nrt`). Runtime upgrades use
+their own signed creator. Keep voter secrets local and submit a wallet-produced
+ballot only with `AnonymousBallotClientV1`. The choice and tally are public.
+Signerless submission does not conceal the network origin.
 
 The account-authenticated Parliament surface is available through strict V1
 methods for readiness, attempt drafting and reading, and lifecycle transition

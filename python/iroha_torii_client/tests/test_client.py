@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sys
+from collections import UserDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
@@ -1971,6 +1972,134 @@ def test_fee_quote_posts_exact_payload_with_authority_signature() -> None:
     assert len(signed_messages) == 1
 
 
+@pytest.mark.parametrize("changed_response", [False, True])
+def test_fee_quote_validates_the_payload_sent_before_a_signer_edit(
+    changed_response: bool,
+) -> None:
+    draft, quote = _authority_fee_quote_fixture()
+    if changed_response:
+        quote["intent"]["value"]["gas_limit"] = 42
+
+    def signer(_message: bytes) -> bytes:
+        draft["fee_payment"]["value"]["gas_limit"] = 42
+        return b"\x44" * 64
+
+    auth = ToriiCanonicalRequestAuth(
+        network_id=GOVERNANCE_NETWORK_ID,
+        account_id=CANONICAL_OWNER,
+        signer=signer,
+        public_key=bytes(32),
+    )
+    session = RecordingSession()
+    session.queue(StubResponse(payload=quote))
+    client = ToriiClient("https://node.test", session=session)
+    if changed_response:
+        with pytest.raises(RuntimeError, match="gas bound"):
+            client.quote_fees(draft, canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS)
+    else:
+        assert client.quote_fees(
+            draft, canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS
+        ) == quote
+    assert len(session.calls) == 1
+    sent = json.loads(session.calls[0]["data"])["payload"]
+    assert sent["fee_payment"]["value"]["gas_limit"] is None
+    assert draft["fee_payment"]["value"]["gas_limit"] == 42
+
+
+def test_fee_quote_returns_only_the_intent_and_evidence_it_validated() -> None:
+    draft, quote = _authority_fee_quote_fixture()
+
+    class ReusedQuote(UserDict):
+        reads = 0
+
+        def __getitem__(self, key: str) -> Any:
+            value = super().__getitem__(key)
+            if key == "intent":
+                self.reads += 1
+                if self.reads > 1:
+                    value["value"]["gas_limit"] = 42
+            return value
+
+    delegated = ReusedQuote(quote)
+    accepted = client_module.validate_fee_quote_response_for_draft(draft, delegated)
+    assert accepted["intent"]["value"]["gas_limit"] is None
+    assert delegated.reads == 1
+    delegated.data["components"].append({})
+    delegated.data["decision"]["value"]["program_revision"] = 7
+    assert accepted["components"] == []
+    assert accepted["decision"]["value"]["program_revision"] is None
+
+
+def test_fee_routes_name_the_operation_when_https_is_missing() -> None:
+    session = RecordingSession()
+    client = ToriiClient("http://node.test", session=session)
+    draft, _ = _authority_fee_quote_fixture()
+    signatures: List[bytes] = []
+    auth = _governance_auth(signatures)
+
+    with pytest.raises(RuntimeError, match="quote_fees.*HTTPS"):
+        client.quote_fees(draft, canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS)
+    with pytest.raises(RuntimeError, match="get_fee_sponsor_program.*HTTPS"):
+        client.get_fee_sponsor_program(f"{CANONICAL_OWNER}/retail", canonical_auth=auth)
+    assert not session.calls
+    assert not signatures
+
+
+@pytest.mark.parametrize("operation", ["quote", "program"])
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("direct", None),
+        ("redirected", "redirect"),
+        ("other-target", "URL"),
+        ("reject", "reject-code"),
+        ("empty-reject", "reject-code"),
+    ],
+)
+def test_fee_routes_require_a_direct_consistent_response(operation, case, reason) -> None:
+    class FeeSession(RecordingSession):
+        def send(self, request, **kwargs):
+            response = super().send(request, **kwargs)
+            if case == "redirected":
+                response.history = [StubResponse(status_code=307)]
+            elif case == "other-target":
+                response.url = "https://other.test/v1/fees/quote"
+            elif case in {"reject", "empty-reject"}:
+                response.headers["X-Iroha-Reject-Code"] = "queue_full" if case == "reject" else ""
+            return response
+
+    session = FeeSession()
+    session.params["region"] = "North East"
+    draft, quote = _authority_fee_quote_fixture()
+    program = {
+        "id": {"sponsor": CANONICAL_OWNER, "name": "retail"},
+        "payout_account": CANONICAL_OWNER,
+        "lifecycle": {"state": "active", "value": None},
+    }
+    response = StubResponse(payload=quote if operation == "quote" else program)
+    session.queue(response)
+    client = ToriiClient("https://NODE.test", session=session)
+
+    def read():
+        if operation == "quote":
+            return client.quote_fees(
+                draft, canonical_auth=_governance_auth(), authority_witness=_FEE_QUOTE_WITNESS
+            )
+        return client.get_fee_sponsor_program(
+            f"{CANONICAL_OWNER}/retail", canonical_auth=_governance_auth()
+        )
+
+    if reason is None:
+        assert read() == (quote if operation == "quote" else program)
+    else:
+        with pytest.raises(RuntimeError, match=reason):
+            read()
+    assert response.was_closed
+    assert len(session.calls) == 1
+    assert session.calls[0]["allow_redirects"] is False
+    assert session.calls[0]["url"].endswith("?region=North+East")
+
+
 def test_fee_quote_accepts_parameterized_json_media_type() -> None:
     draft, quote = _authority_fee_quote_fixture()
     response = StubResponse(
@@ -3237,10 +3366,13 @@ def test_pipeline_status_finality_helpers_require_exact_authoritative_state(
     applied: bool,
     failure: bool,
 ) -> None:
+    status: dict[str, object] = {"kind": kind}
+    if kind == "Applied" and resolved_from == "state":
+        status["block_height"] = 7
     parsed = ToriiClient._parse_pipeline_status_response(
         {
             "hash": "cd" * 32,
-            "status": {"kind": kind},
+            "status": status,
             "scope": scope,
             "resolved_from": resolved_from,
         },
@@ -3279,8 +3411,26 @@ def test_pipeline_status_parser_rejects_retired_detail_fields(
         )
 
 
-@pytest.mark.parametrize("block_height", [None, 0, -1, True, 1.5])
-def test_pipeline_status_parser_rejects_non_positive_or_non_integer_height(
+@pytest.mark.parametrize("scope", ["global", "local"])
+def test_pipeline_status_state_applied_needs_block_height(scope: str) -> None:
+    from iroha_torii_client.client import PipelineTransactionStatus, PipelineTransactionStatusResponse
+
+    payload = {
+        "hash": "cd" * 32,
+        "status": {"kind": "Applied"},
+        "scope": scope,
+        "resolved_from": "state",
+    }
+    with pytest.raises(RuntimeError, match="block_height"):
+        ToriiClient._parse_pipeline_status_response(payload, context="pipeline status")
+    response = PipelineTransactionStatusResponse(
+        "cd" * 32, PipelineTransactionStatus("Applied", None), scope, "state"
+    )
+    assert not response.is_authoritatively_applied
+
+
+@pytest.mark.parametrize("block_height", [None, 0, -1, True, 1.5, 1 << 64])
+def test_pipeline_status_parser_rejects_invalid_wire_height(
     block_height: object,
 ) -> None:
     payload = {
@@ -4625,7 +4775,7 @@ def test_mock_server_advertises_current_data_model_version() -> None:
         server.stop()
 
 
-def test_mock_server_pipeline_receipt_keeps_explicit_signed_hash_slot() -> None:
+def test_mock_server_pipeline_receipt_binds_both_hashes() -> None:
     server = ToriiMockServer().start()
     try:
         base_url = server.base_url.rstrip("/")
@@ -4647,9 +4797,10 @@ def test_mock_server_pipeline_receipt_keeps_explicit_signed_hash_slot() -> None:
         response.raise_for_status()
 
         payload = response.json()["payload"]
+        assert response.headers["x-iroha-entrypoint-hash"] == transaction_hash
+        assert response.headers["x-iroha-signed-transaction-hash"] == transaction_hash
         assert payload["entrypoint_hash"] == _canonical_hash(0xAB)
-        assert "signed_transaction_hash" in payload
-        assert payload["signed_transaction_hash"] is None
+        assert payload["signed_transaction_hash"] == payload["entrypoint_hash"]
 
         status = requests.get(
             f"{base_url}/v1/pipeline/transactions/status",

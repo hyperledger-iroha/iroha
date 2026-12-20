@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import json
 import os
+import platform
 import re
 from pathlib import Path
 import stat
@@ -38,6 +39,7 @@ COHORT_REMAINING_ACTIONS = ('observe_cohort', 'verify_strict_restore',
                           'observe_final_cohort', 'publish_completion_receipts')
 FAILED_START_RECORDS = ('intent.json', 'before.json', 'checkpoint-stopped.json',
                       'start-intent.json', 'failure.json')
+OVH_TARGET = 'x86_64-unknown-linux-gnu'
 BOUND = False
 DEPLOYMENT_LOCK_FD = None
 CONFIG_RETIREMENT = None
@@ -102,6 +104,22 @@ ENV = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': '/root', 'LC_ALL': 'C'}
 def need(value, reason):
     if not value:
         raise RuntimeError(reason)
+
+
+def require_ovh_host(deployment):
+    """Reject any foreign provider, OS, architecture or user before taking a lock."""
+    need(deployment.get('provider') == 'ovh' and platform.system() == 'Linux'
+         and platform.machine() == 'x86_64' and os.geteuid() == 0,
+         'OVH root Linux x86_64 validator host required')
+
+
+def require_ovh_elf(fd):
+    """Verify the public executable header without reading an artifact body into Python."""
+    header = os.pread(fd, 20, 0)
+    need(len(header) == 20 and header[:7] == b'\x7fELF\x02\x01\x01'
+         and int.from_bytes(header[16:18], 'little') in (2, 3)
+         and int.from_bytes(header[18:20], 'little') == 62,
+         'OVH candidate must be an x86_64 Linux executable')
 
 
 def validate_update_plan_shape(plan):
@@ -605,8 +623,8 @@ def public_identity(index, *, expected_commit, minimum_height=0):
          f'public build identity or positive retained height missing: role={ROLES[index]} endpoint=/status')
     # Validate each response before issuing another probe that may be transient.
     # An invalid fresh status must never disappear behind a later puzzle 503.
-    need(build.get('git_commit_sha') == expected_commit,
-         'candidate revision differs: ' + ROLES[index])
+    need(build.get('git_commit_sha') == expected_commit and build.get('target_triple') == OVH_TARGET,
+         'candidate revision differs or target mismatched: ' + ROLES[index])
     need(height >= minimum_height, 'committed catch-up height regressed: ' + ROLES[index])
     puzzle = public_get(index, '/v1/accounts/faucet/puzzle')
     need(puzzle.get('network_id') == NETWORK and puzzle.get('chain_discriminant') == 369,
@@ -1595,6 +1613,7 @@ def apply(plan, capacity_source):
         need(stamp(path)[6] == artifact['size'], 'candidate size differs')
         candidate_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         try:
+            require_ovh_elf(candidate_fd)
             os.fsync(candidate_fd)
         finally:
             os.close(candidate_fd)
@@ -1809,7 +1828,7 @@ def apply(plan, capacity_source):
 def verify_prepared_artifacts(plan):
     """Observe all three preprovisioned binaries; never create or replace one."""
     import fcntl
-    need(os.geteuid() == 0, 'artifact verification requires root')
+    require_ovh_host(plan['deployment'])
     reject_retired_worker_plan(plan)
     identity = artifact_identity(plan['artifacts'])
     need(re.fullmatch('[0-9a-f]{40}', plan['commit'])
@@ -1837,6 +1856,8 @@ def verify_prepared_artifacts(plan):
         for name, package, digest, size in identity:
             binary = release / 'bin' / name
             metadata = stamp(binary)
+            with binary.open('rb') as stream:
+                require_ovh_elf(stream.fileno())
             need(metadata[4] == 0 and stat.S_IMODE(metadata[2]) == 0o755
                  and metadata[6] == size and native_digest(binary) == digest
                  and stamp(binary) == metadata, 'preprovisioned candidate bytes or custody differ')
@@ -1852,6 +1873,7 @@ def deployment_locks(plan):
     """Hold the same two exact owner locks for storage admission and mutation."""
     import fcntl
     global DEPLOYMENT_LOCK_FD
+    require_ovh_host(plan['deployment'])
     held = []
     try:
         for root, name in ((Path(plan['deployment']['runtime_root']), '.routine-update.lock'),

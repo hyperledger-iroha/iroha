@@ -311,6 +311,12 @@ test("deployment instruction transactions are locally signed and verified", asyn
 test("browser deployment retains the existing key locally and commits every step", async () => {
   const fixture = deploymentFixture();
   const submissions = [];
+  const sharedStatus = {
+    hash: "",
+    status: { kind: "Applied", block_height: 10 },
+    scope: "global",
+    resolved_from: "state",
+  };
   let stateReads = 0;
   const result = await deploySmartContractBrowser({
     artifactBytes: fixture.artifactBytes,
@@ -350,12 +356,9 @@ test("browser deployment retains the existing key locally and commits every step
       assert.equal(Object.hasOwn(input, "privateKey"), false);
       assert.equal(input.signedTransaction[0], 1);
       submissions.push(input);
-      return {
-        hash: input.hashHex,
-        status: { kind: "Applied", block_height: 11 },
-        scope: "global",
-        resolved_from: "state",
-      };
+      sharedStatus.hash = input.hashHex;
+      sharedStatus.status.block_height += 1;
+      return sharedStatus;
     },
     readDeploymentState(input) {
       stateReads += 1;
@@ -389,6 +392,13 @@ test("browser deployment retains the existing key locally and commits every step
   assert.equal(result.ledgerTimeMs, "123456");
   assert.equal(Object.hasOwn(result, "artifactAdmission"), false);
   assert.equal(result.transactions.length, 4);
+  sharedStatus.status.block_height = 99;
+  for (const [index, transaction] of result.transactions.entries()) {
+    assert.equal(transaction.status.hash, submissions[index].hashHex);
+    assert.equal(transaction.status.status.block_height, 11 + index);
+    assert.ok(Object.isFrozen(transaction.status));
+    assert.ok(Object.isFrozen(transaction.status.status));
+  }
 });
 
 test("browser deployment rejects retired pre-release options before callbacks", async () => {

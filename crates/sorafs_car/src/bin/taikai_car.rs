@@ -14,8 +14,9 @@ use sorafs_car::taikai::{
     BundleRequest, BundleSummary, RehydrateRequest, bundle_segment, load_extra_metadata,
     rehydrate_from_car, validate_distinct_artifact_paths, validate_track_metadata,
 };
+#[cfg(test)]
+use std::fs;
 use std::{
-    fs,
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -105,6 +106,9 @@ struct Args {
     /// Wall-clock reference (Unix milliseconds) when the segment was finalised.
     #[arg(long)]
     wallclock_unix_ms: Option<String>,
+    /// Fixed DA source chunk size (bytes), default 262144 for offline bundles.
+    #[arg(long, value_name = "BYTES")]
+    da_chunk_size: Option<String>,
     /// Deterministic manifest hash emitted by the ingest pipeline (hex).
     #[arg(long, value_name = "HEX")]
     manifest_hash: Option<String>,
@@ -166,6 +170,7 @@ enum InputSource {
 }
 #[derive(Debug)]
 struct BundleMetadata {
+    da_chunk_size: u32,
     manifest_hash: BlobDigest,
     manifest_hash_hex: String,
     storage_ticket: StorageTicketId,
@@ -202,6 +207,7 @@ struct BundleInputs {
 }
 #[derive(Debug, Default)]
 struct SummarySeed {
+    da_chunk_size: Option<u32>,
     manifest_hash: Option<String>,
     storage_ticket: Option<String>,
     event_id: Option<String>,
@@ -236,6 +242,7 @@ fn run(args: Args) -> Result<()> {
             envelope_out: &inputs.envelope_out,
             indexes_out: inputs.indexes_out.as_deref(),
             ingest_metadata_out: inputs.ingest_metadata_out.as_deref(),
+            da_chunk_size: metadata.da_chunk_size,
             manifest_hash: metadata.manifest_hash,
             storage_ticket: metadata.storage_ticket,
             event_id: metadata.event_id.clone(),
@@ -257,6 +264,7 @@ fn run(args: Args) -> Result<()> {
             envelope_out: &inputs.envelope_out,
             indexes_out: inputs.indexes_out.as_deref(),
             ingest_metadata_out: inputs.ingest_metadata_out.as_deref(),
+            da_chunk_size: metadata.da_chunk_size,
             manifest_hash: metadata.manifest_hash,
             storage_ticket: metadata.storage_ticket,
             event_id: metadata.event_id.clone(),
@@ -357,6 +365,12 @@ fn resolve_inputs(args: Args) -> Result<BundleInputs> {
         None => None,
     };
     let input = resolve_input_source(args.payload, args.car_in)?;
+    let declared_width = summary_seed.as_ref().and_then(|seed| seed.da_chunk_size);
+    let da_chunk_size = resolve_optional_u32("da-chunk-size", args.da_chunk_size, declared_width)?
+        .unwrap_or(sorafs_car::taikai::DEFAULT_DA_CHUNK_SIZE);
+    if declared_width.is_some_and(|width| width != da_chunk_size) {
+        return Err(eyre!("--da-chunk-size conflicts with the supplied summary"));
+    }
     let manifest_hash_str = resolve_required_owned(
         "manifest-hash",
         args.manifest_hash,
@@ -492,6 +506,7 @@ fn resolve_inputs(args: Args) -> Result<BundleInputs> {
         ingest_metadata_out: args.ingest_metadata_out,
         summary_out: args.summary_out,
         metadata: BundleMetadata {
+            da_chunk_size,
             manifest_hash,
             manifest_hash_hex,
             storage_ticket,
@@ -572,15 +587,16 @@ fn resolve_optional_owned<T: Clone>(cli: Option<T>, seed: Option<T>) -> Option<T
     cli.or(seed)
 }
 fn load_summary_seed(path: &Path, entry: Option<usize>) -> Result<SummarySeed> {
-    let contents = fs::read_to_string(path)
+    let bytes = sorafs_car::taikai_bundle::read_bounded_input(path, "Taikai summary", 64 << 20)
         .wrap_err_with(|| format!("failed to read summary seed `{}`", path.display()))?;
+    let contents = std::str::from_utf8(&bytes)?;
     let trimmed = contents.trim();
     if trimmed.is_empty() {
         return Err(eyre!("summary seed `{}` is empty", path.display()));
     }
-    let value = match json::from_str::<Value>(&contents) {
+    let value = match json::from_str::<Value>(contents) {
         Ok(value) => pick_summary_value(value, entry, path)?,
-        Err(_) => load_ndjson_entry(&contents, entry, path)?,
+        Err(_) => load_ndjson_entry(contents, entry, path)?,
     };
     summary_seed_from_value(&value, path)
 }
@@ -785,7 +801,17 @@ fn summary_seed_from_value(value: &Value, path: &Path) -> Result<SummarySeed> {
         .get("audio_layout")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let da_chunk_size = ingest
+        .get("da_chunk_size")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|size| u32::try_from(size).ok())
+                .ok_or_else(|| eyre!("invalid da_chunk_size in summary"))
+        })
+        .transpose()?;
     Ok(SummarySeed {
+        da_chunk_size,
         manifest_hash,
         storage_ticket,
         event_id,
@@ -1020,6 +1046,7 @@ fn render_summary_value(inputs: &BundleInputs, summary: &BundleSummary) -> Value
         "wallclock_unix_ms".into(),
         Value::from(meta.wallclock_unix_ms),
     );
+    ingest.insert("da_chunk_size".into(), Value::from(summary.da_chunk_size));
     ingest.insert(
         "manifest_hash".into(),
         Value::from(meta.manifest_hash_hex.clone()),

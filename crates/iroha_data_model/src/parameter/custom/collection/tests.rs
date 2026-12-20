@@ -31,6 +31,22 @@ fn structural_bytes(source: &CustomParameters) -> usize {
 }
 
 #[test]
+fn borrowed_name_finds_only_the_original_exact_entry() {
+    let parameters = source();
+    for parameter in parameters.values() {
+        let name = parameter.id.name().as_ref();
+        assert!(std::ptr::eq(
+            parameters.get_by_name(name).unwrap(),
+            parameter
+        ));
+        assert!(parameters.get_by_name(&name[..name.len() - 1]).is_none());
+        assert!(parameters.get_by_name(&name.to_uppercase()).is_none());
+    }
+    assert!(parameters.get_by_name("").is_none());
+    assert!(CustomParameters::new().get_by_name("alpha").is_none());
+}
+
+#[test]
 fn authored_replacements_keep_one_sorted_identity_and_read_api() {
     let mut parameters = CustomParameters::new();
     assert!(parameters.is_empty());

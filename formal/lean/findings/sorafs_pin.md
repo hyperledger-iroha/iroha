@@ -72,15 +72,20 @@ Proved: `Pin.Register.successor_counterexample` with `Pin.lineageFor_ignores_own
 Fix: require the predecessor's submitter (or a delegated permission), and release the charge when a
 successor retires.
 
-## 6. Capacity telemetry is not bound to consensus time (medium)
+## 6. Owner-reported capacity windows may extend into the future (medium)
 
-`RecordCapacityTelemetry` never reads the block time (`sorafs.rs:3495`). A window may lie in the
-future, start before the declaration or run after its validity; only the gap between a window's start
-and the previous end is limited. One report ending at `u64::MAX` (with success rates of zero its fee
-is zero) makes every later report stale, which also ends strikes and penalties.
+Under the owner-reporting selection, `RecordCapacityTelemetry` checks the ordering of
+windows and the gap since the previous window. A report can still predate the
+declaration, extend past its term or end after the consensus epoch. The model’s
+`Capacity.Telemetry.future_window_counterexample` and
+`Capacity.Telemetry.exhausted_counterexample` concern this selection. A window
+ending at `u64::MAX` leaves no later window for new strikes or penalties.
 
-Proved: `Capacity.Telemetry.future_window_counterexample`, `Capacity.Telemetry.exhausted_counterexample`.
-Fix: require `window_end ≤ now`, bound the window length, and require the declaration to cover it.
+When the root selects the SoraFS reliability bundle, the Rust handler requires
+independent metering. It rejects a window ending after the consensus epoch or
+outside the declaration term. A window can start exactly at the declaration’s
+start and end exactly at its expiry if the consensus epoch has reached it.
+See the [selection model](../Iroha/Isi/SorafsPin/Reliability.lean).
 
 ## 7. SoraDNS publication ignores the council threshold and current signers (medium, genesis only today)
 

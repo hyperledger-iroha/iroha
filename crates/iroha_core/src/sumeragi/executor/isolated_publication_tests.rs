@@ -106,7 +106,7 @@ fn isolated_pending_commit_keeps_original_after_physical_would_block() {
         let root = worker.state.verify_world_state_accumulator().unwrap();
         let pending = worker.pending_commit.as_ref().unwrap();
         let owner = std::ptr::from_ref(pending);
-        let event_count = pending.events.len();
+        let event_count = pending.event_count();
         assert!(event_count > 0);
         assert_eq!(pending.native_contexts.canonical_bytes().as_ptr(), pointer);
         assert_eq!(pending.native_contexts.canonical_bytes(), bytes);

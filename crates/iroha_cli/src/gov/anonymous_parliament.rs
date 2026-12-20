@@ -2,6 +2,7 @@
 
 mod actions;
 mod driver;
+pub(crate) use driver::{read_attempt, sortition_intent};
 mod journal;
 mod keepalive;
 mod wallet;
@@ -36,7 +37,7 @@ pub enum Command {
     Plan(driver::Plan),
     /// Submit the citizens' outstanding actions until the attempt is terminal.
     #[command(
-        after_help = "Use the same citizen directory on every restart. The driver retains each seat's credential, signed actions, and ballot choice there. After a peer acknowledges a ballot with HTTP 202, the driver watches the public board for inclusion. If the peer loses its queued ballot before commitment, that vote can remain absent through closure. A lost acknowledgment can cause another submission with the same choice and nullifier.\n\nSpecify the same-release wallet executables with --credential-draft-bin and --ballot-wallet-bin if they are outside PATH. The global --fee-payer selection applies to citizen actions and operator keepalive transactions."
+        after_help = "Use the same citizen directory on every restart. The driver retains each seat's credential, signed actions, and ballot choice there. HTTP 202 only acknowledges peer handling. Until inclusion on the public board, the driver retries the saved envelope at most once per minute or quarter of a short casting window. Repeat --ballot-peer URL to rotate through additional public peers. Direct submission exposes network metadata.\n\nSpecify the same-release wallet executables with --credential-draft-bin and --ballot-wallet-bin if they are outside PATH. The global --fee-payer selection applies to citizen actions and operator keepalive transactions."
     )]
     Drive(driver::Drive),
     /// Advance an idle chain with bounded, signed log transactions.

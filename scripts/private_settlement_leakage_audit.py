@@ -1173,6 +1173,9 @@ CARRIER_TRANSACTION_LAYOUT = _struct_fields(
         ),
     ),
     ("multisig_signatures", _option_field(_OPAQUE)),
+    # SignedTransaction carries this field outside the signed payload. The
+    # structural comparison covers its framing and length (Decision 2(i)).
+    ("authority_witness", _OPAQUE),
 )
 
 
@@ -1514,6 +1517,10 @@ _MANIFEST = {
     "authority_context_height": _INT,
     "expiry_height": _INT,
     "sponsor": _STR,
+    # The pinned leakage workload's proof_manifest uses the single-key
+    # ALICE_ID. Norito requires an explicit null for this sponsor in both
+    # the registered Prepare barrier and the final receipt.
+    "sponsor_policy": _NULL,
     "legs": _list_of(
         {
             "ordinal": _INT,
@@ -1722,6 +1729,20 @@ def settlement_state_rows(world: Any, label: str) -> Counter[tuple[Any, ...]]:
                         raise AuditInputError(f"{label} {path} entry is not a revert value")
                     entry = entry["value"]
                 role, signature = _settlement_row(subtree, key, entry, path)
+                # The codec also describes account-funded settlements. The registered
+                # private-note comparison must reject an account substitution even
+                # when it appears on both sides, including in an undo value.
+                if role == ("barrier",):
+                    if entry["record"]["pinned_locks"]:
+                        raise AuditInputError(f"{label} private-note bundle has pinned_locks")
+                    if any(delta["account_batch_digest"] is not None
+                           for delta in entry["record"]["barrier"]["deltas"]):
+                        raise AuditInputError(f"{label} private-note barrier has account_batch_digest")
+                elif role == ("receipt",):
+                    if any(leg["delta"]["account_batch_digest"] is not None for leg in entry["legs"]):
+                        raise AuditInputError(f"{label} private-note receipt has account_batch_digest")
+                elif role[:2] == ("resource", "AccountLock"):
+                    raise AuditInputError(f"{label} private-note snapshot has an AccountLock")
                 decoded.append((subtree, section, key, role, signature, entry))
                 if section == "blocks":
                     live[subtree][key] = role

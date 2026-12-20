@@ -222,7 +222,6 @@ dashmap = { workspace = true }
 eyre = { workspace = true }
 rand = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "io-util", "rt-multi-thread", "macros", "fs"] }
-crossbeam-queue = { workspace = true }
 thiserror = { workspace = true }
 displaydoc = { workspace = true }
 parking_lot = { workspace = true, features = ["deadlock_detection"] }

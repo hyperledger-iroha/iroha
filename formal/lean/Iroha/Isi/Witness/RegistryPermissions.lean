@@ -42,6 +42,47 @@ theorem register_role_succeeds :
 theorem unregister_role_succeeds : (UnregisterRole.exec alice role1).succeeds pWorld = true := by
   decide +kernel
 
+/-- Alice inherits global SoraCloud management through a live role. The service
+permission is selected and declared. Service 9 exists and Revoke is executable. -/
+def serviceWorld : World Iroha.Isi.Registry.Permissions.State :=
+  {pWorld with
+   authz := {pAuthz with rolePerms := fun r =>
+     if r = role1 then some [unitToken "CanManageSoracloud"] else none}
+   fam := {permState with
+     special := {permSpecial with active := [1,2,3], binding := fun _ => some 3}
+     reads := {permState.reads with revokeInterface := some 2}
+     serviceExists := (· == 9)
+     declared := (· == "CanManageSoracloudService")}}
+
+def serviceRelease : Perm := ⟨"CanManageSoracloudService", [9,0]⟩
+
+theorem service_direct_only :
+    (GrantPermission.exec alice bob serviceRelease).succeeds serviceWorld = true ∧
+    (GrantRolePermission.exec alice role1 serviceRelease).succeeds serviceWorld = false ∧
+    (RegisterRole.exec alice role2 bob [serviceRelease]).succeeds serviceWorld = false := by
+  decide +kernel
+
+theorem service_requires_canonical_revocable_grant :
+    (GrantPermission.exec alice bob ⟨serviceRelease.name,[9,4]⟩).succeeds serviceWorld = false ∧
+    (GrantPermission.exec alice bob ⟨serviceRelease.name,[8,0]⟩).succeeds serviceWorld = false ∧
+    (GrantPermission.exec alice bob serviceRelease).succeeds
+      {serviceWorld with fam.reads.disabled := [3]} = false ∧
+    (GrantPermission.exec alice bob serviceRelease).succeeds
+      {serviceWorld with fam.special.restrictions := [1]} = false := by
+  decide +kernel
+
+/-- Without a manager, the parameter authority can still remove a restricted grant.
+Holding the grant itself never authorizes a second grant. -/
+theorem service_cleanup_only :
+    let cleanup := {serviceWorld with authz := {pAuthz with
+      direct := fun a => if a = alice then [setParams] else [serviceRelease]}}
+    (GrantPermission.exec alice bob serviceRelease).succeeds
+      {serviceWorld with authz := pAuthz} = false ∧
+    (GrantPermission.exec bob alice serviceRelease).succeeds cleanup = false ∧
+    (RevokePermission.exec alice bob serviceRelease).succeeds
+      {cleanup with fam.special.restrictions := [1]} = true := by
+  decide +kernel
+
 witness "iroha.grant" / "Permission" := grant_permission_succeeds
 witness "iroha.revoke" / "Permission" := revoke_permission_succeeds
 witness "iroha.grant" / "Role" := grant_role_succeeds

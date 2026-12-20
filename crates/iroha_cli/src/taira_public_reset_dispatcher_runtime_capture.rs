@@ -24,12 +24,12 @@ pub(in super::super::super::super) struct CaptureDispatcherCurrentRuntime {
     /// SHA-256 of `ssh-ed25519 <base64>` from the independently approved host key.
     #[arg(long)]
     expected_host_identity_sha256: String,
-    /// Required independently admitted `MacStadium` host pair, retained on the guest.
+    /// Required independently admitted `OVH` host pair, retained on the guest.
     #[arg(long)]
     host_pair: PathBuf,
     #[arg(long)]
     expected_host_pair_sha256: String,
-    /// Independently signed native Mac capture; Linux never supplies edge observations.
+    /// Independently signed native Linux capture; Linux never supplies edge observations.
     #[arg(long)]
     native_edge_capture: PathBuf,
     #[arg(long)]

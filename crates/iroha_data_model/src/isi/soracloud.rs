@@ -1341,7 +1341,8 @@ impl PartialOrd for RegisterSoracloudModelWeight {
         Some(encoded_order(self, other))
     }
 }
-/// Promote an admitted Soracloud model-weight version.
+/// Select a registered model weight after signed approval of its gate report.
+/// An uploaded version must still have an approved SoraFS pin.
 #[derive(
     Clone,
     Debug,
@@ -1376,7 +1377,7 @@ impl PartialOrd for PromoteSoracloudModelWeight {
         Some(encoded_order(self, other))
     }
 }
-/// Roll a Soracloud model registry back to a prior admitted weight version.
+/// Restore a previously promoted weight without issuing a new gate approval.
 #[derive(
     Clone,
     Debug,
@@ -1436,7 +1437,8 @@ impl PartialOrd for RegisterSoracloudUploadedModelBundle {
         Some(encoded_order(self, other))
     }
 }
-/// Seal an uploaded-model bundle and publish its artifact metadata.
+/// Register the uploaded weight and its artifact without changing the current version.
+/// Use [`PromoteSoracloudModelWeight`] to select it after gate approval.
 #[derive(
     Clone,
     Debug,

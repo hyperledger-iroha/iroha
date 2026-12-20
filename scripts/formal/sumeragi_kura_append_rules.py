@@ -20,6 +20,8 @@ BLOCK = "crates/iroha_data_model/src/block/mod.rs"
 BLOCK_PAYLOAD = "crates/iroha_data_model/src/block/payload.rs"
 PROPOSAL_OWNER = "crates/iroha_data_model/src/block/output_proposal.rs"
 OUTPUT_STRUCTURE = "crates/iroha_data_model/src/block/native_results.rs"
+REGISTRY = "crates/iroha_data_model/src/sumeragi_finality/checked_wire/parent.rs"
+COMPARED = "crates/iroha_data_model/src/sumeragi_finality/checked_wire/publication.rs"
 PROJECTION = "crates/iroha_data_model/src/block/proposal.rs"
 CUSTODY = f"{CORE}/availability/artifact/custody.rs"
 IMPL = "impl BlockStore for KuraBlockStore"
@@ -40,7 +42,7 @@ RULES = {
     "kuraRecordAppend": (STORE, "Staging", "fn record_append("),
     "kuraAppendedIdentity": (STORE, "Staging", "pub(super) fn appended_identity<'block>("),
     "kuraCertifiedSource": (READ, None, "pub(super) fn certified_source("),
-    "kuraMatchesPayload": (WRITE, None, "pub(super) fn matches_payload("),
+    "kuraMatchesPayload": (WRITE, None, "pub(super) fn matches_payload<'a>("),
     "kuraOriginalProposal": (BLOCK, "SignedBlock", "pub fn matches_original_proposal_wire("),
     "kuraCompareProposal": (BLOCK, "SignedBlock", "fn matches_proposal_wire("),
     "kuraFinalityMerkle": (BLOCK_PAYLOAD, "SignedBlock", "pub fn validate_finality_merkle_commitments("),
@@ -59,6 +61,15 @@ WIRING = {
     # Both durable retries and the fresh append lend the same witness to the
     # index. Public store and startup have no preparation to lend.
     "kuraStoreWithIndexWitness": (KURA, "Kura", "pub(crate) fn store_block_with_index_witness("),
+    "kuraComparedShape": (REGISTRY, None, "pub(super) fn closed_transfer_body("),
+    "kuraComparedRegistry": (REGISTRY, "Registry", "pub(super) fn current("),
+    "kuraComparedRegistryCapture": (REGISTRY, "Registry", "pub(super) fn capture("),
+    "kuraComparedRegistryMatches": (REGISTRY, "Registry", "fn same_installation("),
+    "kuraCheckStorageBudget": (KURA, "Kura", "fn check_storage_budget("),
+    "kuraBlockRequiredBytes": (KURA, "Kura", "fn block_required_bytes("),
+    "kuraProposalComparison": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub fn compare(block: &'a SignedBlock,"),
+    "kuraPublicationField": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub(crate) fn payload_for("),
+    "kuraCanonicalStoredWire": (BLOCK, "SignedBlock", "pub fn canonical_wire_with_proposal("),
     "kuraSetIndex": (KURA, "Kura", "fn set_transaction_entrypoint_index_entry("),
     "kuraStartupIndex": (KURA, "Kura", "fn insert_transaction_entrypoint_heights("),
     "kuraBuildIndex": (KURA, "Kura", "fn index_transaction_entrypoints("),
@@ -136,6 +147,7 @@ ATTRIBUTES.update({
 
 BINDING_TOKENS = {
     "kuraProposalOwnerModule": (BLOCK, '#[cfg(any(test, feature = "transparent_api"))] mod output_proposal;'),
+    "kuraComparisonModule": ("crates/iroha_data_model/src/sumeragi_finality/checked_wire.rs", "mod publication;"),
     "kuraWitnessedBlockModule": (f"{NODE}/executor.rs", "pub(super) mod witnessed_block;"),
     "kuraBlockModule": (LIB, "pub mod block;"),
     "kuraPayloadModule": (BLOCK, '#[doc = "Payload container types shared between block variants."] pub mod payload;'),

@@ -87,6 +87,7 @@ isi "iroha.set_key_value" / "Account" where
     "crates/iroha_core/src/retail_fee.rs::pub fn is_account_issuer_for_primary_alias(",
     "crates/iroha_data_model/src/account/rekey.rs::pub fn domain_id(",
     "crates/iroha_core/src/retail_fee.rs::pub fn account_state(",
+    "crates/iroha_data_model/src/parameter/custom/collection.rs::pub fn get_by_name(",
     "crates/iroha_core/src/retail_fee.rs::fn registry(",
     "crates/iroha_core/src/retail_fee.rs::pub fn policy_at(",
     "crates/iroha_data_model/src/validation_fee.rs::impl ValidationFeePolicyRegistryV1 {",

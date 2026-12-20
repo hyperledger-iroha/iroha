@@ -28,6 +28,11 @@ use std::{
 /// the owned string, the identifier wrapper, and allocator bookkeeping before
 /// post-processing can measure the exact encoded row.
 pub const ORDINARY_NAME_ID_SOURCE_BYTES: u64 = 1_024;
+/// Conservative resident charge for one full trigger source row.
+///
+/// A trigger retains its executable, filter and metadata besides its name, so
+/// full-trigger pages use this separate allowance, not the name/id one.
+pub const ORDINARY_TRIGGER_SOURCE_BYTES: u64 = 4 * 1_024;
 /// Conservative resident charge for the fixed-width ABI-version result.
 pub const ORDINARY_ABI_VERSION_SOURCE_BYTES: u64 = 64;
 /// Fixed resident charge for query/cursor containers, allocator metadata, and
@@ -1803,7 +1808,7 @@ mod tests {
     }
     #[test]
     fn singular_source_admission_audit_covers_every_variant() {
-        assert_eq!(SINGULAR_SOURCE_ADMISSION_AUDIT.len(), 103);
+        assert_eq!(SINGULAR_SOURCE_ADMISSION_AUDIT.len(), 104);
         let mut names = std::collections::BTreeSet::new();
         for (name, class) in SINGULAR_SOURCE_ADMISSION_AUDIT {
             assert!(!name.is_empty());

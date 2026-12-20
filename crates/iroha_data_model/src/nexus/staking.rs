@@ -1,13 +1,19 @@
 //! Public lane staking records and reward metadata.
-use crate::{account::AccountId, asset::AssetId};
+use crate::{
+    account::AccountId,
+    asset::{AssetBalanceScope, AssetId},
+};
 use iroha_crypto::Hash;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::peer::PeerId;
 use iroha_model_base::topology::LaneId;
-use iroha_primitives::numeric::Quantity;
+use iroha_primitives::numeric::{Quantity, XOR_QUANTITY_SCALE};
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 use std::collections::BTreeMap;
+mod delegation;
+mod lots;
+pub use delegation::DelegationTerms;
 /// Signature scope for exact staking effects, including network-independent genesis templates.
 #[derive(
     Debug,
@@ -183,11 +189,11 @@ pub struct PublicLaneMonetaryPlanV1 {
     pub network_scope: PublicLaneMonetaryScopeV1,
     /// Last block height at which this plan may execute, inclusive.
     pub valid_until_height: u64,
-    /// Exact source asset, including its dataspace scope.
+    /// Exact global XOR balance debited by this operation.
     pub source_asset: AssetId,
-    /// Exact destination asset, including its dataspace scope.
+    /// Exact global XOR balance credited by this operation.
     pub destination_asset: AssetId,
-    /// Exact quantity moved and added to or removed from protocol custody.
+    /// Exact XOR moved into or out of custody, in whole multiples of 10⁻⁹ XOR.
     pub amount: Quantity,
     /// Exact operation and retained state being authorized.
     pub precondition: PublicLaneMonetaryPreconditionV1,
@@ -217,13 +223,16 @@ impl PublicLaneMonetaryPlanV1 {
         }
     }
 
-    /// Check state-independent invariants before collecting signed monetary effects.
+    /// Require global balances of one definition before signing. Core checks
+    /// the definition against the network's committed XOR identity.
     #[must_use]
     pub fn has_canonical_shape(&self) -> bool {
         self.valid_until_height > 0
             && !self.amount.is_zero()
+            && self.amount.scale() <= XOR_QUANTITY_SCALE
             && self.source_asset.definition() == self.destination_asset.definition()
-            && self.source_asset.scope() == self.destination_asset.scope()
+            && self.source_asset.scope() == &AssetBalanceScope::Global
+            && self.destination_asset.scope() == &AssetBalanceScope::Global
             && match &self.precondition {
                 PublicLaneMonetaryPreconditionV1::Registration(value) => {
                     value.activation_height > 0
@@ -267,7 +276,7 @@ pub struct PublicLaneFeeRewardClaimV1 {
     pub destination_asset: AssetId,
     /// Complete positive reserved credit observed before signing.
     pub amount: Quantity,
-    /// Exact next receipt sequence observed before signing.
+    /// Number of prior successful claims by this original beneficiary, across owner revisions.
     pub expected_claim_sequence: u64,
 }
 
@@ -277,6 +286,7 @@ impl PublicLaneFeeRewardClaimV1 {
     pub fn has_canonical_shape(&self, recipient: &AccountId) -> bool {
         self.lifecycle_seal != [0; 32]
             && !self.amount.is_zero()
+            && self.amount.scale() <= XOR_QUANTITY_SCALE
             && self.source_asset
                 == AssetId::new(
                     self.source_asset.definition().clone(),
@@ -348,8 +358,8 @@ pub struct PublicLaneValidatorRecord {
     pub total_stake: Quantity,
     /// Portion of stake supplied by the validator.
     pub self_stake: Quantity,
-    /// Descriptive metadata such as endpoints and jurisdiction flags.
-    /// Commission is zero; metadata cannot change reward allocation.
+    /// Immutable signed nomination terms (see [`DelegationTerms`]) and descriptive metadata.
+    /// Without both reserved fields the validator accepts only self-stake.
     pub metadata: Metadata,
     /// Current lifecycle state of the validator.
     pub status: PublicLaneValidatorStatus,
@@ -388,6 +398,10 @@ pub enum PublicLaneValidatorStatus {
     Exited,
     /// Validator was slashed; slash ids help correlate telemetry/audits.
     Slashed(Hash),
+    /// A credentialed global preparation lacked this seat's proof at the cutoff.
+    /// Its target epoch identifies the certified cancellation. The peer must renew
+    /// consent for later draws. Any current voting and liability duties continue.
+    AwaitingReadiness(u64),
 }
 /// Per-staker bonded stake record.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema)]
@@ -401,9 +415,11 @@ pub struct PublicLaneStakeShare {
     pub staker: AccountId,
     /// Amount of stake currently bonded.
     pub bonded: Quantity,
+    /// Outstanding principal by inclusive first liable root height.
+    pub lots: BTreeMap<u64, Quantity>,
     /// Pending unbonding requests keyed by client-supplied identifier.
     pub pending_unbonds: BTreeMap<Hash, PublicLaneUnbonding>,
-    /// Optional metadata for dashboards or wallet hints.
+    /// Third-party positions retain the exact signed registration terms and any wallet hints.
     pub metadata: Metadata,
 }
 /// Pending unbond request tracked on-ledger.
@@ -414,6 +430,8 @@ pub struct PublicLaneUnbonding {
     pub request_id: Hash,
     /// Amount scheduled for release.
     pub amount: Quantity,
+    /// Principal retains its original liability starts through unbonding and slashes.
+    pub lots: BTreeMap<u64, Quantity>,
     /// Unix timestamp (ms) when the withdrawal can be finalised.
     pub release_at_ms: u64,
     /// Inclusive final offence height underwritten by this retained custody.
@@ -441,7 +459,7 @@ pub struct PublicLanePendingReward {
     pub beneficiary_id: AccountId,
     /// Authenticated recovery revision of the current owner.
     pub beneficiary_revision: u64,
-    /// Exact next claim receipt sequence.
+    /// Next claim sequence for this original beneficiary, independent of other payees.
     pub expected_claim_sequence: u64,
     /// Commitment to the governed funding and custody lifecycle.
     pub lifecycle_seal: [u8; 32],
@@ -459,6 +477,7 @@ mod tests {
         validator: AccountId,
         staker: AccountId,
         bonded: Numeric,
+        lots: BTreeMap<u64, Quantity>,
         pending_unbonds: BTreeMap<Hash, PublicLaneUnbonding>,
         metadata: Metadata,
     }
@@ -474,6 +493,7 @@ mod tests {
             validator: account(0x41),
             staker: account(0x42),
             bonded: Numeric::new(-1_i32, 0),
+            lots: BTreeMap::new(),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
         };

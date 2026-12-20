@@ -63,13 +63,23 @@ REQUIRED_PACKAGE_CONTRACTS: dict[str, tuple[str, str, str | None]] = {
     ),
 }
 RELEASE_PACKAGE_IDS = frozenset(
-    {"sorafs-car", "sorafs-manifest", "sorafs-orchestrator"}
+    {"sorafs-car", "sorafs-chunker", "sorafs-manifest", "sorafs-orchestrator"}
 )
+# One grammar for the version map, platform archives and release manifest.
+# Numeric prerelease identifiers use the core number rule. Identifiers with
+# a letter or hyphen and all build identifiers may start with zeroes.
+_NUMBER = r"(?:0|[1-9][0-9]*)"
+_PRERELEASE = rf"(?:{_NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
 SEMVER_RE = re.compile(
-    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    rf"{_NUMBER}\.{_NUMBER}\.{_NUMBER}"
+    rf"(?:-{_PRERELEASE}(?:\.{_PRERELEASE})*)?"
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z"
 )
+
+
+def is_release_version(value: object) -> bool:
+    """Apply the native CLI packager's 128-byte token limit to the ASCII release label."""
+    return isinstance(value, str) and len(value) <= 128 and SEMVER_RE.fullmatch(value) is not None
 
 
 def _json_object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -107,10 +117,15 @@ def _require_regular_repo_file(root: Path, relative: object) -> Path:
 
     if not isinstance(relative, str) or not relative:
         raise ValueError("package path must be a non-empty string")
-    if "\\" in relative or "://" in relative or "%" in relative:
+    if "\\" in relative or ":" in relative or "%" in relative:
         raise ValueError("package path contains a forbidden separator or encoding")
     logical = PurePosixPath(relative)
-    if logical.is_absolute() or any(part in {"", ".", ".."} for part in logical.parts):
+    if (
+        not logical.parts
+        or logical.is_absolute()
+        or logical.as_posix() != relative
+        or ".." in logical.parts
+    ):
         raise ValueError("package path must be a canonical repository-relative path")
 
     current = root
@@ -202,12 +217,12 @@ def validate_version_map(
     document = tomllib.loads(_read_bytes_no_follow(map_path).decode("utf-8"))
     if set(document) != {"schema_version", "release_version", "packages"}:
         raise ValueError("version map must use the schema-closed top-level contract")
-    if document["schema_version"] != 1 or isinstance(document["schema_version"], bool):
+    if type(document["schema_version"]) is not int or document["schema_version"] != 1:
         raise ValueError("version map schema_version must equal integer 1")
 
     release_version = document["release_version"]
-    if not isinstance(release_version, str) or not SEMVER_RE.fullmatch(release_version):
-        raise ValueError("release_version must be canonical SemVer")
+    if not is_release_version(release_version):
+        raise ValueError("release_version must be canonical SemVer of at most 128 bytes")
     packages = document["packages"]
     if not isinstance(packages, list) or not packages:
         raise ValueError("version map must declare at least one package")

@@ -15,9 +15,10 @@ abuse resistance before enabling automation.
 ## Artefact Inventory
 
 - `fixtures/documentation/soranet_incentive_parliament_packet/reward_config.json` -
-  canonical Norito configuration for the reward engine. The current approval
-  hash is `4f1a7b86d6c16245d9b5c0e9bd4732a6d01356f3172bbfa5ef5d9cde8790f221`
-  (populate `RewardConfig::budget_approval_id` with this digest).
+  retained scoring inputs for the published shadow run. This fixture predates
+  [closed epoch acceptance](../relay_incentive_plan.md#closed-epoch-acceptance).
+  Obtain an approved configuration covering the network, auditor and verifier roster
+  before issuing or processing signed reports. The historical packet alone cannot initialize the service.
 - `fixtures/documentation/soranet_incentive_parliament_packet/shadow_daemon.json` -
   beneficiary + bond mapping consumed by both the replay harness and the
   production payout daemon.
@@ -42,11 +43,11 @@ abuse resistance before enabling automation.
    JSON as described in the shadow-run report. Confirm the embedded
    `report_metadata.git_revision` matches the commit under review.
 3. **Config sanity** - run
-   `iroha app sorafs incentives service init --state /tmp/incentives-test.json --config fixtures/documentation/soranet_incentive_parliament_packet/reward_config.json --treasury-account <i105-account-id> --force`
+   `iroha app sorafs incentives service init --approved-budget <trusted-hex> --state <operator-dir>/incentives-test.json --config <approved-reward-config.json> --treasury-account <i105-account-id>`
    (then delete the temporary file) to ensure the reward configuration parses
    and passes calculator invariants.
 4. **Replay confirmation** - execute
-   `iroha app sorafs incentives service shadow-run --state <state.json> --config shadow_daemon.json --metrics-dir <telemetry> --report-out /tmp/run.json`
+   `iroha app sorafs incentives service shadow-run --approved-budget <trusted-hex> --state <state.json> --config shadow_daemon.json --metrics-dir <closed-epochs> --report-out /tmp/run.json`
    and confirm the generated summary equals the signed artefact. Any divergence
    invalidates the packet.
 
@@ -57,7 +58,7 @@ abuse resistance before enabling automation.
 - Alert suites (`soranet_incentives_rules.yml`) are deployed to Observatory and
   screenshots are attached to the governance minutes.
 - Parliament minutes include:
-  - the approval hash listed above,
+  - the approval hash for this configuration and epoch policy,
   - SHA-256 sums of the artefact bundle,
   - confirmation that the rollback playbook was reviewed.
 - The rollout owner has acknowledged the rollback plan and the criteria for

@@ -18,6 +18,7 @@ fn app_deploy_uses_app_level_infra_endpoint_when_available() {
     let status_payload = mock_control_plane_status_payload(&["travel-ops_api"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/apps/deploy",
         &draft_response,
         &status_payload,
@@ -29,6 +30,8 @@ fn app_deploy_uses_app_level_infra_endpoint_when_available() {
         manifest: manifest_path,
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
         inrou_preseed_receipt: None,
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
         timeout_secs: 5,
@@ -102,6 +105,7 @@ fn app_deploy_split_app_cid_only_skips_reserved_static_site_config() {
     let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
+        Some(&key_pair),
         "/v1/soracloud/apps/deploy",
         &draft_response,
         &status_payload,
@@ -114,6 +118,8 @@ fn app_deploy_split_app_cid_only_skips_reserved_static_site_config() {
         manifest: dir.join("app_manifest.json"),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
         inrou_preseed_receipt: Some(inrou_preseed_receipt),
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
         timeout_secs: 5,
@@ -277,6 +283,7 @@ fn app_upgrade_split_app_cid_only_keeps_route_projection() {
     let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
+        Some(&key_pair),
         "/v1/soracloud/apps/upgrade",
         &draft_response,
         &status_payload,
@@ -289,6 +296,8 @@ fn app_upgrade_split_app_cid_only_keeps_route_projection() {
         manifest: dir.join("app_manifest.json"),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
         inrou_preseed_receipt: Some(inrou_preseed_receipt),
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
         timeout_secs: 5,

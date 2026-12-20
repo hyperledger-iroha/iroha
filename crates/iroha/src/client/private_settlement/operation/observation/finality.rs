@@ -1,7 +1,8 @@
 //! Bounded authenticated progress for the original pending payment only.
 
 use super::*;
-use iroha_data_model::sumeragi_finality::{SumeragiFinalityCheckpoint, SumeragiFinalityProof};
+use crate::client::verify_and_checkpoint;
+use iroha_data_model::sumeragi_finality::SumeragiFinalityCheckpoint;
 
 pub(super) struct AuthenticatedEntry {
     pub(super) block: VerifiedSumeragiBlock,
@@ -36,33 +37,6 @@ struct Walk {
     cursor: SumeragiFinalityVerifier,
     register: Option<VerifiedSumeragiBlock>,
     terminal: Option<VerifiedSumeragiBlock>,
-}
-
-// Only a private candidate advances here. Its cursor stays unpublished until
-// durable custody accepts the exact checkpoint. A fresh successor can supply
-// both results from the same authenticated graph. A same-height replacement
-// must verify its own certificate. An enclosing decoder keeps both original
-// verification passes, including their cumulative charges and refusals.
-fn verify_and_checkpoint(
-    candidate: &mut SumeragiFinalityVerifier,
-    proof: SumeragiFinalityProof,
-) -> Result<(VerifiedSumeragiBlock, SumeragiFinalityCheckpoint), PrivateSettlementError> {
-    let retained = candidate.authenticated_height() == Some(proof.height());
-    if retained || norito::core::decode_limits_active() {
-        let block = if retained {
-            candidate.verify_retained_decision(&proof)?
-        } else {
-            candidate.verify(&proof)?
-        };
-        return Ok((block, candidate.export_checkpoint(&proof)?));
-    }
-
-    let witness = candidate.verify_checkpoint_witness(&proof)?;
-    drop(proof);
-    // Export must borrow this witness's original proof while it is alive.
-    // The verifier retains only a weak reference, so the graph can move out.
-    let checkpoint = candidate.export_checkpoint(witness.proof())?;
-    Ok((Arc::unwrap_or_clone(witness).into_verified(), checkpoint))
 }
 
 fn import(

@@ -247,10 +247,8 @@ mod tests {
         }
         offsets
     }
-    #[test]
-    fn basic_offsets() {
-        let s = b"{\"a\":1}";
-        let mut out = vec![0u32; 16];
+    fn check_offsets(s: &[u8]) {
+        let mut out = vec![0u32; s.len()];
         let mut len = 0usize;
         let rc = unsafe {
             json_stage1_build_tape(s.as_ptr(), s.len(), out.as_mut_ptr(), out.len(), &mut len)
@@ -261,6 +259,32 @@ mod tests {
         assert_eq!(rc, super::RC_OK);
         out.truncate(len);
         assert_eq!(out, reference_offsets(s));
+    }
+    #[test]
+    fn basic_offsets() {
+        check_offsets(br#"{"a":1}"#);
+    }
+    #[test]
+    fn stage1_carries_escapes_between_masks_only_inside_strings() {
+        for text in [
+            format!(r#"["{}\":,"]"#, "a".repeat(29)),
+            format!(r#"["{}\\",0]"#, "a".repeat(28)),
+            format!(r#"["{}\":,"]"#, "a".repeat(61)),
+            // Malformed input still needs the same offsets as the scalar parser.
+            r#"[\"a:b",0]"#.to_owned(),
+        ] {
+            check_offsets(text.as_bytes());
+        }
+    }
+    #[test]
+    fn concurrent_kernels_keep_inputs_and_outputs_independent() {
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(stage1_carries_escapes_between_masks_only_inside_strings);
+                scope.spawn(crc64_large_matches_cpu);
+                scope.spawn(binary_sequence_plan_length_prefixed_compact);
+            }
+        });
     }
     #[test]
     fn stage1_capacity_reports_required_len_when_available() {

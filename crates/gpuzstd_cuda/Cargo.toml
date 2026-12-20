@@ -15,7 +15,6 @@ cuda-kernel = []
 # Shared frame coding has no device code or C exports. Building both backend
 # packages together therefore cannot import the Metal plugin into this artifact.
 gpuzstd_codec = { path = "../gpuzstd_codec" }
-zstd.workspace = true
 
 [build-dependencies]
 cc = "1.2.45"

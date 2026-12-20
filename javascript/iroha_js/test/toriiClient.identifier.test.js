@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, sign as signRaw } from "node:crypto";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { ed25519 } from "@noble/curves/ed25519.js";
+import { ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 
 import {
   AccountAddress,
@@ -36,7 +37,12 @@ const OUTPUT_OPENING_PUBLIC_KEY = "ed25519:output-opening-key";
 const OPAQUE_ID = `opaque:${"11".repeat(32)}`;
 const RECEIPT_HASH = "22".repeat(32);
 const UAID = `uaid:${"33".repeat(31)}35`;
-const SIGNATURE = "AA".repeat(64);
+const RESOLVER = ml_dsa87.keygen(Buffer.alloc(32, 0x4c));
+function attestationKey(key) {
+  return `9224a014${Buffer.from(key.publicKey).toString("hex").toUpperCase()}`;
+}
+const RESOLVER_MULTIHASH = attestationKey(RESOLVER);
+const OPENER_MULTIHASH = attestationKey(ml_dsa87.keygen(Buffer.alloc(32, 0x4d)));
 const PROGRAM_DIGEST = "44".repeat(32);
 const INPUT_CIPHERTEXT_HASH = "55".repeat(32);
 const OUTPUT_CIPHERTEXT_HASH = "66".repeat(32);
@@ -75,7 +81,8 @@ function ownerOriginalOpening(program = PROGRAM_ID) {
       opened_at_ms: 42,
       expires_at_ms: 142,
     },
-    signature: "AB".repeat(64),
+    // Opaque opening bytes for transport and resolver binding tests.
+    signature: "AB".repeat(ml_dsa87.lengths.signature),
   };
 }
 function ownerFlatOpening(original = ownerOriginalOpening()) {
@@ -98,7 +105,9 @@ function ownerSignedReceiptFixture() {
   });
 }
 function ownerPolicyFixture() {
-  return identifierPolicyFixture({ backend: "hkdf-sha3-512-prf-v1", input_encryption: undefined,
+  return identifierPolicyFixture({ backend: "hkdf-sha3-512-prf-v1",
+    resolver_public_key: RESOLVER_MULTIHASH, output_opening_public_key: OPENER_MULTIHASH,
+    input_encryption: undefined,
     input_encryption_public_parameters: undefined, input_encryption_public_parameters_decoded: undefined,
     ram_fhe_profile: undefined, proof_verifier: undefined });
 }
@@ -178,8 +187,8 @@ test("hashIdentifierEncryptedInput binds exact ciphertext bytes with Iroha hash 
   );
 });
 
-function ed25519MultihashLiteral(publicKeyBytes) {
-  return `ed25519:ed0120${Buffer.from(publicKeyBytes).toString("hex").toUpperCase()}`;
+function resolverSignature(message) {
+  return Buffer.from(ml_dsa87.sign(message, RESOLVER.secretKey, { extraEntropy: false })).toString("hex").toUpperCase();
 }
 
 function sampleOutputOpening(overrides = {}) {
@@ -542,9 +551,6 @@ function sampleExecution(overrides = {}) {
 }
 
 function signedReceiptFixture(overrides = {}) {
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  const der = publicKey.export({ format: "der", type: "spki" });
-  const rawPublicKey = new Uint8Array(der.subarray(der.length - 32));
   const payload = {
     network_id: "a5".repeat(32),
     policy_id: POLICY_ID,
@@ -556,14 +562,12 @@ function signedReceiptFixture(overrides = {}) {
     account_id: ACCOUNT_ID,
     ...(overrides.payload ?? {}),
   };
-  const signaturePayload = encodeIdentifierResolutionReceiptPayload(payload);
-  const signature = signRaw(
-    null,
-    irohaPrehash(signaturePayload),
-    privateKey,
-  ).toString("hex").toUpperCase();
+  const signature = resolverSignature(Buffer.concat([
+    Buffer.from("iroha.identifier.resolution.v1\0", "ascii"),
+    encodeIdentifierResolutionReceiptPayload(payload),
+  ]));
   return {
-    resolver_public_key: ed25519MultihashLiteral(rawPublicKey),
+    resolver_public_key: RESOLVER_MULTIHASH,
     payload,
     attestation: { kind: "signed", signature },
   };
@@ -887,7 +891,7 @@ test("resolveIdentifier binds current owner inputs and original opening", async 
   const result = await client.resolveIdentifier({ ...ownerRequestFields(), canonicalAuth: APPLICATION_AUTH });
   assert.deepEqual(result.payload.opening, ownerFlatOpening());
   assert.equal(result.payload.network_id, "a5".repeat(32));
-  assert.equal(verifyReceiptForNetwork(result, { ...ownerPolicyFixture(), resolver_public_key: receipt.resolver_public_key }, APPLICATION_NETWORK), true);
+  assert.equal(verifyReceiptForNetwork(result, ownerPolicyFixture(), APPLICATION_NETWORK), true);
 });
 test("current identifier responses reject audience, original metadata and opening substitution", async () => {
   const original = ownerSignedReceiptFixture();
@@ -960,23 +964,71 @@ test("phone owner claims require the independent typed original attestation", as
 });
 
 test("verifyIdentifierResolutionReceipt rejects adversarial receipt mutations", () => {
-  const signedReceipt = signedReceiptFixture();
-  const policy = {
-    program_id: PROGRAM_ID,
-    output_opening_public_key: OUTPUT_OPENING_PUBLIC_KEY,
-    policy_id: POLICY_ID,
-    owner: ACCOUNT_ID,
-    active: true,
-    normalization: "email_address",
-    resolver_public_key: signedReceipt.resolver_public_key,
-    backend: "bfv-programmed-v1",
-  };
+  const signedReceipt = ownerSignedReceiptFixture();
+  const policy = ownerPolicyFixture();
   const receipt = {
     payload: signedReceipt.payload,
     attestation: signedReceipt.attestation,
   };
 
   assert.equal(verifyReceiptInApplicationNetwork(receipt, policy), true);
+  assert.throws(() => verifyReceiptInSharedNetwork(receipt, policy), /independently selected network/u);
+  const bytes = encodeIdentifierResolutionReceiptPayload(receipt.payload);
+  for (const message of [
+    bytes,
+    irohaPrehash(bytes),
+    Buffer.concat([Buffer.from("iroha.ram_lfe.execution.v1\0", "ascii"), bytes]),
+    Buffer.concat([Buffer.from("iroha.identifier.resolution.v1", "ascii"), bytes]),
+  ]) {
+    const wrongMessage = structuredClone(receipt);
+    wrongMessage.attestation.signature = resolverSignature(message);
+    assert.equal(verifyReceiptInApplicationNetwork(wrongMessage, policy), false);
+  }
+  const signedMessage = Buffer.concat([Buffer.from("iroha.identifier.resolution.v1\0", "ascii"), bytes]);
+  const wrongContext = structuredClone(receipt);
+  wrongContext.attestation.signature = Buffer.from(ml_dsa87.sign(signedMessage, RESOLVER.secretKey, {
+    context: Buffer.from("nonempty", "ascii"), extraEntropy: false,
+  })).toString("hex").toUpperCase();
+  assert.equal(verifyReceiptInApplicationNetwork(wrongContext, policy), false);
+  const weaker = ml_dsa65.keygen(Buffer.alloc(32, 0x3d));
+  const otherSuite = structuredClone(receipt);
+  otherSuite.attestation.signature = Buffer.from(ml_dsa65.sign(signedMessage, weaker.secretKey, {
+    extraEntropy: false,
+  })).toString("hex").toUpperCase();
+  assert.equal(verifyReceiptInApplicationNetwork(otherSuite, {
+    ...policy, resolver_public_key: `ee01a00f${Buffer.from(weaker.publicKey).toString("hex").toUpperCase()}`,
+  }), false);
+  for (const overrides of [
+    { active: false },
+    { backend: "bfv-affine-v1" },
+    { program_id: "other" },
+    { output_opening_public_key: OUTPUT_OPENING_PUBLIC_KEY },
+    { phone_retail_attestor_public_key: OPENER_MULTIHASH },
+    { resolver_public_key: `ml-dsa-87:${RESOLVER_MULTIHASH}` },
+    { resolver_public_key: RESOLVER_MULTIHASH.toLowerCase() },
+    { resolver_public_key: `9224a014${"00".repeat(2592)}` },
+    { resolver_public_key: `9224a014${"01".repeat(2592)}` },
+    { resolver_public_key: `ed01${RESOLVER_MULTIHASH.slice(4)}` },
+  ]) {
+    assert.equal(verifyReceiptInApplicationNetwork(receipt, { ...policy, ...overrides }), false);
+  }
+  for (const signature of [receipt.attestation.signature.slice(2), receipt.attestation.signature + "FF"]) {
+    const changed = structuredClone(receipt);
+    changed.attestation.signature = signature;
+    assert.equal(verifyReceiptInApplicationNetwork(changed, policy), false);
+  }
+  const alteredOpening = structuredClone(receipt);
+  alteredOpening.payload.opening.signature = "cd".repeat(ml_dsa87.lengths.signature);
+  assert.equal(verifyReceiptInApplicationNetwork(alteredOpening, policy), false);
+  for (const signature of ["cd".repeat(64), "00".repeat(ml_dsa87.lengths.signature)]) {
+    const invalidOpening = signedReceiptFixture({
+      execution: receipt.payload.execution,
+      opening: { ...receipt.payload.opening, signature },
+    });
+    assert.equal(verifyReceiptInApplicationNetwork({
+      payload: invalidOpening.payload, attestation: invalidOpening.attestation,
+    }, policy), false);
+  }
 
   const tampered = JSON.parse(JSON.stringify(receipt));
   tampered.payload.execution.output_ciphertext_hash = "67".repeat(32);
@@ -1054,6 +1106,29 @@ test("verifyIdentifierResolutionReceipt rejects adversarial receipt mutations", 
   );
 });
 
+test("phone resolver requires a separate ML-DSA-87 phone attestor on the exact policy", () => {
+  const fields = { policy_id: "phone#retail", program_id: "phone_retail" };
+  const opening = ownerFlatOpening(ownerOriginalOpening(fields.program_id));
+  const signed = signedReceiptFixture({
+    payload: { policy_id: fields.policy_id },
+    execution: { ...ownerSignedReceiptFixture().payload.execution, program_id: fields.program_id },
+    opening,
+  });
+  const receipt = { payload: signed.payload, attestation: signed.attestation };
+  const policy = {
+    ...ownerPolicyFixture(), ...fields, normalization: "phone_e164",
+    phone_retail_attestor_public_key: attestationKey(ml_dsa87.keygen(Buffer.alloc(32, 0x4e))),
+  };
+  // Resolver verification alone grants no phone canonicality.
+  assert.equal(verifyReceiptInApplicationNetwork(receipt, policy), true);
+  for (const key of [undefined, OUTPUT_OPENING_PUBLIC_KEY, RESOLVER_MULTIHASH, OPENER_MULTIHASH]) {
+    assert.equal(verifyReceiptInApplicationNetwork(receipt, {
+      ...policy, phone_retail_attestor_public_key: key,
+    }), false);
+  }
+  assert.equal(verifyReceiptInApplicationNetwork(receipt, { ...policy, normalization: "email_address" }), false);
+});
+
 test("encodeIdentifierResolutionReceiptPayload rejects non-exact execution tags", () => {
   const basePayload = signedReceiptFixture().payload;
   for (const [field, value, pattern] of [
@@ -1120,7 +1195,7 @@ test("encodeIdentifierResolutionReceiptAttestation rejects padded proof backend"
   );
 });
 
-test("verifyIdentifierResolutionReceipt matches shared receipt vectors", () => {
+test("shared BFV and Ed25519 receipt vectors remain codec fixtures and fail resolver verification", () => {
   assert.equal(
     IDENTIFIER_RECEIPT_VECTOR_FIXTURE.vector_set,
     "identifier-receipt-attestation-v1",
@@ -1137,7 +1212,7 @@ test("verifyIdentifierResolutionReceipt matches shared receipt vectors", () => {
       IDENTIFIER_RECEIPT_VECTOR_FIXTURE.receipt,
       IDENTIFIER_RECEIPT_POLICY_FIXTURE,
     ),
-    true,
+    false,
   );
 
   for (const vector of IDENTIFIER_RECEIPT_VECTOR_FIXTURE.attestation_vectors) {
@@ -1889,7 +1964,12 @@ test("issueIdentifierClaimReceipt rejects account aliases before dispatch", asyn
 test("buildIdentifierRequestForPolicy requires an active current HKDF policy and selected network", () => {
   const options = { normalizedInput: NORMALIZED_INPUT, inputNonce: INPUT_NONCE, outputOpening: ownerOriginalOpening(), networkId: APPLICATION_NETWORK };
   assert.deepEqual(buildIdentifierRequestForPolicy(ownerPolicyFixture(), options), ownerRequestFields());
-  for (const change of [{ backend: "bfv-programmed-v1" }, { active: false }, { program_id: "other" }]) {
+  for (const change of [
+    { backend: "bfv-programmed-v1" }, { active: false }, { program_id: "other" },
+    { resolver_public_key: OUTPUT_OPENING_PUBLIC_KEY },
+    { output_opening_public_key: OUTPUT_OPENING_PUBLIC_KEY },
+    { phone_retail_attestor_public_key: RESOLVER_MULTIHASH },
+  ]) {
     assert.throws(() => buildIdentifierRequestForPolicy({ ...ownerPolicyFixture(), ...change }, options));
   }
   assert.throws(() => buildIdentifierRequestForPolicy(ownerPolicyFixture(), { ...options, networkId: undefined }));

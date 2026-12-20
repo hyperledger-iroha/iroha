@@ -22,8 +22,10 @@ or type hides call sites from the ownership inventory, and its tests reject one.
 
 The crate also owns `bgv`, the exact modular RNS-BGV scheme that RAM-LFE and
 SoraCloud are to share (see [RNS-BGV](#rns-bgv)). The unqualified RAM-LFE
-affine and complete generic bounded evaluators use it; production application
-admission remains unavailable.
+affine and complete generic bounded evaluators use it. The
+[Taira exercise](../../specs/ram_lfe_execution_proof.md#taira-affine-evaluation)
+runs ciphertext multiplication and the affine evaluator on public test inputs.
+Production application admission remains unavailable.
 
 Production dependencies are `zeroize`, `thiserror`, `blake3` (coin expansion and
 profile identities) and `getrandom` (operating-system entropy); a test fails
@@ -155,10 +157,16 @@ production bootstrap qualification remain unfinished. Trusted local threshold op
   dimension `N` on the largest modulus `Q * P`, the cheapest attack that
   returned a cost is, in bits under BDGL16 classical / ADPS16 classical /
   ADPS16 quantum: affine 136.9 / 102.5 / 93.0, bounded 197.9 / 161.5 / 146.8,
-  refresh 135.3 / 99.0 / 89.8. RAM-LFE screens production proposals at a minimum
-  of 128 classical bits under both BDGL16 and ADPS16. Affine q6 and refresh
-  q32 fall below the floor. The returned bounded q22 costs meet it with attack
-  coverage incomplete. The estimate does not cover the ring structure,
+  refresh 135.3 / 99.0 / 89.8. RAM-LFE requires at least 128 bits under
+  both classical models and ADPS16 quantum for every required attack on
+  each exposure. The measured affine and refresh profiles fail. The bounded
+  profile has incomplete coverage. `BgvCandidate::review_parameters` retains
+  all three prime counts and raises the affine and refresh degrees to 32768
+  and 131072. The review profiles have 24, 42 and 14 of 60 results respectively.
+  Run `python3 scripts/fhe_bgv_cost_model.py --require-security-floor` to validate
+  the tracked evidence and require every review profile to clear the floor.
+  Missing results produce a nonzero exit status even when the summary is
+  consistent. The estimate does not cover the ring structure,
   the circular-security assumption of the published switching keys, keys
   that were not sampled honestly or side channels, and it leaves the class
   fit as it is. No candidate is qualified; the parameters await review.

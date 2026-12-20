@@ -898,6 +898,108 @@ fn explicit_retry_signs_once_per_call_from_fresh_unsigned_and_presign_journals_u
 }
 
 #[test]
+fn preflight_refusal_preserves_earlier_ambiguous_dispatch() {
+    struct Denied;
+    impl WorkflowLedger for Denied {
+        fn prepare_dispatch<'a>(
+            &'a self,
+            _: &'a [u8],
+            _: &'a TransactionIdentityV1,
+        ) -> WorkflowFuture<'a, Result<WorkflowFuture<'a, DispatchOutcome>, StepFailure>> {
+            Box::pin(async {
+                Err(StepFailure::new(
+                    WorkflowErrorCode::AuthorizationDenied,
+                    "grant revoked",
+                ))
+            })
+        }
+        fn dispatch<'a>(
+            &'a self,
+            _: &'a [u8],
+            _: &'a TransactionIdentityV1,
+        ) -> WorkflowFuture<'a, DispatchOutcome> {
+            panic!("a denied preflight cannot reach transport")
+        }
+        fn committed_outcome<'a>(
+            &'a self,
+            _: &'a TransactionIdentityV1,
+        ) -> WorkflowFuture<'a, CommittedOutcome> {
+            Box::pin(async { CommittedOutcome::ExactAbsence })
+        }
+    }
+    let world = world();
+    let storage = Arc::new(MemoryWorkflowStorage::new());
+    let original = engine(&world, storage.clone())
+        .workflow(single_transaction())
+        .unwrap();
+    let driver = CustodyDriver {
+        secret_share: Vec::new(),
+        custody: Mutex::new(Vec::new()),
+    };
+    world.script(
+        vec![FakeSign::Ok],
+        vec![FakeDispatch::Outcome(DispatchOutcome::Ambiguous {
+            detail: "acknowledgement lost".into(),
+        })],
+        vec![FakeStatus::Outcome(CommittedOutcome::ExactAbsence)],
+    );
+    let first = run_until_interrupted(&world, original.run(&driver, &options()))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(first.code, WorkflowErrorCode::SubmissionOutcomeUnknown);
+    let before = original.journal_snapshot().unwrap().unwrap();
+    let retry = WorkflowRunOptions {
+        retransmit_identical_bytes: true,
+        ..options()
+    };
+    let denied = WorkflowEngine::new(storage, world.clone(), Arc::new(Denied), world.clone())
+        .workflow(single_transaction())
+        .unwrap();
+    let refusal = run_until_interrupted(&world, denied.run(&driver, &retry))
+        .unwrap()
+        .unwrap_err();
+    let after = original.journal_snapshot().unwrap().unwrap();
+    assert_eq!(
+        before.steps[0].transaction, after.steps[0].transaction,
+        "preflight refusal consumed a dispatch without a send"
+    );
+    assert_eq!(first.transaction, refusal.transaction);
+    assert_eq!(first.code, refusal.code);
+    assert!(refusal.detail.contains("AuthorizationDenied"));
+    assert!(refusal.detail.contains("grant revoked"));
+
+    // A *polled* send that reports no new admission still uses its ordinal
+    // because the first send may have committed.
+    world.script(
+        vec![],
+        vec![FakeDispatch::Outcome(DispatchOutcome::NotAdmitted {
+            code: WorkflowErrorCode::AuthorizationDenied,
+            detail: "transport declined".into(),
+        })],
+        vec![
+            FakeStatus::Outcome(CommittedOutcome::ExactAbsence),
+            FakeStatus::Outcome(CommittedOutcome::ExactAbsence),
+        ],
+    );
+    let refusal = run_until_interrupted(&world, original.run(&driver, &retry))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, first.code);
+    let saved = original.journal_snapshot().unwrap().unwrap();
+    let attempt = saved.steps[0]
+        .transaction
+        .as_ref()
+        .unwrap()
+        .current()
+        .unwrap();
+    assert_eq!(
+        (attempt.dispatch_ordinal, attempt.possible_admissions),
+        (2, 1)
+    );
+    assert_eq!(world.unconsumed(), 0);
+}
+
+#[test]
 fn retained_signed_identity_may_authorize_one_replacement_but_not_a_cascade() {
     let world = world();
     let storage = Arc::new(MemoryWorkflowStorage::new());

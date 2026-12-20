@@ -1,3 +1,6 @@
+// Default ceiling for Torii endpoints without a smaller response contract.
+export const JSON_RESPONSE_MAX_BYTES = 64 * 1024 * 1024;
+
 // Hard transport ceiling for compact JSON rendering of a recovery sidecar.
 // Canonical source is independently limited to one MiB before persistence;
 // eight times that ceiling conservatively covers JSON escaping and structure.
@@ -11,6 +14,17 @@ export function isExactJsonMediaType(value) {
   return (
     typeof value === "string" &&
     EXACT_JSON_MEDIA_TYPE_PATTERN.test(value)
+  );
+}
+
+// Fetch decodes compressed streams but can retain the wire Content-Length.
+// Callers bound both sizes independently. Keep exact lengths for identity,
+// unknown encodings and empty acknowledgements.
+export function matchesFetchContentLength(wireBytes, decodedBytes, contentEncoding) {
+  return wireBytes === decodedBytes || (
+    wireBytes > 0 && decodedBytes > 0 && typeof contentEncoding === "string" &&
+    contentEncoding.split(",").every((coding) =>
+      /^[ \t]*(?:gzip|x-gzip|deflate|br|zstd)[ \t]*$/i.test(coding))
   );
 }
 

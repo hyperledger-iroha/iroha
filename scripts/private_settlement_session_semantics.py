@@ -77,11 +77,30 @@ def native_payload(result, request, ready, vector):
                        else ('global_finality', 'end_to_end'))
     control.exact(stages, set(expected_stages), 'native benchmark stages')
     for duration in stages.values():
-        control.require(type(duration) in (int, float) and math.isfinite(duration) and 0 <= duration <= 2**53-1,
-                        'native benchmark stage is not a finite nonnegative duration')
-    control.require(stages['end_to_end'] > 0
-                    and all(duration <= stages['end_to_end'] for duration in stages.values()),
+        control.require(type(duration) in (int, float) and 0 < duration <= 2**53-1 and math.isfinite(duration),
+                        'native benchmark stage must be a finite positive duration')
+    total = stages['end_to_end']
+    control.require(all(duration <= total for duration in stages.values()),
                     'native benchmark stage exceeds its end-to-end interval')
+    if profile == 'private':
+        # The one-call journal measures contiguous intervals from availability
+        # through the verified receipt. The upload timer runs from proof
+        # completion to the last promotion and can overlap Prepare. Auditors
+        # receive certificates at availability. Their observations can overlap
+        # across legs.
+        after_available = math.fsum(stages[key] for key in (
+            'prepare', 'prepare_registration', 'commit', 'global_finality'))
+        after_proof = total - stages['proof_generation']
+        gap = after_proof - after_available
+        # Each Rust stage_ms independently converts Duration to f64 seconds
+        # then multiplies by 1000. Allow roundoff at the scale of the total.
+        tolerance = 16 * math.ulp(total)
+        upload = stages['restricted_upload_availability']
+        control.require(-tolerance <= gap <= upload + tolerance and upload <= after_proof + tolerance,
+                        'native benchmark proof, availability and journal intervals disagree')
+        control.require(max(stages['auditor_response'], stages['committee_verification'])
+                        <= after_available + tolerance,
+                        'native benchmark observer exceeds the availability-to-receipt interval')
     for key in ('proof_bytes', 'receipt_bytes', 'storage_growth_bytes'):
         control.unsigned(payload[key])
     control.require(payload['receipt_bytes'] > 0 and (payload['proof_bytes'] > 0 if profile == 'private'
@@ -181,6 +200,9 @@ class SessionSemantics:
                         'native vector execution evidence changed')
         result = terminal['outcome']['result']
         payload = native_payload(result, request, ready, vector)
+        # The enclosing Rust session uses Duration::as_millis, which truncates.
+        control.require(math.floor(payload['stages_ms']['end_to_end']) <= terminal['elapsed_ms'],
+                        'benchmark duration exceeds native elapsed time')
         resource, packet = self._window(measurement_window, attempt, ready)
         metrics = {'stages_ms': payload['stages_ms'],
             'throughput_bundles_per_second': 1000/payload['stages_ms']['end_to_end'],

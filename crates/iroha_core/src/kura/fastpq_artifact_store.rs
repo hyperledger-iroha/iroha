@@ -216,7 +216,20 @@ impl Kura {
         Ok(root)
     }
 
+    /// Publish one object as a single durable commit: the receipt is issued only after the
+    /// flush that makes its bytes, its name and the directory chain durable together.
     fn persist_fastpq_object(
+        &self,
+        bytes: &[u8],
+        name: &str,
+    ) -> Result<FastpqDurableArtifactReceipt> {
+        iroha_fs::durable_commit(
+            || self.write_fastpq_object(bytes, name),
+            |error| Error::IO(error, self.store_root.join(DIRECTORY).join(name)),
+        )
+    }
+
+    fn write_fastpq_object(
         &self,
         bytes: &[u8],
         name: &str,
@@ -948,7 +961,14 @@ fn sync_artifact_file(file: &ArtifactDurabilityFile) -> std::io::Result<()> {
             "injected FASTPQ artifact file sync failure",
         ));
     }
-    file.sync_all()
+    #[cfg(not(windows))]
+    {
+        iroha_fs::sync_file(file)
+    }
+    #[cfg(windows)]
+    {
+        file.sync_all()
+    }
 }
 
 #[cfg(test)]
@@ -1535,7 +1555,7 @@ mod tests {
                         .unwrap()
                 );
                 assert!(
-                    !Kura::evidence_bytes_match(&mut &bytes[..len + 1], expected, &mut readback)
+                    !Kura::evidence_bytes_match(&mut &bytes[..=len], expected, &mut readback)
                         .unwrap()
                 );
             }

@@ -143,7 +143,7 @@ fn a_world_only_root_never_learns_a_boundary_that_forbids_its_only_restart() {
 
 #[test]
 fn publication_ignores_an_injected_world_only_boundary() {
-    run(|| {
+    let unchanged = run(|| {
         let (mut chain, mut seeds, _) = fixture_with_world(lifecycle_world(false), 1);
         let seed = seeds.pop().unwrap();
         // This row cannot pass the instruction guard. Exercise publication
@@ -157,8 +157,27 @@ fn publication_ignores_an_injected_world_only_boundary() {
         chain.commit_at(1_200, Vec::new());
         assert_eq!(committed_boundary(&chain).unwrap().height, 2);
         assert_eq!(chain.kura().history_boundary(), None);
-        assert_eq!(image(&chain, &seed).history_boundary(), None);
+        let (prepared, floor) = prepare_restored(
+            PrepareInputs {
+                state: Arc::clone(chain.state()),
+                events: tokio::sync::broadcast::channel(1).0,
+                genesis: None,
+                genesis_account: seed.genesis_account.clone(),
+                consensus_mode: seed.consensus_mode,
+            },
+            startup::applied_height(chain.state()),
+            None,
+        )
+        .expect("the in-memory State has no snapshot claim");
+        drop(prepared);
+        assert!(floor.is_none());
+        chain.kura().history_boundary().is_none()
+            && image(&chain, &seed).history_boundary().is_none()
     });
+    assert!(
+        unchanged,
+        "unauthenticated World data must not advance the durable boundary at startup"
+    );
 }
 
 #[test]

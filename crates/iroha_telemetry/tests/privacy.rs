@@ -9,8 +9,9 @@ use iroha_data_model::soranet::privacy_metrics::{
 };
 use iroha_telemetry::privacy::{
     HandshakeFailure, MAX_PRIVACY_BUCKET_BACKLOG_V1, MAX_PRIVACY_BUCKET_WINDOW_V1,
-    MAX_PRIVACY_COLLECTOR_SHARES_V1, PrivacyBucketConfig, PrivacyEventError, PrivacyShareError,
-    PrivacyThrottleScope, SoranetSecureAggregator,
+    MAX_PRIVACY_COLLECTOR_SHARES_V1, MAX_PRIVACY_LINE_BYTES, MAX_PRIVACY_PAYLOAD_LINES,
+    MAX_PRIVACY_RESPONSE_BYTES, PrivacyBucketConfig, PrivacyEventError, PrivacyIngestSummary,
+    PrivacyShareError, PrivacyThrottleScope, SoranetSecureAggregator,
 };
 use norito::json;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,6 +20,258 @@ fn ts(seconds: u64) -> SystemTime {
 }
 fn collector_id(value: u8) -> [u8; 32] {
     [value; 32]
+}
+#[test]
+fn live_redacted_minute_accepts_repeated_lines_and_cannot_reopen() {
+    let aggregator = SoranetSecureAggregator::new(PrivacyBucketConfig::default()).expect("config");
+    let mode = SoranetPrivacyModeV1::Entry;
+    let success = SoranetPrivacyEventV1 {
+        timestamp_unix: 120,
+        mode,
+        kind: SoranetPrivacyEventKindV1::HandshakeSuccess(SoranetPrivacyEventHandshakeSuccessV1 {
+            rtt_ms: None,
+            active_circuits_after: None,
+        }),
+    };
+    let sample = SoranetPrivacyEventV1 {
+        kind: SoranetPrivacyEventKindV1::ActiveSample(SoranetPrivacyEventActiveSampleV1 {
+            active_circuits: 8,
+        }),
+        ..success
+    };
+    for event in [success, sample] {
+        let line = json::to_json(&event).expect("encode relay observation");
+        for _ in 0..12 {
+            let decoded =
+                json::from_str::<SoranetPrivacyEventV1>(&line).expect("decode redacted line");
+            aggregator
+                .record_event_at(&decoded, ts(179))
+                .expect("admit current minute");
+        }
+    }
+    assert!(aggregator.drain_ready(ts(179)).is_empty());
+    let buckets = aggregator.drain_ready(ts(180));
+    assert_eq!(buckets.len(), 1);
+    let bucket = &buckets[0];
+    assert_eq!(bucket.handshake_accept_total, 12);
+    assert_eq!(bucket.active_circuits_mean, Some(8));
+    assert!(bucket.rtt_percentiles_ms.is_empty());
+    assert!(bucket.gar_abuse_counts.is_empty());
+    assert!(matches!(
+        aggregator.record_event_at(&success, ts(180)),
+        Err(PrivacyEventError::BucketAlreadyFinalized { .. })
+    ));
+    assert!(aggregator.drain_ready(ts(240)).is_empty());
+}
+#[test]
+fn delayed_ndjson_finishes_open_and_new_windows_before_publication() {
+    let aggregator = SoranetSecureAggregator::new(PrivacyBucketConfig::default()).expect("config");
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let start = now_secs / 60 * 60 - 60;
+    let success = SoranetPrivacyEventV1 {
+        timestamp_unix: start,
+        mode: SoranetPrivacyModeV1::Entry,
+        kind: SoranetPrivacyEventKindV1::HandshakeSuccess(SoranetPrivacyEventHandshakeSuccessV1 {
+            rtt_ms: None,
+            active_circuits_after: None,
+        }),
+    };
+    // The first mode was already eligible when the live response arrived.
+    for _ in 0..12 {
+        aggregator
+            .record_event_at(&success, ts(start))
+            .expect("seed open window");
+    }
+    let mut payload = String::new();
+    for mode in [SoranetPrivacyModeV1::Entry, SoranetPrivacyModeV1::Middle] {
+        let success = SoranetPrivacyEventV1 { mode, ..success };
+        let line = json::to_json(&success).expect("encode");
+        payload.push_str(&format!("{line}\n").repeat(12));
+    }
+    // An interleaved collector share must not flush either direct event window.
+    let mut share = SoranetPrivacyPrioShareV1::new(collector_id(1), start, 60);
+    share.mode = SoranetPrivacyModeV1::Exit;
+    share.handshake_accept_share = 6;
+    payload.push_str(&json::to_json(&share).expect("encode"));
+    payload.push('\n');
+    for mode in [SoranetPrivacyModeV1::Entry, SoranetPrivacyModeV1::Middle] {
+        let event = SoranetPrivacyEventV1 {
+            mode,
+            kind: SoranetPrivacyEventKindV1::VerifiedBytes(SoranetPrivacyEventVerifiedBytesV1 {
+                bytes: 1 << 20,
+            }),
+            ..success
+        };
+        let line = json::to_json(&event).expect("encode");
+        payload.push_str(&format!("{line}\n").repeat(12));
+    }
+    share.collector_id = collector_id(2);
+    payload.push_str(&json::to_json(&share).expect("encode"));
+    assert_eq!(
+        aggregator.ingest_live_ndjson(&payload),
+        PrivacyIngestSummary {
+            events: 48,
+            shares: 2,
+            errors: 0,
+        }
+    );
+    let buckets = aggregator.drain_ready_now();
+    assert_eq!(buckets.len(), 3);
+    for bucket in buckets {
+        assert_eq!(bucket.bucket_start_unix, start);
+        let expected = if bucket.mode == SoranetPrivacyModeV1::Entry {
+            24
+        } else {
+            12
+        };
+        assert_eq!(bucket.handshake_accept_total, expected);
+        assert!(!bucket.suppressed);
+        if bucket.mode != SoranetPrivacyModeV1::Exit {
+            assert_eq!(bucket.verified_bytes_total, 12 << 20);
+        }
+    }
+    assert_eq!(
+        aggregator.ingest_live_ndjson(&payload),
+        PrivacyIngestSummary {
+            events: 0,
+            shares: 0,
+            errors: 50,
+        }
+    );
+    assert!(aggregator.drain_ready_now().is_empty());
+}
+
+#[test]
+fn delayed_response_cannot_reopen_a_window_through_the_other_input_form() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let start = (now / 60 - 3) * 60;
+    let event = SoranetPrivacyEventV1 {
+        timestamp_unix: start,
+        mode: SoranetPrivacyModeV1::Entry,
+        kind: SoranetPrivacyEventKindV1::HandshakeSuccess(SoranetPrivacyEventHandshakeSuccessV1 {
+            rtt_ms: None,
+            active_circuits_after: None,
+        }),
+    };
+    let mut share = SoranetPrivacyPrioShareV1::new(collector_id(1), start, 60);
+    share.handshake_accept_share = 1;
+    for (force_flush_buckets, max_share_lag_buckets) in [(2, 6), (6, 2)] {
+        let aggregator = SoranetSecureAggregator::new(PrivacyBucketConfig {
+            force_flush_buckets,
+            max_share_lag_buckets,
+            expected_shares: 1,
+            min_contributors: 1,
+            ..PrivacyBucketConfig::default()
+        })
+        .expect("config");
+        let late_input = if force_flush_buckets == 2 {
+            aggregator
+                .record_event_at(&event, ts(start))
+                .expect("event admitted");
+            json::to_json(&share).expect("encode share")
+        } else {
+            aggregator
+                .ingest_prio_share_at(share.clone(), ts(start))
+                .expect("share admitted");
+            json::to_json(&event).expect("encode event")
+        };
+        assert_eq!(aggregator.drain_ready(ts(start + 60)).len(), 1);
+        assert_eq!(
+            aggregator.ingest_live_ndjson(&late_input),
+            PrivacyIngestSummary {
+                events: 0,
+                shares: 0,
+                errors: 1,
+            }
+        );
+        assert!(aggregator.drain_ready_now().is_empty());
+    }
+}
+
+#[test]
+fn live_ndjson_rejects_oversized_envelopes_and_keeps_line_admission_checks() {
+    let config = PrivacyBucketConfig {
+        min_contributors: 1,
+        ..PrivacyBucketConfig::default()
+    };
+    let aggregator = SoranetSecureAggregator::new(config).expect("config");
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        / 60
+        * 60
+        - 60;
+    let event = SoranetPrivacyEventV1 {
+        timestamp_unix: start,
+        mode: SoranetPrivacyModeV1::Entry,
+        kind: SoranetPrivacyEventKindV1::HandshakeSuccess(SoranetPrivacyEventHandshakeSuccessV1 {
+            rtt_ms: None,
+            active_circuits_after: None,
+        }),
+    };
+    let line = json::to_json(&event).expect("encode");
+    for suffix in [
+        " ".repeat(MAX_PRIVACY_RESPONSE_BYTES),
+        "\n".repeat(MAX_PRIVACY_PAYLOAD_LINES),
+        "x".repeat(MAX_PRIVACY_LINE_BYTES + 1),
+    ] {
+        let result = aggregator.ingest_live_ndjson(&format!("{line}\n{suffix}"));
+        assert_eq!(
+            result,
+            PrivacyIngestSummary {
+                events: 0,
+                shares: 0,
+                errors: 1
+            }
+        );
+    }
+    assert!(aggregator.drain_ready_now().is_empty());
+    let mut conflicting = SoranetPrivacyPrioShareV1::new(collector_id(1), start, 60);
+    conflicting.mode = event.mode;
+    let stale = SoranetPrivacyEventV1 {
+        timestamp_unix: 0,
+        ..event
+    };
+    let future = SoranetPrivacyEventV1 {
+        timestamp_unix: start + 3600,
+        ..event
+    };
+    let noncanonical = SoranetPrivacyEventV1 {
+        kind: SoranetPrivacyEventKindV1::HandshakeFailure(SoranetPrivacyEventHandshakeFailureV1 {
+            reason: SoranetPrivacyHandshakeFailureV1::Pow,
+            pow_reason: None,
+            rtt_ms: None,
+        }),
+        ..event
+    };
+    let payload = [
+        line.clone(),
+        json::to_json(&conflicting).expect("encode"),
+        json::to_json(&stale).expect("encode"),
+        json::to_json(&future).expect("encode"),
+        json::to_json(&noncanonical).expect("encode"),
+        "{}".into(),
+        line,
+    ]
+    .join("\n");
+    assert_eq!(
+        aggregator.ingest_live_ndjson(&payload),
+        PrivacyIngestSummary {
+            events: 2,
+            shares: 0,
+            errors: 5,
+        }
+    );
+    let buckets = aggregator.drain_ready_now();
+    assert_eq!(buckets.len(), 1);
+    assert_eq!(buckets[0].contributor_count, 2);
 }
 #[test]
 fn emits_bucket_once_min_contributors_met() {
@@ -48,6 +301,7 @@ fn emits_bucket_once_min_contributors_met() {
         Some(150),
     );
     aggregator.record_handshake_success(mode, base + Duration::from_secs(10), Some(120), Some(6));
+    aggregator.record_handshake_success(mode, base + Duration::from_secs(11), None, None);
     aggregator.record_active_sample(mode, base + Duration::from_secs(30), 8);
     let buckets = aggregator.drain_ready(ts(180));
     assert_eq!(buckets.len(), 1);
@@ -58,7 +312,8 @@ fn emits_bucket_once_min_contributors_met() {
     assert!(!bucket.is_suppressed());
     assert!(bucket.suppression_reason.is_none());
     assert_eq!(bucket.contributor_count, 3);
-    assert_eq!(bucket.handshake_accept_total, 2);
+    assert_eq!(bucket.handshake_accept_total, 3);
+    assert_eq!(bucket.handshake_events_total(), 4);
     assert_eq!(bucket.handshake_pow_reject_total, 1);
     assert_eq!(bucket.pow_rejects_by_reason.len(), 1);
     assert_eq!(
@@ -103,6 +358,21 @@ fn force_flush_emits_suppressed_bucket() {
     let mode = SoranetPrivacyModeV1::Middle;
     let base = ts(60);
     aggregator.record_handshake_success(mode, base, None, None);
+    for failure in [
+        HandshakeFailure::Pow {
+            reason: SoranetPowFailureReasonV1::Replay,
+        },
+        HandshakeFailure::Downgrade,
+        HandshakeFailure::Timeout,
+        HandshakeFailure::Other,
+    ] {
+        aggregator.record_handshake_failure(mode, base, failure, Some(234));
+    }
+    aggregator.record_verified_bytes(mode, base, 9_876);
+    assert!(
+        aggregator.drain_ready(ts(120)).is_empty(),
+        "failures cannot release a sparse window"
+    );
     let buckets = aggregator.drain_ready(ts(240));
     assert_eq!(buckets.len(), 1);
     let bucket = &buckets[0];
@@ -132,6 +402,7 @@ fn aggregates_relay_and_replay_reasons() {
     let aggregator = SoranetSecureAggregator::new(config).expect("config valid");
     let mode = SoranetPrivacyModeV1::Entry;
     let base = ts(120);
+    aggregator.record_handshake_success(mode, base, None, None);
     aggregator.record_handshake_failure(
         mode,
         base,
@@ -232,6 +503,14 @@ fn record_event_api_routes_to_expected_counters() {
         }),
     });
     record(SoranetPrivacyEventV1 {
+        timestamp_unix: 61,
+        mode,
+        kind: SoranetPrivacyEventKindV1::HandshakeSuccess(SoranetPrivacyEventHandshakeSuccessV1 {
+            rtt_ms: None,
+            active_circuits_after: None,
+        }),
+    });
+    record(SoranetPrivacyEventV1 {
         timestamp_unix: 65,
         mode,
         kind: SoranetPrivacyEventKindV1::HandshakeFailure(SoranetPrivacyEventHandshakeFailureV1 {
@@ -282,7 +561,7 @@ fn record_event_api_routes_to_expected_counters() {
     assert!(!bucket.is_suppressed());
     assert!(bucket.suppression_reason.is_none());
     assert_eq!(bucket.contributor_count, 2);
-    assert_eq!(bucket.handshake_accept_total, 1);
+    assert_eq!(bucket.handshake_accept_total, 2);
     assert_eq!(bucket.handshake_pow_reject_total, 1);
     assert_eq!(bucket.pow_rejects_by_reason.len(), 1);
     assert_eq!(
@@ -323,6 +602,16 @@ fn ndjson_feed_rehydrates_events() {
                 SoranetPrivacyEventHandshakeSuccessV1 {
                     rtt_ms: Some(75),
                     active_circuits_after: Some(4),
+                },
+            ),
+        },
+        SoranetPrivacyEventV1 {
+            timestamp_unix: 121,
+            mode,
+            kind: SoranetPrivacyEventKindV1::HandshakeSuccess(
+                SoranetPrivacyEventHandshakeSuccessV1 {
+                    rtt_ms: None,
+                    active_circuits_after: None,
                 },
             ),
         },
@@ -389,7 +678,7 @@ fn ndjson_feed_rehydrates_events() {
         "ndjson bucket should not be suppressed"
     );
     assert!(bucket.suppression_reason.is_none());
-    assert_eq!(bucket.handshake_accept_total, 1);
+    assert_eq!(bucket.handshake_accept_total, 2);
     assert_eq!(bucket.handshake_pow_reject_total, 1);
     assert_eq!(bucket.pow_rejects_by_reason.len(), 1);
     assert_eq!(
@@ -508,7 +797,7 @@ fn prio_shares_combine_into_bucket() {
     assert_eq!(bucket.handshake_timeout_total, 0);
     assert_eq!(bucket.handshake_other_failure_total, 0);
     assert_eq!(bucket.handshake_events_total(), 5);
-    assert_eq!(bucket.contributor_count, 5);
+    assert_eq!(bucket.contributor_count, 3);
     assert_eq!(bucket.throttle_congestion_total, 1);
     assert_eq!(bucket.throttle_remote_total, 1);
     assert_eq!(bucket.throttle_emergency_total, 1);
@@ -603,7 +892,11 @@ fn prio_shares_respect_min_contributors() {
     let mut share2 = SoranetPrivacyPrioShareV1::new(collector_id(2), 60, 60);
     share2.mode = mode;
     share2.handshake_accept_share = 1;
-    share2.handshake_pow_reject_share = 1;
+    // Rejected attempts far exceed the threshold, while only three succeeded.
+    share2.handshake_pow_reject_share = 50;
+    share2.handshake_timeout_share = 12;
+    share2.handshake_downgrade_share = 7;
+    share2.handshake_other_failure_share = 9;
     share2.active_circuits_sum_share = 15;
     share2.active_circuits_sample_share = 1;
     share2.verified_bytes_share = 256;

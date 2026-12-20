@@ -4,7 +4,7 @@
 //! outcome. This owner receives no transaction, signer or submission callback.
 
 use eyre::{Report, Result, eyre};
-use iroha::{Error, StatusFailureReason};
+use iroha::{Error, StatusFailureReason, TransportErrorKind};
 use iroha_torii_shared::status::Status;
 use std::{future::Future, time::Duration};
 use tokio::time::Instant;
@@ -38,13 +38,15 @@ fn deadline_error(last: Option<Report>) -> Report {
     last.map_or_else(|| eyre!(MESSAGE), |error| error.wrap_err(MESSAGE))
 }
 
-/// Retry only a typed local State/worker admission refusal under one caller deadline.
+/// Retry typed local admission refusals and at most one lost diagnostic GET
+/// under the caller's original deadline. Only a successful read supplies a locator.
 pub async fn read_until<F, Fut>(deadline: Instant, mut read: F) -> Result<Status>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Status>>,
 {
     let mut last = None;
+    let mut first_transport_error = None;
     loop {
         if Instant::now() >= deadline {
             return Err(deadline_error(last));
@@ -70,6 +72,32 @@ where
                             ),
                         retry_after,
                     }) => POLL_INTERVAL.max(retry_after.unwrap_or_default()),
+                    // A retained client can lose its pooled connection across a
+                    // peer restart. The HTTP stack can close before a response
+                    // without exposing an OS error. Never match diagnostic text.
+                    Some(Error::Transport {
+                        operation: "diagnostic.status",
+                        kind:
+                            kind @ (TransportErrorKind::Other
+                            | TransportErrorKind::Io(
+                                std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionRefused
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::NotConnected
+                                | std::io::ErrorKind::UnexpectedEof,
+                            )),
+                        ..
+                    }) => {
+                        if let Some(first) = first_transport_error {
+                            let context = format!(
+                                "AMX status GET transport failed twice ({first:?}, {kind:?})"
+                            );
+                            return Err(error.wrap_err(context));
+                        }
+                        first_transport_error = Some(*kind);
+                        POLL_INTERVAL
+                    }
                     _ => return Err(error),
                 };
                 last = Some(error);
@@ -91,8 +119,8 @@ where
 }
 
 /// Observe unchanged diagnostic heights for a minimum interval under one phase bound.
-/// The final complete read round may straddle the observation threshold; it may
-/// not cross the caller's original phase deadline or turn unavailable reads into idle proof.
+/// Start a complete final round at or after the observation threshold so that even
+/// the first validator is sampled again. Every read shares the original deadline.
 pub async fn observe_idle_until<F, Fut>(
     deadline: Instant,
     minimum: Duration,
@@ -109,13 +137,14 @@ where
         if Instant::now() >= deadline {
             return Err(deadline_error(None));
         }
+        let final_round = Instant::now() >= observed_until;
         tokio::time::timeout_at(deadline, read_round(deadline))
             .await
             .map_err(|_| deadline_error(None))??;
         if Instant::now() >= deadline {
             return Err(deadline_error(None));
         }
-        if Instant::now() >= observed_until {
+        if final_round {
             return Ok(());
         }
         let wake = Instant::now()
@@ -186,7 +215,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_observation_allows_a_healthy_final_round_to_straddle_minimum() {
+    async fn idle_observation_resamples_every_peer_after_a_slow_round_crosses_the_minimum() {
         let start = Instant::now();
         let phase_deadline = start + Duration::from_secs(10);
         let rounds = Cell::new(0);
@@ -203,9 +232,26 @@ mod tests {
         })
         .await
         .expect("a healthy final round can finish after the minimum observation threshold");
-        assert_eq!(rounds.get(), 2);
-        assert_eq!(Instant::now() - start, Duration::from_millis(4_200));
+        assert_eq!(rounds.get(), 3);
+        assert_eq!(Instant::now() - start, Duration::from_millis(6_200));
         assert!(Instant::now() < phase_deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_observation_catches_late_progress_on_the_first_peer() {
+        let start = Instant::now();
+        let minimum = Duration::from_secs(3);
+        let error = observe_idle_until(start + Duration::from_secs(5), minimum, |_| async {
+            if start.elapsed() >= minimum {
+                return Err(eyre!("first validator advanced"));
+            }
+            // A second validator responds after the threshold.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "first validator advanced");
     }
 
     #[tokio::test(start_paused = true)]
@@ -386,6 +432,77 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn lost_diagnostic_get_retries_once_without_renewing_the_phase() {
+        let lost = |kind| {
+            Report::new(Error::Transport {
+                operation: "diagnostic.status",
+                kind,
+                details: "connection closed before a status response".to_owned(),
+            })
+        };
+        for kind in [
+            TransportErrorKind::Other,
+            TransportErrorKind::Io(std::io::ErrorKind::BrokenPipe),
+            TransportErrorKind::Io(std::io::ErrorKind::ConnectionAborted),
+            TransportErrorKind::Io(std::io::ErrorKind::ConnectionRefused),
+            TransportErrorKind::Io(std::io::ErrorKind::ConnectionReset),
+            TransportErrorKind::Io(std::io::ErrorKind::NotConnected),
+            TransportErrorKind::Io(std::io::ErrorKind::UnexpectedEof),
+        ] {
+            let start = Instant::now();
+            let mut reads = [
+                Err(lost(kind)),
+                Ok(Status {
+                    blocks: 7,
+                    ..Status::default()
+                }),
+            ]
+            .into_iter();
+            let observed = read_until(start + Duration::from_secs(1), || {
+                future::ready(reads.next().expect("extra status read"))
+            })
+            .await
+            .unwrap();
+            assert_eq!(observed.blocks, 7);
+            assert_eq!(Instant::now() - start, POLL_INTERVAL);
+
+            let mut reads = [
+                Err(lost(kind)),
+                Err(busy(StatusFailureReason::StateBusy, None)),
+                Err(lost(kind)),
+            ]
+            .into_iter();
+            let error = read_until(Instant::now() + Duration::from_secs(1), || {
+                future::ready(
+                    reads
+                        .next()
+                        .expect("capacity cannot renew the transport retry"),
+                )
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(reads.len(), 0);
+            assert_eq!(
+                error.to_string(),
+                format!("AMX status GET transport failed twice ({kind:?}, {kind:?})")
+            );
+            assert!(
+                matches!(error.downcast_ref::<Error>(), Some(Error::Transport { kind: actual, .. }) if *actual == kind)
+            );
+
+            let mut original = Some(lost(kind));
+            let error = read_until(Instant::now() + POLL_INTERVAL, || {
+                future::ready(Err(original.take().expect("read after deadline")))
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error.downcast_ref::<Error>(), Some(Error::Transport { kind: actual, .. }) if *actual == kind)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn status_poll_refuses_auth_integrity_proof_and_unclassified_errors_immediately() {
         let mut failures = [
             StatusFailureReason::Disabled,
@@ -403,6 +520,22 @@ mod tests {
         .into_iter()
         .map(|reason| busy(reason, Some(Duration::from_secs(1))))
         .collect::<Vec<_>>();
+        for (operation, kind) in [
+            ("sumeragi.finality", TransportErrorKind::Other),
+            (
+                "diagnostic.status",
+                TransportErrorKind::Io(std::io::ErrorKind::PermissionDenied),
+            ),
+        ] {
+            failures.push(
+                Error::Transport {
+                    operation,
+                    kind,
+                    details: "connection reset".to_owned(),
+                }
+                .into(),
+            );
+        }
         failures.push(
             Error::StatusUnavailable {
                 reason: None,

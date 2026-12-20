@@ -21,7 +21,6 @@ const RUNTIME_ROOT: &str = "/private/runtime/taira-public-reset";
 const RENDERER_PATH: &str = "scripts/taira_validator_unit.py";
 const RENDERER: &str = include_str!("../../../scripts/taira_validator_unit.py");
 const UNIT_MAX_BYTES: usize = 1024 * 1024;
-const SOURCE_MANIFEST_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const PYTHON: &str = "/usr/bin/python3";
 const RENDER_WRAPPER: &str = r#"import sys
 namespace = {"__name__": "_taira_signed_renderer"}

@@ -3,13 +3,16 @@
 //! Escrow movements ([`super::escrow`]) and the liability and `stranded` bookkeeping are written
 //! by separate callers, so one forgotten, doubled or misordered update would let the recorded
 //! backing drift from the escrow balance without any single write failing. [`ValueGuard`]
-//! closes that gap at every boundary where SCCP value can move: it captures each route's
+//! closes that gap for instructions and enactments. It captures each route's
 //! escrow balance, `Σ liability` and `stranded` before an SCCP value instruction or a
 //! Parliament enactment, and afterwards refuses the transition unless, for every route,
 //!
 //! - the escrow balance changed by exactly the change of `Σ_r liability(r) + stranded(route)`,
 //!   and
 //! - every revision whose liability grew stays within its `max_wrapped_supply`.
+//!
+//! A positioned reconciliation close has one possible booking. `CloseGuard` checks it
+//! against the original revision and route escrow without scanning other revisions.
 //!
 //! The check compares changes, not absolute values, so it holds each transition to the
 //! invariant without letting an earlier inconsistency refuse unrelated work. A refusal is an
@@ -26,6 +29,60 @@ use mv::storage::StorageReadOnly;
 
 fn refuse(reason: impl core::fmt::Display) -> Error {
     Error::InvariantViolation(format!("SCCP value conservation: {reason}").into())
+}
+
+/// The only permitted close effect is to reclassify an empty population's entire
+/// liability as stranded on the same route. The escrow itself must never move.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a positioned reconciliation close must verify its booking"]
+pub(super) struct CloseGuard {
+    key: super::reconciliation_store::Key,
+    escrow: AccountId,
+    balance: u128,
+    stranded: u128,
+    /// Original liability, also used to price the two populations.
+    pub(super) liability: u128,
+}
+
+impl CloseGuard {
+    /// Read one revision and the XOR balance of its registered escrow.
+    pub(super) fn capture(
+        world: &(impl WorldReadOnly + ?Sized),
+        key: super::reconciliation_store::Key,
+    ) -> Result<Self, Error> {
+        let route = store::routes::get(world, &key.0)
+            .ok_or_else(|| refuse("missing reconciliation route"))?;
+        let revision = route
+            .revisions
+            .get(&key.1)
+            .ok_or_else(|| refuse("missing reconciliation revision"))?;
+        Ok(Self {
+            key,
+            escrow: route.escrow.clone(),
+            balance: escrow_units(world, &route.escrow)?,
+            stranded: route.stranded,
+            liability: revision.liability,
+        })
+    }
+
+    /// Verify the exact expected booking before publishing the close transaction.
+    pub(super) fn verify(
+        mut self,
+        world: &(impl WorldReadOnly + ?Sized),
+        empty: bool,
+    ) -> Result<(), Error> {
+        if empty {
+            self.stranded = self
+                .stranded
+                .checked_add(self.liability)
+                .ok_or_else(|| refuse("reconciliation residual overflows"))?;
+            self.liability = 0;
+        }
+        if self != Self::capture(world, self.key)? {
+            return Err(refuse("incorrect reconciliation close booking"));
+        }
+        Ok(())
+    }
 }
 
 /// One route's value position: its escrow balance and the backing it records.
@@ -201,7 +258,8 @@ fn escrow_units(world: &(impl WorldReadOnly + ?Sized), escrow: &AccountId) -> Re
 mod tests {
     use super::*;
     use crate::smartcontracts::isi::sccp::test_support::{
-        ONE_XOR, authority, funded_xor_state, header, install_value_route, set_xor_balance,
+        ONE_XOR, authority, funded_route_state, funded_xor_state, header, install_value_route,
+        set_xor_balance,
     };
     use iroha_data_model::sccp::registry::SccpRouteActivationV1;
 
@@ -235,9 +293,37 @@ mod tests {
     }
 
     #[test]
+    fn only_an_empty_close_moves_the_full_reserve_to_stranded() {
+        let state = funded_route_state(&authority(1), 100 * ONE_XOR);
+        let mut block = state.block(header(2));
+        let mut stx = block.transaction();
+        install_value_route(
+            &mut stx,
+            NETWORK,
+            1,
+            SccpRouteActivationV1::InboundOnly,
+            50 * ONE_XOR,
+        );
+        let account = escrow(&*stx.world);
+        set_xor_balance(&mut stx, &account, 5 * ONE_XOR);
+        book(&mut stx, 3 * XOR, 2 * XOR);
+        let capture = || CloseGuard::capture(&*stx.world, (NETWORK, 1)).unwrap();
+        capture().verify(&*stx.world, false).unwrap();
+        assert!(capture().verify(&*stx.world, true).is_err());
+        let [pending, partial, complete, debit] = std::array::from_fn(|_| capture());
+        book(&mut stx, -XOR, XOR);
+        assert!(pending.verify(&*stx.world, false).is_err());
+        assert!(partial.verify(&*stx.world, true).is_err());
+        book(&mut stx, -2 * XOR, 2 * XOR);
+        complete.verify(&*stx.world, true).unwrap();
+        set_xor_balance(&mut stx, &account, 4 * ONE_XOR);
+        assert!(debit.verify(&*stx.world, true).is_err());
+    }
+
+    #[test]
     fn balanced_transitions_pass() {
         let holder = authority(1);
-        let state = funded_xor_state(&holder, 100 * ONE_XOR);
+        let state = funded_route_state(&holder, 100 * ONE_XOR);
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         install_value_route(
@@ -274,7 +360,7 @@ mod tests {
     #[test]
     fn unbalanced_transitions_are_refused() {
         let holder = authority(1);
-        let state = funded_xor_state(&holder, 100 * ONE_XOR);
+        let state = funded_route_state(&holder, 100 * ONE_XOR);
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         install_value_route(
@@ -325,7 +411,7 @@ mod tests {
     #[test]
     fn liability_growth_past_the_cap_is_refused_but_existing_excess_is_not() {
         let holder = authority(1);
-        let state = funded_xor_state(&holder, 100 * ONE_XOR);
+        let state = funded_route_state(&holder, 100 * ONE_XOR);
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         install_value_route(
@@ -354,7 +440,7 @@ mod tests {
     fn routes_created_in_the_transition_start_from_zero() {
         let holder = authority(1);
         let state = funded_xor_state(&holder, 100 * ONE_XOR);
-        let mut block = state.block(header(2));
+        let mut block = state.block(header(1));
         let mut stx = block.transaction();
         let guard = ValueGuard::capture(&*stx.world).unwrap();
         install_value_route(

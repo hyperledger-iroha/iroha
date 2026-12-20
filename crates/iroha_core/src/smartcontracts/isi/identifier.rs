@@ -80,6 +80,13 @@ pub mod isi {
                     format!("Identifier policy {} is already active", policy.id).into(),
                 ));
             }
+            validate_phone_retail_policy(
+                policy,
+                state_transaction
+                    .world
+                    .ram_lfe_program_policies
+                    .get(&policy.program_id),
+            )?;
             policy.active = true;
             Ok(())
         }
@@ -436,13 +443,21 @@ pub mod isi {
                     .to_owned().into(),
             ));
         }
-        if policy.phone_retail_attestor_public_key.is_none() {
-            return Err(Error::InvariantViolation(
-                "phone#retail requires an explicit pinned canonicality attestor key"
-                    .to_owned()
-                    .into(),
-            ));
-        }
+        let attestor = policy
+            .phone_retail_attestor_public_key
+            .as_ref()
+            .ok_or_else(|| {
+                Error::InvariantViolation(
+                    "phone#retail requires an explicit pinned canonicality attestor key"
+                        .to_owned()
+                        .into(),
+                )
+            })?;
+        iroha_crypto::ram_lfe::require_attestation_key(attestor).map_err(|_| {
+            Error::InvariantViolation(
+                "phone#retail canonicality attestor must use ML-DSA-87".into(),
+            )
+        })?;
         let program = program.ok_or_else(|| {
             Error::InvariantViolation(
                 "phone#retail requires its pinned RAM-LFE program to be registered first"
@@ -472,16 +487,6 @@ pub mod isi {
                     .into(),
             ));
         }
-        let attestor = policy
-            .phone_retail_attestor_public_key
-            .as_ref()
-            .ok_or_else(|| {
-                Error::InvariantViolation(
-                    "phone#retail requires its pinned attestor"
-                        .to_owned()
-                        .into(),
-                )
-            })?;
         if attestor == &program.resolver_public_key
             || attestor == &program.output_opening_public_key
         {

@@ -1,6 +1,6 @@
+import { blake3 } from "@noble/hashes/blake3.js";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { blake2b256 } from "./blake2b.js";
-import { crc64 } from "./crc64.js";
+import { crc64Xz } from "./crc64Xz.js";
 
 export const ConnectDirection = Object.freeze({
   APP_TO_WALLET: "app_to_wallet",
@@ -216,11 +216,12 @@ export class ConnectJournalRecord {
   }) {
     this.direction = normalizeDirection(direction);
     this.sequence = normalizeUint64(sequence, "sequence");
-    this.ciphertext = asUint8Array(ciphertext, "ciphertext");
+    // Keep the bytes paired with their digest even if the caller reuses its buffer.
+    this.ciphertext = new Uint8Array(asUint8Array(ciphertext, "ciphertext"));
     this.payloadHash =
       payloadHash !== undefined && payloadHash !== null
-        ? ensurePayloadHash(payloadHash)
-        : blake2b256(this.ciphertext);
+        ? new Uint8Array(ensurePayloadHash(payloadHash))
+        : blake3(this.ciphertext);
     this.receivedAtMs = normalizeTimestampMs(receivedAtMs ?? Date.now(), "receivedAtMs");
     this.expiresAtMs = normalizeTimestampMs(expiresAtMs ?? this.receivedAtMs, "expiresAtMs");
     if (this.expiresAtMs < this.receivedAtMs) {
@@ -280,13 +281,16 @@ export class ConnectJournalRecord {
     cursor += 32;
     frame.set(this.ciphertext, cursor);
 
-    const checksum = crc64(frame.subarray(payloadStart));
+    const checksum = crc64Xz(frame.subarray(payloadStart));
     writeUint64LE(frame, 31, checksum);
     return frame;
   }
 
   static decode(data, offset = 0) {
     const buffer = asUint8Array(data, "record");
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      throw new ConnectJournalError("journal entry offset must be a non-negative safe integer");
+    }
     if (buffer.length - offset < NORITO_HEADER_LEN) {
       throw new ConnectJournalError("insufficient bytes for Norito header");
     }
@@ -341,10 +345,10 @@ export class ConnectJournalRecord {
     cursor += 4;
     const payloadHash = payload.subarray(cursor, cursor + 32);
     cursor += 32;
-    const ciphertext = payload.subarray(cursor, cursor + ciphertextLen);
-    if (ciphertext.length !== ciphertextLen) {
-      throw new ConnectJournalError("journal entry truncated ciphertext");
+    if (ciphertextLen !== payload.length - cursor) {
+      throw new ConnectJournalError("journal entry ciphertext length must match the remaining payload");
     }
+    const ciphertext = payload.subarray(cursor);
     const record = new ConnectJournalRecord({
       direction,
       sequence,
@@ -374,7 +378,7 @@ function findPayloadWithPadding(buffer, offset, payloadLen, checksum) {
       break;
     }
     const payload = buffer.subarray(payloadStart, payloadEnd);
-    if (crc64(payload) === checksum) {
+    if (crc64Xz(payload) === checksum) {
       return { payload, paddingLen: padding };
     }
   }

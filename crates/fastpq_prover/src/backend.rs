@@ -22,10 +22,10 @@ use rayon::prelude::*;
 use std::collections::BTreeSet;
 #[cfg(windows)]
 use std::env;
+#[cfg(unix)]
+use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
-#[cfg(unix)]
-use std::{fs, path::Path};
 use std::{
     process::{Command, Stdio},
     sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError},
@@ -583,9 +583,9 @@ pub enum GpuBackend {
     Cuda,
     /// Metal device discovered (macOS).
     Metal,
-    /// `OpenCL` platforms discovered.
+    /// `OpenCL` label. FASTPQ has no OpenCL execution backend.
     OpenCl,
-    /// Reused GPU detection from Norito compression backend.
+    /// Norito compression label. FASTPQ has no Norito execution backend.
     Norito,
 }
 impl GpuBackend {
@@ -596,36 +596,6 @@ impl GpuBackend {
             Self::Metal => "metal",
             Self::OpenCl => "opencl",
             Self::Norito => "norito",
-        }
-    }
-}
-#[derive(Debug, Clone, Copy, Default)]
-struct BackendAvailability {
-    bits: u8,
-}
-impl BackendAvailability {
-    const CUDA_BIT: u8 = 1 << 0;
-    const OPENCL_BIT: u8 = 1 << 1;
-    const METAL_BIT: u8 = 1 << 2;
-    const NORITO_BIT: u8 = 1 << 3;
-    const fn empty() -> Self {
-        Self { bits: 0 }
-    }
-    fn with(mut self, backend: GpuBackend, available: bool) -> Self {
-        if available {
-            self.bits |= Self::mask(backend);
-        }
-        self
-    }
-    fn has(self, backend: GpuBackend) -> bool {
-        self.bits & Self::mask(backend) != 0
-    }
-    const fn mask(backend: GpuBackend) -> u8 {
-        match backend {
-            GpuBackend::Cuda => Self::CUDA_BIT,
-            GpuBackend::Metal => Self::METAL_BIT,
-            GpuBackend::OpenCl => Self::OPENCL_BIT,
-            GpuBackend::Norito => Self::NORITO_BIT,
         }
     }
 }
@@ -670,35 +640,16 @@ fn warn_unknown_override(raw: &str) {
     );
 }
 fn detect_gpu_backend() -> Option<GpuBackend> {
-    let cuda = cuda_available();
-    let metal = metal_available();
-    let opencl = opencl_available();
-    let norito = norito_gpu_available();
-    let availability = BackendAvailability::empty()
-        .with(
-            GpuBackend::Cuda,
-            cuda && gpu_backend_supported_in_build(GpuBackend::Cuda),
-        )
-        .with(
-            GpuBackend::OpenCl,
-            opencl && gpu_backend_supported_in_build(GpuBackend::OpenCl),
-        )
-        .with(
-            GpuBackend::Metal,
-            metal && gpu_backend_supported_in_build(GpuBackend::Metal),
-        )
-        .with(
-            GpuBackend::Norito,
-            norito && gpu_backend_supported_in_build(GpuBackend::Norito),
-        );
-    resolve_backend(availability)
+    resolve_backend(gpu_backend_available)
 }
-fn gpu_backend_supported_in_build(backend: GpuBackend) -> bool {
+fn gpu_backend_available(backend: GpuBackend) -> bool {
     match backend {
-        GpuBackend::Cuda => cfg!(all(feature = "fastpq-gpu", not(fastpq_cuda_unavailable))),
-        GpuBackend::Metal => cfg!(all(feature = "fastpq-gpu", target_os = "macos")),
-        // FASTPQ currently has no OpenCL or Norito FFT/LDE execution backend, so probing host
-        // support must not opt the prover into those modes.
+        GpuBackend::Cuda => {
+            cfg!(all(feature = "fastpq-gpu", not(fastpq_cuda_unavailable))) && cuda_available()
+        }
+        GpuBackend::Metal => metal_available(),
+        // Neither offers FASTPQ execution. In particular, checking Norito compression
+        // would initialize a separate GPU helper and run its compression self-test.
         GpuBackend::OpenCl | GpuBackend::Norito => false,
     }
 }
@@ -717,7 +668,7 @@ fn parse_gpu_override(raw: &str) -> Option<GpuOverride> {
         }
     }
 }
-fn resolve_backend(availability: BackendAvailability) -> Option<GpuBackend> {
+fn resolve_backend(mut available: impl FnMut(GpuBackend) -> bool) -> Option<GpuBackend> {
     [
         GpuBackend::Cuda,
         GpuBackend::Metal,
@@ -725,10 +676,7 @@ fn resolve_backend(availability: BackendAvailability) -> Option<GpuBackend> {
         GpuBackend::Norito,
     ]
     .into_iter()
-    .find(|&backend| availability.has(backend))
-}
-fn norito_gpu_available() -> bool {
-    norito::core::hw::has_gpu_compression()
+    .find(|&backend| available(backend))
 }
 fn cuda_available() -> bool {
     #[cfg(unix)]
@@ -758,46 +706,6 @@ fn cuda_available() -> bool {
     }
     false
 }
-fn opencl_available() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        if Path::new("/System/Library/Frameworks/OpenCL.framework/OpenCL").exists()
-            && macos_opencl_devices_present()
-        {
-            return true;
-        }
-    }
-    #[cfg(unix)]
-    {
-        if has_icd_entries("/etc/OpenCL/vendors") {
-            return true;
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Some(root) = system_root() {
-            let system32 = root.join("System32").join("OpenCL.dll");
-            let syswow64 = root.join("SysWOW64").join("OpenCL.dll");
-            if system32.exists() || syswow64.exists() {
-                return true;
-            }
-        }
-    }
-    command_success("clinfo", &["--list"])
-}
-#[cfg(unix)]
-fn has_icd_entries(dir: &str) -> bool {
-    fs::read_dir(dir).is_ok_and(|entries| {
-        entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .any(|path| {
-                path.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("icd"))
-            })
-    })
-}
 fn command_success(program: &str, args: &[&str]) -> bool {
     Command::new(program)
         .args(args)
@@ -806,19 +714,6 @@ fn command_success(program: &str, args: &[&str]) -> bool {
         .status()
         .is_ok_and(|status| status.success())
 }
-#[cfg(target_os = "macos")]
-fn run_command_capture(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
-}
 #[cfg(windows)]
 fn system_root() -> Option<PathBuf> {
     env::var_os("SystemRoot").map(PathBuf::from)
@@ -826,12 +721,23 @@ fn system_root() -> Option<PathBuf> {
 #[cfg(test)]
 mod detection_tests {
     use super::*;
-    fn availability(enabled: &[GpuBackend]) -> BackendAvailability {
-        enabled
-            .iter()
-            .fold(BackendAvailability::empty(), |state, backend| {
-                state.with(*backend, true)
-            })
+    fn availability(enabled: &[GpuBackend]) -> impl Fn(GpuBackend) -> bool {
+        |backend| enabled.contains(&backend)
+    }
+    #[test]
+    fn resolve_backend_stops_probing_after_first_match() {
+        let mut probes = Vec::new();
+        let found = resolve_backend(|backend| {
+            probes.push(backend);
+            backend == GpuBackend::Metal
+        });
+        assert_eq!(found, Some(GpuBackend::Metal));
+        assert_eq!(probes, [GpuBackend::Cuda, GpuBackend::Metal]);
+    }
+    #[cfg(not(feature = "fastpq-gpu"))]
+    #[test]
+    fn cpu_build_never_selects_a_gpu() {
+        assert_eq!(detect_gpu_backend(), None);
     }
     #[test]
     fn resolve_backend_prefers_cuda() {
@@ -895,13 +801,13 @@ mod detection_tests {
     }
     #[test]
     fn backend_support_map_excludes_unimplemented_backends() {
-        assert!(!gpu_backend_supported_in_build(GpuBackend::OpenCl));
-        assert!(!gpu_backend_supported_in_build(GpuBackend::Norito));
+        assert!(!gpu_backend_available(GpuBackend::OpenCl));
+        assert!(!gpu_backend_available(GpuBackend::Norito));
     }
     #[cfg(any(not(feature = "fastpq-gpu"), fastpq_cuda_unavailable))]
     #[test]
     fn cuda_backend_support_is_disabled_without_compiled_runtime() {
-        assert!(!gpu_backend_supported_in_build(GpuBackend::Cuda));
+        assert!(!gpu_backend_available(GpuBackend::Cuda));
     }
     #[test]
     fn parse_override_accepts_cpu_gpu_auto() {
@@ -1152,41 +1058,6 @@ fn metal_available() -> bool {
     {
         false
     }
-}
-#[cfg(target_os = "macos")]
-fn macos_opencl_devices_present() -> bool {
-    if let Some(result) = macos_system_profiler_opencl_devices() {
-        return result;
-    }
-    if command_success("clinfo", &["-l"]) {
-        return true;
-    }
-    macos_ioreg_reports_accelerator()
-}
-#[cfg(target_os = "macos")]
-fn macos_system_profiler_opencl_devices() -> Option<bool> {
-    let output = run_command_capture(
-        "system_profiler",
-        &["SPOpenCLDataType", "-detailLevel", "mini"],
-    )?;
-    let lowered = output.to_lowercase();
-    if lowered.contains("no opencl devices") || lowered.contains("opencl software") {
-        return Some(false);
-    }
-    if lowered.contains("devices:") || lowered.contains("device type:") {
-        return Some(true);
-    }
-    None
-}
-#[cfg(target_os = "macos")]
-fn macos_ioreg_reports_accelerator() -> bool {
-    if let Some(output) = run_command_capture("ioreg", &["-l", "-w0", "-c", "IOAccelerator"]) {
-        let lowered = output.to_lowercase();
-        if lowered.contains("ioaccelerator") || lowered.contains("metalpluginclass") {
-            return true;
-        }
-    }
-    false
 }
 #[cfg(not(target_os = "macos"))]
 fn metal_available() -> bool {

@@ -1969,7 +1969,7 @@ impl<'m, 'p> Executor<'m, 'p> {
             } => {
                 if let Word::Slot(i, len, delta) = path.get(base)?.clone() {
                     let w = path.get(value)?.clone();
-                    let at = checked_offset(delta, i64::from(offset))?;
+                    let at = checked_offset(delta, offset)?;
                     self.write_slot(path, i, len, at, &w)?;
                     return Ok(Flow::Next);
                 }

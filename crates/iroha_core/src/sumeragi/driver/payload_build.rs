@@ -81,6 +81,13 @@ impl<T> PayloadBuild<T> {
         self.payload.is_some()
     }
 
+    /// Only a lend of this job's live, nonempty allocation identifies its completed output.
+    pub(in crate::sumeragi) fn owns_output(&self, payload: &PayloadBytes) -> bool {
+        self.payload
+            .as_ref()
+            .is_some_and(|original| std::ptr::eq(original.as_slice(), payload.as_slice()))
+    }
+
     /// Borrow the actual retained encoding for source/refund regressions.
     /// This grants no input, parent or publication authority.
     #[cfg(test)]
@@ -553,6 +560,11 @@ mod tests {
         assert!(job.is_completed());
         assert!(job.bytes.is_none());
         assert!(original.admitted_to(&budget));
+        assert!(job.owns_output(&original));
+        let mut copy = PayloadBytes::from_untrusted(original.as_slice().to_vec()).unwrap();
+        copy.admit(&budget).unwrap();
+        assert!(!job.owns_output(&copy));
+        drop(copy);
         let held = budget.reserved_bytes();
         let blocker = budget
             .try_reserve_bytes(budget.limit_bytes() - held)

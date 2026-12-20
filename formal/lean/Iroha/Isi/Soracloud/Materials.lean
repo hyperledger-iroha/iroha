@@ -46,9 +46,9 @@ def accepts (s : State) (d : Deployment) (b : Bundle) (action : ServiceAction) (
 
 /-- `apply_service_config_mutation` and its audit event. -/
 def config (a : AccountId) (x : Args) : Prog State Unit := do
-  requirePerm a manage
-  require (x.signed a) .verification
   let w ← view
+  require (serviceOp w a x.service .config) .unauthorized
+  require (x.signed a) .verification
   let n ← expect w.fam.next .policy
   let d ← expect (w.fam.deployment x.service) .notFound
   let b ← expect (w.fam.activeBundle d) .notFound
@@ -60,10 +60,10 @@ def config (a : AccountId) (x : Args) : Prog State Unit := do
 
 /-- `apply_service_secret_mutation` and its audit event. -/
 def secret (a : AccountId) (x : Args) : Prog State Unit := do
-  requirePerm a manage
-  require (x.value.isNone || x.encryption.supported) .policy
-  require (x.signed a) .verification
   let w ← view
+  require (serviceOp w a x.service .secret) .unauthorized
+  require (x.value.isNone || x.encryption.supported w.fam.svc.taira) .policy
+  require (x.signed a) .verification
   let n ← expect w.fam.next .policy
   let d ← expect (w.fam.deployment x.service) .notFound
   let b ← expect (w.fam.activeBundle d) .notFound
@@ -74,7 +74,7 @@ def secret (a : AccountId) (x : Args) : Prog State Unit := do
   setFam (step w.fam (putSecret d x n g) .secret n)
 
 def ConfigStep (a : AccountId) (x : Args) (w w' : W) : Prop :=
-  w.authz.holds a manage = true ∧ x.signed a = true ∧
+  serviceOp w a x.service .config = true ∧ x.signed a = true ∧
   ∃ n, w.fam.next = some n ∧ ∃ d, w.fam.deployment x.service = some d ∧
   ∃ b, w.fam.activeBundle d = some b ∧ ∃ g, addMax maxU64 d.configGen 1 = some g ∧
   (x.value.isSome = true ∨ (mapGet d.configs x.name).isSome = true) ∧
@@ -83,8 +83,8 @@ def ConfigStep (a : AccountId) (x : Args) (w w' : W) : Prop :=
   w' = { w with fam := step w.fam (putConfig d x n g) .config n }
 
 def SecretStep (a : AccountId) (x : Args) (w w' : W) : Prop :=
-  w.authz.holds a manage = true ∧
-  (x.value.isNone = true ∨ x.encryption.supported = true) ∧ x.signed a = true ∧
+  serviceOp w a x.service .secret = true ∧
+  (x.value.isNone = true ∨ x.encryption.supported w.fam.svc.taira = true) ∧ x.signed a = true ∧
   ∃ n, w.fam.next = some n ∧ ∃ d, w.fam.deployment x.service = some d ∧
   ∃ b, w.fam.activeBundle d = some b ∧ ∃ g, addMax maxU64 d.secretGen 1 = some g ∧
   (x.value.isSome = true ∨ (mapGet d.secrets x.name).isSome = true) ∧
@@ -139,7 +139,7 @@ theorem ok (a x v) (w w' : W) : (exec a x v).run w = .ok ((), w') ↔
     ConfigStep a { x with value := some v } w w' := config_ok _ _ _ _
 theorem within (a x v) : (exec a x v).Within Effects.tables := config_within _ _
 theorem authority {a x v} {w w' : W} (h : (exec a x v).run w = .ok ((), w')) :
-    w.authz.holds a manage = true ∧ x.signed a = true :=
+    serviceOp w a x.service .config = true ∧ x.signed a = true :=
   ⟨((ok ..).1 h).1, ((ok ..).1 h).2.1⟩
 theorem advance {a x v} {w w' : W} (h : (exec a x v).run w = .ok ((), w')) :
     ∃ d d', w.fam.deployment x.service = some d ∧ w'.fam.deployment d.service = some d' ∧
@@ -154,7 +154,7 @@ theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔
     ConfigStep a { x with value := none } w w' := config_ok _ _ _ _
 theorem within (a x) : (exec a x).Within Effects.tables := config_within _ _
 theorem authority {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
-    w.authz.holds a manage = true ∧ x.signed a = true :=
+    serviceOp w a x.service .config = true ∧ x.signed a = true :=
   ⟨((ok ..).1 h).1, ((ok ..).1 h).2.1⟩
 /-- The entry existed before and is gone afterwards; a required one cannot be removed. -/
 theorem removes {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
@@ -179,11 +179,11 @@ theorem ok (a x v) (w w' : W) : (exec a x v).run w = .ok ((), w') ↔
     SecretStep a { x with value := some v } w w' := secret_ok _ _ _ _
 theorem within (a x v) : (exec a x v).Within Effects.tables := secret_within _ _
 theorem authority {a x v} {w w' : W} (h : (exec a x v).run w = .ok ((), w')) :
-    w.authz.holds a manage = true ∧ x.signed a = true :=
+    serviceOp w a x.service .secret = true ∧ x.signed a = true :=
   ⟨((ok ..).1 h).1, ((ok ..).1 h).2.2.1⟩
 /-- Only a supported envelope is stored, and the secret generation advances by one. -/
 theorem advance {a x v} {w w' : W} (h : (exec a x v).run w = .ok ((), w')) :
-    x.encryption.supported = true ∧ ∃ d d', w.fam.deployment x.service = some d ∧
+    x.encryption.supported w.fam.svc.taira = true ∧ ∃ d d', w.fam.deployment x.service = some d ∧
       w'.fam.deployment d.service = some d' ∧ d'.secretGen = d.secretGen + 1 ∧
       w'.fam.seq = w.fam.seq + 1 := by
   have hs := (ok ..).1 h
@@ -197,7 +197,7 @@ theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔
     SecretStep a { x with value := none } w w' := secret_ok _ _ _ _
 theorem within (a x) : (exec a x).Within Effects.tables := secret_within _ _
 theorem authority {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
-    w.authz.holds a manage = true ∧ x.signed a = true :=
+    serviceOp w a x.service .secret = true ∧ x.signed a = true :=
   ⟨((ok ..).1 h).1, ((ok ..).1 h).2.2.1⟩
 theorem removes {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
     ∃ d d' b, w.fam.deployment x.service = some d ∧ (mapGet d.secrets x.name).isSome = true ∧
@@ -217,6 +217,7 @@ end DeleteSecret
 
 isi "iroha.instruction.v1::soracloud::SetSoracloudServiceConfig" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::SetSoracloudServiceConfig {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn apply_service_config_mutation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_material_generation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_service_config_set_provenance(",
@@ -235,6 +236,7 @@ isi "iroha.instruction.v1::soracloud::SetSoracloudServiceConfig" where
 
 isi "iroha.instruction.v1::soracloud::DeleteSoracloudServiceConfig" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::DeleteSoracloudServiceConfig {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn apply_service_config_mutation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_service_config_delete_provenance(",
     "crates/iroha_data_model/src/soracloud/fhe.rs::pub fn validate_required_service_materials("]
@@ -246,6 +248,7 @@ isi "iroha.instruction.v1::soracloud::DeleteSoracloudServiceConfig" where
 
 isi "iroha.instruction.v1::soracloud::SetSoracloudServiceSecret" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::SetSoracloudServiceSecret {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn apply_service_secret_mutation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_service_secret_set_provenance("]
   model := SetSecret.exec
@@ -256,6 +259,7 @@ isi "iroha.instruction.v1::soracloud::SetSoracloudServiceSecret" where
 
 isi "iroha.instruction.v1::soracloud::DeleteSoracloudServiceSecret" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::DeleteSoracloudServiceSecret {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn apply_service_secret_mutation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_service_secret_delete_provenance("]
   model := DeleteSecret.exec

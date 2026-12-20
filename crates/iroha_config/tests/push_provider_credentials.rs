@@ -193,16 +193,11 @@ fn ram_lfe_optional_table_rejects_redundant_enable_switch() {
 
 #[test]
 fn ram_lfe_hidden_program_material_is_required_by_the_schema() {
-    let table = r#"
-[torii.ram_lfe]
-
-[[torii.ram_lfe.programs]]
-program_id = "phone_retail"
-secret_hex = "0x01020304"
-signer_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544168B6CB894F84F"
-"#
-    .parse()
-    .expect("RAM-LFE TOML should be syntactically valid");
+    let mut table = ram_lfe_overlay();
+    ram_lfe_programs_mut(&mut table)[0]
+        .as_table_mut()
+        .unwrap()
+        .remove("hidden_program_hex");
     let error = base_reader()
         .with_toml_source(TomlSource::inline(table))
         .read_and_complete::<UserConfig>()
@@ -213,6 +208,34 @@ signer_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B38954416
         report.contains("missing field `hidden_program_hex`"),
         "{report}"
     );
+}
+
+#[test]
+fn ram_lfe_requires_mldsa87_for_signing_and_rejects_short_prf_secrets() {
+    use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair};
+
+    for algorithm in [Algorithm::Ed25519, Algorithm::MlDsa] {
+        let signer = KeyPair::try_from_seed(vec![0x5a; 32], algorithm).unwrap();
+        let literal = ExposedPrivateKey(signer.private_key().clone()).to_string();
+        let mut table = ram_lfe_overlay();
+        ram_lfe_programs_mut(&mut table)[0]["signer_private_key"] = Value::String(literal.clone());
+        let error = decode_ram_lfe_overlay(table)
+            .parse()
+            .expect_err("RAM-LFE only admits ML-DSA-87 signing");
+        let report = format!("{error:?}");
+        assert!(report.contains("signer_private_key must use ML-DSA-87"));
+        assert!(!report.contains(&literal), "private signing key leaked");
+    }
+    let mut table = ram_lfe_overlay();
+    let secret = "5a".repeat(31);
+    ram_lfe_programs_mut(&mut table)[0]["secret_hex"] = Value::String(secret.clone());
+    let error = base_reader()
+        .with_toml_source(TomlSource::inline(table))
+        .read_and_complete::<UserConfig>()
+        .expect_err("a 31-byte PRF secret is too short");
+    let report = format!("{error:?}");
+    assert!(report.contains("torii.ram_lfe"));
+    assert!(!report.contains(&secret), "private PRF secret leaked");
 }
 
 #[test]

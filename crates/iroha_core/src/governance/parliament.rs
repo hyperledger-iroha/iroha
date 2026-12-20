@@ -461,7 +461,8 @@ const CONTRACT_LIFECYCLE_REQUIRED_BODIES_V1: &[ParliamentBody] = &[
     ParliamentBody::PolicyJury,
 ];
 
-const SCCP_ROUTE_GOVERNANCE_REQUIRED_BODIES_V1: &[ParliamentBody] = &[
+/// The SCCP full track, before any contingent Confirmation Jury.
+pub(super) const SCCP_ROUTE_GOVERNANCE_REQUIRED_BODIES_V1: &[ParliamentBody] = &[
     ParliamentBody::RulesCommittee,
     ParliamentBody::AgendaCouncil,
     ParliamentBody::InterestPanel,

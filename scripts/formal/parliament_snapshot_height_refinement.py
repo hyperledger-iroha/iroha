@@ -10,6 +10,7 @@ from sumeragi_rust_source import _declaration, _source_code, read_body
 ROOT = Path(__file__).resolve().parents[2]
 ATTEMPT = "crates/iroha_core/src/governance/parliament_anonymous/restore.rs"
 WORLD = "crates/iroha_core/src/state/parliament_anonymous_tables.rs"
+PARAMETERS = "crates/iroha_data_model/src/parameter/parliament_ballot.rs"
 OUTPUT = ROOT / "formal/lean/ParliamentUpgrade/SnapshotHeightSource.lean"
 
 # Match both passes and all intervening guards, including bootstrap-authority caching
@@ -116,6 +117,13 @@ RULES = {
         }
     }
 
+    // The committed cap can change after admission. No V1 policy could have admitted
+    // more than this many live attempts, even if the index matches the tables.
+    if due.len() > usize::from(ParliamentBallotParametersV1::MAX_NONTERMINAL_ATTEMPTS) {
+        return Err(Invalid(
+            "the anonymous Parliament due index exceeds the V1 admission ceiling".to_owned(),
+        ));
+    }
     let mut accepted = BTreeSet::new();
     for (id, attempt) in attempts.iter() {
         if attempt.attempt().id != *id {
@@ -149,6 +157,16 @@ RULES = {
                 .to_owned(),
         ));
     }
+    if !uninstalled.contains(&"parliament_anonymous_attempts") {
+        use crate::governance::parliament_anonymous::{
+            ballot_capacity, world_pass::AnonymousPassWorldErrorV1 as PassError,
+        };
+        ballot_capacity::validated_parameters(cut).map_err(|error| match error {
+            PassError::Execution(original) => AnonymousTablesRestoreError::Authority(original),
+            other => Invalid(other.to_string()),
+        })?;
+    }
+    validate_sccp_proposals(cut, network_id)?;
     validate_runtime_enactments(cut, height)?;
     if let Some((assignment, _)) = registrations
         .iter()
@@ -158,6 +176,20 @@ RULES = {
             "a credential names the assignment {assignment:?}, which no anonymous Parliament attempt accepted"
         )));
     }
+    drop(accepted);
+    // The original holds one instruction. Even across different elections, a Network
+    // output can witness only one registration. History replay authenticates the hash.
+    let mut sources = BTreeSet::new();
+    for (_, record) in registrations.iter() {
+        let source = record.source;
+        let index = u32::try_from(source.input_index).map_err(|_| {
+            Invalid("credential source exceeds the Network input index range".to_owned())
+        })?;
+        if !sources.insert((source.height, index)) {
+            return Err(Invalid("two credentials name one signed input".to_owned()));
+        }
+    }
+    drop(sources);
     type StoredBoard<'a> = (&'a BallotScopeV1, &'a ParliamentBallotBoardRecordV1);
     let mut boards: BTreeMap<GovernanceAttemptId, Vec<StoredBoard<'_>>> = BTreeMap::new();
     for (scope, board) in stored_boards.iter() {
@@ -194,14 +226,11 @@ RULES = {
 
     let mut authority = None;
     for (id, attempt) in attempts.iter() {
-        let refuse = |error: AnonymousParliamentErrorV1| {
-            if error.is_local() {
-                AnonymousTablesRestoreError::Local(error)
-            } else {
-                Invalid(format!("anonymous Parliament attempt {id:?}: {error}"))
-            }
-        };
+        let refuse = |error| restore_attempt_refusal(id, error);
         attempt.validate(network_id).map_err(refuse)?;
+        attempt
+            .validate_restored_retry_v1(|previous| attempts.get(previous))
+            .map_err(refuse)?;
         if let ParliamentBallotPurposeV1::NetworkBootstrap(bootstrap) = attempt.purpose() {
             if authority.is_none() {
                 authority = crate::runtime::taira_parliament_bootstrap::purpose_authority(
@@ -287,6 +316,10 @@ def sources(root=ROOT):
         hit = _declaration(code, head, None, WORLD)
         end = code.index(";", code.index("=", hit.end())) + 1
         items[key] = text[hit.start():end]
+    text = (root / PARAMETERS).read_text()
+    code = _source_code(text)
+    hit = _declaration(code, "pub const MAX_NONTERMINAL_ATTEMPTS:", "ParliamentBallotParametersV1", PARAMETERS)
+    items["max_nonterminal"] = text[hit.start():code.index(";", hit.end()) + 1]
     return items
 
 
@@ -294,6 +327,7 @@ def generate(items=None):
     items = sources() if items is None else items
     patterns = {key: (rule[3], items[key]) for key, rule in RULES.items()}
     patterns.update({key: (rule, items[key]) for key, (_, rule) in CONSTANTS.items()})
+    patterns["max_nonterminal"] = ("pub const MAX_NONTERMINAL_ATTEMPTS: u16 = 16;", items["max_nonterminal"])
     values = capture(patterns)
     ops = {"<": "<", "<=": "≤", ">": ">", ">=": "≥", "!=": "≠", "==": "="}
     def op(name):
@@ -306,7 +340,13 @@ unsigned fields, erasing positions and timestamps. Every realized anchor inspect
 by the native method is represented. The full World gate binds the same attempt
 map to both validation passes, with separate observations for external services. -/
 -- Rust: {ATTEMPT}::pub(crate) fn validate_restored_height_v1(
+-- Rust: {ATTEMPT}::pub(crate) fn validate_restored_retry_v1<
 -- Rust: {WORLD}::pub(crate) fn validate_cut(
+-- Rust: {WORLD}::fn validate_sccp_proposals(
+-- Rust: {WORLD}::fn restore_attempt_refusal(
+-- Rust: {WORLD}::fn validate_runtime_enactments(
+-- Rust: {WORLD}::fn restore_digest_refusal(
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs::pub(crate) fn validated_parameters(
 -- Rust: {WORLD}::pub(crate) fn election_credentials(
 -- Rust: {WORLD}::pub(crate) fn derived_due_index(
 
@@ -432,11 +472,18 @@ structure WorldChecks (A : Type) where
   /-- Installation on the selected family in MEMBERS order. None is a local read failure. -/
   installed : Option (Fin 5 → Bool)
   registrations : Registrations
+  /-- Height and full Network input index projected from a boxed credential record. -/
+  registrationSource : Nat → Nat × Nat
   boards : List Board
   due : List (Nat × List Nat)
   receipts : List (Nat × Nat)
   accepted : A → List Nat
   terminal : A → Bool
+  /-- The retry validator observes the exact predecessor in the same immutable map. -/
+  retry : List (Nat × A) → A → Bool
+  /-- Observations of the same cut's live budgets, due index and proposal projection. -/
+  capacity : List (Nat × A) → List (Nat × List Nat) → Bool
+  sccpProposals : Nat → List (Nat × A) → Bool
   enactments : Nat → List (Nat × A) → List (Nat × Nat) → Bool
   chain : Nat
   purpose : A → Option BootstrapId
@@ -453,6 +500,13 @@ def derivedDue (w : WorldChecks A) (attempts : List (Nat × A)) : List (Nat × L
 
 def electionCredentials (r : Registrations) (accepted : List Nat) : Registrations :=
   accepted.filterMap fun a => (r.lookup a).map (fun value => (a, value))
+
+def registrationSources (w : WorldChecks A) : List (Nat × Nat) :=
+  w.registrations.map (fun pair => w.registrationSource pair.2)
+
+def sourcePositionsAdmitted (w : WorldChecks A) : Bool :=
+  decide (registrationSources w).Nodup &&
+    (registrationSources w).all (fun slot => decide (slot.2 < 2^32))
 
 def authorize (w : WorldChecks A) (network height : Nat) (a : A) (cached : Option BootstrapId) :
     Option (Option BootstrapId) := do
@@ -482,13 +536,17 @@ def validateWorldCut (cut network : Nat) (heights : A → StoredAttempt) (struct
     (w : WorldChecks A) (attempts : List (Nat × A)) : Bool :=
   let accepted := attempts.flatMap (fun pair => w.accepted pair.2)
   tablesAdmitted w attempts &&
+    decide (w.due.length ≤ 16) &&
     (attempts.all fun (key, a) => let st := heights a
       key == st.id && validate cut st.facts st.results st.certificate) &&
     w.due == derivedDue w attempts &&
-    w.enactments cut attempts w.receipts &&
+    ((w.installed.any fun has => !has 0 || w.capacity attempts w.due) &&
+      w.sccpProposals network attempts && w.enactments cut attempts w.receipts) &&
     (w.registrations.all fun pair => accepted.contains pair.1) &&
+    sourcePositionsAdmitted w &&
     (w.boards.all fun b => boardAdmitted cut (fun id => attempts.any (fun pair => pair.1 == id)) b) &&
-    checkWorldAttempts cut network structural w attempts none w.boards
+    checkWorldAttempts cut network (fun n a => structural n a && w.retry attempts a)
+      w attempts none w.boards
 
 end ParliamentUpgrade.SnapshotHeight
 """

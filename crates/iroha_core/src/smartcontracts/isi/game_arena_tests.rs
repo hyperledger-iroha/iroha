@@ -134,6 +134,8 @@ fn checked_pool_and_claim_recovery_reject_overflow_and_entitlement_changes() {
     claim.amount = quantity("7.49");
     assert!(check(&claim, "2.75").is_err());
     claim.amount = quantity("7.5");
+    claim.remaining = quantity("7.5");
+    check(&claim, "7.5").unwrap();
     claim.remaining = quantity("7.51");
     assert!(check(&claim, "7.51").is_err());
     claim.remaining = quantity("1.001");

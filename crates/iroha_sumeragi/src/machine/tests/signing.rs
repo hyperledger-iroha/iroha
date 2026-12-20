@@ -160,19 +160,22 @@ fn det_prepare_context_restart_reservation_alone_is_uncertified() {
     let mut h = H::new(4, pick::set_a(0));
     let block = h.block(0, b"durable reservation without any PrepareQC");
     let proposal = h.proposal(0, &block, None);
-    h.deliver(h.leader(0), WireMessage::Proposal(Box::new(proposal)));
-    let signer = refuse(&mut h);
-    h.exec_all();
-    let original = signer.prepares.lock().unwrap()[0].clone();
-    assert!(
-        !original.certified,
-        "a restarted durable Prepare reservation must not grant certified clock exemption"
+    h.deliver(
+        h.leader(0),
+        WireMessage::Proposal(Box::new(proposal.clone())),
     );
+    let signer = refuse(&mut h);
+    let hash = h.bh(&block);
+    let wall = Arc::new(std::sync::atomic::AtomicU64::new(100));
+    let out = h.exec(hash, due_outcome(&h, &block, wall.clone()));
+    assert_refused(&out, SigningKind::Prepare);
+    let original = signer.prepares.lock().unwrap()[0].clone();
     let durable = h.durable().unwrap();
     assert!(durable.prepare.is_some());
     assert!(durable.prepare_signature.is_none());
     assert!(durable.lock.is_none());
     signer.prepares.lock().unwrap().clear();
+    h.nonce = h.nonce.wrapping_add(1);
     let init = h.init(vec![(
         durable.key.clone(),
         RecordState::Present(durable.encode(&h.v.crypto).unwrap()),
@@ -190,6 +193,34 @@ fn det_prepare_context_restart_reservation_alone_is_uncertified() {
     assert!(signer.prepares.lock().unwrap().is_empty());
     assert!(core.mine.prepare.is_none());
     assert!(votes(&actions).is_empty());
+    h.core = core;
+    h.absorb(actions);
+
+    // Re-execute the original proposal after restart. The backend is available
+    // now, but the unsigned reservation cannot exempt the stale execution.
+    allow_identical_retry(&signer);
+    wall.store(101, Ordering::Relaxed);
+    h.deliver(h.leader(0), WireMessage::Proposal(Box::new(proposal)));
+    let out = h.exec(hash, due_outcome(&h, &block, wall));
+    let observed = signer.prepares.lock().unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].preimage, original.preimage);
+    assert!(
+        !observed[0].certified,
+        "a restarted durable Prepare reservation must not grant certified clock exemption"
+    );
+    assert!(out.iter().any(|action| matches!(
+        action,
+        Action::LocalFault(LocalFault::SigningFailed {
+            kind: SigningKind::Prepare,
+            error: SigningError::StaleExecution { .. },
+            ..
+        })
+    )));
+    assert_eq!(signer.attempts.lock().unwrap().len(), 1);
+    assert!(votes(&out).is_empty());
+    assert!(h.core.mine.prepare.is_none());
+    assert_eq!(h.durable().unwrap().prepare, durable.prepare);
 }
 
 fn assert_refused(actions: &[Action], kind: SigningKind) {

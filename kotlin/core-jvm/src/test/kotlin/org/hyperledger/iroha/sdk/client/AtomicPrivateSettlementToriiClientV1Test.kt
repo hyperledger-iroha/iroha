@@ -15,6 +15,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.security.KeyPairGenerator
+import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -413,8 +414,22 @@ class AtomicPrivateSettlementToriiClientV1Test {
         )
         for ((kind, verify) in cases) {
             val request = JsonEncoder.encode(vectors.objectField("${kind}_request")).toByteArray(StandardCharsets.UTF_8)
-            val response = JsonEncoder.encode(vectors.objectField("${kind}_response")).toByteArray(StandardCharsets.UTF_8)
+            val fields = vectors.objectField("${kind}_response")
+            val response = JsonEncoder.encode(fields).toByteArray(StandardCharsets.UTF_8)
             verify(response, request, network, digest)
+            if (kind == "proof") {
+                val encoded = fields.stringField("proof")
+                val proof = Base64.getDecoder().decode(encoded)
+                assertTrue(encoded.endsWith("=") && Base64.getEncoder().encodeToString(proof) == encoded)
+                // Keep the signed bytes intact and vary only their JSON representation.
+                val alternatives = listOf(proof.map { it.toInt() and 0xff }, encoded.removeSuffix("="))
+                for (alternative in alternatives) {
+                    val changed = JsonEncoder.encode(fields + ("proof" to alternative))
+                    assertFailsWith<IllegalStateException> {
+                        verify(changed.toByteArray(StandardCharsets.UTF_8), request, network, digest)
+                    }
+                }
+            }
             assertFailsWith<IllegalStateException> {
                 verify(response, request, network, substituted)
             }
@@ -922,7 +937,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
         "audit_policy" to emptyMap<String, Any?>(),
         "committee_authority" to emptyMap<String, Any?>(),
         "statement" to emptyMap<String, Any?>(),
-        "proof" to "opaque-proof",
+        "proof" to fixture.objectField("responses").objectField("committee_proof").stringField("proof"),
         "delta" to emptyMap<String, Any?>(),
         "audit_approvals" to emptyList<Any?>(),
         "audit_capsule_digest" to identifiers.stringField("payload_json"),

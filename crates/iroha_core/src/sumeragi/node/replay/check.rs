@@ -437,7 +437,8 @@ pub struct ReplayCheckInputs {
 ///
 /// # Errors
 /// See [`ReplayCheckError`]; in particular a State below the configured upgrade checkpoint is
-/// refused before anything executes.
+/// refused before anything executes. A nonempty State must carry a fresh snapshot claim
+/// with a certified successor in the copy. A previous replay's published State is refused.
 pub fn check_replay(
     inputs: ReplayCheckInputs,
     progress: &mut dyn FnMut(u64, u64),
@@ -502,6 +503,11 @@ fn check_replay_inner(
         ReplayCheckStart::Snapshot(restored)
     };
     let stored = as_height(kura.blocks_count());
+    if restored != 0 && restored >= stored {
+        return Err(ReplayCheckError::Destination(
+            "a snapshot start requires a successor in the copied store",
+        ));
+    }
     if stored == 0 {
         return Ok(ReplayCheckReport {
             start,
@@ -547,8 +553,9 @@ fn check_replay_inner(
             Err(error) => return Err(ReplayCheckError::Start(Box::new(error))),
         }
     } else {
-        prepare_restored(prepare_inputs, restored, isolated)
-            .map_err(|error| ReplayCheckError::Start(Box::new(error)))?
+        let (prepared, _) = prepare_restored(prepare_inputs, restored, isolated)
+            .map_err(|error| ReplayCheckError::Start(Box::new(error)))?;
+        prepared
     };
     let Prepared {
         blocks,

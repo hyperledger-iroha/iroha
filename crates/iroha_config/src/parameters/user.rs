@@ -4995,6 +4995,8 @@ pub struct FastpqProducer {
     /// Maximum nonempty complete-effect statements admitted before allocation.
     #[config(default = "defaults::zk::fastpq::PRODUCER_MAX_SOURCE_STATEMENTS")]
     pub max_source_statements: std::num::NonZeroU32,
+    /// Background-priority proof threads (unset = as many as the process-wide Rayon pool).
+    pub worker_threads: Option<NonZeroUsize>,
 }
 impl FastpqProducer {
     fn parse(self) -> actual::FastpqProducer {
@@ -5016,6 +5018,9 @@ impl FastpqProducer {
             max_native_steps: self.max_native_steps,
             max_source_entries: self.max_source_entries,
             max_source_statements: self.max_source_statements,
+            worker_threads: self
+                .worker_threads
+                .or(defaults::zk::fastpq::PRODUCER_WORKER_THREADS),
         }
     }
 }
@@ -5029,6 +5034,7 @@ mod fastpq_producer_policy_tests {
             max_native_steps: defaults::zk::fastpq::PRODUCER_MAX_NATIVE_STEPS,
             max_source_entries: defaults::zk::fastpq::PRODUCER_MAX_SOURCE_ENTRIES,
             max_source_statements: defaults::zk::fastpq::PRODUCER_MAX_SOURCE_STATEMENTS,
+            worker_threads: None,
         }
     }
     #[test]
@@ -5041,6 +5047,15 @@ mod fastpq_producer_policy_tests {
             actual.max_source_entries,
             actual::FastpqProducer::default().max_source_entries
         );
+    }
+    #[test]
+    fn producer_policy_keeps_the_configured_worker_count() {
+        assert_eq!(policy().parse().worker_threads, None);
+        let configured = FastpqProducer {
+            worker_threads: NonZeroUsize::new(3),
+            ..policy()
+        };
+        assert_eq!(configured.parse().worker_threads, NonZeroUsize::new(3));
     }
     #[test]
     fn producer_policy_rejects_unbounded_native_turns_and_zero_timers() {
@@ -12829,6 +12844,10 @@ pub struct SoracloudRuntimeInrou {
     #[config(default = "defaults::soracloud_runtime::INROU_ENABLED")]
     #[norito(default = "default_soracloud_runtime_inrou_enabled")]
     pub enabled: bool,
+    /// Enable local signed uploads to an already qualified Inrou store on Unix.
+    #[config(default = "defaults::soracloud_runtime::INROU_LIVE_PRESEED")]
+    #[norito(default = "default_soracloud_runtime_inrou_live_preseed")]
+    pub live_preseed: bool,
     /// Canonical slot uid of the locked local `iroha-inrou-{slot}` service account.
     #[norito(default)]
     pub portable_vm_uid: Option<NonZeroU32>,
@@ -12890,6 +12909,9 @@ pub struct SoracloudRuntimeInrou {
 fn default_soracloud_runtime_inrou_enabled() -> bool {
     defaults::soracloud_runtime::INROU_ENABLED
 }
+fn default_soracloud_runtime_inrou_live_preseed() -> bool {
+    defaults::soracloud_runtime::INROU_LIVE_PRESEED
+}
 fn default_soracloud_runtime_inrou_guest_image_max_bytes() -> NonZeroU64 {
     defaults::soracloud_runtime::INROU_GUEST_IMAGE_MAX_BYTES
 }
@@ -12920,6 +12942,7 @@ fn default_soracloud_runtime_inrou_stop_grace_ms() -> DurationMs {
 }
 impl_default!(SoracloudRuntimeInrou {
     enabled: defaults::soracloud_runtime::INROU_ENABLED,
+    live_preseed: defaults::soracloud_runtime::INROU_LIVE_PRESEED,
     portable_vm_uid: defaults::soracloud_runtime::INROU_PORTABLE_VM_UID,
     portable_vm_gid: defaults::soracloud_runtime::INROU_PORTABLE_VM_GID,
     trusted_guest_manifest_digest_hex: None,
@@ -12945,6 +12968,11 @@ impl_default!(SoracloudRuntimeInrou {
 });
 impl SoracloudRuntimeInrou {
     fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::SoracloudRuntimeInrou {
+        if self.live_preseed && (!self.enabled || !cfg!(unix)) {
+            emitter.emit(Report::new(ParseError::InvalidSoracloudConfig).attach(
+                "soracloud_runtime.inrou.live_preseed requires enabled Inrou hosting on Unix",
+            ));
+        }
         if self.guest_image_max_bytes.get()
             > defaults::soracloud_runtime::INROU_GUEST_IMAGE_MAX_BYTES_LIMIT
         {
@@ -13189,6 +13217,7 @@ impl SoracloudRuntimeInrou {
         ));
         actual::SoracloudRuntimeInrou {
             enabled: self.enabled,
+            live_preseed: self.live_preseed,
             portable_vm_uid: self.portable_vm_uid,
             portable_vm_gid: self.portable_vm_gid,
             trusted_guest_artifact,
@@ -18372,11 +18401,11 @@ impl ToriiRamLfe {
 pub struct ToriiRamLfeProgram {
     /// On-chain RAM-LFE program identifier.
     pub program_id: String,
-    /// Hidden derivation secret encoded as hex.
+    /// Hex-encoded hidden derivation secret drawn from at least 32 random bytes.
     pub secret_hex: RamLfeSecret,
     /// Norito-encoded hidden BFV RAM-FHE program as exact `0x`-prefixed lowercase hex.
     pub hidden_program_hex: iroha_crypto::HiddenRamFheProgram,
-    /// Private key used to sign receipts for this program.
+    /// ML-DSA-87 private key used to sign receipts and openings for this program.
     pub signer_private_key: PrivateKey,
     /// Optional receipt TTL expressed in milliseconds.
     pub receipt_ttl_ms: Option<DurationMs>,
@@ -18452,10 +18481,20 @@ impl ToriiRamLfeProgram {
             );
             return None;
         }
-        if let Err(err) = KeyPair::from_private_key(self.signer_private_key.clone()) {
+        let signer = match KeyPair::from_private_key(self.signer_private_key.clone()) {
+            Ok(signer) => signer,
+            Err(err) => {
+                emit_torii_config_error(
+                    emitter,
+                    format!("invalid torii.ram_lfe.programs[{index}].signer_private_key: {err}"),
+                );
+                return None;
+            }
+        };
+        if iroha_crypto::ram_lfe::require_attestation_key(signer.public_key()).is_err() {
             emit_torii_config_error(
                 emitter,
-                format!("invalid torii.ram_lfe.programs[{index}].signer_private_key: {err}"),
+                format!("torii.ram_lfe.programs[{index}].signer_private_key must use ML-DSA-87"),
             );
             return None;
         }
@@ -23167,13 +23206,16 @@ impl SorafsProviderIngestFinalizedArchiveConfig {
             );
             valid = false;
         }
-        let estimated_record_bytes = u64::try_from(self.max_total_orders_per_anchor)
+        // The archive meters the actual canonical bytes of every assigned row before
+        // duplicating it into provider projections. The per-request upper estimate
+        // protects page delivery without reserving a maximum-size row for every order.
+        let estimated_page_bytes = u64::try_from(self.max_page_rows)
             .ok()
             .and_then(|rows| rows.checked_mul(MAX_ESTIMATED_ARCHIVE_ROW_BYTES));
-        if estimated_record_bytes.is_none_or(|bytes| bytes > self.max_record_bytes.0) {
+        if estimated_page_bytes.is_none_or(|bytes| bytes > self.max_record_bytes.0) {
             emit(
                 emitter,
-                "sorafs.storage.provider_ingest_runtime.finalized_archive aggregate provider/order capacity must fit max_record_bytes",
+                "sorafs.storage.provider_ingest_runtime.finalized_archive maximum page capacity must fit max_record_bytes",
             );
             valid = false;
         }
@@ -29861,11 +29903,16 @@ impl SorafsEvidenceViewerAuditScheduleConfig {
         }
     }
 }
+mod sorafs_recovery;
+pub use sorafs_recovery::SorafsRecoveryIssuer;
+
 /// User-level native repair worker and transaction-forwarder configuration.
 #[derive(Debug, ReadConfig, Clone, norito::JsonDeserialize)]
 pub struct SorafsRepair {
     /// Account-authenticated remote repair reader.
     pub source: Option<SorafsRepairSource>,
+    /// Independent authorized issuer for designated lost original replicas.
+    pub recovery: Option<SorafsRecoveryIssuer>,
     /// Enable native repair processing.
     #[config(default = "defaults::sorafs::repair::ENABLED")]
     pub enabled: bool,
@@ -29886,6 +29933,7 @@ impl Default for SorafsRepair {
     fn default() -> Self {
         Self {
             source: None,
+            recovery: None,
             enabled: defaults::sorafs::repair::ENABLED,
             claim_ttl_secs: defaults::sorafs::repair::CLAIM_TTL_SECS,
             heartbeat_interval_secs: defaults::sorafs::repair::HEARTBEAT_INTERVAL_SECS,
@@ -29956,6 +30004,16 @@ impl SorafsRepair {
         });
         actual::SorafsRepair {
             source,
+            recovery: self.recovery.and_then(|issuer| match issuer.parse() {
+                Ok(issuer) => Some(issuer),
+                Err(reason) => {
+                    emitter.emit(
+                        Report::new(ParseError::InvalidSorafsConfig)
+                            .attach(format!("sorafs.repair.recovery.{reason}")),
+                    );
+                    None
+                }
+            }),
             enabled: self.enabled,
             claim_ttl_secs: self.claim_ttl_secs,
             heartbeat_interval_secs: self.heartbeat_interval_secs,
@@ -30079,6 +30137,7 @@ mod sorafs_repair_gc_tests {
     fn sorafs_repair_parse_rejects_unsafe_values_without_clamping() {
         let invalid = SorafsRepair {
             source: None,
+            recovery: None,
             enabled: true,
             claim_ttl_secs: 0,
             heartbeat_interval_secs: 0,

@@ -1470,20 +1470,25 @@ fn framed_decode_requires_exact_canonical_size_and_content() {
     // Give the actual layered decoder a complete, valid payload but a
     // smaller claimed original frame. Neither an overrun nor a trailing
     // byte can satisfy the streaming comparison.
-    let error =
-        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &wire[..wire.len() - 1])
-            .unwrap_err();
+    let error = decode_framed_versioned_signed_block_inner(
+        wire[0],
+        &wire[1..],
+        &wire[..wire.len() - 1],
+        None,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("canonical"), "{error}");
     let mut longer = wire.clone();
     longer.push(0);
     assert!(matches!(
-        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &longer),
+        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &longer, None),
         Err(NoritoFrameError::NonCanonicalEncoding)
     ));
     let mut wrong_identity = wire.clone();
     wrong_identity[0] ^= 1;
     assert!(
-        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &wrong_identity,).is_err(),
+        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &wrong_identity, None)
+            .is_err(),
         "equal byte count never substitutes for exact canonical equality"
     );
     // The other source has the same extent, version and a valid checksum of its
@@ -1494,7 +1499,7 @@ fn framed_decode_requires_exact_canonical_size_and_content() {
     let checksum = norito_crc64(&different[payload_start..]);
     different[32..40].copy_from_slice(&checksum.to_le_bytes());
     assert!(matches!(
-        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &different),
+        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &different, None),
         Err(NoritoFrameError::NonCanonicalEncoding)
     ));
 }
@@ -1531,7 +1536,7 @@ fn framed_decode_preserves_metered_count_and_comparison() {
                         norito::verify_exact_canonical_frame(&block, frame)?;
                         block
                     } else {
-                        decode_framed_versioned_signed_block_inner(wire[0], frame, &wire)?
+                        decode_framed_versioned_signed_block_inner(wire[0], frame, &wire, None)?
                     };
                     assert_eq!(decoded, block);
                     Ok(())

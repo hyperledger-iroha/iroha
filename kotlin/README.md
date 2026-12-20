@@ -11,9 +11,10 @@ APIs using the JDK 21 toolchain. Run the Norito consumer suite with:
 ```
 
 Account and public-key admission requires the ABI-34 `connect_norito_bridge`
-native library, including `nativeValidateAccountAddressCanonical`. The native
-address parser admits exactly 50 commitment bytes and returns them unchanged.
-Constructing an ID from a key or policy separately validates the supplied keys.
+native library. `nativeValidateAccountAddressCanonical` checks the exact 50-byte
+account ID. A single-key ID may name any nonzero curve byte because its digest
+is opaque. Construction from a controller checks the policy and admits each
+key through `nativeAdmitAccountPublicKey` before deriving the ID.
 Parsing an ID alone establishes no control over the account. Missing native
 admission returns `ERR_NATIVE_BRIDGE_UNAVAILABLE`; account literals must be exact
 I105 strings without surrounding whitespace. For host tests, set
@@ -28,16 +29,31 @@ a proposal can be drafted. `release_stranded` uses the native account codec for
 its recipient. The node still authenticates live network identity, authority,
 committee/bootstrap evidence and committed state at admission and enactment.
 
-`AnonymousBallotToriiClientV1` (from `HttpClientTransport.newAnonymousBallotToriiClientV1()`)
+`HttpClientTransport.draftAnonymousParliamentInstructionV1` takes a
+`ParliamentApiV1.AnonymousDraft` kind, public instruction JSON, the corresponding
+compact Norito frame from the wallet (for enrollment, `registration.nrt`) and
+canonical account authentication. The SDK checks the wire ID and the exact
+bytes before returning a draft. Runtime upgrades use their own signed creator.
+Keep voter secrets local. Choices and tallies are public, and the network
+origin may be visible.
+
+`AnonymousBallotToriiClientV1` (from `HttpClientTransport.newAnonymousBallotToriiClientV1(ballotExecutor)`)
 covers the three anonymous Parliament routes
 (`specs/parliament_private_ballot_design.md` sections 6 and 12.3).
 `submitAnonymousBallot` posts a wallet-produced canonical envelope frame
 (at most 262,144 bytes) to `/v1/gov/anonymous-ballots` over HTTPS with only
-`Content-Type: application/x-norito`: no configured header, canonical
-authentication, observer or telemetry. Its empty `202` means the node handled
-the ballot, not finalized acceptance. `getAnonymousBallotBoard` (64-byte scope,
+`Content-Type: application/x-norito`. It omits all configured headers and
+canonical authentication and bypasses account observers and telemetry.
+An empty `202` means the node handled the ballot. Check the public board
+for inclusion. `getAnonymousBallotBoard` (64-byte scope,
 1 MiB bound) and `getAnonymousParliamentAttempt` (32-byte id, 16 MiB bound) are
-public reads returning raw canonical Norito bytes. Refusals are
+public reads returning raw canonical Norito bytes. Both use only the Norito
+media type in `Accept` and omit all configured headers. All three requests
+require HTTPS unless the client explicitly permits local development HTTP.
+The factory requires a separate executor and rejects the account executor.
+Use `AnonymousBallotToriiClientV1.builder()` for a client with its own default
+executor. An injected executor must use a separate connection pool and
+omit cookies, credentials and identifying telemetry. Refusals are
 `AnonymousBallotToriiExceptionV1` with the status and stable code. The SDK does
 not prove, stamp or decode ballots.
 
@@ -505,21 +521,29 @@ the instruction commits; only a receipt read from committed WSV state uses
 `settled`. The parser also retains the exact `disconnected`, `expired`, and
 `replaced` lifecycle values.
 
-Encrypted RAM-LFE is unavailable: the diagnostic exact-lift BFV profile must be
-replaced before production activation. `RamLfeExecuteResponse` represents
-ciphertext and an execution receipt; it never supplies a plaintext opening.
-Identifier requests require an independently authenticated opening bound to the
-same execution. The parser rejects the retired execute `output_opening` field.
-Local `encryptInput` and plaintext request factories throw
-`RamLfeEncryptionUnavailableException` with code `ram_lfe_encryption_unavailable`
-before processing input. Seed overrides and the insecure encryptor are absent
-from the shipped JAR. JSON and Norito accept only the three exact backend tags
-and `signed`/`proof`; accepting metadata does not activate either encrypted backend.
+The active RAM-LFE backend uses HKDF-SHA3-512. The authenticated owner sends a
+normalized input and a fresh private 32-byte nonce to Torii. Torii sees that input.
+`RamLfeExecuteResponse` carries the opaque output and execution receipt. Both BFV
+profiles remain diagnostic only. Reading their metadata does not enable encrypted
+evaluation.
+
+Select the active policy independently before calling
+`RamLfeExecuteResponse.verifyResolverSignature` or
+`IdentifierResolutionReceipt.verifyResolverAttestation`. The latter also requires
+the intended network. Both use the native bridge to check a pure ML-DSA-87
+signature over the statement domain, a zero byte and the complete compact
+Norito payload. They fail closed if the bridge is unavailable. The resolver and
+opening keys must both be ML-DSA-87. For `phone#retail` an independent ML-DSA-87
+attestor signs `PhoneRetailCanonicalityPayloadV1.attestationMessage()` with an empty
+FIPS context and no prehash. Torii and Core check the original opening, phone
+attestation and ledger state separately. Resolver verification alone grants no
+claim or account authority.
 
 Identifier resolve/claim-receipt and RAM-LFE execute/receipt-verify calls require a per-call
 `ToriiCanonicalRequestAuth` and `ClientConfig.localSigningContext`. The auth context accepts a
 `RequestSigner` callback; applications retain ownership of software, hardware, or remote keys.
-Use `RequestSigner.ed25519(privateKey)` for a JCA Ed25519 signer. The SDK builds the exact
+The caller's request signature is separate from the resolver attestation.
+Use `RequestSigner.ed25519(privateKey)` for an Ed25519 caller. The SDK builds the exact
 canonical message, rejects empty, all-zero or oversized callback signatures, and propagates
 signing failures without retrying. Auth contexts do not expose private-key properties.
 Every auth context also carries the signer's canonical public-key bytes without an algorithm
@@ -530,8 +554,9 @@ fresh timestamp and nonce for every request. An explicit `timestampMs`/`nonce`
 pair is single-use: a second signing attempt fails locally with
 `IllegalStateException` instead of sending a replay that Torii would reject.
 The transport signs the exact
-POST path and body once, rejects caller-supplied canonical headers, and requires a claim-receipt
-path account to be the same exact canonical I105 account as the signer.
+POST path and body once and rejects caller-supplied canonical headers. The identifier
+policy owner authenticates the request. The claim-receipt path identifies the
+beneficiary, who can differ from the owner.
 For a local development node, call
 `ClientConfig.Builder.setAllowLocalDevelopmentHttp(true)` to allow http only when the base URL host is
 loopback (`127.0.0.0/8`, `::1`, `localhost`) or a private IPv4 address (`10.0.0.0/8`, `172.16.0.0/12`,
@@ -553,35 +578,99 @@ sequence advances. Encode the encrypted record for the Android radio transport a
 before calling `open`. Temporary plaintext buffers are wiped, and closing the session destroys
 its owned keys. Radio/device lifecycle qualification is separate from the host protocol tests.
 
-Nexus app requests and results are immutable values. Constructors snapshot keys, payloads,
+Nexus app requests and results are immutable values. `buildTransferDraft` resolves an omitted
+`ttlMs` to 100,000 ms. The returned draft input records the exact creation time and lifetime
+used for signing, including automatic defaults. Constructors snapshot keys, payloads,
 metadata and scopes; byte accessors return owned copies and collections reject mutation.
 `NexusSignableTransaction(payloadBytes, authority, signingPublicKey)` derives `payloadHashHex`
 from its exact owned payload. SORA Nexus uses only the canonical `ed25519` algorithm. Create a new
 value to change authority or signing context. Transfer receipts snapshot nested JSON status
 and bind their hash to the exact signed transaction; admission alone does not establish Applied.
 
+After a Nexus submission attempt, `NexusAppError.transactionHashHex` identifies
+the local transaction to reconcile, even when the response was lost or carried
+a different hash. Check that identity before signing a replacement. The hash
+alone does not prove admission. A delegated client must return HTTP `202`
+without a rejection code. When final status is requested, the facade checks
+and retains the same global, state-resolved `Applied` observation. The polling
+budget starts after admission and includes time spent inside the delegated
+waiter. The facade cancels a pending future on timeout and discards a late
+result if the waiter blocked before returning its future.
+An interrupted caller skips dispatch if the interrupt is already set. During
+an admission or status wait, interruption stops the local wait and preserves
+the thread's interrupt flag. A submission may already have reached Torii.
+Reconcile the local hash before deciding whether to submit again.
+
 If `submitTransaction` cannot obtain an authoritative admission result, it fails with
 `AmbiguousTransactionSubmissionException`. Use its `hashHex` or `reconcileWith(client)` to query
-pipeline status. The exact binary endpoint accepts only HTTP `202`; any other non-ambiguous HTTP
-response fails with `TransactionSubmissionHttpException`, retaining the hash, status, reject code,
-and bounded response detail. Never resend the same signed bytes. `RetryPolicy` applies only to
+pipeline status. An external binary submission requires HTTP `202` and exactly one each of
+`x-iroha-entrypoint-hash` and `x-iroha-signed-transaction-hash`, both equal to the local hash.
+Missing or conflicting identities, contradictory rejection codes, redirects, and a reported
+final URI that conflicts with the submission URI leave admission ambiguous. This also
+applies to HTTP errors from a redirected or different destination and to missing, invalid
+or informational HTTP statuses.
+This transport returns the receipt body as raw bytes. It does not verify the receipt's
+hash fields or authenticate its signer. Other non-ambiguous HTTP responses fail with
+`TransactionSubmissionHttpException`, retaining the hash, status, reject code and bounded
+response detail. Never resend the same signed bytes. `RetryPolicy` applies only to
 caller-managed replay-safe reads, and configured pending queues are explicit local staging:
 submission neither fills nor drains them.
 
+If an `HttpClientTransport` failure observer throws, the original error remains
+available to the caller and to subsequent observers. Observer failures are
+attached as suppressed exceptions. A request or status observer that aborts a
+poll completes the wait exceptionally even when its deadline is disabled.
+
+Within one JVM, handles to the same file or directory coordinate enqueues and drains.
+Both queues decode the whole batch before removing records, so a read or decode failure
+leaves the batch available for recovery. The file queue separates a complete final
+record missing its newline before appending. An incomplete tail blocks the append and
+leaves the file intact. The directory queue writes to a temporary file and requires
+an atomic move in the same directory to publish a complete record. Published names
+use `pending-`, exactly 20 ASCII decimal digits and `.bin`. The queue rejects alternate
+numeric spellings to keep each sequence unambiguous. Use a single process per backing
+path. A crash or an I/O failure can still interrupt removal of multiple files.
+
 Public pipeline status contains only the canonical transaction hash—exactly
 `[0-9a-f]{63}[13579bdf]`, including the Iroha `HashOf` marker—closed status kind,
-optional committed height, read scope, and resolution source. The parser rejects rejection
-text, diagnostics, trigger completions, batch outcomes, unknown kinds, and noncanonical
-metadata. Status scope is exactly `local` or `global`; `auto` is not a first-release value, and
-`waitForTransactionStatus(...)` always requests `global`. Transaction-hash request values,
+optional positive `u64` block height, read scope, and resolution source. A state-resolved
+`Applied` requires a height. Queue and cache observations of `Applied` may omit the height
+and remain pending. The parser rejects fractions, exponent notation, and out-of-range heights.
+It also rejects diagnostic or rejection text, trigger completions, batch outcomes, unknown
+kinds, and noncanonical metadata. Status scope is exactly `local` or `global`. The SDK rejects
+`auto`, and `waitForTransactionStatus(...)` always requests `global`. Transaction-hash request values,
 status responses, and Torii receipt headers are never trimmed, case-folded, prefix-stripped, or
-decoded from byte-shaped values. Status reads accept only an exact HTTP `200` envelope or `404`
-not-found response; `202` and `204` are protocol errors. State-resolved `Rejected` and `Expired`
-are the only failures; every other non-success status remains progress. Negative polling
-intervals and timeouts are rejected rather than clamped. Detailed transaction reads require an involved account or operator to send a
-one-shot canonical signed `FindTransactions` query bound to the exact genesis-derived
-`NetworkId`; Kotlin intentionally exposes no details helper until its generated signed-query
-surface supports that contract.
+decoded from byte-shaped values. Status reads reject redirects and conflicting response URIs.
+Polling requires one `application/json` content type on HTTP `200` responses
+and rejects observations carrying `x-iroha-reject-code` on that status.
+An HTTP `404` counts as a pending observation
+only for an `application/json` error envelope of at most 4,096 bytes with code
+`pipeline_transaction_status_not_found` and matching `hash` and `global` scope in
+`details.pipeline_transaction_status_not_found`. Other responses fail the wait.
+Only state-resolved `Applied`, `Rejected` and `Expired` end polling. Queue and cache
+observations remain progress.
+
+`PipelineStatusOptions.timeoutMillis` covers the entire wait, including pending requests and
+polling intervals. Zero expires before dispatch and `null` disables the deadline. A timeout or
+cancellation stops the current read and any scheduled retry. A zero polling interval schedules
+each retry immediately so even a synchronously completing transport returns a cancellable wait.
+The deadline runs separately so it can expire while a retry or its observer is blocked.
+Negative intervals and timeouts are rejected. Detailed transaction reads require an involved
+account or operator to send a one-shot canonical signed `FindTransactions` query bound to the
+exact genesis-derived `NetworkId`. Kotlin intentionally exposes no details helper until its
+generated signed-query surface supports that contract.
+
+### Connect queue journal
+
+`ConnectQueueJournal` reads fixed-width Norito records with flags set to zero.
+It rejects corrupt files and unsupported layout flags on read. It counts
+the entire Norito envelope against
+`JournalConfiguration.maxBytesPerQueue`. An append that exceeds this limit
+on its own throws `ConnectJournalException` and leaves the stored queue
+unchanged. The journal removes expired entries before evicting older live
+entries. An empty `popOldest` also persists any expiry removals.
+Handles in one JVM coordinate reads, appends and pops for the same session
+and direction. Use a single process per journal.
 
 ### DA commitment and pin-intent proofs
 
@@ -1162,6 +1251,19 @@ payload. Use `getFeeSponsorProgram(programId, canonicalAuth)` to inspect one
 exact lifecycle record before selecting its revision. Contract/IVM drafts must
 include a positive gas bound in the intent.
 
+Fee quotes share one deadline across signing, HTTP, response processing and
+capacity retries. The budget is the configured request timeout capped at 15
+seconds, with 15 seconds for a zero timeout. A signer or observer can block
+its own thread. The transport receives only the time left after signing and
+request observers. The client checks the deadline again before accepting the
+quote. The client checks for redirects and conflicting response URIs on fee
+quotes and sponsor program lookups, including errors, before considering any
+retry. Successful responses on either route cannot carry `x-iroha-reject-code`.
+Only HTTP 429 permits a retry, with fresh authentication and at most
+four attempts. A blocked retry leaves both quote and transaction status deadlines active.
+When the quote expires during a retry, the client reports the last HTTP 429.
+Explicit timestamp and nonce pairs allow one attempt.
+
 The metadata keys `fee_sponsor`, `gas_asset_id`, and `gas_limit` are retired and
 rejected. A sponsor rejection never falls back to charging the authority.
 
@@ -1330,8 +1432,10 @@ NativePaymentSession.open(
 ```
 
 Pass the complete SettleAtomic intent and fee policy as Norito JSON bytes.
-Use try-with-resources in Java. Cancelling the future signals observation and
-leaves accepted work with the executor until native teardown. `resume` keeps
+Use try-with-resources in Java. When cancellation wins, the future requests
+native observation cancellation once before running dependent callbacks.
+The executor retains accepted work until native teardown. A payment may already
+have reached the ledger, so check the original identity with `recover`. `resume` keeps
 the existing transaction identity and `recover` only observes it. Only `submit`
 with `retryRejectedStep` can authorize a replacement after authenticated rejection.
 Each submit can sign at most one new transaction. The payment retains up to

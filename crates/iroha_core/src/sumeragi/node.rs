@@ -703,8 +703,8 @@ fn prepare_with_checkpoint_writer_inner(
         .defer_derived_persistence_for_startup_replay()
         .map_err(NodeError::Input)?;
     let replay_started = std::time::Instant::now();
-    let mut prepared = if restored == 0 {
-        prepare_genesis(inputs, None)?
+    let (mut prepared, authenticated_floor) = if restored == 0 {
+        (prepare_genesis(inputs, None)?, None)
     } else {
         prepare_restored(inputs, restored, None)?
     };
@@ -817,6 +817,14 @@ fn prepare_with_checkpoint_writer_inner(
         // This derived local projection has always been best-effort. Its failed
         // baseline stays invalid so the next publication captures the full World.
         iroha_logger::warn!(%error, "tiered-state: failed to persist final startup snapshot");
+    }
+    // No runner or incoming request can open a new lane store on this private owner.
+    // Missing proof or a busy reader postpones cleanup without impeding startup.
+    if let Some(floor) = authenticated_floor
+        && let Err(error) =
+            super::lanes::store::retirement::reclaim_after_restore(state, lane_stores, floor)
+    {
+        iroha_logger::warn!(%error, "retaining lane history until the next verified restore");
     }
     iroha_logger::info!(
         stored_height = stored,
@@ -972,26 +980,45 @@ fn prepare_restored(
     inputs: PrepareInputs,
     height: u64,
     isolated_source: Option<IsolatedSource>,
-) -> Result<Prepared, NodeError> {
+) -> Result<
+    (
+        Prepared,
+        Option<crate::state::upgrade_checkpoint::UpgradeCheckpointV1>,
+    ),
+    NodeError,
+> {
     // Under the keyed commitment a decoded State is still a claim (§16.5). With the node's
     // configuration installed, rebuild its complete selected schema and require the parent
     // State root that the certified successor of its tip binds, before anything is built
     // from it or replayed onto it. Nonempty LtHash snapshots are refused by the decoder:
     // a World-only root cannot authenticate the State-level fields.
-    inputs
+    let authenticated = inputs
         .state
         .authenticate_restored_keyed_state()
         .map_err(|reason| state_root_error(height, reason))?;
+    // An earlier replay can leave a valid published prefix on this temporary
+    // State. It cannot supply evidence of a snapshot start on a later check.
+    if isolated_source.is_some()
+        && !authenticated
+        && !cfg!(all(test, sumeragi_core_mutation = "HC899"))
+    {
+        return Err(NodeError::Input(
+            "isolated replay requires a fresh authenticated snapshot claim".into(),
+        ));
+    }
     // A local snapshot signature authenticates bytes, not consensus State. Only
     // the verified complete claim may advance the durable history boundary.
     // This also applies to a copied-store replay without adoption configuration.
-    if let Some(boundary) = crate::runtime::checkpoint::history_boundary(
+    let restored_boundary = crate::runtime::checkpoint::history_boundary(
         &inputs.state.world_view(),
         inputs
             .state
             .latest_block_creation_time_ms_fast()
             .unwrap_or(0),
-    ) {
+    );
+    if (authenticated || cfg!(all(test, sumeragi_core_mutation = "HC898")))
+        && let Some(boundary) = restored_boundary
+    {
         inputs
             .state
             .kura()
@@ -1041,7 +1068,14 @@ fn prepare_restored(
         .ok_or_else(|| {
             NodeError::Input("the restored State has no native tip at its height".into())
         })?;
-    assemble_prepared(
+    // A nonempty in-memory State can reach this path with no snapshot claim.
+    // Only this boot's authenticated checkpoint may release physical history.
+    let authenticated_floor = restored_boundary.filter(|floor| {
+        (authenticated || cfg!(all(test, sumeragi_core_mutation = "HC875")))
+            && isolated_source.is_none()
+            && floor.height <= height
+    });
+    let prepared = assemble_prepared(
         inputs,
         &StartupIdentity {
             instance,
@@ -1052,7 +1086,8 @@ fn prepare_restored(
         },
         (height, applied.core_hash()),
         isolated_source,
-    )
+    )?;
+    Ok((prepared, authenticated_floor))
 }
 
 // Everything after the applied cut is known: native availability, block, lane and context
@@ -1084,7 +1119,9 @@ fn assemble_prepared(
     #[cfg(all(test, sumeragi_core_mutation = "HC21"))]
     let kura = Kura::blank_kura_for_testing();
     let chain_id = state.chain_id_ref().to_string();
-    let crypto = Arc::new(BlsCrypto::new());
+    let crypto = Arc::new(BlsCrypto::with_availability_pool(
+        state.pipeline_parallelism().pool(),
+    ));
     let shared: SharedCrypto = crypto.clone();
     let availability = Arc::new(
         super::runtime_availability::NativeGlobalAvailability::new(
@@ -1212,6 +1249,12 @@ fn assemble_prepared(
 }
 
 impl Prepared {
+    /// Lend only the replayed owners to the driver restart fixture before any network I/O.
+    #[cfg(feature = "iroha-core-tests")]
+    pub fn replayed_sources_for_test(&self) -> (&State, &KuraBlockStore) {
+        (&self.state, &self.blocks)
+    }
+
     /// Bind `SoraFS` capture after startup reconciliation and before consensus can advance.
     ///
     /// # Errors
@@ -1282,7 +1325,9 @@ impl Prepared {
         let _startup = node_gate
             .enter()
             .ok_or(NodeError::Driver(super::driver::DriverError::StorageClosed))?;
-        executor.attach_queue(Arc::clone(&queue));
+        executor
+            .attach_queue(Arc::clone(&queue))
+            .map_err(|error| NodeError::Input(error.into()))?;
         let shared: SharedCrypto = crypto.clone();
         // Records of the node's keys.
         let key =
@@ -1773,7 +1818,7 @@ mod tests {
     };
     use iroha_data_model::{
         isi::Log,
-        transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionEntrypoint},
+        transaction::{FeePaymentIntent, TransactionEntrypoint},
     };
     use iroha_genesis::{GenesisBuilder, GenesisTopologyEntry};
     use iroha_model_base::{chain::ChainId, peer::PeerId};
@@ -2513,27 +2558,28 @@ mod tests {
         submit_as(chain, validators, &ALICE_KEYPAIR, message)
     }
 
-    /// [`submit`] signed by `key`'s account.
-    fn submit_as(
+    /// Quote before signing, including the controller write on the first use
+    /// of a single-key account. This helper does not enqueue or wake the node.
+    fn accepted_log_as(
         chain: &NodeTestChain,
-        validators: &[Validator],
+        state: &State,
         key: &KeyPair,
         message: &str,
-    ) -> HashOf<TransactionEntrypoint> {
-        submit_instruction(
+    ) -> AcceptedTransaction<'static> {
+        accepted_instruction(
             chain,
-            validators,
+            state,
             key,
             Log::new(Level::INFO, message.to_owned()).into(),
         )
     }
 
-    fn submit_instruction(
+    fn accepted_instruction(
         chain: &NodeTestChain,
-        validators: &[Validator],
+        state: &State,
         key: &KeyPair,
         instruction: InstructionBox,
-    ) -> HashOf<TransactionEntrypoint> {
+    ) -> AcceptedTransaction<'static> {
         let network_id = NetworkId::from_genesis_hash(chain.genesis.hash());
         let builder = TransactionBuilder::new(
             network_id,
@@ -2544,11 +2590,7 @@ mod tests {
         // Quote the original payload against the actual committed parent, then put
         // its exact native bounds into the payload before the submitted signature.
         let draft = builder.clone().sign(key.private_key());
-        let view = validators
-            .first()
-            .expect("a running validator")
-            .state
-            .view();
+        let view = state.view();
         let horizon = draft.creation_time().saturating_add(
             draft
                 .time_to_live()
@@ -2581,7 +2623,7 @@ mod tests {
         let signed = builder
             .with_fee_payment_intent(quote.recommended_intent)
             .sign(key.private_key());
-        let accepted = AcceptedTransaction::accept(
+        AcceptedTransaction::accept(
             signed,
             &network_id,
             Duration::from_secs(10),
@@ -2592,7 +2634,32 @@ mod tests {
             ])
             .expect("this stateless fixture explicitly selects Ed25519 and Secp256k1"),
         )
-        .expect("accepted");
+        .expect("accepted")
+    }
+
+    /// [`submit`] signed by `key`'s account.
+    fn submit_as(
+        chain: &NodeTestChain,
+        validators: &[Validator],
+        key: &KeyPair,
+        message: &str,
+    ) -> HashOf<TransactionEntrypoint> {
+        submit_instruction(
+            chain,
+            validators,
+            key,
+            Log::new(Level::INFO, message.to_owned()).into(),
+        )
+    }
+
+    fn submit_instruction(
+        chain: &NodeTestChain,
+        validators: &[Validator],
+        key: &KeyPair,
+        instruction: InstructionBox,
+    ) -> HashOf<TransactionEntrypoint> {
+        let state = &validators.first().expect("a running validator").state;
+        let accepted = accepted_instruction(chain, state, key, instruction);
         let hash = accepted.hash_as_entrypoint();
         for validator in validators {
             validator

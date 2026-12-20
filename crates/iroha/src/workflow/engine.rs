@@ -144,8 +144,9 @@ pub trait WorkflowLedger: Send + Sync {
     /// A transport with no preflight delays even constructing its dispatch.
     ///
     /// # Errors
-    /// Return a local resource failure for unfinished preflight, or the
-    /// completed reason the bytes cannot be dispatched.
+    /// Return the original reason preflight could not finish or refused the
+    /// request. An error here never counts as a dispatch. Once a send future
+    /// is polled, the journal's ordinary admission rules apply.
     fn prepare_dispatch<'a>(
         &'a self,
         signed_transaction: &'a [u8],
@@ -1162,31 +1163,33 @@ impl WorkflowEngine {
         let Some((bytes, identity)) = retained else {
             return Err(inconsistent_journal(index));
         };
-        // Exact absence does not clear an earlier uncertain admission.
-        // No local shortage may spend the last opportunity to retransmit.
-        let prepared = self.ledger.prepare_dispatch(&bytes, &identity).await;
-        if let Err(failure) = &prepared
-            && failure.code == WorkflowErrorCode::LocalResourceUnavailable
+        // A refused preflight produces no send future. In particular a missing
+        // grant cannot consume the last dispatch of an earlier uncertain identity.
+        let send: WorkflowFuture<'_, DispatchOutcome> = match self
+            .ledger
+            .prepare_dispatch(&bytes, &identity)
+            .await
         {
-            if retransmission {
-                // The earlier dispatch stays unresolved and keeps its code; the error
-                // also says why the authorized retransmission was not sent.
+            Ok(send) => send,
+            #[cfg(all(test, sumeragi_sdk_mutation = "SDK2"))]
+            Err(StepFailure { code, detail }) if retransmission => {
+                Box::pin(async move { DispatchOutcome::NotAdmitted { code, detail } })
+            }
+            Err(failure) if retransmission => {
                 let mut error = session.unresolved_error(index);
-                error.detail.push_str(
-                    "; the authorized retransmission was not sent because a local preflight \
-                     could not finish: ",
-                );
+                error.detail.push_str(&format!(
+                    ". The authorized retransmission was not sent because a local preflight failed ({:?}). ",
+                    failure.code
+                ));
                 error.detail.push_str(&failure.detail);
                 return Err(error);
             }
-            return Err(WorkflowError::new(
-                failure.code,
-                WorkflowStage::Submit,
-                failure.detail.clone(),
-            )
-            .with_step(index)
-            .with_transaction(Some(identity)));
-        }
+            Err(failure) => {
+                return Err(failure
+                    .into_error(WorkflowStage::Submit, index)
+                    .with_transaction(Some(identity)));
+            }
+        };
         // The ordinal is durable before any byte leaves. A runner that loses this
         // compare-and-swap (to a cancellation) sends nothing. A never-admitted identity
         // always has a dispatch left; a retransmission is offered only within the bound.
@@ -1203,11 +1206,7 @@ impl WorkflowEngine {
         if stored == Stored::Reloaded {
             return Ok(());
         }
-        let outcome = match prepared {
-            Ok(send) => send.await,
-            // Preserve the existing journal transitions for completed refusals.
-            Err(StepFailure { code, detail }) => DispatchOutcome::NotAdmitted { code, detail },
-        };
+        let outcome = send.await;
         let (input, not_admitted) = match outcome {
             DispatchOutcome::Accepted => (TransactionInputV1::DispatchAccepted, None),
             DispatchOutcome::AlreadyKnown => (TransactionInputV1::DispatchAlreadyKnown, None),

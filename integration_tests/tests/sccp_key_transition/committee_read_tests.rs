@@ -78,26 +78,31 @@ fn refusal(status: u16, code: &str, message: &str) -> Result<Response<Vec<u8>>> 
         .body(norito::json::to_vec(&envelope)?)?)
 }
 
-#[test]
-fn generation_two_busy_repeats_only_its_get_within_the_original_deadline() -> Result<()> {
-    let generation = SccpGenerationV1 {
+fn generation_two() -> SccpGenerationV1 {
+    let policy = SccpParametersV1::taira_default();
+    SccpGenerationV1 {
         generation: 2,
         committee_root: [1; 32],
         keys: vec![[2; 48]],
         members: vec![None],
         cause: SccpGenerationCauseV1::KeyChange,
-        start_height: 129,
+        start_height: TARGET_FIRST,
         start_timestamp_ms: 5,
-        start_lc: 2,
-        validity_ms: 100,
-        deadline_ms: 105,
-        grace_ms: 10,
-        progress_cap_ms: 3,
-        liable_until_lc: 112,
+        start_lc: 5,
+        validity_ms: policy.committee_validity_ms,
+        deadline_ms: 5 + policy.committee_validity_ms,
+        grace_ms: policy.forgery_evidence_grace_ms,
+        progress_cap_ms: policy.destination_progress_cap_ms,
+        liable_until_lc: 5 + policy.committee_validity_ms + policy.forgery_evidence_grace_ms,
         dest_cleared_lc: None,
         end: None,
         liable: true,
-    };
+    }
+}
+
+#[test]
+fn generation_two_busy_repeats_only_its_get_within_the_original_deadline() -> Result<()> {
+    let generation = generation_two();
     let success = Response::builder()
         .status(200)
         .header("Content-Type", "application/json")
@@ -115,6 +120,153 @@ fn generation_two_busy_repeats_only_its_get_within_the_original_deadline() -> Re
     assert_eq!(timeouts.len(), 2);
     assert!(timeouts[0] <= client.client().torii_request_timeout());
     assert!(timeouts[1] > Duration::ZERO && timeouts[1] < timeouts[0]);
+    Ok(())
+}
+
+#[test]
+fn generation_two_rejects_a_successful_get_for_another_generation_without_retry() -> Result<()> {
+    let mut wrong = generation_two();
+    wrong.generation = 1;
+    let response = Response::builder()
+        .status(200)
+        .header("Content-Type", "application/json")
+        .body(norito::json::to_vec(&wrong)?)?;
+    let (client, transport) = client_for(vec![response])?;
+    let error = read_sccp_committee(&client, 2).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "SCCP committee response names another generation"
+    );
+    assert_eq!(transport.timeouts.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn certified_handoff_binds_both_generations_and_every_staking_incarnation() -> Result<()> {
+    use iroha_sccp::v1::finality::{FLAG_ACTIVE, FLAG_ROTATION, SccpFinalityHeaderFieldsV1};
+
+    let mut accounts = BTreeMap::new();
+    for seed in 1..=7_u8 {
+        let voter = KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)?;
+        let owner = KeyPair::try_from_seed(vec![seed + 7; 32], Algorithm::Ed25519)?;
+        let key: [u8; 48] = voter.public_key().try_to_bytes()?.1.try_into().unwrap();
+        accounts.insert(key, AccountId::new(owner.public_key().clone()));
+    }
+    let keys = accounts.keys().copied().collect::<Vec<_>>();
+    // Incumbents are interleaved with new voters in the successor's key order.
+    let old_keys = keys.iter().step_by(2).copied().collect::<Vec<_>>();
+    let registrations = accounts
+        .into_iter()
+        .map(|(key, validator)| {
+            let activation_height = if old_keys.contains(&key) {
+                1
+            } else {
+                TARGET_FIRST
+            };
+            (
+                key,
+                SccpGenerationMemberV1 {
+                    lane_id: LaneId::SINGLE,
+                    validator,
+                    activation_height,
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let fields = SccpFinalityHeaderFieldsV1 {
+        height: CUTOFF,
+        timestamp_ms: 5,
+        flags: FLAG_ACTIVE | FLAG_ROTATION,
+        generation: 1,
+        committee_root: committee_root(&old_keys).unwrap(),
+        validity_ms: SccpParametersV1::taira_default().committee_validity_ms,
+        next_committee_root: committee_root(&keys).unwrap(),
+        ..Default::default()
+    };
+    let handoff = SccpFinalityHeaderV1::from_fields(&fields)?;
+    let members = |keys: &[[u8; 48]]| {
+        keys.iter()
+            .map(|key| registrations.get(key).cloned())
+            .collect()
+    };
+    let initial = SccpGenerationV1 {
+        generation: 1,
+        committee_root: fields.committee_root,
+        members: members(&old_keys),
+        keys: old_keys,
+        cause: SccpGenerationCauseV1::Genesis,
+        start_height: 1,
+        start_timestamp_ms: 2,
+        start_lc: 2,
+        deadline_ms: 2 + fields.validity_ms,
+        liable_until_lc: 2
+            + fields.validity_ms
+            + SccpParametersV1::taira_default().forgery_evidence_grace_ms,
+        ..generation_two()
+    };
+    let original = SccpGenerationV1 {
+        dest_cleared_lc: Some(fields.timestamp_ms),
+        end: Some(SccpGenerationEndV1 {
+            end_height: CUTOFF,
+            end_timestamp_ms: fields.timestamp_ms,
+            next_committee_root: fields.next_committee_root,
+            successor_validity_ms: fields.validity_ms,
+        }),
+        ..initial.clone()
+    };
+    let next = SccpGenerationV1 {
+        committee_root: fields.next_committee_root,
+        members: members(&keys),
+        keys,
+        ..generation_two()
+    };
+    let records = [original, next];
+    let times = || (1..=CUTOFF).map(|height| (height, if height == 1 { 2 } else { 5 }));
+    let verify = |records: &[SccpGenerationV1]| {
+        verify_generation_handoff(&handoff, &initial, records, &registrations, times())
+    };
+    verify(&records)?;
+    for missing in [1, CUTOFF / 2, CUTOFF] {
+        assert!(
+            verify_generation_handoff(
+                &handoff,
+                &initial,
+                &records,
+                &registrations,
+                times().filter(|(height, _)| *height != missing),
+            )
+            .is_err()
+        );
+    }
+    let reject = |alter: fn(&mut [SccpGenerationV1; 2])| {
+        let mut malformed = records.clone();
+        alter(&mut malformed);
+        assert!(verify(&malformed).is_err());
+    };
+    reject(|g| g[0].members.swap(0, 1));
+    reject(|g| g[0].dest_cleared_lc = None);
+    reject(|g| {
+        g[1].start_lc -= 1;
+        g[1].liable_until_lc -= 1;
+        g[0].dest_cleared_lc = Some(g[1].start_lc);
+    });
+    reject(|g| g[0].end.as_mut().unwrap().next_committee_root[0] ^= 1);
+    reject(|g| g[0].end.as_mut().unwrap().end_timestamp_ms += 1);
+    reject(|g| g[0].end.as_mut().unwrap().successor_validity_ms += 1);
+    reject(|g| g[1].generation = 1);
+    reject(|g| g[1].committee_root[0] ^= 1);
+    reject(|g| g[1].keys.swap(0, 1));
+    reject(|g| g[1].members.swap(0, 2));
+    reject(|g| g[1].members[0] = None);
+    reject(|g| g[1].members[0].as_mut().unwrap().activation_height = TARGET_FIRST);
+    reject(|g| g[1].members[1].as_mut().unwrap().activation_height = 1);
+    reject(|g| g[1].members[1].as_mut().unwrap().lane_id = LaneId::new(1));
+    reject(|g| g[1].validity_ms += 1);
+    reject(|g| g[1].progress_cap_ms += 1);
+    reject(|g| g[1].deadline_ms -= 1);
+    reject(|g| g[1].liable_until_lc -= 1);
+    reject(|g| g[1].liable = false);
+    reject(|g| g[1].end = g[0].end);
     Ok(())
 }
 

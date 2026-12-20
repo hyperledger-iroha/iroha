@@ -89,6 +89,7 @@ impl<V: StateReadOnly + ?Sized> ChainSource<'_, V> {
                 let count = match hashes {
                     PinnedHashes::Slice(values) => values.len(),
                     PinnedHashes::Captured(values) => values.len(),
+                    PinnedHashes::Snapshot { prefix, .. } => prefix.len() + 1,
                 };
                 (*kura, count)
             }

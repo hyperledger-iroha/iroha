@@ -2707,6 +2707,8 @@ fn deploy_requires_torii_url_after_local_simulator_removal() {
         initial_configs: None,
         initial_secrets: None,
         inrou_preseed_receipt: None,
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: None,
         api_token: None,
         timeout_secs: 10,
@@ -2725,6 +2727,7 @@ fn deploy_returns_manifest_backed_service_projection() {
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        Some(&key_pair),
         "/v1/soracloud/deploy",
         &deploy_response,
         &status_payload,
@@ -2741,6 +2744,8 @@ fn deploy_returns_manifest_backed_service_projection() {
         initial_configs: None,
         initial_secrets: None,
         inrou_preseed_receipt: Some(inrou_preseed_receipt),
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: Some("token".to_owned()),
         timeout_secs: 5,
@@ -2818,6 +2823,7 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/deploy",
         &draft_response,
         &status_payload,
@@ -2833,6 +2839,8 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
         initial_configs: None,
         initial_secrets: None,
         inrou_preseed_receipt: Some(inrou_preseed_receipt),
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
         timeout_secs: 5,
@@ -2871,6 +2879,7 @@ fn deploy_nonportable_inrou_entrypoint_fails_before_any_upload() {
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/deploy",
         &draft_response,
         &status_payload,
@@ -2886,6 +2895,8 @@ fn deploy_nonportable_inrou_entrypoint_fails_before_any_upload() {
         initial_configs: None,
         initial_secrets: None,
         inrou_preseed_receipt: None,
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
         timeout_secs: 5,
@@ -2915,6 +2926,7 @@ fn deploy_empty_inrou_guest_image_fails_before_any_upload() {
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/deploy",
         &draft_response,
         &status_payload,
@@ -2930,6 +2942,8 @@ fn deploy_empty_inrou_guest_image_fails_before_any_upload() {
         initial_configs: None,
         initial_secrets: None,
         inrou_preseed_receipt: Some(inrou_preseed_receipt),
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
         timeout_secs: 5,

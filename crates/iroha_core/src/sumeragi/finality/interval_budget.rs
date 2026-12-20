@@ -8,7 +8,7 @@ use norito::{
 use std::{alloc::Layout, cell::RefCell};
 
 use crate::execution_attempt::ExecutionAttemptError;
-use crate::sumeragi::certified_chain::ChainReadError;
+use crate::sumeragi::certified_chain::{ChainReadError, native_finality_metadata_bytes};
 
 /// Original physical corridors supplied by the integrating request admission.
 ///
@@ -43,22 +43,10 @@ impl NativeFinalityProofBudget {
     }
 }
 
-// Two native authorities coexist during a prefix replacement. The separate
-// schedule inventory checks actual capacities before each stage can retire.
-const AUTHORITY_GENERATIONS: usize = 2;
-
-// Preserve the original intrinsic pre-validation guard for the authority
-// constructor independently of the retained working set.
+/// Intrinsic admission ceiling for one result, independent of live retention.
 pub fn metadata_generation_bytes() -> usize {
     norito::canonical_decode_limits(iroha_data_model::sumeragi_finality::MAX_RESULT_BODY_BYTES)
         .max_total_allocated_bytes()
-}
-
-fn metadata_bytes() -> Option<usize> {
-    crate::sumeragi::certified_chain::retained_schedule_bytes()?.checked_add(
-        crate::sumeragi::certified_chain::native_finality_authority_bytes()?
-            .checked_mul(AUTHORITY_GENERATIONS)?,
-    )
 }
 
 // Norito's JSON unknown-field error owns one key outside decoder accounting.
@@ -78,7 +66,7 @@ pub fn native_finality_graph_floor_bytes() -> Option<usize> {
         .try_fold(0usize, |sum, layout| sum.checked_add(layout.size()))?
         .checked_add(DecodeBudgetContext::allocation_layout().size())?
         .checked_add(DIAGNOSTIC_BYTES)?
-        .checked_add(metadata_bytes()?)?
+        .checked_add(native_finality_metadata_bytes()?)?
         .checked_add(1)
 }
 
@@ -109,11 +97,11 @@ impl FinalityDecodeWorkspace {
             .limit_bytes()
             .checked_sub(controls)
             .and_then(|bytes| bytes.checked_sub(DIAGNOSTIC_BYTES))
-            .and_then(|bytes| bytes.checked_sub(metadata_bytes()?))
+            .and_then(|bytes| bytes.checked_sub(native_finality_metadata_bytes()?))
             .filter(|bytes| *bytes > 0)
             .ok_or_else(capacity)?;
         let graph_bytes = stage
-            .checked_add(metadata_bytes().ok_or_else(capacity)?)
+            .checked_add(native_finality_metadata_bytes().ok_or_else(capacity)?)
             .and_then(|bytes| bytes.checked_add(DIAGNOSTIC_BYTES))
             .ok_or_else(capacity)?;
         let layout = Layout::array::<u8>(
@@ -262,7 +250,9 @@ mod tests {
     use super::*;
 
     fn owner() -> (AllocationBudget, FinalityDecodeWorkspace) {
-        let pool = AllocationBudget::new(DIAGNOSTIC_BYTES + metadata_bytes().unwrap() + 16_384);
+        let pool = AllocationBudget::new(
+            DIAGNOSTIC_BYTES + native_finality_metadata_bytes().unwrap() + 16_384,
+        );
         let workspace = FinalityDecodeWorkspace::new(
             &pool,
             DecodeLimits::new(16_384, 16_384, 16_384, 16_384, 32),

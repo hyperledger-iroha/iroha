@@ -396,7 +396,9 @@ impl ManagedStore {
         }
         transport::supported()?;
         validate_name(&request.name)?;
-        if request.startup_timeout.is_zero() || request.startup_timeout > WORKER_STARTUP_MAXIMUM {
+        if request.startup_timeout.is_zero()
+            || request.startup_timeout > MAX_LOCALNET_STARTUP_TIMEOUT
+        {
             return Err(Error::Invalid(
                 "startup timeout must be greater than zero and at most ten minutes".into(),
             ));

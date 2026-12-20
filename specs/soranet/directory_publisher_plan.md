@@ -1,9 +1,19 @@
 ---
 title: SoraNet Directory Publisher & Consensus Artifacts
-summary: Final specification for SNNet-3 covering directory committee processes, consensus artifacts, client validation, and rollout.
+summary: Proposed directory publication operations and current client verification requirements.
 ---
 
 # SoraNet Directory Publisher & Consensus Artifacts
+
+## Current authorization
+
+The [private read verifier](private_reads.md#publication-and-route-selection)
+accepts a directory head committed by the global `world.parameters` cell.
+An independently verified block, authenticated World snapshot and exact
+parameter preimage are required. Publication signatures, archive mirrors,
+issuer keys in a snapshot, and externally pinned digests cannot replace
+that approval. The following distribution and committee design describes
+planned operations. Authority remains with the certified head.
 
 ## Goals & Scope
 - Build the directory publisher toolchain that aggregates relay descriptors, signs consensus artifacts, rotates salts, and publishes to SoraNS/IPFS (SNNet-3).

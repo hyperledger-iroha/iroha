@@ -318,7 +318,7 @@ get fun `test the ton-testnet to Taira payload vector of the fixture is what a t
     tail.skipBits(tail.remainingBitsCount() - SCCP_ROUTE_ID_TON_TESTNET_LEN * 8);
     expect(tail.loadUint(SCCP_ROUTE_ID_TON_TESTNET_LEN * 8)).toEqual(SCCP_ROUTE_ID_TON_TESTNET);
     // 8 bytes longer than the ton-mainnet payload of the same sender and recipient
-    expect(total).toEqual(98 + 35 + 3 + SCCP_ROUTE_ID_TON_TESTNET_LEN);
+    expect(total).toEqual(98 + 50 + 3 + SCCP_ROUTE_ID_TON_TESTNET_LEN);
     // the same payload hash on the ton-mainnet lane is another message id
     expect(
         sccpOutboundMessageId(mainnetProfile(), env.networkId, VEC_TESTNET_OUTBOUND_PAYLOAD_HASH) ==

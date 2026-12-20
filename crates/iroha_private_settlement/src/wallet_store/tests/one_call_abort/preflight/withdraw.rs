@@ -23,6 +23,7 @@ fn leg_states(harness: &Harness) -> [&'static str; 2] {
         .load()
         .unwrap()
         .0
+        .inputs
         .reservations;
     core::array::from_fn(|ordinal| {
         let id = crate::wallet_store::reservation_id(
@@ -205,8 +206,8 @@ fn add_unrelated_row(harness: &Harness) -> (Digest32, Vec<u8>) {
     let contents = norito::encode_canonical(&row).unwrap();
     let lock = wallet.writer().unwrap();
     let (mut state, exists) = wallet.load().unwrap();
-    state.reservations.push(row);
-    state.reservations.sort_by_key(|row| row.id);
+    state.inputs.reservations.push(row);
+    state.inputs.reservations.sort_by_key(|row| row.id);
     wallet.publish(&lock, exists, &state).unwrap();
     (id, contents)
 }
@@ -214,6 +215,7 @@ fn add_unrelated_row(harness: &Harness) -> (Digest32, Vec<u8>) {
 fn row_contents(harness: &Harness, id: Digest32) -> Vec<u8> {
     let state = open_wallet(harness.path.path()).load().unwrap().0;
     let row = state
+        .inputs
         .reservations
         .iter()
         .find(|row| row.id == id)

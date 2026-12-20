@@ -35,8 +35,9 @@ impl Policy {
     /// Return the maximum (capped) delay in milliseconds for `attempt`.
     #[must_use]
     pub fn cap_for_attempt_ms(&self, attempt: u32) -> u64 {
-        // Clamp shift to avoid undefined behaviour when attempt ≥ 128.
-        let shift = attempt.min(63);
+        // After 64 doublings every nonzero base reaches any u64 cap, and
+        // shifting a u64 by that many bits still fits in the u128 intermediate.
+        let shift = attempt.min(u64::BITS);
         let base = u128::from(self.base_delay_ms);
         let cap = u128::from(self.max_delay_ms);
         let raw = base << shift;
@@ -52,10 +53,9 @@ impl Policy {
         if cap == 0 {
             return 0;
         }
-        // Full jitter: sample uniformly in [0, cap].
-        let span = cap + 1;
         let sample = deterministic_sample(seed.as_ref(), attempt);
-        sample % span
+        // The inclusive range 0..=u64::MAX already spans every sample.
+        cap.checked_add(1).map_or(sample, |span| sample % span)
     }
     /// Same as [`Self::delay_ms`] but returns a [`Duration`].
     #[must_use]
@@ -125,6 +125,33 @@ mod tests {
         assert_eq!(policy.cap_for_attempt_ms(3), 40_000);
         assert_eq!(policy.cap_for_attempt_ms(4), 60_000);
         assert_eq!(policy.cap_for_attempt_ms(30), 60_000);
+    }
+    #[test]
+    fn cap_keeps_doubling_until_the_configured_limit() {
+        let policy = Policy::new(1, u64::MAX);
+        assert_eq!(policy.cap_for_attempt_ms(63), 1 << 63);
+        assert_eq!(policy.cap_for_attempt_ms(64), u64::MAX);
+        assert_eq!(policy.cap_for_attempt_ms(u32::MAX), u64::MAX);
+        assert_eq!(Policy::new(0, u64::MAX).cap_for_attempt_ms(u32::MAX), 0);
+        assert_eq!(
+            Policy::new(1, (1 << 63) + 1).cap_for_attempt_ms(64),
+            (1 << 63) + 1
+        );
+    }
+    #[test]
+    fn full_width_jitter_returns_the_unsigned_sample() {
+        let policy = Policy::new(u64::MAX, u64::MAX);
+        let expected = 9_224_310_675_059_994_218;
+        assert_eq!(policy.delay_ms(64, SID_ZERO), expected);
+        assert_eq!(Policy::new(1, u64::MAX).delay_ms(64, SID_ZERO), expected);
+        assert_eq!(
+            Policy::new(1, (1 << 63) - 1).delay_ms(63, SID_ZERO),
+            3_397_544_816_306_154_261
+        );
+    }
+    #[test]
+    fn jitter_includes_a_partial_final_seed_chunk() {
+        assert_eq!(Policy::default().delay_ms(1, &SID_SEQ[1..12]), 6_683);
     }
     #[test]
     fn deterministic_series_zero_seed() {

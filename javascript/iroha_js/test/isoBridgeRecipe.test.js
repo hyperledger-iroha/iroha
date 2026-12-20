@@ -1,9 +1,11 @@
 /** Recipe configuration retains business terms and uses existing operator authentication. */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   nativeIntentFromEnvironment,
   parseConfiguredNativeIntent,
@@ -18,6 +20,37 @@ const ENVIRONMENT = Object.freeze({
   ISO_SOURCE_ACCOUNT_ID: "payer-selected-source",
   ISO_TARGET_ACCOUNT_ID: "payer-selected-target",
   ISO_ASSET_DEFINITION_ID: "payer-selected-asset",
+});
+
+test("builder never fills in payment amounts from demo or partial overrides", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "iroha-iso-amount-test-"));
+  try {
+    const config = join(directory, "payment.json");
+    const recipe = fileURLToPath(new URL("../recipes/iso_bridge_builder.mjs", import.meta.url));
+    for (const [amount, expected] of [
+      [undefined, /amount\.currency/u],
+      [{ currency: "USD" }, /amount\.value/u],
+      [{ value: "1.50" }, /amount\.currency/u],
+      [{ currency: "USD", value: 1.5 }, /amount\.value must be a decimal string/u],
+      [{ currency: "USD", amount: "1.50" }, /amount\.amount/u],
+    ]) {
+      await writeFile(config, JSON.stringify({ amount }));
+      const result = spawnSync(process.execPath, [recipe], {
+        encoding: "utf8",
+        env: {
+          ...ENVIRONMENT,
+          ISO_DRY_RUN: "1",
+          ISO_BUILDER_CONFIG: config,
+          ...(amount && { ISO_AMOUNT: "100.00", ISO_CURRENCY: "EUR" }),
+        },
+      });
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, expected);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("ISO recipe retains exact configured intent without synthesizing missing values", () => {

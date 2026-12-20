@@ -15,6 +15,46 @@ fn committed_staking_fixture_policy() -> iroha_data_model::block::consensus::Pub
 }
 
 #[test]
+fn global_registration_requires_the_signed_self_bond_before_taking_capacity() {
+    let state = setup_state();
+    let mut block = state.block(block_header_with_height(1));
+    let mut transaction = block.transaction_for_callback_testing();
+    let (validator, _, escrow, asset) = prepare_accounts(&mut transaction);
+    let lane = LaneId::SINGLE;
+    let source = AssetId::new(asset.clone(), validator.clone());
+    let destination = AssetId::new(asset, escrow);
+    let before = transaction.world.assets.get(&source).cloned();
+    let held = transaction.world.assets.get(&destination).cloned();
+    let amount = Quantity::from(999_u64);
+    let err = RegisterPublicLaneValidator::new(
+        lane,
+        validator.clone(),
+        validator_peer_id(&validator),
+        validator.clone(),
+        amount.clone(),
+        Metadata::default(),
+        fixture_registration_plan(&transaction, lane, &validator, amount),
+    )
+    .execute(&validator, &mut transaction)
+    .unwrap_err();
+    assert!(err.to_string().contains("below committed minimum"));
+    assert_eq!(transaction.world.assets.get(&source), before.as_ref());
+    assert_eq!(transaction.world.assets.get(&destination), held.as_ref());
+    assert!(
+        transaction
+            .world
+            .public_lane_validators
+            .get(&(lane, validator))
+            .is_none()
+    );
+    let minimum = Quantity::from(1_000_u64);
+    assert!(ensure_registration_minimum(&minimum, &Quantity::one(), Some(&minimum)).is_ok());
+    assert!(
+        ensure_registration_minimum(&Quantity::one(), &minimum, Some(&Quantity::one())).is_err()
+    );
+}
+
+#[test]
 fn registration_uses_explicit_original_committed_minimum() {
     let state = setup_state();
     let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world)
@@ -203,7 +243,7 @@ fn pending_monetary_policy_cannot_change_registration_bond_unbond_or_slash() {
         validator_peer_id(&validator),
         validator.clone(),
         Quantity::from(1_000_u64),
-        Metadata::default(),
+        delegation_fixture_terms(),
         fixture_registration_plan(&transaction, lane, &validator, Quantity::from(1_000_u64)),
     )
     .execute(&validator, &mut transaction)
@@ -220,7 +260,7 @@ fn pending_monetary_policy_cannot_change_registration_bond_unbond_or_slash() {
         validator: validator.clone(),
         staker: delegator.clone(),
         amount: Quantity::from(50_u64),
-        metadata: Metadata::default(),
+        metadata: delegation_fixture_terms(),
     }
     .execute(&delegator, &mut transaction)
     .expect("original share cap admits the second share");

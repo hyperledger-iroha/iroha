@@ -69,38 +69,67 @@ class NoritoCodecContractsTest(unittest.TestCase):
         selection_owner = GATE.role(self.sources, GATE.COLUMNAR, GATE.selects_complete_layout, "columnar.selection_owner").name
         cases = (
             (GATE.validate_columnar, GATE.COLUMNAR, None, "DESC_U64_STR_BOOL: u8 = 0x13", "DESC_U64_STR_BOOL: u8 = 0x12", "columnar.wire_value:DESC_U64_STR_BOOL"),
+            (GATE.validate_columnar, GATE.COLUMNAR, None, "0x23, 0x25", "0x25, 0x23", "columnar.wire_table:U32_DESCRIPTORS"),
+            (GATE.validate_columnar, GATE.COLUMNAR, None, "0xE5, 0xE7", "0xE5, 0xE6", "columnar.wire_table:ENUM_DESCRIPTORS"),
+            (GATE.validate_columnar, GATE.COLUMNAR, None, "0xB7, 0xF7", "0xB7", "columnar.wire_table:STR_U32_DESCRIPTORS"),
+            (GATE.validate_columnar, GATE.COLUMNAR, None, "0x38, 0x78", "0x38, 0x78, 0xB4", "columnar.wire_table:BYTES_U32_DESCRIPTORS"),
             (GATE.validate_columnar, GATE.COLUMNAR, None, "ncb_len < aos_len", "ncb_len <= aos_len", "columnar.aos_wins_equal_length"),
+            (GATE.validate_columnar, GATE.COLUMNAR, selection_owner, "ADAPTIVE_TAG_AOS", "ADAPTIVE_TAG_NCB", "columnar.aos_wins_equal_length"),
+            (GATE.validate_columnar, GATE.COLUMNAR, selection_owner, "if tag == ADAPTIVE_TAG_NCB", "if tag != ADAPTIVE_TAG_NCB", "columnar.tag_matches_layout"),
+            (GATE.validate_columnar, GATE.COLUMNAR, selection_owner, "ncb.len;", "ncb.len + 1;", "columnar.tag_matches_layout"),
+            (GATE.validate_columnar, GATE.COLUMNAR, selection_owner, "ncb.encode(Some(tag))", "ncb.encode(None)", "columnar.tag_matches_layout"),
+            (GATE.validate_columnar, GATE.COLUMNAR, selection_owner, "aos_len, Some(tag)", "aos_len, None", "columnar.tag_matches_layout"),
             (GATE.validate_columnar, GATE.COLUMNAR, selection_owner, 'feature = "adaptive-telemetry-log"', 'feature = "wrong-telemetry-log"', "columnar.telemetry_feature_isolation"),
             (GATE.validate_columnar, GATE.COLUMNAR, None, '#[cfg(not(feature = "simdutf8-validate"))]', '#[cfg(feature = "simdutf8-validate")]', "columnar.utf8_deterministic_fallback"),
             (GATE.validate_columnar, GATE.COLUMNAR, None, "bytes.len().saturating_sub(prefix.len())", "usize::MAX", "columnar.row_count_bounds"),
             (GATE.validate_encoding, GATE.CORE, "encoded_payload_len_recording", "value.serialize(&mut encoder)?;", "let _ = value;", "encoding.actual_measurement"),
             (GATE.validate_encoding, GATE.CORE, "encoded_payload_len", "encoded_payload_len_recording(value, None)", "Ok(0)", "encoding.actual_measurement"),
-            (GATE.validate_encoding, GATE.CORE, "write_len_prefixed", "LengthPrefix::Layout(effective_layout_flags())", "LengthPrefix::Fixed", "encoding.field_uses_owned_measurement"),
-            (GATE.validate_encoding, GATE.CORE, "write_framed_payload", "let measured_len = writer.measure_child(value)?;", "let measured_len = 0;", "encoding.framed_payload_measured_fallback"),
-            (GATE.validate_encoding, GATE.CORE, "write_framed_payload", "LengthPrefix::Fixed => writer.write_all(&length.to_le_bytes())?,", "LengthPrefix::Fixed => value.serialize(writer)?,", "encoding.framed_payload_measured_fallback"),
-            (GATE.validate_encoding, GATE.CORE, "write_framed_payload", "if writer.write_measured_immutable_child(value, measured_len)? {", "if writer.write_measured_immutable_child(value, measured_len)? || true {", "encoding.framed_payload_measured_fallback"),
+            (GATE.validate_encoding, GATE.CORE, "write_len_prefixed", "LengthPrefix::Layout(flags)", "LengthPrefix::Fixed", "encoding.field_uses_owned_measurement"),
+            (GATE.validate_encoding, GATE.CORE, "write_measured_child", "let measured_len = writer.measure_child(value)?;", "let measured_len = 0;", "encoding.framed_payload_measured_fallback"),
+            (GATE.validate_encoding, GATE.CORE, "write_measured_child", "LengthPrefix::Fixed => writer.write_all(&length.to_le_bytes())?,", "LengthPrefix::Fixed => value.serialize(writer)?,", "encoding.framed_payload_measured_fallback"),
+            (GATE.validate_encoding, GATE.CORE, "write_measured_child", "if writer.write_measured_immutable_child(value, measured_len)? {", "if writer.write_measured_immutable_child(value, measured_len)? || true {", "encoding.framed_payload_measured_fallback"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "if self.rejected_write || super::encode_work::thread_accounting_active()", "if super::encode_work::thread_accounting_active()", "encoding.framed_child_declines_untrusted"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "if self.limit.is_some()\n            || (matches!", "if false\n            || (matches!", "encoding.framed_child_declines_bounds"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "if self.limit.is_some()\n            || (matches!", "if self.limit.is_some()\n            && (matches!", "encoding.framed_child_declines_bounds"),
-            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "EncoderSink::Writer(_) | EncoderSink::Compare(_) => return Ok(false)", "EncoderSink::Writer(_) | EncoderSink::Compare(_) => 0", "encoding.framed_child_declines_streams"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "EncoderSink::Writer(_) | EncoderSink::Compare(_) => {", "EncoderSink::Compare(_) => {", "encoding.framed_child_declines_streams"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "value.serialize(self)?;", "let _ = value;", "encoding.framed_child_single_emission"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "if self.rejected_write {", "if false {", "encoding.framed_child_rejects_overrun"),
-            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "patch_prefix(&mut sink.buf, prefix_at, reserved, compact)?;", "let _ = sink;", "encoding.framed_child_patches_written_length"),
-            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", ".checked_sub(prefix_at)", ".checked_sub(0)", "encoding.framed_child_counts_counted_length"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "patch_prefix(buffer, prefix_at, reserved, compact)?", "()", "encoding.framed_child_patches_written_length"),
+            (GATE.validate_encoding, GATE.ENCODER, "count_framed_child", ".checked_sub(start)", ".checked_sub(0)", "encoding.framed_child_counts_counted_length"),
             (GATE.validate_encoding, GATE.ENCODER, "patch_prefix", "let length = buffer.len() - body_at;", "let length = 0;", "encoding.prefix_patch_uses_written_length"),
-            (GATE.validate_encoding, GATE.ENCODER, "in_place_buffer", "if self.limit.is_some()\n            || self.rejected_write", "if self.rejected_write", "encoding.in_place_declines_untrusted"),
-            (GATE.validate_encoding, GATE.ENCODER, "in_place_buffer", "EncoderSink::Writer(_)\n            | EncoderSink::Scratch(_)", "EncoderSink::Scratch(_)", "encoding.in_place_declines_untrusted"),
+            (GATE.validate_encoding, GATE.ENCODER, "in_place_frame_bytes", "if self.limit.is_some()\n            || self.rejected_write", "if self.rejected_write", "encoding.in_place_declines_untrusted"),
+            (GATE.validate_encoding, GATE.ENCODER, "in_place_frame_bytes", "_ => None,", "EncoderSink::Writer(_) => Some(&[]), _ => None,", "encoding.in_place_declines_untrusted"),
             (GATE.validate_encoding, GATE.ENCODER, "measure_child", "return super::encoded_payload_len(value);", "return Ok(0);", "encoding.measure_child_actual_fallback"),
             (GATE.validate_encoding, GATE.ENCODER, "measure_child", "let length = super::encoded_payload_len_recording(value, Some(lengths))?;", "let length = lengths.entries[0];", "encoding.measure_child_actual_fallback"),
             (GATE.validate_encoding, GATE.ENCODER, "measure_child", "if lengths.next < lengths.used {", "if lengths.next <= lengths.used {", "encoding.measure_child_replays_recorded_only"),
             (GATE.validate_encoding, GATE.ENCODER, "write_measured_immutable_child", "|| super::decode_limits_active()", "", "encoding.staged_child_declines_untrusted"),
             (GATE.validate_encoding, GATE.ENCODER, "write_measured_immutable_child", "if used != measured {", "if false {", "encoding.staged_child_exact_fill"),
             (GATE.validate_encoding, GATE.ENCODER, "write_measured_immutable_child", "let result = if self.rejected_write {", "let result = if false {", "encoding.staged_child_exact_fill"),
-            (GATE.validate_encoding, GATE.ENCODER, "write_immutable_payload", "|| self.lengths.is_some()", "", "encoding.immutable_payload_declines_bounds"),
-            (GATE.validate_encoding, GATE.ENCODER, "write_immutable_payload", "|| lengths.next != lengths.used", "", "encoding.immutable_payload_consumes_every_length"),
-            (GATE.validate_encoding, GATE.FRAMES, "write_frame_with_prefix", "if writer.in_place_buffer().is_some() {", "if true {", "encoding.frame_in_place_only_for_buffers"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_immutable_stream", "|| self.lengths.is_some()", "", "encoding.immutable_payload_declines_bounds"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_immutable_stream", "|| lengths.next != lengths.used", "", "encoding.immutable_payload_consumes_every_length"),
+            (GATE.validate_encoding, GATE.FRAMES, "write_frame_with_prefix", "if writer.in_place_frame_bytes().is_some() {", "if true {", "encoding.frame_in_place_only_for_buffers"),
             (GATE.validate_encoding, GATE.FRAMES, "append_frame_in_place", "let checksum = crc64(payload);", "let checksum = 0;", "encoding.frame_in_place_actual_bytes"),
-            (GATE.validate_encoding, GATE.FRAMES, "append_frame_in_place", ".ok_or_else(|| Error::NonCanonicalEncoding)?;", ".ok_or_else(|| Error::LengthMismatch)?;", "encoding.frame_in_place_rechecks_destination"),
+            (GATE.validate_encoding, GATE.ENCODER, "finish_in_place_frame", "bytes.len() < payload_end", "false", "encoding.frame_in_place_rechecks_destination"),
+            (GATE.validate_encoding, GATE.CORE, "write_fixed_len_prefixed", "LengthPrefix::Fixed", "LengthPrefix::Layout(0)", "encoding.field_uses_owned_measurement"),
+            (GATE.validate_encoding, GATE.CORE, "write_measured_child", "if writer.write_unrecorded_child(value, prefix)? {", "if true {", "encoding.framed_payload_measured_fallback"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "if matches!(self.sink, EncoderSink::Compare(_))", "if true", "encoding.framed_child_declines_streams"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "value.serialize(self)?;\n        if self.rejected_write", "if self.rejected_write", "encoding.framed_child_single_emission"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "field.used.checked_sub(start) != Some(len)", "false", "encoding.scratch_child_exact_fill"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "if lengths.next >= lengths.used", "if lengths.next > lengths.used", "encoding.scratch_child_exact_fill"),
+            (GATE.validate_encoding, GATE.ENCODER, "count_framed_child", "counter.add(prefix)?;", "counter.add(0)?;", "encoding.framed_child_counts_counted_length"),
+            (GATE.validate_encoding, GATE.ENCODER, "compare_framed_child", "scope.encoder.written != end", "false", "encoding.compared_child_exact_fill"),
+            (GATE.validate_encoding, GATE.ENCODER, "compare_framed_child", "end <= limit", "true", "encoding.compared_child_exact_fill"),
+            (GATE.validate_encoding, GATE.ENCODER, "in_place_frame_bytes", "self.lengths.is_none() && ", "", "encoding.in_place_declines_untrusted"),
+            (GATE.validate_encoding, GATE.ENCODER, "in_place_frame_bytes", " && !super::decode_limits_active()", "", "encoding.in_place_declines_untrusted"),
+            (GATE.validate_encoding, GATE.ENCODER, "measure_child", "*next < plan.used", "*next <= plan.used", "encoding.measure_child_replays_recorded_only"),
+            (GATE.validate_encoding, GATE.ENCODER, "measure_child", "lengths.stream = None;", "()", "encoding.measure_child_replays_recorded_only"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_unrecorded_child", "|| self.limit.is_none()", "", "encoding.unrecorded_child_declines_untrusted"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_unrecorded_child", "&scratch[..used]", "scratch", "encoding.unrecorded_child_actual_bytes"),
+            (GATE.validate_encoding, GATE.ENCODER, "stage_payload", "if field.used == usize::MAX", "if false", "encoding.unrecorded_child_exact_fill"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_immutable_stream", "plan.layout == super::effective_layout_flags()", "true", "encoding.immutable_payload_declines_bounds"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_immutable_stream", "consumed != plan.used", "false", "encoding.immutable_payload_consumes_every_length"),
+            (GATE.validate_encoding, GATE.ENCODER, "finish_in_place_frame", "n <= field.bytes.len()", "true", "encoding.frame_in_place_commits_written_extent"),
+            (GATE.validate_encoding, GATE.ENCODER, "finish_in_place_frame", ".rotate_right(head_len)", ".rotate_right(0)", "encoding.frame_in_place_commits_written_extent"),
             (GATE.validate_encoding, GATE.CORE, "serialize_to_writer_exact", "if exact.rejected_write()", "if false", "encoding.public_exact_checks_output"),
             (GATE.validate_encoding, GATE.FRAMES, "write_frame_with_prefix", "encoded_frame_len(value)?", "0", "encoding.frame_owned_measurement"),
             (GATE.validate_encoding, GATE.FRAMES, None, "return Err(Error::ChecksumMismatch);", "return Ok(());", "encoding.frame_rejects:ChecksumMismatch"),
@@ -162,13 +191,13 @@ class NoritoCodecContractsTest(unittest.TestCase):
         names = [item.name for item in roles.values()] + [owner.name, factory, guard_type]
         names += ["charge", "ValueGuard", "frame_hash_memo", "cached", "uncached_frame_hash"]
         # The measured-field helpers are found from their owners' bodies, not by name.
-        framed = GATE.role(self.sources, GATE.CORE, lambda item: f".{roles['framed_child'].name}(" in item.code, "encoding.framed_payload_owner")
+        framed = GATE.validate_framed_child(self.sources, roles["framed_child"])
         measure = re.search(r"letmeasured_len=writer\.(\w+)\(value\)\?;", framed.code).group(1)
         staged = re.search(r"ifwriter\.(\w+)\(value,measured_len\)\?", framed.code).group(1)
         recording = re.fullmatch(r"(\w+)\(value,None\)", GATE.operation(self.sources, GATE.CORE, "encoded_payload_len").code).group(1)
         immutable = [item.name for item in GATE.functions(GATE.production(self.sources[GATE.ENCODER])) if "ChildLengths{" in item.code]
         self.assertEqual(len(immutable), 1)
-        names += [measure, staged, recording, immutable[0]]
+        names += [framed.name, measure, staged, recording, immutable[0]]
         combined = dict(self.sources)
         for index, name in enumerate(names):
             with self.subTest(helper=name):
@@ -185,6 +214,8 @@ class NoritoCodecContractsTest(unittest.TestCase):
             (GATE.ENCODER, roles["count_destination"].name, f"if !self.{roles['count_kind'].name}()", "if false", "encoding.count_destination_isolation"),
             (GATE.ENCODER, roles["count_destination"].name, "super::encode_work::charge(0)?;", "self.written = length;", "encoding.count_destination_isolation"),
             (GATE.ENCODER, roles["count_constructor"].name, "EncoderSink::Counting(counter)", "EncoderSink::Writer(counter)", "encoding.count_constructor_destination"),
+            (GATE.ENCODER, roles["buffer_constructor"].name, "EncoderSink::Buffer(buffer)", "EncoderSink::Writer(buffer)", "encoding.buffer_constructor_destination"),
+            (GATE.ENCODER, roles["byte_sink_constructor"].name, "Self::for_buffer(&mut sink.buf)", "Self::new(sink)", "encoding.byte_sink_uses_buffer"),
             (GATE.CORE, "write_counted_payload", f"writer.{roles['exact_scope'].name}(measured_len, |writer| {{\n            let _work = encode_work::ValueGuard::enter()?;\n            value.serialize(writer)\n        }})", "value.serialize(writer)", "encoding.measured_emission_uses_scope"),
             (GATE.CORE, "serialize_to_writer_exact", "serialize_to_writer(value, &mut exact)", "Ok(())", "encoding.public_exact_checks_output"),
         )
@@ -200,11 +231,33 @@ class NoritoCodecContractsTest(unittest.TestCase):
 
     def test_lexer_ignores_literals_and_handles_array_return_types(self) -> None:
         source = 'fn frame() -> [u8; 16] { /* { nested /* } */ } */ let _ = r#"fn fake() { }"#; [0; 16] }'
-        self.assertEqual([item.name for item in GATE.functions(source)], ["frame"])
+        (frame,) = GATE.functions(source)
+        self.assertEqual(frame.name, "frame")
+        self.assertEqual(frame.signature, "fnframe()->[u8;16]")
+        self.assertEqual(frame.code, "let_=;[0;16]")
+        self.assertIn("fn fake()", frame.raw_body)
         self.assertEqual(GATE.compact('// fake guard\n"another guard"'), "")
         with self.assertRaises(GATE.ContractError) as raised:
             GATE.functions("fn broken() {")
         self.assertEqual(str(raised.exception), "source.unbalanced_body")
+
+    def test_mask_preserves_lifetimes_and_offsets_across_literals_and_comments(self) -> None:
+        source = r'''fn visit<'a>(row: &'a str) {
+            let chars = ('}', '\'', '\x7b', '\u{7d}');
+            /* /* } */ { */ let text = br##"fn ignored() { "# }"##;
+            let more = b"\" /* }"; // fn hidden() {
+            consume(row);
+        }'''
+        (item,) = GATE.functions(source)
+        self.assertEqual(item.signature, "fnvisit<'a>(row:&'astr)")
+        self.assertEqual(item.code, "letchars=(,,,);lettext=;letmore=;consume(row);")
+        self.assertEqual(item.end, len(source) - 1)
+        self.assertEqual(GATE._mask_non_code(source).splitlines()[-2], "            consume(row);")
+
+    def test_lexer_rejects_unterminated_comments_and_strings(self) -> None:
+        for token, kind in (('/* /* */', "block comment"), ('b"abc\\"', "string literal"), ('r##"abc"#', "raw string")):
+            with self.subTest(token=token), self.assertRaisesRegex(GATE.ContractError, f"unterminated Rust {kind}"):
+                GATE.functions("fn broken() { " + token)
 
     def test_history_verifier_distinguishes_verified_mismatched_and_missing_images(self) -> None:
         payload = b"historical source\n"

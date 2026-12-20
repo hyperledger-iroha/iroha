@@ -225,7 +225,7 @@ impl BindingInvocation {
     /// Rejoin the actual State read and complete only its original funded decoder.
     pub(crate) fn read(
         &self,
-        binding: Option<(&StatePath, &[u8])>,
+        binding: Option<(&str, &[u8])>,
         definition: &AssetDefinitionId,
         account: &AccountId,
         pool: &AllocationBudget,
@@ -237,7 +237,7 @@ impl BindingInvocation {
             return Err(ExecutionAttemptError::Deferred(invariant()));
         }
         let identity = (self.transaction, read);
-        let binding = binding.map(|(path, row)| (path.as_ref().as_bytes(), row));
+        let binding = binding.map(|(path, row)| (path.as_bytes(), row));
         // Completion retires decoder controls while the bank is locked. Keep
         // arbitrary original-pool callbacks outside this physical guard.
         let read_locked = || {

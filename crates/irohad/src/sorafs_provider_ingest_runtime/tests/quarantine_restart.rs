@@ -538,7 +538,7 @@ async fn post_admission_quarantine_survives_restart_with_shared_chunks() {
     ));
     assert!(
         matches!(
-            current_staged_publisher_assignment_v1(&storage.state, &authorization, None),
+            provider_ingest_authority_callback_v1(&storage.state, &authorization, provider_ingest_unix_now_v1),
             Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
         ),
         "historical authorization cannot admit staging without current durable native finality"

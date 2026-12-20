@@ -360,7 +360,7 @@ fn without_an_authority_the_daemon_worker_only_reports_capacity() {
     );
 }
 
-fn build_to_the_bound_and_hold_one_commit(
+fn build_to_the_bound_and_miss_one_capture(
     prepared: &PreparedProviderIngestFinalizedArchiveV1,
     chain: &mut CertifiedTestChain,
 ) {
@@ -369,15 +369,14 @@ fn build_to_the_bound_and_hold_one_commit(
     chain.commit(Vec::new());
 }
 
-/// The node holds a commit at its bound and restarts. Startup frees room itself, because this
-/// worker only starts after that capture.
+/// Startup uses the retention authority to free room for a missing certified successor.
 #[test]
 fn a_restart_at_the_bound_starts_with_an_authority() {
     let root = physical_tempdir();
     let mut chain = chain();
     let authority = Arc::new(SealedAuthority::default());
     let prepared = prepare(&chain, &root, Some(Arc::clone(&authority)));
-    build_to_the_bound_and_hold_one_commit(&prepared, &mut chain);
+    build_to_the_bound_and_miss_one_capture(&prepared, &mut chain);
     drop(prepared);
     let reopened = prepare(&chain, &root, Some(authority));
     let qualification = reopened.query().qualify_live().unwrap();
@@ -385,29 +384,37 @@ fn a_restart_at_the_bound_starts_with_an_authority() {
     assert!(qualification.activation_floor().height > 1);
 }
 
-/// Manual retention keeps its documented refusal: the operator's remedy is the namespace.
+/// The node may restart at capacity without authority but provider readers stay closed.
 #[test]
-fn a_restart_at_the_bound_refuses_without_an_authority() {
+fn a_restart_at_the_bound_pauses_ingest_without_an_authority() {
     let root = physical_tempdir();
     let mut chain = chain();
     let prepared = prepare(&chain, &root, None);
-    build_to_the_bound_and_hold_one_commit(&prepared, &mut chain);
+    build_to_the_bound_and_miss_one_capture(&prepared, &mut chain);
     drop(prepared);
-    let refused = prepare_provider_ingest_finalized_archive_v1(
-        &config(false),
-        chain.network_id(),
-        ProviderId::new([0x51; 32]),
-        root.path(),
-        chain.state(),
-        chain.kura(),
-        &[],
-        None,
-    );
-    assert!(refused.is_err());
+    let reopened = prepare(&chain, &root, None);
+    assert!(reopened.archive().capture_suspended());
+    assert!(!reopened.runtime_query().activation_ready().unwrap());
+    assert!(reopened.query().qualify_live().is_err());
+    let cursor = ProviderIngestFinalizedCursorV1 {
+        height: 8,
+        block_hash: *chain.committed(8).block_hash().as_ref(),
+    };
+    assert!(matches!(
+        reopened.query.anchor_leases.retain_exact_cursor(
+            reopened.archive(),
+            &chain.network_id(),
+            cursor
+        ),
+        Err(ProviderIngestFinalizedLedgerErrorV1::Unavailable)
+    ));
+    let manual = worker(&reopened, &chain, no_pins());
+    assert!(manual.tick().is_err());
+    assert_eq!(reopened.archive().capacity().unwrap().retained_entries(), 8);
+    assert!(!reopened.runtime_query().activation_ready().unwrap());
 }
 
-/// Each reader's latest page holds the floor, and an abandoned scan's hold expires, so a
-/// wedged scan cannot pin history until the bound stops this node committing.
+/// Each reader's latest page holds the floor. An abandoned scan's hold expires.
 #[test]
 fn a_scan_pins_its_latest_page_until_it_goes_quiet() {
     let root = physical_tempdir();

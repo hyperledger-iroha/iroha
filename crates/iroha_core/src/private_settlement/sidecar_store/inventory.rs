@@ -435,6 +435,36 @@ mod tests {
     };
 
     #[test]
+    fn priced_inventory_slots_round_trip_within_the_shared_read_bound() {
+        use PricedRecordV1::{Local, Prepare};
+        use SidecarInventorySlotV1::{ChangingPriced, Priced};
+
+        let key = Hash::new(b"leg");
+        let payment = Hash::new(b"payment");
+        let stage = Hash::new(b"stage");
+        let registered = Hash::new(b"registered");
+        for slot in [
+            ChangingPriced(Local(key), None, Some(payment)),
+            Priced(Local(key), payment),
+            ChangingPriced(Prepare(key), None, Some(stage)),
+            Priced(Prepare(key), stage),
+            ChangingPriced(Prepare(key), Some(stage), Some(registered)),
+            ChangingPriced(Prepare(key), Some(registered), None),
+            ChangingPriced(Local(key), Some(payment), None),
+        ] {
+            let bytes = norito::encode_canonical(&slot).unwrap();
+            assert!(
+                (bytes.len() as u64) <= MAX_FRAME_BYTES,
+                "{slot:?} exceeds the read limit"
+            );
+            assert_eq!(
+                norito::decode_canonical::<SidecarInventorySlotV1>(&bytes).unwrap(),
+                slot
+            );
+        }
+    }
+
+    #[test]
     fn full_inventory_refuses_before_publication_or_signing_and_keeps_store_healthy() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("capacity");

@@ -1,112 +1,83 @@
 # Soracloud findings
 
-**Reproduced** on 2026-12-01 at 87642c4f2a by decoding the state that existing handler tests commit:
-finding 3 (model-weight registration and rollback) and finding 4 (wallet request id). Deployment,
-lease, training and artifact registration decode without error in the same run. Findings 1, 2 and 5
-were not exercised. The restore path is the limit on severity. A four-validator network ran the instructions, stopped and
-started again without trouble: a node without certified complete-State authority never loads a
-snapshot, it replays its blocks (`NativeExecutionReplayRequired`). The refusal bites where blocks are
-not replayed, that is below a runtime history boundary (`snapshot.upgrade_checkpoint`,
-`crates/irohad/src/startup_preparation.rs`), where a refused snapshot stops the start.
+## Restoration and activation
 
-Findings 1 to 5 share one shape: an ordinary successful instruction leaves a state that
-`crates/iroha_core/src/state/deserialize_world.rs` refuses to restore (the soracloud validation
-runs in `decode_world_fields`, line 9029). They were found by comparing each handler with the
-restore check; no restart was executed. Findings 3 and 4 are permanent, the others last until a
-later instruction repairs the row. `Iroha.Isi.Soracloud.Witness` gives concrete states on which the
-upgrade of finding 1 and the registration of finding 3 succeed (`upgrade_succeeds`,
-`weight_succeeds`), so those counterexamples are not vacuous. Theorem names below are relative to
-`Iroha.Isi.Soracloud`; they are statements about the Lean models.
+Findings 1–5 compare the service and agent handlers with the checks in
+`crates/iroha_core/src/state/deserialize_world.rs`. The regressions below decode the World
+component produced by the handlers. This exercises snapshot validation. Starting a node from a
+certified checkpoint and replaying blocks are separate paths. The Lean theorem names below are
+relative to `Iroha.Isi.Soracloud` and describe model transitions.
 
-## 1. Version changes leave the published runtime row behind
+### 1. Health belongs to a single process generation
 
-**Pending** on 2026-12-02. The historical rollback control restored a deployment that lacked a published runtime row. That run leaves restoration with a previously published row open. [Historical run at `87642c4f2a`](../../../artifacts/repro-20261201/soracloud.log#L704)
+`record_deployment_state` invalidates published health when the active revision or process
+generation changes. Keeping the current revision through a rollout step preserves its health.
+`RestoreFindings.upgrade_runtime_current`, `Rollback.runtime_cleared` and
+`RestoreFindings.rollout_runtime_cleared` cover the three revision changes.
+`Witness.upgrade_succeeds` exercises an upgrade with published health. Rust coverage includes
+`unhealthy_rollout_auto_rolls_back_to_baseline`, `rollback_soracloud_service_reuses_admitted_revision`
+and `new_process_generation_drops_health_but_keeps_same_revision_placement`.
 
-`write_soracloud_runtime_state` (`crates/iroha_core/src/smartcontracts/isi/soracloud.rs:5009`)
-stores one row per service for the active revision. `admit_bundle` (upgrade),
-`RollbackSoracloudService` and the automatic rollback of `AdvanceSoracloudRollout` change
-`current_service_version` and never touch `soracloud_service_runtime`. Restore demands
-`state.active_service_version == deployment.current_service_version`
-(`deserialize_world.rs:560`).
+### 2. Application pins describe the revision at topology admission
 
-Trigger: deploy `S` at `V1`, `SetSoracloudRuntimeState(S, V1)`, upgrade `S` to `V2`. Until somebody
-publishes a row for `V2`, the world is rejected. The counterexamples
-`RestoreFindings.upgrade_runtime_counterexample`, `rollback_runtime_counterexample` and
-`rollout_runtime_counterexample` prove it for every such state.
+Live admission still requires active service references. Restoration checks the retained bundle,
+its hashes, runtime and execution plane against the revision active at the topology's latest
+admission sequence. A later service upgrade may leave the app pinned to an earlier revision.
+`RestoreFindings.upgrade_topology_counterexample` shows why requiring present-day equality fails.
+`service_upgrade_restores_admission_time_app_pin_and_invalidates_health` also rejects a pin to a
+valid bundle that was admitted after the topology.
 
-Fix: remove the service's runtime row in the instruction that changes the active revision.
+### 3. Training artifact registration and consumption are separate events
 
-## 2. Version changes leave application topologies behind
+A training artifact's original registration event stays unconsumed. Consumption is recorded by
+the linked weight registration. Restoration verifies the revision at each registration and
+checks the current artifact against its latest update. Uploaded artifacts retain their distinct
+already-consumed registration shape. `RestoreFindings.weight_projection_counterexample` and
+`Witness.weight_succeeds` show why copying the current consumption into the original event would
+be invalid. `model_weight_lifecycle_updates_authoritative_registry_state`,
+`model_weight_consumption_restores_across_service_upgrade` and
+`rollback_soracloud_model_weight_updates_authoritative_registry_state` cover restoration,
+including rejection of a rewritten training registration.
 
-**Pending** on 2026-12-02. The existing topology test advanced the application revision while keeping its service revision fixed. Restore after a change to the referenced service remains open. [Historical run at `87642c4f2a`](../../../artifacts/repro-20261201/soracloud.log#L468)
+### 4. Wallet request IDs come from the signed request
 
-`SoraAppInfraStateV1` pins service versions and manifest hashes; restore re-checks them against the
-active deployments (`deserialize_world.rs:495`). Upgrading or rolling back a referenced service
-does not change the topology, and the topology upgrade cannot come first because it requires the new
-revision to be active. `RestoreFindings.upgrade_topology_counterexample`.
+Restoration replays pending requests and approvals in sequence, tracks policy revocation, checks
+request uniqueness and compares pending state and daily spend totals with the resulting projection.
+Manual approval requires an exact pending request. Automatic approval requires the corresponding
+capability at the time of approval. `RestoreFindings.wallet_id_counterexample` shows why deriving
+a client-signed ID from a future sequence fails. Rust coverage includes
+`agent_wallet_mailbox_and_autonomy_instructions_record_authoritative_state` and
+`auto_approved_agent_wallet_request_id_cannot_be_replayed`.
 
-Trigger: deploy `S`, deploy an application naming `S`, upgrade `S`.
+### 5. Inrou rollback carries the lease placement
 
-Fix: restore should check the topology against admitted revisions, or a referenced service must
-change together with its topologies.
+Both `Upgrade.capacity_checked` and `Rollback.capacity_checked` require a complete in-term
+reservation, an active projected lease, headroom for one more byte on each slot and the exact
+host's ability to run the candidate. The check uses the previous committed placement and the
+proposed resource envelope. It makes no claim about subsequent guest startup.
+Upgrades and explicit rollbacks rekey the previous placement before reconciliation. This preserves
+host affinity under the same lease incarnation and removes abandoned replica observations.
+`Rollback.placements_current` and `InrouHost.Reconcile.keeps_hosts` describe the resulting ownership
+and host affinity. `atomic_inrou_upgrade_preserves_the_exact_same_lease_placement` checks upgrade,
+rollback and restoration. The Rust restore check also compares the full usage
+history to retained assignments, including finalized reporters.
+`inrou_restore_binds_all_reporters_to_retained_slots_across_upgrades` covers
+withdrawal, finalization and replacement of the recorded disk incarnation.
 
-## 3. Consuming a training artifact breaks its registration projection (permanent)
+## 6. Only previously promoted weights may be restored
 
-`RegisterSoracloudModelArtifact` logs an artifact event with `consumed_by_version = None`.
-`RegisterSoracloudModelWeight` then sets `consumed_by_version`, `weight_version` and
-`service_version` on the artifact (`soracloud.rs:14735`) and logs only a weight event. Restore
-demands that the artifact event equals the artifact's current `consumed_by_version`
-(`deserialize_world.rs:1688`), while a training artifact's registration event must stay unconsumed
-(line 1562). The two checks contradict each other for every consumed training artifact.
-`RestoreFindings.weight_projection_counterexample` (with `artifact_event_unconsumed`).
+Finalizing an upload registers its weight and artifact while preserving the current version.
+First selection requires a signed, approved `PromoteSoracloudModelWeight`. The service manager
+attests the gate result and report hash. The instruction does not independently evaluate that
+report. Inference-only services may select uploads. Training outputs require training capability.
+Promotion and rollback of uploads both recheck the approved SoraFS pin.
 
-Trigger: complete one training job, register its artifact, register a weight from it.
-
-Fix: compare the event only with the artifact's immutable registration fields for training
-artifacts, or log a consumption event and fold both.
-
-## 4. Wallet request ids are free text but restore requires a derived id (permanent)
-
-`RequestSoracloudAgentWalletSpend` accepts any canonical text of up to 128 bytes
-(`soracloud.rs:12748`). Restore requires `<apartment>:wallet:<sequence>` for every requested spend
-and for every automatic approval (`deserialize_world.rs:3925` and `3988`). The repository's own
-handler test uses `ops-wallet-request-1`. The sequence is not known when the request is signed.
-`RestoreFindings.wallet_id_counterexample` proves that any other id makes the history unrestorable.
-
-Trigger: one accepted spend request with the id `x`.
-
-Fix: drop the id-format rule from restore (uniqueness is already enforced), or derive the id in the
-handler.
-
-## 5. Rolling back an Inrou service strands its placement
-
-**Pending** on 2026-12-02. The existing upgrade test preserved placement and lease state. The rollback control did not inspect placement. [Historical run at `87642c4f2a`](../../../artifacts/repro-20261201/soracloud.log#L195)
-
-`admit_bundle` carries the placement record to the new revision and reconciles.
-`RollbackSoracloudService` (`soracloud.rs:10159`) does neither, so the record of the abandoned
-revision stays and the active revision has none. Restore requires every placement to name the active
-revision (`deserialize_world.rs:1976`). The replicas also lose their assignment until some
-reconciliation runs, and that reconciliation sees no previous placement under the target revision, so
-it may choose other hosts although the lease incarnation, its volumes and their disks continue.
-`Rollback.stale_placement_counterexample` and `Rollback.placement_not_carried`;
-`InrouHost.Reconcile.keeps_hosts` states the host affinity that the upgrade path keeps.
-
-Trigger: deploy an Inrou service with a placed replica, upgrade it, roll it back.
-
-Fix: carry the placement to the target revision and reconcile in the rollback, as the upgrade does.
-
-## 6. The promotion gate can be bypassed
-
-`PromoteSoracloudModelWeight` refuses a closed gate. Two other paths make a weight current without
-one: `RollbackSoracloudModelWeight` accepts any registered version, including one that was never
-promoted (`soracloud.rs:14959`), and `FinalizeSoracloudUploadedModelBundle` makes the uploaded weight
-current at once (`soracloud.rs:15232`). `Model.Rollback.ungated_counterexample`,
-`Model.Rollback.promoted_irrelevant`, `Uploaded.Finalize.ungated_counterexample`.
-
-Trigger: promote `v1`, register `v2`, roll back to `v2`.
-
-Fix: a rollback target must carry `promoted_sequence`; finalization should leave `current_version`
-unchanged and require a promotion.
+Snapshot restoration replays each registry in audit order. A rollback requires a prior promotion
+of that target, and a registration must preserve the previous selection. The latest promotion
+must match the weight's recorded approval. See `Model.Rollback.prior_promotion`,
+`Model.Rollback.rejects_unpromoted`, `Uploaded.Finalize.keeps_selection` and the Rust tests
+`rollback_soracloud_model_weight_updates_authoritative_registry_state` and
+`soracloud_uploaded_model_finalize_uses_sorafs_pin_metadata_without_chunks`.
 
 ## 7. A refund cap can close a shared-lease window to new members
 
@@ -135,36 +106,47 @@ Trigger: an integer asset, base fee 100, two members; a third join owes 33.33333
 
 Fix: round at the settlement asset's scale and keep the exact residual split.
 
-## 9. A former reporter keeps accruing egress allowance
+## 9. Terminal egress allowance is bounded
 
-`write_soracloud_service_lease_usage` bounds a report by one gibibyte per block since the
-checkpoint's last update (`soracloud.rs:5230`), also for the terminal report of a validator that lost
-its assignment. Waiting longer therefore allows a larger terminal amount although nothing was
-served. `RestoreFindings.former_reporter_counterexample`.
+An active reporter keeps its checkpoint open. A former reporter can finalize its own open
+checkpoint in the current reporting epoch. The maximum additional amount is zero in the same
+block and one GiB thereafter, independent of how long the former reporter waits. Handler and
+snapshot replay use the same bound. See `LeaseUsage.active_open`, `Usage.terminal_bound` and
+`RestoreFindings.former_reporter_bound`. The bound limits a claim. It cannot attest to actual
+traffic.
 
-Trigger: a replica is replaced at height `h`; its former host finalizes at `h + 10000` with 10000
-gibibytes of extra egress and exhausts the prepaid balance.
+The fixed slot shares reserve the full term before admitting traffic.
+`LeaseUsage.shares` checks accepted reports against the allocation across
+revisions. `Lease.aggregate_bound` proves that the sum of any slot usages
+bounded by the same funded share fits the epoch budget. This assumes each
+host enforces its own durable byte counter and uses the same finalized epoch.
 
-Fix: record when the assignment ended and bound the terminal report by that height.
+`LeaseUsage.first_reporter_capacity` proves that opening the first checkpoint
+for a revision in the current epoch leaves room for the whole roster. A
+revision that cannot fit must wait for settlement before opening the next
+epoch. `LeaseUsage.accounting` preserves the previous total and requires
+finalization of every prior checkpoint. Neither property guarantees that an
+unreachable former reporter will finish.
 
-## 10. Hosted-lease balances are declared, not paid
+## 10. Hosted leases represent operator-authorized quotas
 
-`DeploySoracloudService` and `UpgradeSoracloudService` copy the bundle's `deployment_deposit` and
-`prepaid_runtime_balance` into the lease, and an upgrade adds the declared balance again, without any
-transfer (`build_http_service_lease_state`, `soracloud.rs:6201`). `Deploy.prepaid_unbacked` and
-`Upgrade.lease_kept` prove that the ledger is untouched. The uploaded-model storage price is likewise
-the registrant's own number and may be zero (`Uploaded.Register.free_storage_counterexample`).
+`deployment_deposit` and `prepaid_runtime_balance` are declared budgets. The lease builder moves
+no assets. Repeated upgrades take the larger of current and declared credit, and the later of
+current expiry and the original start plus declared duration. A rollback retains the existing
+credit and expiry. Scoped maintainers must keep the same economics, resources, capabilities and
+replica count. See `Deploy.prepaid_unbacked`, `Upgrade.scoped_terms`, `Upgrade.lease_kept` and
+`Rollback.lease_kept`. Uploaded-model storage still uses the registrant's declared price, which
+may be zero (`Uploaded.Register.free_storage_counterexample`).
 
-Fix: charge the deposit and prepaid amounts to a custody account, or name the fields as budgets.
+## 11. Wallet approval checks both limits at the approval block
 
-## 11. Wallet approval does not re-check the per-transaction limit
-
-`ApproveSoracloudAgentWalletSpend` selects the spend limit again through the manifest's literals at
-the approval block and checks only the daily limit (`soracloud.rs:13008`). If an alias literal was
-rebound since the request, the governing limit can differ and its per-transaction bound is not
-enforced. `Approve.per_tx_unchecked_counterexample`. Approval moves no asset in this release.
-
-Fix: check `pending.amount <= max_per_tx` in the approval too.
+Requests and approvals resolve the applicable manifest limit at their own block and enforce
+both `max_per_tx` and `max_per_day`. Each wallet event's `payload_hash` commits the resolved
+asset and selected limit. Restoration checks the commitment against the immutable manifest
+and replays both bounds using the spend already approved that day. The historical alias index
+is unavailable in a snapshot, so the committed event supplies the historical selection.
+Approval moves no asset. See `Agent.Request.replay_bound`, `Agent.Approve.replay_bound` and
+`wallet_approval_rechecks_rebound_limit_and_restores_historical_selection`.
 
 ## 12. The decryption authority policy is supplied by the requester
 

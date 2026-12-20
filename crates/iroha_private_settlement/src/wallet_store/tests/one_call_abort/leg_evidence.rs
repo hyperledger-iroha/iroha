@@ -188,7 +188,7 @@ impl Native {
             vec![false, true],
             "Register, then Finalize"
         );
-        let rows = self.wallet.load().unwrap().0.reservations;
+        let rows = self.wallet.load().unwrap().0.inputs.reservations;
         assert_eq!(rows.len(), 2);
         assert!(
             rows.iter()
@@ -341,7 +341,7 @@ async fn native_run_waits_for_commit_voters_that_do_not_yet_see_the_registration
         vec![false, true],
         "Register, then Finalize"
     );
-    let rows = native.wallet.load().unwrap().0.reservations;
+    let rows = native.wallet.load().unwrap().0.inputs.reservations;
     assert_eq!(rows.len(), 2);
     assert!(
         rows.iter()

@@ -53,6 +53,7 @@ fn with_session(
         transaction,
         signs: AtomicUsize::new(0),
         dispatches: AtomicUsize::new(0),
+        lose_next_ack: AtomicBool::new(false),
         source,
     });
     let finality = test_finality(&account.source);
@@ -116,7 +117,8 @@ fn next_payment(
     let mut fee = network.result.nexus_fee_receipt().unwrap().clone();
     fee.block_height = header.height().get();
     fee.source_id = *Hash::from(transaction.hash_as_entrypoint()).as_ref();
-    fee.schedule.tx_bytes_len = norito::canonical_frame_len(transaction.payload()).unwrap() as u64;
+    fee.schedule.tx_bytes_len =
+        iroha_data_model::transaction::fee_metered_bytes(&transaction).unwrap() as u64;
     network.result.set_nexus_fee_receipt(Some(fee));
     let mut builder = BlockBuilder::new(header);
     builder.push_transaction(transaction.clone());
@@ -789,6 +791,97 @@ async fn refused_pending_publication_does_not_advance_shared_cache_and_same_orig
     assert_eq!(source.proof_reads.load(Ordering::Relaxed), 3);
     assert_eq!(account.signs.load(Ordering::Relaxed), 0);
     assert_eq!(account.dispatches.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn equal_prefix_still_checks_both_payment_pins_and_same_height_substitutions() {
+    use super::super::finality_custody::{
+        FinalityLookup, PendingBusinessPin, PendingCarrierPin, PendingFinalityPrefix,
+        PendingFinalityRecord,
+    };
+    enum Case {
+        Same,
+        CarrierIdentity,
+        BusinessIdentity,
+        RejectedBusiness,
+    }
+
+    let _files = FILE_TESTS.acquire().await.unwrap();
+    let (rejected, _, rejected_tx, _) = fixture(true);
+    for case in [
+        Case::Same,
+        Case::CarrierIdentity,
+        Case::BusinessIdentity,
+        Case::RejectedBusiness,
+    ] {
+        let (native, request, transaction, source) = fixture(false);
+        let checkpoint = native.checkpoint();
+        let id = identity(&transaction);
+        let mut carrier = PendingCarrierPin {
+            identity: id,
+            checkpoint: checkpoint.clone(),
+            replay: None,
+        };
+        let mut business = PendingBusinessPin {
+            identity: id,
+            checkpoint: checkpoint.clone(),
+        };
+        match case {
+            Case::Same => {}
+            Case::CarrierIdentity => carrier.identity.entrypoint_hash[0] ^= 1,
+            Case::BusinessIdentity => business.identity.signed_transaction_hash[0] ^= 1,
+            Case::RejectedBusiness => {
+                // Same genesis, height and input, but a separately certified rejection.
+                business.checkpoint = rejected.checkpoint();
+                assert_eq!(id, identity(&rejected_tx));
+                assert_eq!(business.checkpoint.height(), checkpoint.height());
+                assert_ne!(business.checkpoint, checkpoint);
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (operation, account) = with_session(
+            request.clone(),
+            transaction.clone(),
+            source.clone(),
+            source.clone(),
+            session(&native, 3),
+            storage(root.path(), "original"),
+        );
+        let bound = test_finality(&source)
+            .bind(operation.id(), request.digest, &native.verifier())
+            .unwrap();
+        bound
+            .compare_and_publish(
+                None,
+                &PendingFinalityRecord {
+                    prefix: Some(PendingFinalityPrefix {
+                        lookup: FinalityLookup::Carrier {
+                            identity: id,
+                            height: checkpoint.height(),
+                        },
+                        checkpoint,
+                    }),
+                    carrier: Some(carrier),
+                    business: Some(business),
+                },
+            )
+            .unwrap();
+        let result = operation.recover(&allowance(1)).await;
+        if matches!(case, Case::Same) {
+            assert_eq!(
+                result.unwrap().receipt.unwrap().transaction_hash(),
+                transaction.hash()
+            );
+        } else {
+            assert!(
+                matches!(result, Err(NativePaymentError::Observation { cause, .. })
+                if matches!(cause.as_ref(), NativePaymentObservationError::CandidateMismatch))
+            );
+        }
+        assert_eq!(source.proof_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(account.signs.load(Ordering::Relaxed), 0);
+        assert_eq!(account.dispatches.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[tokio::test]

@@ -38,6 +38,14 @@ pub trait EligibilityRead {
     ) -> Option<&iroha_data_model::sccp::reconciliation::SccpReconciliationStateV1>;
     /// Original pending refund reservation of the revision.
     fn pending_refunds(&self, key: (SccpNetworkV1, u32)) -> u128;
+    /// Whether this payment fits the original gross release limit and proof delay.
+    fn permits_release(
+        &self,
+        key: (SccpNetworkV1, u32),
+        id: &[u8; 32],
+        cap: u128,
+        amount: u128,
+    ) -> bool;
     /// Original retained pause; no DTO clone or replacement credit is introduced.
     fn pause(&self, network: SccpNetworkV1) -> Option<&RetainedSccpFastPause>;
 }
@@ -107,6 +115,21 @@ impl<W: WorldReadOnly + ?Sized> EligibilityRead for Current<'_, W> {
     }
     fn pending_refunds(&self, key: (SccpNetworkV1, u32)) -> u128 {
         reconciliation_store::pending_refunds(self.0, &key)
+    }
+    fn permits_release(
+        &self,
+        key: (SccpNetworkV1, u32),
+        id: &[u8; 32],
+        cap: u128,
+        amount: u128,
+    ) -> bool {
+        super::risk::permits(
+            super::risk::get(self.0, key),
+            *store::liability_clock::get(self.0),
+            super::risk::release_time(id, |key| self.0.sccp_release_at().get(key).copied()),
+            cap,
+            amount,
+        )
     }
     fn pause(&self, network: SccpNetworkV1) -> Option<&RetainedSccpFastPause> {
         store::fast_pauses::get(self.0, &network)
@@ -207,6 +230,29 @@ macro_rules! parent_read {
                     .copied()
                     .unwrap_or(0)
             }
+            fn permits_release(
+                &self,
+                key: (SccpNetworkV1, u32),
+                id: &[u8; 32],
+                cap: u128,
+                amount: u128,
+            ) -> bool {
+                let risk = self
+                    .0
+                    .sccp_risk
+                    .get_before_block(&iroha_data_model::sccp::risk::risk_key(key.0, key.1))
+                    .copied()
+                    .unwrap_or_default();
+                super::risk::permits(
+                    risk,
+                    *self.0.sccp_liability_clock.get_before_block(),
+                    super::risk::release_time(id, |key| {
+                        self.0.sccp_release_at.get_before_block(key).copied()
+                    }),
+                    cap,
+                    amount,
+                )
+            }
             fn pause(&self, network: SccpNetworkV1) -> Option<&RetainedSccpFastPause> {
                 if cfg!(all(test, sumeragi_core_mutation = "HC243")) {
                     return self.0.sccp_fast_pauses.get(&network);
@@ -223,6 +269,7 @@ parent_read!(TransactionParent<'_, '_, '_>);
 pub fn inbound_may_progress(
     source: &(impl EligibilityRead + ?Sized),
     record: &SccpInboundRecordV1,
+    message_id: &[u8; 32],
     amount: u128,
     committed_time_ms: Option<u64>,
 ) -> bool {
@@ -244,6 +291,12 @@ pub fn inbound_may_progress(
                     .map_or_else(
                         || {
                             r.liability >= amount
+                                && source.permits_release(
+                                    (record.network, record.revision),
+                                    message_id,
+                                    r.max_wrapped_supply,
+                                    amount,
+                                )
                                 && !r.forgery_held(source.forgery_max_generation())
                                 && r.quarantine.is_none()
                         },
@@ -252,13 +305,20 @@ pub fn inbound_may_progress(
                             iroha_sccp::v1::reconciliation::payout(
                                 rate.backing,
                                 rate.denominator,
-                                accounting.settled_face,
                                 amount,
                                 r.liability.saturating_sub(
                                     source.pending_refunds((record.network, record.revision)),
                                 ),
                             )
-                            .is_some_and(|payout| payout > 0)
+                            .is_some_and(|payout| {
+                                payout > 0
+                                    && source.permits_release(
+                                        (record.network, record.revision),
+                                        message_id,
+                                        r.max_wrapped_supply,
+                                        payout,
+                                    )
+                            })
                         },
                     )
         })

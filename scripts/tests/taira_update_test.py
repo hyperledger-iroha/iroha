@@ -40,12 +40,18 @@ def fresh_guest():
     spec = importlib.util.spec_from_file_location('taira_update_guest_test', GUEST_FILE)
     value = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(value)
+    value.platform = SimpleNamespace(system=lambda: 'Linux', machine=lambda: 'x86_64')
     return value
 
 
+OVH_ELF = b'\x7fELF\x02\x01\x01' + bytes(9) + b'\x03\x00\x3e\x00'
+ARM_ELF = OVH_ELF[:-2] + b'\xb7\x00'
+
+
 def deployment():
-    return {'schema':'taira.runtime-deployment.v1', 'guest_ssh':{'argv':[], 'pins':[]},
-        'backing_ssh':{'argv':[], 'pins':[]}, 'backing_path':'/approved/mac/guest',
+    return {'schema':'taira.runtime-deployment.v1', 'provider': 'ovh',
+        'guest_ssh':{'argv':['/usr/bin/ssh', '-p', '2222', runner.retry.OVH_DESTINATION, runner.retry.OVH_VALIDATOR_COMMAND], 'pins':[]},
+        'edge_ssh':{'argv':['/usr/bin/ssh', '-p', '2222', runner.retry.OVH_DESTINATION, '/usr/bin/sudo -n -H -u edge -- /usr/bin/python3 -I -'], 'pins':[]},
         'runtime_root':'/private/runtime/taira', 'state_root':'/var/lib/taira',
         'config_root':'/srv/taira', 'config_release':'a'*40,
         'genesis_manifest':'/private/runtime/taira/genesis/genesis.json',
@@ -66,7 +72,7 @@ def installed_unit(role):
 
 def fixture():
     value=deployment()
-    build={'commit':'a'*40, 'target':'aarch64-unknown-linux-gnu', 'profile':'release',
+    build={'commit':'a'*40, 'target':'x86_64-unknown-linux-gnu', 'profile':'release',
         'environment_sha256':'e'*64,
         'jobs':6, 'source_unchanged':True, 'toolchain_unchanged':True,
         'deployed':False, 'release_qualified':False, 'native_check_scope':'basic',
@@ -202,7 +208,7 @@ class CanonicalUpdateContractTests(unittest.TestCase):
         build['native_check_scope'] = 'build-only'
         for key, value in (('profile', 'dev'), ('source_unchanged', False),
                            ('toolchain_unchanged', False), ('release_qualified', True),
-                           ('target', 'x86_64-unknown-linux-gnu')):
+                           ('target', 'aarch64-unknown-linux-gnu')):
             with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, 'maintained preparation'):
                 runner.validate_build(dict(build, **{key: value}), build['commit'])
         changed = copy.deepcopy(build)
@@ -417,9 +423,10 @@ class CoordinatorTests(unittest.TestCase):
                 remote.assert_not_called()
                 self.assertFalse(output.exists())
 
-    def test_guest_lock_denies_contention_and_linked_lock_before_any_state_operation(self):
+    @patch.object(os, 'geteuid', return_value=0)
+    def test_guest_lock_denies_contention_and_linked_lock_before_any_state_operation(self, _root_uid):
         with tempfile.TemporaryDirectory() as temporary:
-            root=Path(temporary).resolve();plan={'deployment':{'runtime_root':str(root)}}
+            root=Path(temporary).resolve();plan={'deployment':{'provider':'ovh', 'runtime_root':str(root)}}
             path=root/'.routine-update.lock'
             actual_fstat=os.fstat
             def root_stat(fd):
@@ -472,7 +479,7 @@ class CoordinatorTests(unittest.TestCase):
         for row in plan['units']:
             self.assertEqual(guest.replace_daemon(base64.b64decode(row['before']), row['role']),
                              base64.b64decode(row['after']))
-        for field, value in [('commit', deployment()['current']['commit']), ('source_unchanged', False), ('target', 'x86_64-unknown-linux-gnu')]:
+        for field, value in [('commit', deployment()['current']['commit']), ('source_unchanged', False), ('target', 'aarch64-unknown-linux-gnu')]:
             invalid = copy.deepcopy(build)
             invalid[field] = value
             with self.assertRaises(RuntimeError):
@@ -507,12 +514,16 @@ class CoordinatorTests(unittest.TestCase):
 
 
     def test_artifact_transfer_compression_preserves_the_approved_ssh_route(self):
-        approved = ['/usr/bin/ssh', '-F', '/dev/null', '-o', 'UserKnownHostsFile=/approved/hosts',
-                    '-o', 'ProxyCommand=/approved/proxy', 'root@192.168.64.3', '/usr/bin/python3 -I -']
-        transfer = runner.artifact_transfer_argv(approved, '/reviewed/transfer')
-        self.assertEqual(transfer, [approved[0], '-C', *approved[1:-1], '/reviewed/transfer'])
+        approved = deployment()['guest_ssh']['argv']
+        transfer = runner.artifact_transfer_argv(approved, "print('binary stream')")
+        self.assertEqual(transfer[:-1], [approved[0], '-C', *approved[1:-1]])
+        self.assertEqual(runner.retry.shlex.split(transfer[-1]), [
+            '/usr/bin/sudo', '-n', '-H', '-u', 'root', '--',
+            '/usr/bin/python3', '-I', '-c', "print('binary stream')"])
         self.assertNotIn('-C', approved)
-        self.assertEqual(approved[-1], '/usr/bin/python3 -I -')
+        self.assertEqual(approved[-1], runner.retry.OVH_VALIDATOR_COMMAND)
+        with self.assertRaisesRegex(RuntimeError, 'launcher differs'):
+            runner.artifact_transfer_argv(deployment()['edge_ssh']['argv'], "print(1)")
 
     def test_snapshot_journal_is_ordered_by_timestamp_before_selecting_latest(self):
         invocation = "a" * 32
@@ -727,8 +738,8 @@ class CoordinatorTests(unittest.TestCase):
                     self.assertNotIsInstance(failed.exception, guest.StartupProbeUnavailable)
 
     def test_invalid_status_fails_before_transient_puzzle_can_hide_it(self):
-        good = {'blocks': 220, 'build': {'git_commit_sha': guest.CANDIDATE_COMMIT}}
-        bad_statuses = [dict(good, build={'git_commit_sha': 'f' * 40}),
+        good = {'blocks': 220, 'build': {'target_triple': 'x86_64-unknown-linux-gnu', 'git_commit_sha': guest.CANDIDATE_COMMIT}}
+        bad_statuses = [dict(good, build={'target_triple': 'x86_64-unknown-linux-gnu', 'git_commit_sha': 'f' * 40}),
                         dict(good, build=[]), dict(good, blocks=True),
                         dict(good, blocks=0), dict(good, blocks=199)]
         for status in bad_statuses:
@@ -1052,10 +1063,9 @@ class CoordinatorTests(unittest.TestCase):
             stack.enter_context(patch.object(guest.os, 'geteuid', return_value=0))
             stack.enter_context(patch.object(guest, 'native_digest', return_value='b' * 64))
             stack.enter_context(patch.object(guest, 'stamp', return_value=[1, 2, 0o100755, 0, 0, 1, 2_000_000]))
-            # A real, empty test file stands in for the already transferred
-            # public daemon solely for its fsync; no subprocess executes it.
+            # Only a public executable header is needed for verification and fsync.
             fake = Path(directory) / 'daemon'
-            fake.touch()
+            fake.write_bytes(OVH_ELF)
             original_open = guest.os.open
             stack.enter_context(patch.object(guest.os, 'open', side_effect=lambda path, flags, *a:
                                             original_open(fake if path in (guest.DAEMON, guest.CLI, guest.KAGAMI) else path, flags, *a)))
@@ -1440,7 +1450,7 @@ class CoordinatorTests(unittest.TestCase):
         with patch.object(runner.retry,'validate_ssh',return_value=['fixed']) as ssh:
             self.assertIs(runner.validate_deployment(value),value)
             self.assertEqual([call.args[0] for call in ssh.call_args_list],
-                             [value['guest_ssh'], value['backing_ssh']])
+                             [value['guest_ssh'], value['edge_ssh']])
             for key,bad in [('replay_floor',0),('public_origin','https://test.example/'),
                             ('roles',['one']),('ports',[8080]*4),('private_key','forbidden')]:
                 changed=copy.deepcopy(value);changed[key]=bad
@@ -1522,7 +1532,7 @@ class CohortProgressTests(unittest.TestCase):
                 # Exercise the real HTTP identity/floor checks with public
                 # fixture responses, without procfs or a live service.
                 with patch.object(guest, 'public_get', side_effect=[
-                        {'blocks': height, 'build': {'git_commit_sha': result['public']['commit']}},
+                        {'blocks': height, 'build': {'target_triple': 'x86_64-unknown-linux-gnu', 'git_commit_sha': result['public']['commit']}},
                         {'network_id': guest.NETWORK, 'chain_discriminant': 369}]):
                     result['public'] = guest.public_identity(
                         index, expected_commit=kwargs['expected_commit'],
@@ -1686,7 +1696,7 @@ class CohortProgressTests(unittest.TestCase):
                 row['public'].update(status)
             return 220
         with patch.object(guest, 'public_get', side_effect=[
-                {'blocks': 220, 'build': {'git_commit_sha': 'f' * 40}},
+                {'blocks': 220, 'build': {'target_triple': 'x86_64-unknown-linux-gnu', 'git_commit_sha': 'f' * 40}},
                 guest.StartupProbeUnavailable('puzzle 503')]) as read:
             with self.assertRaisesRegex(RuntimeError, 'candidate revision differs'):
                 self.run_catchup(sample)
@@ -2444,14 +2454,15 @@ class KagamiArtifactAdmissionTests(unittest.TestCase):
 
 
 class DeploymentLockTests(unittest.TestCase):
-    def test_missing_lifecycle_lock_is_not_created_and_existing_lock_spans_apply(self):
+    @patch.object(os, 'geteuid', return_value=0)
+    def test_missing_lifecycle_lock_is_not_created_and_existing_lock_spans_apply(self, _root_uid):
         observer = fresh_guest()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             runtime = root/'runtime'; runtime.mkdir(mode=0o700)
             state = root/'deployment'; state.mkdir(mode=0o700)
             observer.DEPLOYMENT_STATE_ROOT = state
-            plan = {'deployment': {'runtime_root': str(runtime)}}
+            plan = {'deployment': {'provider': 'ovh', 'runtime_root': str(runtime)}}
             real_fstat = os.fstat
             def owned(fd):
                 value = real_fstat(fd)
@@ -2518,14 +2529,15 @@ class DeploymentLockTests(unittest.TestCase):
                     os.close(scope['lock'])
             self.assertTrue((state/'.reset-owner.json').is_symlink())
 
-    def test_shared_deployment_lock_and_any_reset_marker_block_before_apply(self):
+    @patch.object(os, 'geteuid', return_value=0)
+    def test_shared_deployment_lock_and_any_reset_marker_block_before_apply(self, _root_uid):
         guest = fresh_guest()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runtime = root/'runtime'; runtime.mkdir()
             deployment_state = root/'deployment'; deployment_state.mkdir(mode=0o700)
             guest.DEPLOYMENT_STATE_ROOT = deployment_state
-            plan = {'deployment': {'runtime_root': str(runtime)}}
+            plan = {'deployment': {'provider': 'ovh', 'runtime_root': str(runtime)}}
             real_fstat = os.fstat
             def owned(fd):
                 info = real_fstat(fd)
@@ -2574,14 +2586,15 @@ class DeploymentLockTests(unittest.TestCase):
                             else: path.unlink()
                 process.assert_not_called()
 
-    def test_deployment_lock_must_exist_empty_and_retired_state_is_rejected_under_lock(self):
+    @patch.object(os, 'geteuid', return_value=0)
+    def test_deployment_lock_must_exist_empty_and_retired_state_is_rejected_under_lock(self, _root_uid):
         value = fresh_guest()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runtime, state = root/'runtime', root/'state'
             runtime.mkdir(); state.mkdir()
             lock, retired = state/'.deployment.lock', root/'retired'
-            plan = {'deployment': {'runtime_root': str(runtime)}}
+            plan = {'deployment': {'provider': 'ovh', 'runtime_root': str(runtime)}}
             actual_fstat = os.fstat
             def owned(fd):
                 info = actual_fstat(fd)
@@ -2699,7 +2712,9 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
             release = runtime/runner.release_name(plan); release.mkdir(mode=0o700)
             bins = release/'bin'; bins.mkdir(mode=0o700)
             for item in plan['artifacts']:
-                with (bins/item['name']).open('wb') as out: out.truncate(item['size'])
+                with (bins/item['name']).open('wb') as out:
+                    out.write(OVH_ELF)
+                    out.truncate(item['size'])
                 (bins/item['name']).chmod(0o755)
             guest.DEPLOYMENT_STATE_ROOT = state
             real_fstat = os.fstat
@@ -2745,23 +2760,54 @@ class StorageAdmissionTests(unittest.TestCase):
         return dict(device=device, anchor=str(path), fragment_bytes=4096,
                     available_bytes=free, available_inodes=100000)
 
-    def test_backing_owner_and_path_are_required_and_both_routes_are_pinned(self):
-        for key in ('backing_ssh', 'backing_path'):
+    def test_ovh_only_same_host_and_both_routes_are_pinned(self):
+        for key in ('provider', 'guest_ssh', 'edge_ssh'):
             value = deployment()
             del value[key]
             with self.subTest(missing=key), patch.object(runner.retry, 'validate_ssh') as ssh:
                 with self.assertRaisesRegex(RuntimeError, 'deployment fields differ'):
                     runner.validate_deployment(value)
                 ssh.assert_not_called()
-        for path in ('relative', '/approved/../other', '/approved/guest\n'):
-            value = dict(deployment(), backing_path=path)
-            with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, 'runtime path'):
-                runner.validate_deployment(value)
+        for change in ({'provider': 'macstadium-dublin'}, {'backing_path': '/old'},
+                       {'backing_ssh': deployment()['edge_ssh']}):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                runner.validate_deployment(dict(deployment(), **change))
         value = deployment()
-        with patch.object(runner.retry, 'validate_ssh', side_effect=[['guest'], RuntimeError('backing pin changed')]) as ssh:
-            with self.assertRaisesRegex(RuntimeError, 'backing pin changed'):
+        with patch.object(runner.retry, 'validate_ssh', side_effect=[['guest'], RuntimeError('edge pin changed')]) as ssh:
+            with self.assertRaisesRegex(RuntimeError, 'edge pin changed'):
                 runner.validate_deployment(value)
-        self.assertEqual(ssh.call_args.args, (value['backing_ssh'],))
+        self.assertEqual(ssh.call_args.args, (value['edge_ssh'],))
+        for role, destination in [('edge_ssh','root@ovh.test'), ('edge_ssh','edge@elsewhere'),
+                                  ('guest_ssh','other@ovh.test')]:
+            value = deployment()
+            value[role]['argv'][-2] = destination
+            with patch.object(runner.retry, 'validate_ssh'), self.assertRaises(runner.retry.RetryError):
+                runner.validate_deployment(value)
+
+    def test_foreign_host_is_rejected_before_any_update_lock(self):
+        for provider, system, machine, uid in [('macstadium-dublin','Linux','x86_64',0),
+                ('ovh','Darwin','x86_64',0), ('ovh','Linux','aarch64',0), ('ovh','Linux','x86_64',501)]:
+            worker = fresh_guest()
+            worker.platform = SimpleNamespace(system=lambda: system, machine=lambda: machine)
+            self.plan['deployment']['provider'] = provider
+            with patch.object(worker.os, 'geteuid', return_value=uid), patch.object(worker, 'stamp') as stamp, \
+                 self.assertRaisesRegex(RuntimeError, 'OVH root'):
+                worker.apply_locked(self.plan, CAPACITY_SOURCE)
+            stamp.assert_not_called()
+
+    def test_local_binary_requires_x86_64_executable_even_when_digest_matches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory).resolve() / 'iroha'
+            for header in (OVH_ELF, ARM_ELF, bytes(20), OVH_ELF[:17]):
+                binary.write_bytes(header)
+                binary.chmod(0o500)
+                row = dict(path=str(binary), sha256=runner.sha(header), size=len(header))
+                if header == OVH_ELF:
+                    self.assertEqual(runner.retained_artifacts([row]), [(row, binary)])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'x86_64 Linux executable'):
+                        runner.retained_artifacts([row])
+                binary.unlink()
 
     def test_actual_artifacts_and_each_guest_filesystem_are_charged_once(self):
         prepared = admission_for(self.plan)
@@ -2804,42 +2850,24 @@ class StorageAdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'filesystems changed'):
             admission_for(self.plan, inspect=inspect)
 
-    def test_mac_admission_precedes_guest_and_uses_its_full_measured_allocation(self):
+    def test_capacity_contacts_only_the_validator_route_and_retains_full_reserve(self):
         admission = admission_for(self.plan)
-        calls = []
-        def remote(route, payload, output, name):
-            calls.append((route, payload, name))
-            if name.startswith('guest'):
-                return admission
-            self.assertIn(b'sys.platform == "darwin"', payload)
-            return {'schema': 'taira.disk-capacity.result.v1', 'passed': True, 'errors': []}
-        with patch.object(runner, 'storage_remote', side_effect=remote):
+        with patch.object(runner, 'storage_remote', return_value=admission) as remote:
             self.assertEqual(runner.admit_storage(self.plan, 'prepare', Path('/unused')), admission)
-        self.assertEqual([row[2] for row in calls],
-                         ['backing-capacity-before-prepare', 'guest-capacity-prepare', 'backing-capacity-prepare'])
-        self.assertIs(calls[0][0], self.plan['deployment']['backing_ssh'])
-        self.assertIs(calls[1][0], self.plan['deployment']['guest_ssh'])
-        required = sum(row['bytes'] for row in admission['guest_plan']['allocations'])
-        self.assertIn(str(required).encode(), calls[-1][1])
-
-    def test_full_mac_or_guest_stops_before_next_storage_phase(self):
-        for failed_phase in ('backing-capacity-before-prepare', 'guest-capacity-prepare', 'backing-capacity-prepare'):
-            calls = []
-            def remote(route, payload, output, name):
-                calls.append(name)
-                if name == failed_phase:
-                    if name.startswith('guest'):
-                        raise RuntimeError('insufficient guest capacity')
-                    return {'schema': 'taira.disk-capacity.result.v1', 'passed': False,
-                            'errors': ['113 MiB available']}
-                return (admission_for(self.plan) if name.startswith('guest') else
-                        {'schema': 'taira.disk-capacity.result.v1', 'passed': True, 'errors': []})
-            with self.subTest(phase=failed_phase), patch.object(runner, 'storage_remote', side_effect=remote):
-                with self.assertRaisesRegex(RuntimeError, 'capacity'):
+            self.assertEqual(remote.call_count, 1)
+            self.assertIs(remote.call_args.args[0], self.plan['deployment']['guest_ssh'])
+            self.assertEqual(remote.call_args.args[3], 'guest-capacity-prepare')
+        for cause in ('full', 'reserve', 'errors'):
+            observation = copy.deepcopy(admission)
+            if cause == 'reserve':
+                observation['guest_plan']['allocations'] = []
+            elif cause == 'full':
+                observation['guest_capacity']['passed'] = False
+            else:
+                observation['guest_capacity']['errors'] = ['inconsistent capacity']
+            with self.subTest(cause=cause), patch.object(runner, 'storage_remote', return_value=observation):
+                with self.assertRaisesRegex(RuntimeError, 'storage admission'):
                     runner.admit_storage(self.plan, 'prepare', Path('/unused'))
-            self.assertEqual(calls[-1], failed_phase)
-            if failed_phase.startswith('backing-capacity-before'):
-                self.assertEqual(len(calls), 1)
 
     def test_preparation_uses_existing_coordination_root_under_locked_probe(self):
         observer = fresh_guest()
@@ -2884,10 +2912,10 @@ class StorageAdmissionTests(unittest.TestCase):
                                    output=root / 'attempt')
             with patch.object(runner, 'retained_artifacts'), \
                  patch.object(runner.retry, 'validate_ssh', return_value=['pinned']), \
-                 patch.object(runner, 'admit_storage', side_effect=RuntimeError('full Mac')) as admit, \
+                 patch.object(runner, 'admit_storage', side_effect=RuntimeError('full OVH host')) as admit, \
                  patch.object(runner.subprocess, 'run') as dispatch, \
                  patch.object(runner, 'verify_prepared_remote') as verify:
-                with self.assertRaisesRegex(RuntimeError, 'full Mac'):
+                with self.assertRaisesRegex(RuntimeError, 'full OVH host'):
                     runner.apply_plan(args)
             self.assertEqual(admit.call_args.args[1], 'apply')
             dispatch.assert_not_called(); verify.assert_not_called()
@@ -2917,7 +2945,7 @@ class StorageAdmissionTests(unittest.TestCase):
                         heartbeat_seen.set()
 
                 def child(argv, **kwargs):
-                    self.assertEqual(argv, ['pinned'])
+                    self.assertEqual(argv, self.plan['deployment']['guest_ssh']['argv'])
                     self.assertEqual(kwargs['timeout'], runner.GUEST_OPERATION_TIMEOUT_SECONDS)
                     self.assertEqual(kwargs['input'][:len(GUEST_FILE.read_bytes())],
                                      GUEST_FILE.read_bytes())
@@ -2961,10 +2989,10 @@ class StorageAdmissionTests(unittest.TestCase):
                                    prepared_result=Path(directory) / 'build.json')
             with patch.object(runner, 'retained_artifacts', return_value=[]), \
                  patch.object(runner.retry, 'validate_ssh', return_value=['pinned']), \
-                 patch.object(runner, 'admit_storage', side_effect=RuntimeError('full Mac')) as admit, \
+                 patch.object(runner, 'admit_storage', side_effect=RuntimeError('full OVH host')) as admit, \
                  patch.object(runner.subprocess, 'run') as transfer, \
                  patch.object(runner, 'verify_prepared_remote') as verify:
-                with self.assertRaisesRegex(RuntimeError, 'full Mac'):
+                with self.assertRaisesRegex(RuntimeError, 'full OVH host'):
                     runner.prepare_artifacts(args, deployment(), json.dumps(build).encode())
             self.assertEqual(admit.call_args.args[1], 'prepare')
             transfer.assert_not_called(); verify.assert_not_called()
@@ -3014,20 +3042,19 @@ class StorageAdmissionTests(unittest.TestCase):
         self.assertIn("'candidate artifact kagami'", source)
 
 
-class BackingRecordAuthoringTests(unittest.TestCase):
+class EdgeRecordAuthoringTests(unittest.TestCase):
     def authoring_inputs(self, directory):
         root = Path(directory).resolve()
         value = deployment()
-        route = value.pop('backing_ssh')
-        backing = value.pop('backing_path')
+        route = value.pop('edge_ssh')
         source = root / 'source.json'
         # Preserve original whitespace too, not just decoded semantic identity.
         raw = (json.dumps(value, indent=2) + '\n').encode()
         source.write_bytes(raw)
         route_path = root / 'route.json'
         route_path.write_text(json.dumps(route))
-        return SimpleNamespace(deployment=source, backing_route=route_path,
-                               backing_path=backing, output=root / 'bound.json'), raw, value, route
+        return SimpleNamespace(deployment=source, edge_route=route_path,
+                               output=root / 'bound.json'), raw, value, route
 
     def test_local_authoring_preserves_source_and_publishes_only_validated_current_schema(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3035,13 +3062,12 @@ class BackingRecordAuthoringTests(unittest.TestCase):
             output = io.StringIO()
             with patch.object(runner.retry, 'validate_ssh') as pins, \
                  patch.object(runner.subprocess, 'run') as remote, redirect_stdout(output):
-                runner.bind_backing_storage(args)
+                runner.bind_edge_route(args)
             self.assertEqual(pins.call_args_list, [unittest.mock.call(value['guest_ssh']),
                                                    unittest.mock.call(route)])
             remote.assert_not_called()
             self.assertEqual(args.deployment.read_bytes(), raw)
-            self.assertEqual(json.loads(args.output.read_bytes()), dict(value, backing_ssh=route,
-                                                                        backing_path=args.backing_path))
+            self.assertEqual(json.loads(args.output.read_bytes()), dict(value, edge_ssh=route))
             self.assertEqual(stat.S_IMODE(args.output.stat().st_mode), 0o600)
             self.assertEqual(json.loads(output.getvalue()), {'deployment': str(args.output),
                 'source_sha256': runner.sha(raw), 'host_contacted': False, 'runtime_mutated': False})
@@ -3050,8 +3076,8 @@ class BackingRecordAuthoringTests(unittest.TestCase):
         for mutation in ('pin', 'partial', 'bound', 'unknown', 'existing', 'source', 'symlink'):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
                 args, raw, value, route = self.authoring_inputs(directory)
-                if mutation == 'partial': value['backing_path'] = args.backing_path
-                if mutation == 'bound': value.update(backing_path=args.backing_path, backing_ssh=route)
+                if mutation == 'partial': value['backing_path'] = '/old'
+                if mutation == 'bound': value.update(edge_ssh=route)
                 if mutation == 'unknown': value['surprise'] = True
                 if mutation in ('partial', 'bound', 'unknown'):
                     raw = json.dumps(value).encode(); args.deployment.write_bytes(raw)
@@ -3063,7 +3089,7 @@ class BackingRecordAuthoringTests(unittest.TestCase):
                                   side_effect=RuntimeError('pin changed') if mutation == 'pin' else None), \
                      patch.object(runner.subprocess, 'run') as remote:
                     with self.assertRaises((RuntimeError, FileExistsError)):
-                        runner.bind_backing_storage(args)
+                        runner.bind_edge_route(args)
                 remote.assert_not_called()
                 self.assertEqual(args.deployment.read_bytes(), raw)
                 if before is not None: self.assertEqual(args.output.read_bytes(), before)
@@ -3072,20 +3098,20 @@ class BackingRecordAuthoringTests(unittest.TestCase):
     def test_cli_dispatch_is_explicit_local_and_disallows_update_options(self):
         with tempfile.TemporaryDirectory() as directory:
             args, _, _, _ = self.authoring_inputs(directory)
-            argv = ['taira_update.py', '--bind-backing-storage', '--deployment', str(args.deployment),
-                    '--backing-route', str(args.backing_route), '--backing-path', args.backing_path,
+            argv = ['taira_update.py', '--bind-edge-route', '--deployment', str(args.deployment),
+                    '--edge-route', str(args.edge_route),
                     '--output', str(args.output)]
             with patch.object(sys, 'argv', argv), \
                  patch.object(runner.subprocess, 'check_output', return_value='optimizations\n'), \
-                 patch.object(runner, 'bind_backing_storage') as author, \
+                 patch.object(runner, 'bind_edge_route') as author, \
                  patch.object(runner.subprocess, 'run') as remote:
                 runner.main()
             author.assert_called_once(); remote.assert_not_called()
             for extra in (['--operation', OPERATION], ['--plan-only'], ['--prepare-artifacts'],
                           ['--prepared-result', '/unused/build.json']):
                 with self.subTest(extra=extra), patch.object(sys, 'argv', argv + extra), \
-                     patch.object(runner, 'bind_backing_storage') as author:
-                    with self.assertRaisesRegex(RuntimeError, 'backing authoring requires only'):
+                     patch.object(runner, 'bind_edge_route') as author:
+                    with self.assertRaisesRegex(RuntimeError, 'edge authoring requires only'):
                         runner.main()
                 author.assert_not_called()
 

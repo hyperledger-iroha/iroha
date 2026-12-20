@@ -1,7 +1,7 @@
 //! Test-only cuts at the retained directory's actual mutation and sync calls.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::OsStr,
     fs::File,
     io,
@@ -29,6 +29,34 @@ struct Cut {
 
 thread_local! {
     static CUT: RefCell<Option<Cut>> = const { RefCell::new(None) };
+    /// The transition whose final flush fails, and the transitions flushed so far.
+    static FLUSH: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// Fail the final flush of the `at`th transition on this test thread, after all its writes.
+/// Returns the number of transitions that reached their flush.
+pub(super) fn cut_flush<T>(at: usize, run: impl FnOnce() -> T) -> (T, usize) {
+    assert!(at > 0);
+    let previous = FLUSH.replace(Some((at, 0)));
+    assert!(previous.is_none(), "nested sidecar flush cuts");
+    let result = run();
+    (result, FLUSH.take().unwrap().1)
+}
+
+pub(super) fn durable_commit<T, E>(
+    work: impl FnOnce() -> Result<T, E>,
+    flush_error: impl FnOnce(io::Error) -> E,
+) -> Result<T, E> {
+    let value = iroha_fs::durable_commit(work, |error| panic!("native flush failed: {error}"))?;
+    if let Some((at, flushed)) = FLUSH.get() {
+        FLUSH.set(Some((at, flushed + 1)));
+        if at == flushed + 1 {
+            return Err(flush_error(io::Error::other(
+                "injected sidecar flush failure",
+            )));
+        }
+    }
+    Ok(value)
 }
 
 /// Fail the `at`th durable call on this test thread, before invoking the native method.

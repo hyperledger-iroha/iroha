@@ -2201,6 +2201,12 @@ enum ColdPolicyCase {
     ExcludedClass,
     /// Control: the mask permits that class, so the openings pass and sizing is reached.
     PermittedClass,
+    /// Both publicly committed class rows agree with their restricted originals.
+    PublishedClass,
+    /// A second pool's published class cannot stand in for the first pool's missing row.
+    MissingClass,
+    /// The signed cut publishes a different class for leg 1, still permitted by the mask.
+    SubstitutedClass,
     /// The signed retention height is off by this many blocks.
     Retention(i64),
 }
@@ -2215,10 +2221,16 @@ enum ColdPolicyCase {
 /// height off by one block is public and refuses before any wallet call.
 #[tokio::test(flavor = "current_thread")]
 async fn committed_padding_and_retention_refuse_before_original_wallet_effects() {
-    use iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1;
+    use iroha_data_model::nexus::{
+        PrivateSettlementCapsulePaddingV1, PrivateSettlementPaddingKeyV1,
+        PrivateSettlementPaddingRevisionV1,
+    };
     for case in [
         ColdPolicyCase::ExcludedClass,
         ColdPolicyCase::PermittedClass,
+        ColdPolicyCase::PublishedClass,
+        ColdPolicyCase::MissingClass,
+        ColdPolicyCase::SubstitutedClass,
         ColdPolicyCase::Retention(-1),
         ColdPolicyCase::Retention(1),
     ] {
@@ -2258,6 +2270,63 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
             }
         }
         bind_world_rows(&mut proof.contexts);
+        if matches!(
+            case,
+            ColdPolicyCase::PublishedClass
+                | ColdPolicyCase::MissingClass
+                | ColdPolicyCase::SubstitutedClass
+        ) {
+            // Every leg authenticates the same full World. Re-certify that cut below
+            // so these cases reach the opening check with genuinely valid finality.
+            let mut entries = proof.contexts[0].pool.world.entries.clone();
+            for (index, context) in proof.contexts.iter().enumerate() {
+                if index == 0 && matches!(case, ColdPolicyCase::MissingClass) {
+                    continue;
+                }
+                let projection = &context.pool.governance;
+                let governance = projection.current_public_revision();
+                let capsule_padding = match (case, index) {
+                    (ColdPolicyCase::SubstitutedClass, 1) => {
+                        let substitute = match class {
+                            PrivateSettlementCapsulePaddingV1::KiB4 => {
+                                PrivateSettlementCapsulePaddingV1::KiB16
+                            }
+                            _ => PrivateSettlementCapsulePaddingV1::KiB4,
+                        };
+                        // Isolate the opening mismatch from the mask rejection case.
+                        let policy =
+                            iroha_data_model::privacy::PrivateSettlementPolicyV1::from_parameters(
+                                &context.parameters,
+                            )
+                            .unwrap();
+                        assert_ne!(substitute, class);
+                        assert!(policy.current_limits.permits_padding(substitute));
+                        substitute
+                    }
+                    _ => class,
+                };
+                entries.push(row(
+                    "world.private_settlement_padding",
+                    &PrivateSettlementPaddingKeyV1 {
+                        pool: PrivateSettlementPoolKeyV1 {
+                            route: projection.route,
+                            pool_id: projection.pool_id,
+                        },
+                        revision: governance.lifecycle.governance_revision,
+                    },
+                    &PrivateSettlementPaddingRevisionV1 {
+                        governance,
+                        capsule_padding,
+                    },
+                ));
+            }
+            entries.sort_by(|a, b| {
+                (&a.field_id, a.kind, a.key_hash).cmp(&(&b.field_id, b.kind, b.key_hash))
+            });
+            for member in &mut proof.contexts {
+                member.pool.world.entries.clone_from(&entries);
+            }
+        }
         let mut original = request(&client, &proof, &intent);
         if let ColdPolicyCase::Retention(retention_offset) = case {
             let selected = &original.0;
@@ -2280,6 +2349,39 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
         let block = native.block_with_submitted_work(native.next_header());
         let finality =
             native.certify_with_world_root(block, proof.contexts[0].pool.world.root().unwrap());
+        // Reopened artifacts have no fresh wallet opening. Exercise the
+        // pre-cache class check independently on the very same certified cut.
+        let verified = genesis.clone().verify(&finality).unwrap();
+        for (index, (member, (_, policy))) in proof.contexts.iter().zip(&openings).enumerate() {
+            let leg = &original.intent().legs[index];
+            let selected = member
+                .verify(
+                    original.intent().network_id,
+                    original.0.schema,
+                    PrivateSettlementPoolKeyV1 {
+                        route: leg.route,
+                        pool_id: leg.pool_id,
+                    },
+                    &verified,
+                )
+                .unwrap();
+            assert_eq!(
+                policy.computed_policy_digest().unwrap(),
+                selected.pool_cut().governance().audit_policy_digest
+            );
+            let checked = preparation::check_policy_class(&selected, policy);
+            match (case, index) {
+                (ColdPolicyCase::ExcludedClass, _)
+                | (ColdPolicyCase::MissingClass, 0)
+                | (ColdPolicyCase::SubstitutedClass, 1) => {
+                    assert!(matches!(
+                        checked,
+                        Err(OneCallPrivateSettlementError::Binding)
+                    ));
+                }
+                _ => assert_eq!(checked.unwrap(), class),
+            }
+        }
         let client = client
             .to_builder()
             .http_transport(Arc::new(FinalityTransport(finality)))
@@ -2329,7 +2431,20 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
                 assert_eq!(error.workflow_code(), WorkflowErrorCode::BindingMismatch);
                 assert_eq!(calls, [1, 0, 0], "leg 0's read-only opening only");
             }
-            ColdPolicyCase::PermittedClass => {
+            ColdPolicyCase::MissingClass | ColdPolicyCase::SubstitutedClass => {
+                assert!(
+                    matches!(error, OneCallPrivateSettlementError::Finality(_)),
+                    "{error:?}"
+                );
+                assert_eq!(error.workflow_code(), WorkflowErrorCode::ProofInvalid);
+                let opened = if matches!(case, ColdPolicyCase::MissingClass) {
+                    1
+                } else {
+                    2
+                };
+                assert_eq!(calls, [opened, 0, 0]);
+            }
+            ColdPolicyCase::PermittedClass | ColdPolicyCase::PublishedClass => {
                 assert!(
                     matches!(error, OneCallPrivateSettlementError::Provider(_)),
                     "{error:?}"

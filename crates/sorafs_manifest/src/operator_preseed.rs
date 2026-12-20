@@ -1,8 +1,21 @@
-//! Canonical receipt for a bounded offline operator-preseed session.
+//! Canonical qualification for offline bootstrap and live operator-preseed sessions.
+
+#[cfg(unix)]
+pub mod live;
 
 use std::{collections::BTreeSet, path::Path};
 
 use norito::derive::{JsonDeserialize, JsonSerialize};
+
+/// Logical CAR member. The receiver never materializes these paths.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+pub struct OperatorPreseedFileV1 {
+    /// Source-independent logical path components.
+    pub path: Vec<String>,
+    /// Exact bytes in this member.
+    pub size: u64,
+}
 
 /// Sole first-release operator-preseed session receipt schema.
 pub const OPERATOR_PRESEED_SESSION_RECEIPT_VERSION_V1: u16 = 1;
@@ -30,7 +43,7 @@ pub struct OperatorPreseedArtifactReceiptV1 {
     pub store_count: u32,
 }
 
-/// Identity-bound offline store that participated in one preseed session.
+/// Identity-bound store that participated in one preseed session.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 pub struct OperatorPreseedTargetReceiptV1 {
@@ -38,11 +51,11 @@ pub struct OperatorPreseedTargetReceiptV1 {
     pub validator_account_id: String,
     /// Exact peer identity bound to the validator account.
     pub peer_id: String,
-    /// Canonical absolute root of that validator's offline store.
+    /// Canonical absolute root of that validator's store.
     pub store_root: String,
 }
 
-/// Ready barrier emitted after every artifact is exact in every offline store.
+/// Ready barrier emitted after every artifact is exact in every named store.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 pub struct OperatorPreseedSessionReceiptV1 {
@@ -54,7 +67,7 @@ pub struct OperatorPreseedSessionReceiptV1 {
     pub mode: String,
     /// Exact common capacity used to open every store.
     pub max_capacity_bytes: u64,
-    /// Identity-bound offline stores, in canonical validator/peer/root order.
+    /// Identity-bound stores, in canonical validator/peer/root order.
     pub targets: Vec<OperatorPreseedTargetReceiptV1>,
     /// Artifact receipts, in canonical manifest-digest order.
     pub artifacts: Vec<OperatorPreseedArtifactReceiptV1>,

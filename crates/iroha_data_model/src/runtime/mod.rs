@@ -20,6 +20,7 @@ pub mod native_escrow;
 /// Destination-reserved native game transfers and original completion custody.
 pub mod native_game;
 pub mod obligation;
+pub mod parliament_candidate_activation;
 /// Certified retirement statements and bounded ordinary-write inclusion checks.
 pub mod retirement;
 /// Explicit one-time SoraFS successor authorization and certificate.

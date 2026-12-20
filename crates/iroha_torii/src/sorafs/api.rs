@@ -2,6 +2,12 @@
 //! HTTP handlers for `SoraFS` discovery endpoints.
 mod stream_token_body;
 mod stream_token_enforcement;
+use super::gateway_errors::{
+    compliance_denied as gateway_compliance_denial_http_response,
+    compliance_unavailable as gateway_compliance_unavailable_response,
+    policy_violation as gateway_policy_violation_response,
+    provider_admission_missing as provider_admission_missing_response,
+};
 use axum::{
     body::{Body, Bytes},
     extract::{
@@ -32,7 +38,7 @@ use iroha_core::{
     tx::external_entrypoint_hash_from_signed_hash as external_hash,
 };
 use iroha_crypto::{
-    Algorithm, Hash, HashOf, PublicKey,
+    Algorithm, Hash, HashOf,
     sorafs::proof_token::{
         ModerationAction as ProofTokenModerationAction, ProofToken, ProofTokenDigestKey,
     },
@@ -243,8 +249,8 @@ use crate::{
         gateway::{
             CanonicalHost, ClientFingerprint, GatewayComplianceController,
             GatewayComplianceDecision, GatewayComplianceDecisionSource,
-            GatewayComplianceDisposition, GatewayComplianceError, PolicyDecision, PolicyViolation,
-            RateLimitError, RegionCode, RequestContext, SORA_TLS_STATE_HEADER,
+            GatewayComplianceDisposition, GatewayComplianceError, PolicyDecision, RegionCode,
+            RequestContext, SORA_TLS_STATE_HEADER,
         },
         registry::{
             CapacitySnapshot, GovernanceSummary, ManifestLineageSummary, PinRegistryError,
@@ -13396,9 +13402,33 @@ fn validate_orderbook_signed_transaction(
             ensure_orderbook_signature_matches_authority(
                 &channel.provider,
                 &receipt.settlement_signature,
+            )?;
+            ensure_orderbook_receipt_authority(
+                state_view.world().runtime_selection(),
+                transaction.authority(),
+                &channel.buyer,
             )
         }
     }
+}
+fn ensure_orderbook_receipt_authority(
+    selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+    authority: &AccountId,
+    buyer: &AccountId,
+) -> Result<(), Response> {
+    let selected = iroha_core::runtime::sorafs_reliability_enabled(selection).map_err(|_| {
+        json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SoraFS settlement selection is unavailable",
+        )
+    })?;
+    if selected && authority != buyer {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "SoraFS delivery acknowledgement requires the finalized channel buyer's signature",
+        ));
+    }
+    Ok(())
 }
 fn orderbook_submission_validation_error_response(
     error: SorafsOrderbookSubmissionValidationError,
@@ -13462,6 +13492,22 @@ mod orderbook_signature_authority_tests {
     use super::*;
     use axum::body::to_bytes;
     use iroha_crypto::KeyPair;
+
+    #[test]
+    fn settlement_route_checks_buyer_only_after_governed_activation() {
+        let world = iroha_core::state::World::new();
+        let buyer = &*iroha_test_samples::ALICE_ID;
+        let relay = &*iroha_test_samples::BOB_ID;
+        ensure_orderbook_receipt_authority(world.view().runtime_selection(), relay, buyer)
+            .expect("the predecessor accepts a provider-signed receipt through a relayer");
+        iroha_core::runtime::activate_additions_for_testing(&world, "iroha.sorafs.reliability.v1")
+            .unwrap();
+        let view = world.view();
+        ensure_orderbook_receipt_authority(view.runtime_selection(), buyer, buyer).unwrap();
+        let denial = ensure_orderbook_receipt_authority(view.runtime_selection(), relay, buyer)
+            .expect_err("a relay cannot attest to receipt of the buyer's bytes");
+        assert_eq!(denial.status(), StatusCode::FORBIDDEN);
+    }
     fn refusal_message(response: Response) -> (StatusCode, String) {
         let status = response.status();
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -23957,6 +24003,9 @@ fn provider_advert_error_response(
                 [("capabilities", Value::Array(capability_labels))],
             )
         }
+        AdvertError::AdmissionMissing { provider_id } => {
+            provider_admission_missing_response(provider_id)
+        }
         other => json_error(StatusCode::BAD_REQUEST, format_advert_error(other)),
     }
 }
@@ -24975,10 +25024,10 @@ pub(crate) fn resolve_site_manifest_by_cid_unchecked(
         return Ok(stored);
     }
     enforce_governed_gateway_compliance_for_cid(state, &cid_bytes)?;
-    Err(json_error(
+    Err(super::public_gateway::missing_local_content(json_error(
         StatusCode::SERVICE_UNAVAILABLE,
         REMOTE_HYDRATION_CAPABILITY_REQUIRED,
-    ))
+    )))
 }
 fn resolve_site_manifest_by_cid(
     state: &SharedAppState,
@@ -25080,6 +25129,21 @@ async fn enforce_local_gateway_pre_read(
             "requested SoraFS provider is not the local admitted provider",
         ));
     }
+    // Public reads authenticate the local manifest and consume no client evidence.
+    // Token-bearing requests may additionally assert a specific council approval.
+    // Invalid or duplicate assertions must never be masked by local validation.
+    if requested_provider_id.is_some() && headers.contains_key(HEADER_SORA_MANIFEST_ENVELOPE) {
+        let view = state.state.view();
+        let record = view
+            .world()
+            .pin_manifests()
+            .get(&ManifestDigest::new(*stored.manifest_digest()));
+        if !manifest_envelope_valid(headers, record) {
+            return Err(gateway_policy_violation_response(
+                crate::sorafs::gateway::PolicyViolation::ManifestEnvelopeMissing,
+            ));
+        }
+    }
     enforce_gateway_policy_for_request(state, headers, stored, Some(provider_id), remote, true)
 }
 #[cfg(test)]
@@ -25114,10 +25178,9 @@ fn attach_cid_gateway_headers(response: &mut Response, stored: &StoredManifest) 
         HeaderValue::from_str(&encode_content_cid(stored.manifest_cid()))
             .unwrap_or_else(|_| HeaderValue::from_static("invalid")),
     );
-    response.headers_mut().insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
-    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
 }
 
 fn authoritative_inrou_public_discovery_etag(document_bytes: &[u8]) -> Option<HeaderValue> {
@@ -25671,7 +25734,11 @@ pub(crate) async fn handle_get_sorafs_site_path(
     {
         path = index_document_path(&resolved.index_document);
     }
-    build_site_file_response(&state, &resolved.stored, &path, &headers).await
+    let mut response = build_site_file_response(&state, &resolved.stored, &path, &headers).await;
+    if response.status().is_success() {
+        attach_cid_gateway_headers(&mut response, &resolved.stored);
+    }
+    response
 }
 #[cfg(feature = "app_api")]
 pub(crate) async fn handle_get_sorafs_cid_lookup(
@@ -25847,92 +25914,26 @@ fn manifest_envelope_valid(headers: &HeaderMap, record: Option<&PinManifestRecor
     else {
         return false;
     };
-    let Some(envelope_b64) = envelope_header
-        .to_str()
-        .ok()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
+    let (Some(record), Ok(encoded)) = (record, envelope_header.to_str()) else {
         return false;
     };
-    let Some(record) = record else {
-        return false;
-    };
-    let Ok(envelope) = BASE64_STANDARD.decode(envelope_b64.as_bytes()) else {
+    let Ok(envelope) = sorafs_car::gateway::decode_manifest_approval_base64(encoded) else {
         return false;
     };
     validate_manifest_envelope_bytes(record, &envelope)
 }
 fn validate_manifest_envelope_bytes(record: &PinManifestRecord, envelope: &[u8]) -> bool {
-    let parsed: Value = match json::from_slice(envelope) {
-        Ok(value) => value,
-        Err(_) => return false,
-    };
-    let Some(obj) = parsed.as_object() else {
-        return false;
-    };
-    let expected_manifest_hex = hex::encode(record.digest.as_bytes());
-    if obj.get("manifest_blake3").and_then(Value::as_str) != Some(expected_manifest_hex.as_str()) {
-        return false;
-    }
-    let expected_chunk_hex = hex::encode(record.chunk_digest_sha3_256);
-    if obj.get("chunk_digest_sha3_256").and_then(Value::as_str) != Some(expected_chunk_hex.as_str())
-    {
-        return false;
-    }
-    let canonical_profile = record.chunker.to_handle();
-    if obj.get("profile").and_then(Value::as_str) != Some(canonical_profile.as_str()) {
-        return false;
-    }
-    if let Some(stored_digest) = record.council_envelope_digest
-        && blake3_hash(envelope).as_bytes() != &stored_digest
-    {
-        return false;
-    }
-    let Some(signatures) = obj.get("signatures").and_then(Value::as_array) else {
-        return false;
-    };
-    if signatures.is_empty() {
-        return false;
-    }
-    signatures
-        .iter()
-        .all(|entry| validate_manifest_envelope_signature(entry, record.digest.as_bytes()))
-}
-fn validate_manifest_envelope_signature(entry: &Value, message: &[u8]) -> bool {
-    let Some(algorithm) = entry.get("algorithm").and_then(Value::as_str) else {
-        return false;
-    };
-    if !algorithm.eq_ignore_ascii_case("ed25519") {
-        return false;
-    }
-    let Some(signer_hex) = entry.get("signer").and_then(Value::as_str) else {
-        return false;
-    };
-    let Ok(signer_bytes) = hex::decode(signer_hex) else {
-        return false;
-    };
-    let Ok(public_key) = PublicKey::from_bytes(Algorithm::Ed25519, &signer_bytes) else {
-        return false;
-    };
-    if let Some(multihash) = entry.get("signer_multihash").and_then(Value::as_str)
-        && multihash != public_key.to_string()
-    {
-        return false;
-    }
-    let Some(signature_hex) = entry.get("signature").and_then(Value::as_str) else {
-        return false;
-    };
-    let Ok(signature_bytes) = hex::decode(signature_hex) else {
-        return false;
-    };
-    if signature_bytes.len() != 64 {
-        return false;
-    }
-    let Ok(signature) = iroha_crypto::ed25519_parse_signature(&signature_bytes) else {
-        return false;
-    };
-    signature.verify(&public_key, message).is_ok()
+    // Verify native approval of these exact bytes before checking the signatures. An
+    // automatically approved pin without a council digest grants no header authority.
+    record.status.is_active()
+        && record.council_envelope_digest.as_ref() == Some(blake3_hash(envelope).as_bytes())
+        && sorafs_car::gateway::validate_manifest_approval_envelope(
+            envelope,
+            record.digest.as_bytes(),
+            &record.chunk_digest_sha3_256,
+            &record.chunker.to_handle(),
+        )
+        .is_ok()
 }
 fn parse_cache_control_max_age(value: &str) -> Option<u64> {
     value.split(',').find_map(|directive| {
@@ -26214,19 +26215,10 @@ fn enforce_gateway_policy_for_request(
     let fingerprint = gateway_client_fingerprint(remote, headers, &state.trusted_proxy_nets);
     let now = SystemTime::now();
     let monotonic_now = Instant::now();
-    let pin_record = state
-        .state
-        .view()
-        .world()
-        .pin_manifests()
-        .get(&ManifestDigest::new(*manifest.manifest_digest()))
-        .cloned();
     let mut context = RequestContext::new(&fingerprint, now, monotonic_now)
         .with_manifest_digest(manifest.manifest_digest())
         .with_content_cid(manifest.manifest_cid())
-        .with_manifest_envelope(
-            local_manifest_validated || manifest_envelope_valid(headers, pin_record.as_ref()),
-        )
+        .with_manifest_envelope(local_manifest_validated)
         .with_remote_addr(remote);
     if let Some(host) = headers
         .get(header::HOST)
@@ -26486,37 +26478,6 @@ fn canonical_gateway_compliance_denial(
         (GatewayComplianceDisposition::Deny, _) => Err("deny_with_allow_source"),
     }
 }
-fn gateway_compliance_denial_http_response(source: &str, catalog_digest: [u8; 32]) -> Response {
-    let body = json_object(vec![
-        json_entry("error", &(Value::from("gateway_compliance_denied"))),
-        json_entry("source", &(Value::from(source))),
-        json_entry(
-            "catalog_digest_hex",
-            &(Value::from(hex::encode(catalog_digest))),
-        ),
-    ]);
-    let mut response = (StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS, JsonBody(body)).into_response();
-    response.headers_mut().insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store, max-age=0"),
-    );
-    response
-}
-fn gateway_compliance_unavailable_response() -> Response {
-    let body = json_object(vec![
-        json_entry("error", &(Value::from("gateway_compliance_unavailable"))),
-        json_entry(
-            "message",
-            &(Value::from("the governed gateway compliance serving policy is unavailable")),
-        ),
-    ]);
-    let mut response = (StatusCode::SERVICE_UNAVAILABLE, JsonBody(body)).into_response();
-    response.headers_mut().insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store, max-age=0"),
-    );
-    response
-}
 fn canonical_lower_base32_cid(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut encoded = String::with_capacity(1 + bytes.len().saturating_mul(8).div_ceil(5));
@@ -26543,85 +26504,10 @@ fn canonical_lower_base32_cid(bytes: &[u8]) -> String {
     }
     encoded
 }
-fn gateway_policy_violation_response(violation: PolicyViolation) -> Response {
-    match violation {
-        PolicyViolation::ManifestEnvelopeMissing => {
-            let body = json_object(vec![
-                json_entry("error", &(Value::from("manifest_envelope_required"))),
-                json_entry(
-                    "message",
-                    &(Value::from("manifest envelope must be attached to the request")),
-                ),
-            ]);
-            (StatusCode::PRECONDITION_REQUIRED, JsonBody(body)).into_response()
-        }
-        PolicyViolation::MissingProviderId => {
-            let body = json_object(vec![
-                json_entry("error", &(Value::from("provider_id_missing"))),
-                json_entry(
-                    "message",
-                    &(Value::from("stream token provider identifier is required")),
-                ),
-            ]);
-            (StatusCode::PRECONDITION_REQUIRED, JsonBody(body)).into_response()
-        }
-        PolicyViolation::AdmissionUnavailable => {
-            let body = json_object(vec![
-                json_entry("error", &(Value::from("admission_unavailable"))),
-                json_entry(
-                    "message",
-                    &(Value::from("gateway admission registry is unavailable")),
-                ),
-            ]);
-            (StatusCode::SERVICE_UNAVAILABLE, JsonBody(body)).into_response()
-        }
-        PolicyViolation::ProviderNotAdmitted { provider_id } => {
-            let body = json_object(vec![
-                json_entry("error", &(Value::from("provider_not_admitted"))),
-                json_entry("provider_id_hex", &(Value::from(hex::encode(provider_id)))),
-                json_entry(
-                    "message",
-                    &(Value::from("provider is not admitted according to governance records")),
-                ),
-            ]);
-            (StatusCode::PRECONDITION_FAILED, JsonBody(body)).into_response()
-        }
-        PolicyViolation::RateLimited(error) => {
-            let mut headers = HeaderMap::new();
-            let (status, code, retry_after) = match error {
-                RateLimitError::Limited { retry_after } => (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "rate_limited",
-                    Some(retry_after),
-                ),
-                RateLimitError::Banned { retry_after } => (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "temporarily_banned",
-                    retry_after,
-                ),
-            };
-            if let Some(duration) = retry_after {
-                let seconds = duration.as_secs().max(1);
-                headers.insert(
-                    RETRY_AFTER,
-                    HeaderValue::from_str(&seconds.to_string())
-                        .unwrap_or_else(|_| HeaderValue::from_static("1")),
-                );
-            }
-            let body = json_object(vec![
-                json_entry("error", &(Value::from(code))),
-                json_entry(
-                    "message",
-                    &(Value::from("gateway rejected the request due to rate limiting")),
-                ),
-            ]);
-            (status, headers, JsonBody(body)).into_response()
-        }
-    }
-}
 #[cfg(test)]
 mod gateway_policy_violation_tests {
     use super::*;
+    use crate::sorafs::gateway::PolicyViolation;
     use axum::body::to_bytes;
     use std::{collections::HashMap, fs, path::PathBuf};
     use tokio::runtime::Runtime;
@@ -26658,7 +26544,7 @@ mod gateway_policy_violation_tests {
         let private =
             iroha_crypto::PrivateKey::from_bytes(Algorithm::Ed25519, &[key_byte; 32]).expect("key");
         let keypair = iroha_crypto::KeyPair::from_private_key(private).expect("keypair");
-        let record = PinManifestRecord::new(
+        let mut record = PinManifestRecord::new(
             ManifestDigest::new([manifest_byte; 32]),
             canonical_fixture_manifest_root_cid(),
             iroha_data_model::sorafs::pin_registry::ChunkerProfileHandle {
@@ -26702,6 +26588,9 @@ mod gateway_policy_violation_tests {
             "signatures".into(),
             Value::Array(vec![Value::Object(signature_entry)]),
         );
+        let encoded =
+            norito::json::to_vec(&Value::Object(envelope.clone())).expect("envelope JSON");
+        record.approve(6, Some(*blake3_hash(&encoded).as_bytes()));
         (record, envelope, signature)
     }
     #[test]
@@ -26776,15 +26665,19 @@ mod gateway_policy_violation_tests {
             );
             let body = response_json(response);
             assert_eq!(
-                body.get("error").and_then(Value::as_str),
+                body.get("code").and_then(Value::as_str),
                 Some("gateway_compliance_denied")
             );
             assert_eq!(
-                body.get("source").and_then(Value::as_str),
+                body.get("details")
+                    .and_then(|details| details.get("reject_code"))
+                    .and_then(Value::as_str),
                 Some(expected_source)
             );
             assert_eq!(
-                body.get("catalog_digest_hex").and_then(Value::as_str),
+                body.get("details")
+                    .and_then(|details| details.get("actual"))
+                    .and_then(Value::as_str),
                 Some("abababababababababababababababababababababababababababababababab")
             );
         }
@@ -26838,7 +26731,7 @@ mod gateway_policy_violation_tests {
         let body = response_json(response);
         assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
         assert_eq!(
-            body.get("error").and_then(Value::as_str),
+            body.get("code").and_then(Value::as_str),
             Some("manifest_envelope_required")
         );
         let response = gateway_policy_violation_response(PolicyViolation::MissingProviderId);
@@ -26846,7 +26739,7 @@ mod gateway_policy_violation_tests {
         let body = response_json(response);
         assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
         assert_eq!(
-            body.get("error").and_then(Value::as_str),
+            body.get("code").and_then(Value::as_str),
             Some("provider_id_missing")
         );
         let response = gateway_policy_violation_response(PolicyViolation::AdmissionUnavailable);
@@ -26854,7 +26747,7 @@ mod gateway_policy_violation_tests {
         let body = response_json(response);
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            body.get("error").and_then(Value::as_str),
+            body.get("code").and_then(Value::as_str),
             Some("admission_unavailable")
         );
     }
@@ -26889,7 +26782,7 @@ mod gateway_policy_violation_tests {
             |id: &str, response: Response, entries: &HashMap<String, (u16, Option<String>)>| {
                 let status = response.status().as_u16();
                 let body = response_json(response);
-                let error = body.get("error").and_then(Value::as_str).map(str::to_owned);
+                let error = body.get("code").and_then(Value::as_str).map(str::to_owned);
                 let Some((expected_status, expected_error)) = entries.get(id) else {
                     panic!("policy matrix entry {id} missing");
                 };
@@ -26942,6 +26835,10 @@ mod gateway_policy_violation_tests {
         let inert_signature_encoded =
             norito::json::to_vec(&Value::Object(inert_signature_envelope)).expect("json");
         assert!(
+            sorafs_car::gateway::verify_manifest_approval_envelope(&inert_signature_encoded)
+                .is_err()
+        );
+        assert!(
             !validate_manifest_envelope_bytes(&record, &inert_signature_encoded),
             "all-zero envelope signatures must fail before backend verification"
         );
@@ -26963,6 +26860,9 @@ mod gateway_policy_violation_tests {
             signature_entry.insert("signer".into(), Value::from(hex::encode(signer_bytes)));
             let malformed_encoded =
                 norito::json::to_vec(&Value::Object(malformed_envelope)).expect("json");
+            assert!(
+                sorafs_car::gateway::verify_manifest_approval_envelope(&malformed_encoded).is_err()
+            );
             assert!(
                 !validate_manifest_envelope_bytes(&record, &malformed_encoded),
                 "{label} envelope signer key must fail before backend verification"
@@ -26990,6 +26890,9 @@ mod gateway_policy_violation_tests {
             let malformed_encoded =
                 norito::json::to_vec(&Value::Object(malformed_envelope)).expect("json");
             assert!(
+                sorafs_car::gateway::verify_manifest_approval_envelope(&malformed_encoded).is_err()
+            );
+            assert!(
                 !validate_manifest_envelope_bytes(&record, &malformed_encoded),
                 "{label} envelope signature R must fail before backend verification"
             );
@@ -27000,6 +26903,27 @@ mod gateway_policy_violation_tests {
         );
         let mismatched = norito::json::to_vec(&Value::Object(envelope)).expect("json");
         assert!(!validate_manifest_envelope_bytes(&record, &mismatched));
+    }
+    #[test]
+    fn manifest_envelope_rejects_valid_self_selected_signature_without_retained_approval() {
+        let (mut record, envelope, _) = manifest_envelope_fixture(0x14, 0x51, 0x52, 0x53);
+        let encoded = norito::json::to_vec(&Value::Object(envelope)).expect("envelope JSON");
+        assert!(validate_manifest_envelope_bytes(&record, &encoded));
+        assert!(sorafs_car::gateway::verify_manifest_approval_envelope(&encoded).is_ok());
+        record.council_envelope_digest = None;
+        assert!(
+            !validate_manifest_envelope_bytes(&record, &encoded),
+            "an auto-approved pin has no retained council authority for a header-selected signer"
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static(HEADER_SORA_MANIFEST_ENVELOPE),
+            header_value(
+                &BASE64_STANDARD.encode(&encoded),
+                HEADER_SORA_MANIFEST_ENVELOPE,
+            ),
+        );
+        assert!(!manifest_envelope_valid(&headers, Some(&record)));
     }
     #[test]
     fn manifest_envelope_adapter_rejects_alias_or_malformed_envelope_substitution() {
@@ -27071,6 +26995,9 @@ mod gateway_policy_violation_tests {
         let (record, envelope, _) = manifest_envelope_fixture(0x13, 0x41, 0x42, 0x43);
         let encoded = norito::json::to_vec(&Value::Object(envelope)).expect("json");
         assert!(validate_manifest_envelope_bytes(&record, &encoded));
+        let mut retired = record.clone();
+        retired.retire(7, None);
+        assert!(!validate_manifest_envelope_bytes(&retired, &encoded));
         let mut rotated_chunk_record = record.clone();
         rotated_chunk_record.chunk_digest_sha3_256 = [0x43; 32];
         assert!(
@@ -27700,12 +27627,9 @@ const DIGEST_MISMATCH_REASON: &str =
         header::HeaderName::from_static(HEADER_SORA_NONCE),
         nonce_header,
     );
-    if let Some(token) = headers.get(HEADER_SORA_STREAM_TOKEN) {
-        response_headers.insert(
-            header::HeaderName::from_static(HEADER_SORA_STREAM_TOKEN),
-            token.clone(),
-        );
-    }
+    // The request credential is never a response header. Require fresh authorization
+    // and accounting even for another request for these immutable bytes.
+    response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     if let Some(snapshot) = state.current_tls_snapshot() {
         response_headers.insert(
             HeaderName::from_static(SORA_TLS_STATE_HEADER),
@@ -27999,12 +27923,9 @@ pub(crate) async fn handle_get_sorafs_storage_chunk(
         header::HeaderName::from_static(HEADER_SORA_NONCE),
         nonce_header,
     );
-    if let Some(token) = headers.get(HEADER_SORA_STREAM_TOKEN) {
-        response_headers.insert(
-            header::HeaderName::from_static(HEADER_SORA_STREAM_TOKEN),
-            token.clone(),
-        );
-    }
+    // The request credential is never a response header. Require fresh authorization
+    // and accounting even for another request for these immutable bytes.
+    response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     if let Some(snapshot) = state.current_tls_snapshot() {
         response_headers.insert(
             HeaderName::from_static(SORA_TLS_STATE_HEADER),
@@ -30605,14 +30526,7 @@ fn storage_backend_error(err: StorageBackendError) -> Response {
             format!("manifest {manifest_id} not found"),
         ),
         StorageBackendError::PayloadUnavailable { .. } => {
-            crate::utils::respond_with_status_and_format(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &iroha_torii_shared::ErrorEnvelope::new(
-                    "sorafs_payload_quarantined",
-                    "manifest payload is quarantined pending verified repair",
-                ),
-                crate::utils::current_response_format(),
-            )
+            super::gateway_errors::payload_quarantined()
         }
         StorageBackendError::ManifestRetirementInProgress { manifest_id } => json_error(
             StatusCode::CONFLICT,
@@ -38636,11 +38550,6 @@ mod advert_tests {
         insert_api_test_header(&mut headers, HEADER_SORA_CHUNKER, chunker_handle);
         insert_api_test_header(&mut headers, HEADER_SORA_NONCE, nonce);
         insert_api_test_header(&mut headers, HEADER_SORA_STREAM_TOKEN, token_base64);
-        insert_static_api_test_header(
-            &mut headers,
-            HEADER_SORA_MANIFEST_ENVELOPE,
-            "dummy-envelope",
-        );
         headers
     }
     fn alias_bound_car_range_headers(
@@ -38676,11 +38585,6 @@ mod advert_tests {
         insert_api_test_header(&mut headers, HEADER_SORA_CHUNKER, chunker_handle);
         insert_api_test_header(&mut headers, HEADER_SORA_NONCE, nonce);
         insert_api_test_header(&mut headers, HEADER_SORA_STREAM_TOKEN, token_base64);
-        insert_static_api_test_header(
-            &mut headers,
-            HEADER_SORA_MANIFEST_ENVELOPE,
-            "dummy-envelope",
-        );
         insert_api_test_header(&mut headers, HEADER_SORA_CHUNK_DIGEST, chunk_digest_hex);
         headers
     }
@@ -39520,6 +39424,11 @@ mod advert_tests {
             root_response.headers().get(header::CONTENT_TYPE),
             Some(&HeaderValue::from_static("text/html; charset=utf-8"))
         );
+        assert_eq!(
+            root_response.headers()[HEADER_SORA_CONTENT_CID],
+            content_cid.as_str()
+        );
+        assert_eq!(root_response.headers()[CACHE_CONTROL], "private, no-store");
         let root_body = api_test_response_body(root_response).await;
         assert_eq!(root_body, &index_bytes[..]);
         let mut manifest_headers = HeaderMap::new();
@@ -39593,9 +39502,7 @@ mod advert_tests {
         );
         assert_eq!(
             cid_asset.headers().get(CACHE_CONTROL),
-            Some(&HeaderValue::from_static(
-                "public, max-age=31536000, immutable"
-            ))
+            Some(&HeaderValue::from_static("private, no-store"))
         );
     }
     #[tokio::test]
@@ -39645,7 +39552,7 @@ mod advert_tests {
         let site_value =
             api_test_response_json_with_status(site_response, StatusCode::PRECONDITION_FAILED)
                 .await;
-        assert_json_fields!(site_value; json_at ["error"] => Some(&Value::String("provider_not_admitted".into())));
+        assert_json_fields!(site_value; json_at ["code"] => Some(&Value::String("provider_not_admitted".into())));
 
         let cid_response = crate::sorafs::public_gateway::handle_get_sorafs_cid_lookup(
             State(context.app.clone()),
@@ -39656,7 +39563,7 @@ mod advert_tests {
         .await;
         let cid_value =
             api_test_response_json_with_status(cid_response, StatusCode::PRECONDITION_FAILED).await;
-        assert_json_fields!(cid_value; json_at ["error"] => Some(&Value::String("provider_not_admitted".into())));
+        assert_json_fields!(cid_value; json_at ["code"] => Some(&Value::String("provider_not_admitted".into())));
 
         let mut cid_headers = HeaderMap::new();
         cid_headers.insert(header::HOST, HeaderValue::from_static("taira.sora.org"));
@@ -39672,7 +39579,7 @@ mod advert_tests {
         .await;
         let cid_root_value =
             api_test_response_json_with_status(cid_root, StatusCode::PRECONDITION_FAILED).await;
-        assert_json_fields!(cid_root_value; json_at ["error"] => Some(&Value::String("provider_not_admitted".into())));
+        assert_json_fields!(cid_root_value; json_at ["code"] => Some(&Value::String("provider_not_admitted".into())));
 
         let mut cid_host_headers = HeaderMap::new();
         cid_host_headers.insert(
@@ -39688,7 +39595,7 @@ mod advert_tests {
         .await;
         let cid_host_value =
             api_test_response_json_with_status(cid_host, StatusCode::PRECONDITION_FAILED).await;
-        assert_json_fields!(cid_host_value; json_at ["error"] => Some(&Value::String("provider_not_admitted".into())));
+        assert_json_fields!(cid_host_value; json_at ["code"] => Some(&Value::String("provider_not_admitted".into())));
 
         cid_headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-0"));
         let cid_range = crate::sorafs::public_gateway::handle_get_sorafs_cid_path(
@@ -39702,7 +39609,7 @@ mod advert_tests {
         .await;
         let cid_range_value =
             api_test_response_json_with_status(cid_range, StatusCode::PRECONDITION_FAILED).await;
-        assert_json_fields!(cid_range_value; json_at ["error"] => Some(&Value::String("provider_not_admitted".into())));
+        assert_json_fields!(cid_range_value; json_at ["code"] => Some(&Value::String("provider_not_admitted".into())));
     }
     #[derive(Clone, Copy)]
     enum AuthoritativeSiteBindingCase {
@@ -40592,6 +40499,10 @@ mod advert_tests {
         )
         .await;
         assert_eq!(manifest_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            manifest_response.headers()["x-sorafs-origin-availability"],
+            "missing"
+        );
         let refusal = api_test_response_json(manifest_response).await;
         assert_json_fields!(refusal; json_str ["error"] => Some(REMOTE_HYDRATION_CAPABILITY_REQUIRED));
         assert_eq!(manifest_requests.load(Ordering::SeqCst), 0);
@@ -41193,6 +41104,9 @@ mod advert_tests {
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
         let (parts, _) = response.into_parts();
         let headers = parts.headers;
+        assert!(!headers.contains_key(HEADER_SORA_STREAM_TOKEN));
+        assert_eq!(headers[CACHE_CONTROL], "private, no-store");
+        assert_eq!(headers[HEADER_SORA_NONCE], "nonce-download");
         let tls_state = headers
             .get(HeaderName::from_static(SORA_TLS_STATE_HEADER))
             .and_then(|value| value.to_str().ok())
@@ -41257,6 +41171,23 @@ mod advert_tests {
         );
     }
     #[tokio::test]
+    async fn car_range_refuses_invalid_supplied_approval_even_with_valid_local_manifest() {
+        let context = token_test_context();
+        let manifest = context.manifest();
+        let token = issue_token_base64(&context, TokenOverrides::default()).await;
+        let mut headers = car_range_headers(
+            manifest.chunk_profile_handle(),
+            manifest.content_length(),
+            &token,
+            "nonce-download",
+        );
+        insert_static_api_test_header(&mut headers, HEADER_SORA_MANIFEST_ENVELOPE, "invalid");
+        let response = context.car_range(headers, 8085).await;
+        let value =
+            api_test_response_json_with_status(response, StatusCode::PRECONDITION_REQUIRED).await;
+        assert_json_fields!(value; json_at ["code"] => Some(&Value::String("manifest_envelope_required".into())));
+    }
+    #[tokio::test]
     async fn car_range_validated_local_manifest_satisfies_envelope_policy() {
         let mut context = token_test_context();
         let mut app_inner = Arc::try_unwrap(context.app)
@@ -41282,7 +41213,7 @@ mod advert_tests {
         insert_static_api_test_header(&mut headers, HEADER_SORA_NONCE, "nonce-download");
         insert_api_test_header(&mut headers, HEADER_SORA_STREAM_TOKEN, &token_base64);
 
-        // Without a validated local manifest or signed envelope, policy still refuses.
+        // Without a validated local manifest, policy still refuses.
         let denied = enforce_gateway_policy_for_request(
             &context.app,
             &headers,
@@ -41294,7 +41225,7 @@ mod advert_tests {
         .expect_err("unvalidated manifest authority must be refused");
         let value =
             api_test_response_json_with_status(denied, StatusCode::PRECONDITION_REQUIRED).await;
-        assert_json_fields!(value; json_at ["error"] => Some(&Value::String("manifest_envelope_required".into())));
+        assert_json_fields!(value; json_at ["code"] => Some(&Value::String("manifest_envelope_required".into())));
         // The serving path authenticates its retained local manifest before policy evaluation.
         let response = context.car_range(headers, 8085).await;
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
@@ -41321,7 +41252,7 @@ mod advert_tests {
         app_inner.sorafs_gateway_config.require_manifest_envelope = true;
         refresh_api_test_gateway_security(&mut app_inner);
         context.app = Arc::new(app_inner);
-        // Without a validated local manifest or signed envelope, policy still refuses.
+        // Without a validated local manifest, policy still refuses.
         let denied = enforce_gateway_policy_for_request(
             &context.app,
             &headers,
@@ -41333,7 +41264,7 @@ mod advert_tests {
         .expect_err("unvalidated manifest authority must be refused");
         let value =
             api_test_response_json_with_status(denied, StatusCode::PRECONDITION_REQUIRED).await;
-        assert_json_fields!(value; json_at ["error"] => Some(&Value::String("manifest_envelope_required".into())));
+        assert_json_fields!(value; json_at ["code"] => Some(&Value::String("manifest_envelope_required".into())));
         // The serving path authenticates its retained local manifest before policy evaluation.
         let response = api_test_route!(get_storage_chunk; State(context.app.clone()); Path((context.manifest_id_hex.clone(), chunk_digest_hex)); headers; ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8096))));
         assert_eq!(response.status(), StatusCode::OK);
@@ -41504,12 +41435,11 @@ mod advert_tests {
         );
         insert_static_api_test_header(&mut headers, HEADER_SORA_NONCE, "nonce-admission");
         insert_api_test_header(&mut headers, HEADER_SORA_STREAM_TOKEN, &token_base64);
-        insert_static_api_test_header(&mut headers, HEADER_SORA_MANIFEST_ENVELOPE, "dummy");
 
         let response = context.car_range(headers, 8087).await;
         let value =
             api_test_response_json_with_status(response, StatusCode::PRECONDITION_FAILED).await;
-        assert_json_fields!(value; json_at ["error"] => Some(&Value::String("provider_not_admitted".into())), json_at ["provider_id_hex"] => Some(&Value::String(context.provider_id_hex.clone())));
+        assert_json_fields!(value; json_at ["code"] => Some(&Value::String("provider_not_admitted".into())), json_at ["details", "field"] => Some(&Value::String("provider_id_hex".into())), json_at ["details", "actual"] => Some(&Value::String(context.provider_id_hex.clone())));
     }
     #[tokio::test]
     async fn car_range_rate_limits_repeated_clients() {
@@ -41540,7 +41470,6 @@ mod advert_tests {
         );
         insert_static_api_test_header(&mut headers, HEADER_SORA_NONCE, "nonce-rate-0");
         insert_api_test_header(&mut headers, HEADER_SORA_STREAM_TOKEN, &token_base64);
-        insert_static_api_test_header(&mut headers, HEADER_SORA_MANIFEST_ENVELOPE, "dummy");
         insert_static_api_test_header(&mut headers, HEADER_SORA_CLIENT, "gateway-alpha");
 
         let success_response = context.car_range(headers.clone(), 8092).await;
@@ -41560,7 +41489,7 @@ mod advert_tests {
         let throttled = context.car_range(throttled_headers, 8092).await;
         assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
         let value = api_test_response_json(throttled).await;
-        assert_json_fields!(value; json_at ["error"] => Some(&Value::String("rate_limited".into())));
+        assert_json_fields!(value; json_at ["code"] => Some(&Value::String("rate_limited".into())));
     }
     #[tokio::test]
     async fn car_range_rate_limit_uses_forwarded_client_ip_from_trusted_proxy() {
@@ -41622,7 +41551,6 @@ mod advert_tests {
                     HeaderValue::from_static(nonce),
                 );
                 insert_api_test_header(&mut headers, HEADER_SORA_STREAM_TOKEN, token_base64);
-                insert_static_api_test_header(&mut headers, HEADER_SORA_MANIFEST_ENVELOPE, "dummy");
                 insert_static_api_test_header(&mut headers, HEADER_SORA_CLIENT, "gateway-alpha");
                 insert_static_api_test_header(
                     &mut headers,
@@ -41869,6 +41797,9 @@ mod advert_tests {
         let response = api_test_route!(get_storage_chunk; State(context.app.clone()); Path((context.manifest_id_hex.clone(), chunk_digest_hex)); headers; ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8082))));
         let (parts, response_body) = response.into_parts();
         assert_eq!(parts.status, StatusCode::OK);
+        assert!(!parts.headers.contains_key(HEADER_SORA_STREAM_TOKEN));
+        assert_eq!(parts.headers[CACHE_CONTROL], "private, no-store");
+        assert_eq!(parts.headers[HEADER_SORA_NONCE], "nonce-chunk");
         assert_eq!(admission.active_leases(), 1);
         assert_eq!(admission.outcomes()[0].status, CustodyStatus::Accepted);
         let tls_state = parts

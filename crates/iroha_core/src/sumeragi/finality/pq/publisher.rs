@@ -209,8 +209,7 @@ impl PqFinalityPublisherV1 {
         }
 
         let next_keys = self.transitions.get(&height).map(Vec::as_slice);
-        let mut original = None;
-        if self.pending.is_none() {
+        let original = if self.pending.is_none() {
             let candidate = LocalCandidate::read(view, &self.verifier, next_keys)?;
             let challenge = &candidate.challenge;
             let sign = {
@@ -257,8 +256,10 @@ impl PqFinalityPublisherV1 {
                 votes.accept(frame)?;
             }
             self.pending = Some(Round { votes, unpublished });
-            original = Some(candidate.proof);
-        }
+            Some(candidate.proof)
+        } else {
+            None
+        };
         let round = self.pending.as_mut().ok_or(PqSigningErrorV1::Source)?;
         for frame in incoming {
             if round.votes.accept(frame).is_err() {
@@ -400,7 +401,9 @@ mod tests {
         let mut resumed = PqFinalityPublisherV1::new(signer, genesis, BTreeMap::new()).unwrap();
         let replay = resumed.step(&view, &[&b2, &local2, &a2]).unwrap();
         assert!(replay.local_frame.is_none());
-        assert_eq!(replay.finalized.unwrap().block.height(), 2);
+        let replayed = replay.finalized.unwrap();
+        assert_eq!(replayed.block.height(), 2);
+        assert_eq!(replayed.proof, decision.proof);
         let (_, a3) = a.sign_frame(&view, &independent, None).unwrap();
         let (_, b3) = b.sign_frame(&view, &independent, None).unwrap();
         let retry = resumed.step(&view, &[&b3, &a3]).unwrap();

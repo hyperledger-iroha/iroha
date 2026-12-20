@@ -115,8 +115,8 @@ pub const MAX_REWARD_REFERENCE_BYTES: usize = 16 * 1024;
 
 /// Equal-service cohort with the same historical eligible stake distribution.
 ///
-/// Cohorts are retained in earning order and adjacent identical maps may be
-/// coalesced. Commission is zero. Monetary quantities retain
+/// Cohorts are retained in earning order and adjacent identical maps and rates
+/// coalesce. Monetary quantities retain
 /// their full canonical precision; they are never narrowed into service counts.
 #[derive(
     Debug,
@@ -132,6 +132,8 @@ pub const MAX_REWARD_REFERENCE_BYTES: usize = 16 * 1024;
 )]
 #[norito_schema(name = "iroha_data_model::validation_fee_rewards::ValidationFeeRewardExposure")]
 pub struct ValidationFeeRewardExposure {
+    /// Operator's signed service cut at the earning height, in basis points.
+    pub commission_bps: u16,
     /// Number of authenticated validator service units with these eligible stakes.
     pub service_blocks: u64,
     /// Exact eligible self-stake and nominations, keyed by their earning account.
@@ -605,7 +607,8 @@ pub fn validate_exposure_page(page: &ValidationFeeExposurePage) -> Result<(), St
         {
             return Err("reward exposure page stake entry bound exceeded".into());
         }
-        if cohort.service_blocks == 0
+        if cohort.commission_bps >= 10_000
+            || cohort.service_blocks == 0
             || cohort.stakes.is_empty()
             || cohort.stakes.values().any(Quantity::is_zero)
         {
@@ -614,16 +617,17 @@ pub fn validate_exposure_page(page: &ValidationFeeExposurePage) -> Result<(), St
         service_total = service_total
             .checked_add(cohort.service_blocks)
             .ok_or("reward exposure service count overflow")?;
+        if cohort.commission_bps > 0 {
+            recipients.insert(&page.validator);
+        }
         recipients.extend(cohort.stakes.keys());
         if recipients.len() > MAX_REWARD_RECIPIENTS {
             return Err("reward exposure page beneficiary bound exceeded".into());
         }
     }
-    if page
-        .exposure
-        .windows(2)
-        .any(|pair| pair[0].stakes == pair[1].stakes)
-    {
+    if page.exposure.windows(2).any(|pair| {
+        pair[0].stakes == pair[1].stakes && pair[0].commission_bps == pair[1].commission_bps
+    }) {
         return Err("adjacent reward exposure cohorts must be coalesced".into());
     }
     if norito::to_bytes(page)
@@ -742,9 +746,9 @@ pub fn allocate(
 ///
 /// At cumulative service count `c`, exactly `floor(gross * c / total_service)`
 /// minor units have been assigned. Each chronological cohort receives the
-/// difference between its ending and starting cumulative quotients, then divides
-/// that amount proportionally by exact stake using largest remainder with
-/// canonical account order breaking ties. Commission is zero. Across contiguous
+/// difference between its ending and starting cumulative quotients, then pays
+/// the historical commission rounded down to minor units. Divide the remainder
+/// by exact stake using largest remainder with canonical account order for ties. Across contiguous
 /// pages every funded minor unit is allocated exactly once, independently of when
 /// funding arrives or pages are materialized. Stake quantities are never narrowed.
 ///
@@ -805,7 +809,17 @@ pub fn allocate_page(
                 Ok((account.clone(), weight))
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
-        for (account, credit) in allocate_exact(amount, &weights)? {
+        // Divide first to preserve the full u128 range. Any fractional minor unit
+        // stays in the common pool and is paid by the ordinary remainder rule.
+        let rate = u128::from(cohort.commission_bps);
+        let operator = (amount / 10_000) * rate + (amount % 10_000) * rate / 10_000;
+        if operator > 0 {
+            let earned = shares.entry(page.validator.clone()).or_default();
+            *earned = earned
+                .checked_add(operator)
+                .ok_or("operator reward overflow")?;
+        }
+        for (account, credit) in allocate_exact(amount - operator, &weights)? {
             let accrued = shares.entry(account).or_default();
             *accrued = accrued
                 .checked_add(credit)
@@ -930,6 +944,7 @@ mod tests {
         stakes: impl IntoIterator<Item = (AccountId, Quantity)>,
     ) -> ValidationFeeRewardExposure {
         ValidationFeeRewardExposure {
+            commission_bps: 0,
             service_blocks,
             stakes: stakes.into_iter().collect(),
         }
@@ -945,6 +960,35 @@ mod tests {
             page_index,
             exposure,
         }
+    }
+
+    #[test]
+    fn service_commission_preserves_historical_rates_and_full_precision() {
+        let operator = account(1);
+        let nominator = account(2);
+        let mut earning = cohort(
+            1,
+            [
+                (operator.clone(), Quantity::one()),
+                (nominator.clone(), Quantity::from(9u64)),
+            ],
+        );
+        earning.commission_bps = 1_000;
+        let mut source = page(&operator, 0, vec![earning]);
+        let bytes = norito::encode_canonical(&source).unwrap();
+        let decoded: ValidationFeeExposurePage = norito::decode_canonical(&bytes).unwrap();
+        assert_eq!(source, decoded);
+        let credits = allocate_page(100, 1, 0, &decoded).unwrap();
+        assert_eq!((credits[&operator], credits[&nominator]), (19, 81));
+        assert_eq!(
+            allocate_page(u128::MAX, 1, 0, &decoded)
+                .unwrap()
+                .values()
+                .sum::<u128>(),
+            u128::MAX
+        );
+        source.exposure[0].commission_bps = 10_000;
+        assert!(validate_exposure_page(&source).is_err());
     }
 
     #[test]

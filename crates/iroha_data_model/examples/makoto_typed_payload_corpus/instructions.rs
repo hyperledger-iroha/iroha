@@ -226,6 +226,7 @@ macro_rules! makoto_typed_payload_instructions {
     $cb!(iroha_data_model::isi::taira_keyed_state::ScheduleTairaKeyedStateV1, "iroha.runtime.taira_keyed_state.schedule.v1", true, "crate::isi::taira_keyed_state::ScheduleTairaKeyedStateV1");
     $cb!(iroha_data_model::isi::taira_read_scope::ScheduleTairaReadScopeV1, "iroha.runtime.taira_read_scope.schedule.v1", true, "crate::isi::taira_read_scope::ScheduleTairaReadScopeV1");
     $cb!(iroha_data_model::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1, "iroha.runtime.taira_parliament_bootstrap.schedule.v1", true, "crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1");
+    $cb!(iroha_data_model::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1, "iroha.runtime.parliament_candidate_activation.schedule.v1", true, "crate::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1");
     $cb!(iroha_data_model::isi::child_runtime::AuthorizeChildRuntimeActionV1, "iroha.runtime.child_admin.authorize.v1", true, "crate::isi::child_runtime::AuthorizeChildRuntimeActionV1");
     $cb!(iroha_data_model::isi::child_runtime::AttestChildRuntimeSupportV1, "iroha.runtime.child_admin.attest.v1", true, "crate::isi::child_runtime::AttestChildRuntimeSupportV1");
     $cb!(iroha_data_model::isi::runtime_carrier::StageRuntimeCarrierArtifactV1, "iroha.runtime.generic_carrier.stage_artifact.v1", true, "crate::isi::runtime_carrier::StageRuntimeCarrierArtifactV1");
@@ -431,6 +432,8 @@ macro_rules! makoto_typed_payload_instructions {
     $cb!(iroha_data_model::isi::sccp::EndorseSccpFastPauseV1, "iroha.instruction.v1::sccp::EndorseSccpFastPauseV1", false, "sccp::EndorseSccpFastPauseV1");
     $cb!(iroha_data_model::isi::sccp::AdvanceSccpLightClientV1, "iroha.instruction.v1::sccp::AdvanceSccpLightClientV1", false, "sccp::AdvanceSccpLightClientV1");
     $cb!(iroha_data_model::isi::sccp::ReportSccpLightClientEquivocationV1, "iroha.instruction.v1::sccp::ReportSccpLightClientEquivocationV1", false, "sccp::ReportSccpLightClientEquivocationV1");
+    $cb!(iroha_data_model::isi::sccp::FundSccpReconciliationV1, "iroha.sccp.fund_reconciliation.v1", true, "crate::isi::sccp::FundSccpReconciliationV1");
+    $cb!(iroha_data_model::isi::sccp::ProveSccpRotationV1, "iroha.sccp.prove_rotation.v1", true, "crate::isi::sccp::ProveSccpRotationV1");
     $cb!(iroha_data_model::isi::confidential::PublishPedersenParams, "iroha.instruction.v1::confidential::PublishPedersenParams", false, "confidential::PublishPedersenParams");
     $cb!(iroha_data_model::isi::confidential::SetPedersenParamsLifecycle, "iroha.instruction.v1::confidential::SetPedersenParamsLifecycle", false, "confidential::SetPedersenParamsLifecycle");
     $cb!(iroha_data_model::isi::confidential::PublishPoseidonParams, "iroha.instruction.v1::confidential::PublishPoseidonParams", false, "confidential::PublishPoseidonParams");

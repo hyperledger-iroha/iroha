@@ -1,19 +1,13 @@
-//! Owning String framing and UTF-8 validation shared with prepared destinations.
+//! Shared string framing and UTF-8 validation for archived and prepared destinations.
 
-use super::{Error, read_len_dyn_slice, record_slice_access};
+use super::{Error, record_slice_access, take_charged_field};
 
 /// One length/body/UTF-8 kernel; archived reads keep their original access order.
 pub(super) fn string_payload(
     bytes: &[u8],
     before_utf8: impl FnOnce(&[u8]),
 ) -> Result<(&str, usize), Error> {
-    let (length, prefix) = read_len_dyn_slice(bytes)?;
-    let end = prefix
-        .checked_add(length)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let raw = bytes
-        .get(prefix..end)
-        .ok_or_else(|| Error::LengthMismatch)?;
+    let (raw, end) = take_charged_field(bytes, 0)?;
     before_utf8(raw);
     let value = std::str::from_utf8(raw).map_err(|_| Error::InvalidUtf8)?;
     Ok((value, end))

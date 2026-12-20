@@ -53,3 +53,34 @@ def test_emit_refuses_other_packages(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.argv", ["sumeragi_reducer_mir.py", "--emit", "irohad", str(tmp_path / "x.mir")])
     with pytest.raises(SystemExit, match="unsupported package irohad"):
         gate.main()
+
+
+@pytest.mark.parametrize(("name", "params", "result"), [
+    ("empty", "", "()"),
+    ("ordered_rows", "_1: &dyn crypto::Crypto, _2: usize, _3: bool, "
+     "_4: impl Fn(usize, &dyn Crypto) -> T + Sync, _5: impl FnMut(T) -> Result<(), E>",
+     "std::result::Result<(), E>"),
+    ("nested", "_1: Option<fn((u64, [u8; 4])) -> (u8, bool)>, _2: &mut Core",
+     "Result<fn(u8) -> u64, E>"),
+])
+def test_function_header_preserves_callback_types(monkeypatch, name, params, result):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
+    reader = importlib.import_module("sumeragi_reducer_mir")
+    header = f"fn {name}({params}) -> {result} {{"
+    assert reader.function_header(header) == (name, params, result)
+
+
+@pytest.mark.parametrize("header", [
+    "fn bad(_1: impl Fn(u8) -> bool, _2: &mut Core -> () {",
+    "fn bad(_1: Option<fn(u8) -> bool) -> () {",
+    "fn bad(_1: [u8; 4>) -> () {",
+    "fn bad(_1: u8, _1: &mut Core) -> () {",
+    "fn bad(_1: u8, _3: &mut Core) -> () {",
+    "fn bad(_1: u8) {",
+    "fn bad() -> Option<fn(u8) -> bool {",
+])
+def test_function_header_rejects_malformed_signatures(monkeypatch, header):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
+    reader = importlib.import_module("sumeragi_reducer_mir")
+    with pytest.raises(reader.Unsupported, match="MIR function header"):
+        reader.function_header(header)

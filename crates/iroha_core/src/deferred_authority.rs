@@ -1,8 +1,9 @@
-//! Signed committee, monetary staking, SCCP outbound and selected SoraFS authority across
+//! Signed committee, monetary staking, SCCP debit and selected SoraFS authority across
 //! opaque execution boundaries.
 //!
-//! Validator committee preparation commands, monetary staking plans and outbound SCCP records
-//! (`RecordSccpMessage`, `specs/sccp.md` §4.4) must be signed instructions. An opaque deferred
+//! Validator committee preparation commands, monetary staking plans and SCCP debits
+//! (`RecordSccpMessage` and `FundSccpReconciliationV1`, `specs/sccp.md` §§4.4, 4.10)
+//! must be signed instructions. An opaque deferred
 //! executable (a trigger body, an IVM or contract output, an IVM-proved overlay, or a multisig
 //! approval that such an executable derives) may not derive them. A multisig proposal is not
 //! opaque when signed transactions approve it: its instructions execute inside the signed
@@ -24,7 +25,11 @@ use core::fmt;
 use iroha_data_model::{
     ValidationFail,
     account::AccountId,
-    isi::{InstructionBox, RegisterBox, SetParameter, sccp::RecordSccpMessage},
+    isi::{
+        InstructionBox, RegisterBox, SetParameter,
+        runtime_deferred::{ProposeCurrentBindingMultisigV1, RegisterCurrentBindingTriggerV1},
+        sccp::{FundSccpReconciliationV1, RecordSccpMessage},
+    },
     parameter::Parameter,
     transaction::{Executable, ExecutableBatchItem},
 };
@@ -41,6 +46,9 @@ enum OpaqueDeferredAuthorityError {
     StakingOperation {
         instruction_index: usize,
         instruction_wire_id: &'static str,
+    },
+    SccpFunding {
+        instruction_index: usize,
     },
     SccpOutboundRecord {
         instruction_index: usize,
@@ -72,6 +80,10 @@ impl fmt::Display for OpaqueDeferredAuthorityError {
             } => write!(
                 f,
                 "opaque deferred executable derived monetary staking operation `{instruction_wire_id}` at instruction {instruction_index}; the exact monetary plan must be a signed instruction"
+            ),
+            Self::SccpFunding { instruction_index } => write!(
+                f,
+                "opaque deferred executable derived FundSccpReconciliationV1 at instruction {instruction_index}. Funding requires a signed transaction or a multisig proposal approved by signed transactions"
             ),
             Self::SccpOutboundRecord { instruction_index } => write!(
                 f,
@@ -114,7 +126,7 @@ impl fmt::Display for OpaqueDeferredAuthorityError {
 /// proposal cannot smuggle a command that its signers never reviewed as an instruction.
 ///
 /// # Errors
-/// Rejects nested committee, monetary staking or `RecordSccpMessage` instructions and, under
+/// Rejects nested committee, monetary staking or signed-only SCCP debits and, under
 /// the selected nondelegable SoraFS service, protected SoraFS operating instructions. Also
 /// rejects unsupported service selections, unresolved live multisig approvals, and proposal
 /// graphs exceeding the traversal bound.
@@ -211,24 +223,38 @@ fn reject_opaque_committee_operation(
             instruction_wire_id,
         });
     }
-    if is_sccp_outbound_record(instruction) {
+    if instruction.as_any().is::<FundSccpReconciliationV1>() {
+        return Err(OpaqueDeferredAuthorityError::SccpFunding { instruction_index });
+    }
+    if instruction.as_any().is::<RecordSccpMessage>() {
         return Err(OpaqueDeferredAuthorityError::SccpOutboundRecord { instruction_index });
     }
     Ok(())
 }
 
-/// Return whether `instruction` is the value-moving outbound SCCP record (`specs/sccp.md` §4.4).
-fn is_sccp_outbound_record(instruction: &InstructionBox) -> bool {
-    instruction
-        .as_any()
-        .downcast_ref::<RecordSccpMessage>()
-        .is_some()
+/// Both SCCP operations that can debit a signer require signed instructions.
+fn is_sccp_signed_debit(instruction: &InstructionBox) -> bool {
+    let any = instruction.as_any();
+    any.is::<RecordSccpMessage>() || any.is::<FundSccpReconciliationV1>()
 }
 
-/// Return whether registering `executable` as a trigger action would derive `RecordSccpMessage`.
+/// Explicit consent to current runtime bindings leaves the trigger's authority unchanged.
+fn registered_trigger_executable(instruction: &InstructionBox) -> Option<&Executable> {
+    let any = instruction.as_any();
+    let trigger = match any.downcast_ref::<RegisterBox>() {
+        Some(RegisterBox::Trigger(register)) => &register.object,
+        _ => {
+            &any.downcast_ref::<RegisterCurrentBindingTriggerV1>()?
+                .trigger
+        }
+    };
+    Some(trigger.action().executable())
+}
+
+/// Return whether registering `executable` as a trigger action would derive a signed-only SCCP debit.
 ///
 /// This is the static, state-free part of the signed-only rule (`specs/sccp.md` §4.4): it finds
-/// the record directly in the action's instructions, IVM-proved overlay or batch, in a trigger
+/// both debits directly in the action's instructions, IVM-proved overlay or batch, in a trigger
 /// those instructions register, and in a multisig proposal they create. Trigger registration and
 /// the IVM `CREATE_TRIGGER` syscall refuse such an action before it is stored or queued. A live
 /// multisig approval needs ledger state to resolve; the execution-time check
@@ -280,8 +306,21 @@ fn instructions_derive_sccp_outbound_record<'a>(
         return Ok(false);
     }
     for instruction in instructions {
-        if is_sccp_outbound_record(instruction) {
+        if is_sccp_signed_debit(instruction) {
             return Ok(true);
+        }
+        if let Some(proposal) = instruction
+            .as_any()
+            .downcast_ref::<ProposeCurrentBindingMultisigV1>()
+        {
+            if instructions_derive_sccp_outbound_record(
+                proposal.instructions.iter(),
+                depth + 1,
+                selection,
+            )? {
+                return Ok(true);
+            }
+            continue;
         }
         // One observer covers the parse and its classification (B15b). A local refusal used to
         // count as "not a multisig instruction", so the scan missed the proposal's record and
@@ -299,13 +338,8 @@ fn instructions_derive_sccp_outbound_record<'a>(
             Ok(_) | Err(Attempt::Rejected(_)) => {}
             Err(Attempt::Deferred(reason)) => return Err(reason),
         }
-        if let Some(RegisterBox::Trigger(register)) =
-            instruction.as_any().downcast_ref::<RegisterBox>()
-            && executable_derives_sccp_outbound_record(
-                register.object.action().executable(),
-                depth + 1,
-                selection,
-            )?
+        if let Some(executable) = registered_trigger_executable(instruction)
+            && executable_derives_sccp_outbound_record(executable, depth + 1, selection)?
         {
             return Ok(true);
         }
@@ -342,6 +376,21 @@ where
                 instruction_wire_id,
             }
             .into());
+        }
+        // Current-binding proposals are typed instructions, separate from the opaque
+        // multisig codec. Creating either kind records the proposer's first approval.
+        if let Some(proposal) = instruction
+            .as_any()
+            .downcast_ref::<ProposeCurrentBindingMultisigV1>()
+        {
+            reject_opaque_committee_operations_with(
+                proposal.instructions.iter(),
+                visited,
+                depth + 1,
+                resolve,
+                selection,
+            )?;
+            continue;
         }
         // One observer covers the parse and its classification (B15): a local refusal inside a
         // nested tolerant envelope defers instead of skipping the proposal's instructions.
@@ -391,12 +440,10 @@ where
                 | MultisigInstructionBox::InvalidateOutstanding(_) => {}
             }
         }
-        let Some(RegisterBox::Trigger(register)) =
-            instruction.as_any().downcast_ref::<RegisterBox>()
-        else {
+        let Some(executable) = registered_trigger_executable(instruction) else {
             continue;
         };
-        match register.object.action().executable() {
+        match executable {
             Executable::Instructions(nested) => {
                 reject_opaque_committee_operations_with(
                     nested.iter(),
@@ -468,10 +515,12 @@ mod tests {
         iroha_data_model::isi::Log::new(iroha_data_model::Level::INFO, message.to_owned()).into()
     }
 
-    fn register_by_call_trigger(name: &str, executable: impl Into<Executable>) -> InstructionBox {
+    fn by_call_trigger(
+        name: &str,
+        executable: impl Into<Executable>,
+    ) -> iroha_data_model::trigger::Trigger {
         use iroha_data_model::{
             events::execute_trigger::ExecuteTriggerEventFilter,
-            isi::Register,
             trigger::{
                 Trigger, TriggerId,
                 action::{Action, Repeats},
@@ -488,7 +537,11 @@ mod tests {
                 .under_authority(authority),
         )
         .expect("by-call trigger action");
-        Register::trigger(Trigger::new(id, action)).into()
+        Trigger::new(id, action)
+    }
+
+    fn register_by_call_trigger(name: &str, executable: impl Into<Executable>) -> InstructionBox {
+        iroha_data_model::isi::Register::trigger(by_call_trigger(name, executable)).into()
     }
 
     fn propose(instructions: Vec<InstructionBox>) -> InstructionBox {
@@ -852,12 +905,12 @@ mod tests {
         let others: Vec<InstructionBox> =
             crate::smartcontracts::isi::sccp::test_support::SampleInstructions::all()
                 .into_iter()
-                .filter(|instruction| !is_sccp_outbound_record(instruction))
+                .filter(|instruction| !is_sccp_signed_debit(instruction))
                 .collect();
         assert_eq!(
             others.len(),
-            10,
-            "every current SCCP instruction except the record"
+            11,
+            "every current SCCP instruction except the two signed debits"
         );
         assert!(matches!(check(&others, None), Ok(())));
         assert!(
@@ -934,6 +987,112 @@ mod tests {
     }
 
     #[test]
+    fn funding_requires_a_signed_instruction_even_under_nested_proposals() {
+        use crate::smartcontracts::isi::sccp::test_support::SampleInstructions;
+        let fund = || InstructionBox::from(SampleInstructions::fund());
+        for instruction in [fund(), propose(vec![fund()])] {
+            assert_eq!(
+                check(core::slice::from_ref(&instruction), None)
+                    .map_err(crate::execution_attempt::expect_completed_rejection),
+                Err(OpaqueDeferredAuthorityError::SccpFunding {
+                    instruction_index: 0
+                })
+            );
+            assert!(
+                trigger_executable_derives_sccp_outbound_record(
+                    &Executable::Instructions(vec![instruction].into()),
+                    &crate::runtime::release_catalog().unwrap().baseline,
+                )
+                .unwrap()
+            );
+        }
+        assert!(check(&[SampleInstructions::rotation().into()], None).is_ok());
+    }
+
+    #[test]
+    fn current_binding_consent_cannot_delegate_either_sccp_debit() {
+        use crate::{
+            runtime::catalog::additions::{DEFERRED_CONSENT, SCCP_RISK},
+            smartcontracts::isi::sccp::test_support::SampleInstructions,
+            state::{World, WorldReadOnly},
+        };
+        let world = World::new();
+        for addition in [DEFERRED_CONSENT, SCCP_RISK] {
+            crate::runtime::activate_additions_for_testing(&world, addition.module).unwrap();
+        }
+        let selection = world.view().runtime_selection().clone();
+        let proposal = |instruction| {
+            InstructionBox::from(ProposeCurrentBindingMultisigV1 {
+                account: iroha_test_samples::ALICE_ID.clone(),
+                proposal_nonce: [1; 32],
+                instructions: vec![instruction],
+                transaction_ttl_ms: None,
+            })
+        };
+        let registration = |instruction: InstructionBox| {
+            InstructionBox::from(RegisterCurrentBindingTriggerV1 {
+                trigger: by_call_trigger("current_debit", vec![instruction]),
+            })
+        };
+        for (instruction, expected) in [
+            (
+                sccp_record(),
+                Err(OpaqueDeferredAuthorityError::SccpOutboundRecord {
+                    instruction_index: 0,
+                }),
+            ),
+            (
+                SampleInstructions::fund().into(),
+                Err(OpaqueDeferredAuthorityError::SccpFunding {
+                    instruction_index: 0,
+                }),
+            ),
+            (SampleInstructions::rotation().into(), Ok(())),
+        ] {
+            for wrapper in [
+                proposal(instruction.clone()),
+                registration(instruction.clone()),
+                registration(proposal(instruction.clone())),
+                propose(vec![proposal(instruction)]),
+            ] {
+                assert_eq!(
+                    check_selection(core::slice::from_ref(&wrapper), None, &selection)
+                        .map_err(crate::execution_attempt::expect_completed_rejection),
+                    expected,
+                );
+                assert_eq!(
+                    trigger_executable_derives_sccp_outbound_record(
+                        &Executable::Instructions(vec![wrapper].into()),
+                        &selection,
+                    )
+                    .unwrap(),
+                    expected.is_err(),
+                );
+            }
+        }
+        let nested = [proposal(registration(sccp_record()))];
+        assert!(
+            !instructions_derive_sccp_outbound_record(
+                nested.iter(),
+                MAX_OPAQUE_DEFERRED_PROPOSAL_DEPTH - 1,
+                &selection,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            reject_opaque_committee_operations_with(
+                nested.iter(),
+                &mut std::collections::BTreeSet::new(),
+                MAX_OPAQUE_DEFERRED_PROPOSAL_DEPTH - 1,
+                &mut |_| unreachable!("no live approvals"),
+                &selection,
+            )
+            .map_err(crate::execution_attempt::expect_completed_rejection),
+            Err(OpaqueDeferredAuthorityError::ProposalDepthExceeded),
+        );
+    }
+
+    #[test]
     fn trigger_registration_scan_finds_nested_sccp_outbound_records() {
         use iroha_data_model::transaction::{IvmBytecode, IvmProved};
         let derives = |executable: Executable| {
@@ -993,7 +1152,7 @@ mod tests {
         let others: Vec<InstructionBox> =
             crate::smartcontracts::isi::sccp::test_support::SampleInstructions::all()
                 .into_iter()
-                .filter(|instruction| !is_sccp_outbound_record(instruction))
+                .filter(|instruction| !is_sccp_signed_debit(instruction))
                 .collect();
         assert!(!derives(Executable::Instructions(others.into())));
         // Beyond the traversal bound the scan stops; execution refuses the depth instead.

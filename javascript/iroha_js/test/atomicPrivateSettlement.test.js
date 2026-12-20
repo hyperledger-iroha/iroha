@@ -11,7 +11,7 @@ import {
   AtomicPrivateSettlementToriiErrorV1,
 } from "../src/atomicPrivateSettlement.js";
 import {
-  parseStrictIntegerJsonWithOpaqueBytes,
+  parseStrictIntegerJsonWithBoundedString,
   parseStrictLosslessIntegerJson,
 } from "../src/strictLosslessJson.js";
 
@@ -251,6 +251,28 @@ test("exact-route client binds sponsor requests and validates leg identity", asy
   assert.equal("Authorization" in calls[0].options.headers, false);
   result.close();
   assert.throws(() => result.bytes(), /closed/u);
+});
+
+test("leg status retains the original bytes when the transport reuses its buffer", async () => {
+  const original = jsonBytes(fixture.responses.leg_status);
+  const chunk = Buffer.from(original);
+  const client = new AtomicPrivateSettlementToriiClientV1("https://torii.example", {
+    sponsorHeaderProvider: sponsorHeaders,
+    async fetchImpl(target) {
+      const reply = response(original, target);
+      reply.body = new ReadableStream({
+        start(controller) { controller.enqueue(chunk); },
+        pull(controller) {
+          chunk.set(jsonBytes({ ...fixture.responses.leg_status, leg_ordinal: 1 }));
+          controller.close();
+        },
+      }, { highWaterMark: 0 });
+      return reply;
+    },
+  });
+  const result = await client.getLegStatus(fixture.identifiers.payload_hex);
+  assert.deepEqual(result.bytes(), original);
+  result.close();
 });
 
 test("sponsor phase-certificate recovery is path-bound and strictly allowlisted", async () => {
@@ -1019,75 +1041,100 @@ for (const [method, operationName, verifierName, kind] of [
   });
 }
 
-test("opaque byte handling applies only to the selected top-level field", () => {
-  const text = '{"proof":[0,9,10,99,100,255],"nested":{"proof":[256,-1,9007199254740993]}}';
-  const parse = (limit) => parseStrictIntegerJsonWithOpaqueBytes(text, "reply", "proof", limit);
-  const parsed = parse(6);
-  assert.equal(parsed.proof, 6);
+test("the proof string bound applies only to the decoded top-level field", () => {
+  const text = '{"pro\\u006ff": "A\\u0051==","nested":{"proof":[256,-1,9007199254740993]}}';
+  const parse = (limit) => parseStrictIntegerJsonWithBoundedString(text, "reply", "proof", limit);
+  const parsed = parse(4);
+  assert.equal(parsed.proof, "AQ==");
   assert.deepEqual(parsed.nested.proof, [256, -1, 9007199254740993n]);
-  assert.deepEqual(parseStrictLosslessIntegerJson(text, "reply").proof, [0, 9, 10, 99, 100, 255]);
-  assert.throws(() => parse(5), /exceeds its limit/u);
-  assert.throws(() => parse(0), /positive byte limit/u);
+  assert.deepEqual(parsed, parseStrictLosslessIntegerJson(text, "reply"));
+  assert.throws(() => parse(3), /exceeds its limit/u);
+  assert.throws(() => parse(0), /positive length limit/u);
+  const bounded = (raw) => parseStrictIntegerJsonWithBoundedString(raw, "reply", "proof", 4);
+  assert.throws(() => bounded('{"proof":[1]}'), /expected a string/u);
+  assert.throws(() => bounded('{"proof":"AQ==\\u003d"}'), /exceeds its limit/u);
+  // Root object, proof and sibling array already consume three nodes.
+  assert.throws(
+    () => bounded('{"proof":"AQ==","more":[' + "null,".repeat(1_999_997) + "null]}"),
+    /2000000-node limit/u,
+  );
 });
 
-test("retained proof bytes have their own bound and leave the JSON node budget intact", async () => {
-  const request = new AtomicPrivateSettlementPreparedRequestV1(
-    AtomicPrivateSettlementOperationV1.RETAINED_PROOF,
-    '{"manifest":{},"availability":{}}',
-  );
-  const header = '{"authoritative_height":101,"manifest":{},"availability":{},'
-    + '"audit_policy":{},"committee_authority":{},"statement":{},"delta":{},'
-    + '"audit_capsule_digest":"' + fixture.identifiers.payload_json + '","proof":';
-  let receipt;
-  let calls = 0;
-  const client = new AtomicPrivateSettlementToriiClientV1("https://committee.example", {
-    networkId: attestationNetworkId(),
-    nativeVerifier: {
-      ...acceptingNativeVerifier(),
-      privateSettlementVerifyRetainedProofResponseV1(received) {
-        calls += 1;
-        assert.deepEqual(received, receipt);
+for (const [method, verifier, reply] of [
+  ["getCommitteeProof", "privateSettlementVerifyCommitteeProofResponseV1", fixture.responses.committee_proof],
+  ["getRetainedProof", "privateSettlementVerifyRetainedProofResponseV1", fixture.retained_vectors.proof_response],
+]) {
+  test(method + " admits only bounded canonical base64 before native verification", async () => {
+    const { proof, ...metadata } = reply;
+    assert.equal(typeof proof, "string");
+    assert.equal(proof, fixture.retained_vectors.proof_response.proof);
+    const bytes = Buffer.from(proof, "base64");
+    assert.equal(bytes.length, 128);
+    assert.equal(bytes.toString("base64"), proof);
+    const header = JSON.stringify(metadata).slice(0, -1) + ',"proof":';
+    const request = new AtomicPrivateSettlementPreparedRequestV1(
+      AtomicPrivateSettlementOperationV1.RETAINED_PROOF,
+      jsonBytes(fixture.retained_vectors.proof_request),
+    );
+    let receipt;
+    let calls = 0;
+    const client = new AtomicPrivateSettlementToriiClientV1("https://committee.example", {
+      networkId: fixture.retained_vectors.network_hex,
+      nativeVerifier: {
+        ...acceptingNativeVerifier(),
+        [verifier](received) {
+          calls += 1;
+          assert.equal(Buffer.compare(received, receipt), 0);
+        },
       },
-    },
-    async fetchImpl(target) {
-      return response(receipt, target);
-    },
-  });
-  const read = (tail) => {
-    receipt = textEncoder.encode(header + tail + "}");
-    return client.getRetainedProof(fixture.identifiers.payload_hex, request, {
-      roleHeaderProvider: roleHeaders,
+      async fetchImpl(target) {
+        return response(receipt, target);
+      },
     });
-  };
-  const result = await read("[ " + "0,".repeat(2_000_000) + "\n255 ]");
-  assert.deepEqual(result.bytes(), receipt);
-  assert.equal(calls, 1);
-  for (const malformed of [
-    "[]", "{}", "[null]", "[[1]]", "[1,]", "[01]", "[-1]", "[-0]", "[256]",
-    "[1.0]", "[1e0]", '[1],"pro\\u006ff":[2]', '[0],"manifest":{}',
-  ]) {
-    await assert.rejects(read(malformed), AtomicPrivateSettlementToriiErrorV1);
-  }
-  await assert.rejects(
-    read("[" + "0,".repeat(8 * 1024 * 1024) + "0]"),
-    AtomicPrivateSettlementToriiErrorV1,
-  );
-  assert.equal(calls, 1);
-});
+    const read = (tail) => {
+      receipt = textEncoder.encode(header + tail + "}");
+      const digest = fixture.retained_vectors.payload_hex;
+      const options = { roleHeaderProvider: roleHeaders };
+      return method === "getRetainedProof"
+        ? client.getRetainedProof(digest, request, options)
+        : client.getCommitteeProof(digest, options);
+    };
+
+    // Standard base64 is checked after JSON string decoding. The verifier
+    // and caller still get the original UTF-8 bytes, including escapes.
+    for (const valid of ['"AQ=="', '"AQI="', '"AQID"', '"\\u002b\\/8="']) {
+      const result = await read(valid);
+      assert.equal(Buffer.compare(result.bytes(), receipt), 0);
+      result.close();
+    }
+    for (const malformed of [
+      "null", "[]", "[1]", "{}", "[null]", "[[1]]", "[1,]", "[01]", "[-1]", "[-0]",
+      "[256]", "[1.0]", "[1e0]", '""', '"AQ"', '"AQ="', '"AQ==="', '"A=Q="',
+      '"AB=="', '"AQJ="', '"-_8="', '" AQ=="', '"AQ==\\n"', '"AQ\\u00a0="',
+      '"AQ==","pro\\u006ff":"AQ=="', '"AQ==","manifest":{}', '"AQ==","proof_b64":"AQ=="',
+    ]) {
+      await assert.rejects(read(malformed), AtomicPrivateSettlementToriiErrorV1);
+    }
+    assert.equal(calls, 4);
+
+    // Three-digit bytes exhausted the 32 MiB JSON envelope as an array.
+    // These neighboring byte counts have the same encoded character count.
+    const limit = 8 * 1024 * 1024;
+    const full = Buffer.alloc(limit, 255).toString("base64");
+    const result = await read(JSON.stringify(full));
+    assert.ok(receipt.byteLength < 32 * 1024 * 1024);
+    assert.equal(Buffer.compare(result.bytes(), receipt), 0);
+    result.close();
+    const over = Buffer.alloc(limit + 1, 255).toString("base64");
+    assert.equal(full.length, over.length);
+    await assert.rejects(read(JSON.stringify(over)), AtomicPrivateSettlementToriiErrorV1);
+    assert.equal(calls, 5);
+    request.close();
+  });
+}
 
 test("committee proof is network-bound and restricted routes fail closed natively", async () => {
-  const committeeProof = {
-    manifest: {},
-    audit_policy: {},
-    committee_authority: {},
-    statement: {},
-    proof: "AQ==",
-    delta: {},
-    audit_approvals: [],
-    audit_capsule_digest: fixture.identifiers.payload_json,
-    availability: {},
-    lifecycle: { status: "collecting", value: null },
-  };
+  const committeeProof = fixture.responses.committee_proof;
   const nativeCalls = { committee: [], capsule: [], approval: [] };
   const client = new AtomicPrivateSettlementToriiClientV1("https://torii.example", {
     networkId: attestationNetworkId(),

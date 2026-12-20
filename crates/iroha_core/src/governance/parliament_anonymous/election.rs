@@ -501,15 +501,19 @@ impl AnonymousParliamentAttemptStateV1 {
     /// The first generation of a sequence-zero attempt is the baseline; every other
     /// generation consumes one unit (design §8.1).
     ///
-    /// TODO(E2, design §12.3 slice 2): the attempts table checks the lineage across one
-    /// proposal's attempts (each successor starts from its predecessor's final count), as
-    /// `validate_parliament_randomness_redraw_lineage_v1` does for the baseline.
+    /// Restore checks each successor's prefix against the exact predecessor in the same cut.
     ///
     /// # Errors
     /// [`Error::RedrawBudgetExhausted`] if the count overflows.
     pub fn randomness_redraws_used(&self) -> Result<u32, Error> {
-        let generations =
-            u32::try_from(self.generations.len()).map_err(|_| Error::RedrawBudgetExhausted)?;
+        self.redraws_with(0)
+    }
+
+    fn redraws_with(&self, additional: u32) -> Result<u32, Error> {
+        let generations = u32::try_from(self.generations.len())
+            .ok()
+            .and_then(|count| count.checked_add(additional))
+            .ok_or(Error::RedrawBudgetExhausted)?;
         let baseline = u32::from(self.attempt.sequence == 0 && generations > 0);
         self.randomness_redraws_before_attempt
             .checked_add(generations - baseline)
@@ -524,12 +528,19 @@ impl AnonymousParliamentAttemptStateV1 {
         Ok(self.randomness_redraws_used()? < self.policy.sortition_policy.max_randomness_redraws)
     }
 
-    /// Whether a body whose election of `sequence` ended without a roster leaves the
-    /// attempt no retry: that was its last retry, or the redraw budget is spent.
-    pub(super) fn exhausted_after(&self, sequence: u32) -> Result<bool, Error> {
+    /// The first sequence at which a body without a roster has no retry. When redraws
+    /// or transcript space run out, every sequence is terminal. Check a registration's
+    /// prospective transcript before changing the risk lock or recording its evidence.
+    pub(super) fn exhaustion_sequence(
+        &self,
+        next: Option<&AnonymousGenerationV1>,
+    ) -> Result<u32, Error> {
         let policy = &self.policy.sortition_policy;
-        Ok(sequence >= policy.max_sortition_retries
-            || self.randomness_redraws_used()? >= policy.max_randomness_redraws)
+        let redraws = self.redraws_with(u32::from(next.is_some()))?;
+        if !self.generation_room(next)? || redraws >= policy.max_randomness_redraws {
+            return Ok(0);
+        }
+        Ok(policy.max_sortition_retries)
     }
 
     /// The capacity evidence whose exhaustion `RejectExhausted` applies, with the time it is
@@ -545,12 +556,12 @@ impl AnonymousParliamentAttemptStateV1 {
         else {
             return Ok(None);
         };
-        for election in &generation.elections {
-            if self.exhausted_after(election.sequence)? {
-                return Ok(Some(recorded_at_ms));
-            }
-        }
-        Ok(None)
+        let limit = self.exhaustion_sequence(None)?;
+        Ok(generation
+            .elections
+            .iter()
+            .any(|entry| entry.sequence >= limit)
+            .then_some(recorded_at_ms))
     }
 
     /// The exact slot of a generation registered at `request_height`: the first native
@@ -739,7 +750,6 @@ impl AnonymousParliamentAttemptStateV1 {
         if locks {
             self.policy
                 .binding_ballot_policies(self.attempt.risk_tier)?;
-            self.risk_locked = true;
         }
         let status = if evidence {
             AnonymousGenerationStatusV1::CapacityEvidence {
@@ -748,18 +758,23 @@ impl AnonymousParliamentAttemptStateV1 {
         } else {
             AnonymousGenerationStatusV1::AwaitingPulse
         };
-        self.generations.push(AnonymousGenerationV1 {
+        let generation = AnonymousGenerationV1 {
             request_height,
             slot,
             candidates,
             elections,
             status,
-        });
+        };
+        let limit = self.exhaustion_sequence(Some(&generation))?;
+        let exhausted = evidence
+            && generation
+                .elections
+                .iter()
+                .any(|entry| entry.sequence >= limit);
+        self.risk_locked |= locks;
+        self.generations.push(generation);
         Ok(if evidence {
-            AnonymousRegistrationV1::CapacityEvidence {
-                slot,
-                exhausted: self.pending_exhaustion()?.is_some(),
-            }
+            AnonymousRegistrationV1::CapacityEvidence { slot, exhausted }
         } else {
             AnonymousRegistrationV1::Requested { slot }
         })
@@ -781,8 +796,10 @@ impl AnonymousParliamentAttemptStateV1 {
         eligible: Vec<AccountId>,
     ) -> Result<bool, Error> {
         let candidates = self.exclude_policy_jury(eligible)?;
+        // Only an objective bound can end the attempt. A codec refusal while measuring
+        // the snapshot must reach the pass owner, and register_generation checks order.
         if candidates.len() < usize::from(MIN_SEALED_SEATS_V1)
-            || check_snapshot(&candidates).is_err()
+            || !candidate_snapshot_fits_resource_bounds_checked_v1(&candidates)?
             || !self.redraw_available()?
         {
             return Ok(false);
@@ -861,27 +878,23 @@ impl AnonymousParliamentAttemptStateV1 {
             assignment_cap: assignments.as_ref().map(|(cap, _)| *cap),
             at,
         };
-        let generation = &mut self.generations[index];
-        generation.status = AnonymousGenerationStatusV1::Drawn(Box::new(draw));
         let Some((_, plans)) = assignments else {
             // Every body ended without a roster; the same item rejects an exhausted attempt.
-            let sequences: Vec<_> = generation
+            let limit = self.exhaustion_sequence(None)?;
+            let exhausted = generation
                 .elections
                 .iter()
-                .map(|election| (election.body(), election.sequence))
-                .collect();
-            for (body, sequence) in sequences {
-                if self.exhausted_after(sequence)? {
-                    self.reject_exhausted_at(
-                        body,
-                        AnonymousNoRosterKindV1::AllocationInfeasible,
-                        at,
-                    );
-                    return Ok(AnonymousDrawOutcomeV1::Exhausted);
-                }
+                .find(|entry| entry.sequence >= limit)
+                .map(AnonymousElectionV1::body);
+            self.generations[index].status = AnonymousGenerationStatusV1::Drawn(Box::new(draw));
+            if let Some(body) = exhausted {
+                self.reject_exhausted_at(body, AnonymousNoRosterKindV1::AllocationInfeasible, at);
+                return Ok(AnonymousDrawOutcomeV1::Exhausted);
             }
             return Ok(AnonymousDrawOutcomeV1::AllocationInfeasible);
         };
+        let generation = &mut self.generations[index];
+        generation.status = AnonymousGenerationStatusV1::Drawn(Box::new(draw));
         for (election, (primaries, alternates)) in generation.elections.iter_mut().zip(plans) {
             election.primaries = primaries;
             election.alternates = alternates;
@@ -1210,13 +1223,13 @@ impl AnonymousParliamentAttemptStateV1 {
             if binding.is_some() {
                 return Err(Error::RosterBinding);
             }
+            let limit = self.exhaustion_sequence(None)?;
             let election = &mut self.generations[generation_index].elections[election_index];
             election.closed = Some(AnonymousElectionClosedV1 {
                 at,
                 no_roster: Some(kind),
             });
-            let sequence = election.sequence;
-            if self.exhausted_after(sequence)? {
+            if election.sequence >= limit {
                 self.reject_exhausted_at(body, kind, at);
                 return Ok(AnonymousInvitationCloseV1::Exhausted(kind));
             }

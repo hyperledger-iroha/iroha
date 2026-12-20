@@ -2217,6 +2217,27 @@ test("explicit native inspector cannot silently use a local codec on empty resul
   await assert.rejects(session.waitForApproval(), /must be inspected/u);
 });
 
+test("the browser Connect package journals frames without a Node buffer polyfill", async () => {
+  const compiled = await build({
+    stdin: {
+      contents: 'export { ConnectQueueJournal, ConnectJournalRecord, ConnectJournalError, ConnectDirection } from "@iroha/iroha-js/connect-browser";',
+      resolveDir: process.cwd(),
+    },
+    platform: "browser", format: "esm", bundle: true, write: false,
+  });
+  const browser = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString("base64")}`);
+  const options = { storage: "memory" };
+  const journal = new browser.ConnectQueueJournal("-_8", options);
+  const binary = new browser.ConnectQueueJournal(Uint8Array.of(251, 255), options);
+  assert.equal(journal.sessionKey, binary.sessionKey);
+  assert.throws(() => new browser.ConnectQueueJournal("-_9", options), browser.ConnectJournalError);
+  const direction = browser.ConnectDirection.APP_TO_WALLET;
+  await journal.append(direction, 42, [1, 2]);
+  const [record] = await journal.popOldest(direction);
+  assert.ok(record instanceof browser.ConnectJournalRecord);
+  assert.equal(record.sequence, 42n);
+});
+
 test("browser-only Connect verifies approval and raw signature using native Torii inspection", async () => {
   const compiled = await build({
     stdin: { contents: [

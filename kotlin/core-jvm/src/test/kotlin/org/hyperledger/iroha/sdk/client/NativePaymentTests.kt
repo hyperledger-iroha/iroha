@@ -98,6 +98,44 @@ class NativePaymentTests {
         assertEquals(3, backend.actions.size)
     }
 
+    @Test fun cancellationSignalsNativeBeforeDependentCallbacksCanRunAQueuedPayment() {
+        val backend = PaymentTestBackend()
+        lateinit var queued: Runnable
+        operation(backend, Executor { queued = it }).use { payment ->
+            val future = payment.submit(NativePaymentRunOptions())
+            var signalsAtWait = -1
+            future.whenComplete { _, _ ->
+                // A direct continuation can drain the executor inside cancel().
+                signalsAtWait = backend.cancelCount
+                queued.run()
+            }
+            assertTrue(future.cancel(false))
+            assertTrue(future.isCancelled)
+            assertEquals(1, signalsAtWait)
+            assertEquals(1, backend.closed(PaymentOwnerKind.CALL))
+            assertEquals(1, backend.closed(PaymentOwnerKind.OUTCOME))
+        }
+    }
+
+    @Test fun repeatedCancellationSignalsOnceAndLeavesCompletedRecoveryAlone() {
+        val backend = PaymentTestBackend()
+        lateinit var queued: Runnable
+        operation(backend, Executor { queued = it }).use { payment ->
+            val cancelled = payment.resume(NativePaymentRunOptions())
+            assertTrue(cancelled.cancel(false))
+            assertTrue(cancelled.cancel(true))
+            assertEquals(1, backend.cancelCount)
+            queued.run()
+            val recovered = payment.recover(NativePaymentRunOptions())
+            queued.run()
+            assertFalse(recovered.cancel(false))
+            recovered.get().use { assertNotNull(it.infoJson()) }
+            assertEquals(1, backend.cancelCount)
+            assertEquals(2, backend.closed(PaymentOwnerKind.CALL))
+            assertEquals(2, backend.closed(PaymentOwnerKind.OUTCOME))
+        }
+    }
+
     @Test fun cancelledFutureAndParentCloseRetainAcceptedNativeCallUntilWorkerReturns() {
         val backend = PaymentTestBackend(); backend.entered = CountDownLatch(1); backend.release = CountDownLatch(1)
         val executor = Executors.newSingleThreadExecutor()

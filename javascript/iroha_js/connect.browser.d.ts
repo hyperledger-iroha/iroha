@@ -3,6 +3,16 @@ import { NetworkId } from "./index.js";
 import type { NativeAccountIdentity } from "./index.js";
 
 export { NetworkId };
+export {
+  ConnectDirection,
+  ConnectJournalError,
+  ConnectJournalRecord,
+  ConnectQueueJournal,
+  type ConnectJournalRecordInit,
+  type ConnectQueueJournalAppendOptions,
+  type ConnectQueueJournalOptions,
+  type ConnectQueueJournalReadOptions,
+} from "./index.js";
 
 /** Wallet policy domain for exact Torii canonical-request message bytes. */
 export const TORII_CANONICAL_REQUEST_DOMAIN_TAG: "iroha:torii:canonical-request:v1";

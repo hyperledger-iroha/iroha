@@ -1,4 +1,34 @@
 #[test]
+fn inrou_upgrade_budget_fails_before_qualification_or_publication() {
+    let (dir, _) = service_fixture("inrou_upgrade_budget", InitTemplate::HttpService);
+    let path = dir.join("service_manifest.json");
+    let mut service: SoraServiceManifestV1 = load_json(&path).unwrap();
+    service.rollout.max_unavailable_replicas = 0;
+    write_json(&path, &service).unwrap();
+    let key = soracloud_fixture_key_pair(0x23);
+    let authority = AccountId::new(key.public_key().clone());
+    let error = UpgradeArgs {
+        container: dir.join("container_manifest.json"),
+        service: path,
+        bundle_file: dir.join("absent-bundle"),
+        sorafs_retention_epoch: test_sorafs_retention_epoch(),
+        initial_configs: None,
+        initial_secrets: None,
+        inrou_preseed_receipt: None,
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
+        torii_url: None,
+        api_token: None,
+        timeout_secs: 5,
+    }
+    .run(MutationMode::Upgrade, &authority, &key)
+    .expect_err("reject an unsupported availability budget before requiring any artifacts");
+    assert!(
+        error.to_string().contains("max_unavailable_replicas"),
+        "{error:#}"
+    );
+}
+#[test]
 fn upgrade_returns_manifest_backed_service_projection() {
     let (dir, _) = service_fixture("upgrade_service_projection", InitTemplate::HttpService);
     let bundle_file = prepare_http_service_bundle(&dir, "upgrade");
@@ -8,6 +38,7 @@ fn upgrade_returns_manifest_backed_service_projection() {
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        Some(&key_pair),
         "/v1/soracloud/upgrade",
         &upgrade_response,
         &status_payload,
@@ -25,6 +56,8 @@ fn upgrade_returns_manifest_backed_service_projection() {
         initial_configs: None,
         initial_secrets: None,
         inrou_preseed_receipt: Some(inrou_preseed_receipt),
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
         timeout_secs: 5,
@@ -121,6 +154,7 @@ fn init_http_service_template_scaffolds_inrou_service() {
         Some("/api/v1")
     );
     assert_eq!(service.replicas.get(), 1);
+    assert_eq!(service.rollout.max_unavailable_replicas, 1);
     assert!(service.handlers.is_empty());
     assert_eq!(service.lease_volumes.len(), 2);
     assert_eq!(
@@ -331,6 +365,9 @@ fn deploy_workspace_http_service_dry_run_reports_manifest_adjacent_script() {
         InitTemplate::HttpService,
     );
     let output = WorkspaceMutationArgs {
+        inrou_preseed_receipt: None,
+        inrou_host_receipts: Vec::new(),
+        receipt_out: None,
         container: dir.join("container_manifest.json"),
         service: dir.join("service_manifest.json"),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
@@ -385,6 +422,9 @@ fn deploy_workspace_http_service_executes_manifest_adjacent_script() {
     fs::write(&deploy_script, STATIC_ASSETS_V1[3]).expect("write deploy script");
     mark_template_file_executable(&deploy_script).expect("mark deploy executable");
     let output = WorkspaceMutationArgs {
+        inrou_preseed_receipt: None,
+        inrou_host_receipts: vec![dir.join("host one.json"), dir.join("host-two.json")],
+        receipt_out: Some(dir.join("release.json")),
         container: dir.join("container_manifest.json"),
         service: dir.join("service_manifest.json"),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
@@ -426,6 +466,14 @@ fn deploy_workspace_http_service_executes_manifest_adjacent_script() {
     assert!(args.contains(resolved_secrets.to_string_lossy().as_ref()));
     assert!(args.contains("--timeout-secs"));
     assert!(args.contains("27"));
+    assert_eq!(args.matches("--inrou-host-receipt").count(), 2);
+    assert!(args.contains("host one.json") && args.contains("host-two.json"));
+    assert!(args.contains("--receipt-out") && args.contains("release.json"));
+    assert!(
+        output
+            .command
+            .contains(&dir.join("host one.json").to_string_lossy().into_owned())
+    );
     assert_notes_contain(&output.notes, "deploy completed");
 }
 #[test]
@@ -441,6 +489,9 @@ fn upgrade_workspace_http_service_executes_manifest_adjacent_script() {
     fs::write(&upgrade_script, STATIC_ASSETS_V1[4]).expect("write upgrade script");
     mark_template_file_executable(&upgrade_script).expect("mark upgrade executable");
     let output = WorkspaceMutationArgs {
+        inrou_preseed_receipt: Some(dir.join("preseed.json")),
+        inrou_host_receipts: Vec::new(),
+        receipt_out: Some(dir.join("upgrade.json")),
         container: dir.join("container_manifest.json"),
         service: dir.join("service_manifest.json"),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
@@ -470,6 +521,8 @@ fn upgrade_workspace_http_service_executes_manifest_adjacent_script() {
     let args = fs::read_to_string(dir.join("upgrade-args.txt")).expect("read upgrade args");
     assert!(args.contains("--timeout-secs"));
     assert!(args.contains("19"));
+    assert!(args.contains("--inrou-preseed-receipt") && args.contains("preseed.json"));
+    assert!(args.contains("--receipt-out") && args.contains("upgrade.json"));
     assert_notes_contain(&output.notes, "upgrade completed");
 }
 #[test]
@@ -774,6 +827,7 @@ fn app_init_split_app_template_scaffolds_live_and_vault_services() {
         Some("/api/v1")
     );
     assert_eq!(live_service.replicas.get(), 1);
+    assert_eq!(live_service.rollout.max_unavailable_replicas, 1);
     assert_eq!(live_service.lease_volumes.len(), 5);
     let inrou = live_container.inrou.expect("live inrou manifest");
     assert_eq!(
@@ -1498,6 +1552,8 @@ fn app_release_dry_run_reports_build_and_deploy_plan() {
         timeout_secs: 41,
         dry_run: true,
         inrou_preseed_receipt: None,
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
     }
     .run(&authority, &key_pair)
     .expect("release dry-run should succeed");
@@ -1513,6 +1569,13 @@ fn app_release_dry_run_reports_build_and_deploy_plan() {
 }
 #[test]
 fn app_release_runs_build_and_then_deploys_split_app() {
+    exercise_split_app_readiness(true);
+}
+#[test]
+fn app_release_retains_committed_receipt_while_waiting_for_inrou_readiness() {
+    exercise_split_app_readiness(false);
+}
+fn exercise_split_app_readiness(ready: bool) {
     if !bash_available() {
         return;
     }
@@ -1520,13 +1583,30 @@ fn app_release_runs_build_and_then_deploys_split_app() {
     let build_script = dir.join("build-and-sync.sh");
     fs::write(&build_script, STATIC_ASSETS_V1[9]).expect("write release build script");
     mark_template_file_executable(&build_script).expect("mark release build script executable");
-    let status_payload =
-        mock_control_plane_status_payload(&["travel-ops_live", "travel-ops_vault"]);
+    // The host advert binds the signed guest bytes before the mock network starts.
+    AppBuildAndSyncArgs {
+        manifest: dir.join("app_manifest.json"),
+        dry_run: false,
+    }
+    .run()
+    .expect("prepare fixture guest images");
+    let mut status_payload = mock_prior_service_status(
+        &dir,
+        &mock_control_plane_status_payload(&["travel-ops_live", "travel-ops_vault"]),
+    );
+    if !ready {
+        let report = status_payload
+            .pointer_mut("/control_plane/services/0/inrou_readiness")
+            .unwrap();
+        *report.pointer_mut("/healthy_replicas").unwrap() = Value::from(0_u64);
+        *report.pointer_mut("/ready").unwrap() = Value::from(false);
+    }
     let key_pair = soracloud_fixture_key_pair(0x41);
     let authority = AccountId::new(key_pair.public_key().clone());
     let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
+        Some(&key_pair),
         "/v1/soracloud/apps/deploy",
         &draft_response,
         &status_payload,
@@ -1536,6 +1616,7 @@ fn app_release_runs_build_and_then_deploys_split_app() {
     point_split_app_live_route_at_mock_server(&dir, &server.base_url);
     install_mock_submission_config(&authority, &key_pair);
     let inrou_preseed_receipt = qualify_test_inrou_app(&dir, &key_pair, "release");
+    let receipt = wait_tests::receipt_path(&dir);
     let output = AppReleaseArgs {
         manifest: dir.join("app_manifest.json"),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
@@ -1544,9 +1625,57 @@ fn app_release_runs_build_and_then_deploys_split_app() {
         timeout_secs: 5,
         dry_run: false,
         inrou_preseed_receipt: Some(inrou_preseed_receipt),
+        receipt_out: Some(receipt.clone()),
+        inrou_host_receipts: Vec::new(),
     }
     .run(&authority, &key_pair)
     .expect("release should succeed");
+    let observed = wait_tests::observe_release(&server, &receipt, ready);
+    assert_eq!(
+        observed
+            .get("app_revision_confirmed")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        observed
+            .pointer("/services/0/desired_replicas")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        observed
+            .pointer("/services/0/missing_replicas")
+            .and_then(Value::as_u64),
+        Some(u64::from(!ready)),
+    );
+    if !ready {
+        assert_eq!(output.mode, "committed_pending_readiness");
+        assert!(output.report.next_action.contains("soracloud wait"));
+        assert!(!output.report.ok);
+        assert!(
+            output
+                .report
+                .blockers
+                .iter()
+                .any(|reason| reason.contains("0/1"))
+        );
+        assert!(
+            output
+                .release_response
+                .unwrap()
+                .app_infra_response
+                .is_some()
+        );
+        assert!(output.live_verifications.is_empty());
+        assert!(
+            !server
+                .requests()
+                .iter()
+                .any(|request| request.path == "/api/v1/health")
+        );
+        return;
+    }
     assert_eq!(output.mode, "completed");
     assert_eq!(output.release_mode, "Deploy");
     assert_eq!(output.plan.hostname, "127.0.0.1");
@@ -1639,6 +1768,7 @@ fn app_release_rejects_prepublished_inrou_guest_image_artifacts() {
     let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/apps/deploy",
         &draft_response,
         &status_payload,
@@ -1654,6 +1784,8 @@ fn app_release_rejects_prepublished_inrou_guest_image_artifacts() {
         timeout_secs: 5,
         dry_run: false,
         inrou_preseed_receipt: None,
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
     }
     .run(&authority, &key_pair)
     .expect_err("V1 release must reject prepublished guest images");
@@ -2714,6 +2846,7 @@ fn app_deploy_single_api_root_binding_injects_reserved_static_site_config() {
     let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/apps/deploy",
         &draft_response,
         &status_payload,
@@ -2725,6 +2858,8 @@ fn app_deploy_single_api_root_binding_injects_reserved_static_site_config() {
         manifest: dir.join("app_manifest.json"),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
         inrou_preseed_receipt: None,
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
         timeout_secs: 5,
@@ -2854,6 +2989,8 @@ fn app_deploy_rejects_app_service_name_mismatch_before_network_mutation() {
         manifest: manifest_path,
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
         inrou_preseed_receipt: None,
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
         timeout_secs: 5,

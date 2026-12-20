@@ -53,14 +53,17 @@ pub(super) fn from_selection(
         .bindings
         .iter()
         .map(|binding| binding.implementation)
+        .chain(catalog.selected_sccp_verifiers(current))
         .collect();
     let new: std::collections::BTreeSet<_> = successor
         .bindings
         .iter()
         .map(|binding| binding.implementation)
+        .chain(catalog.selected_sccp_verifiers(&successor))
         .collect();
     let mut transitions: Vec<_> = new
-        .into_iter()
+        .iter()
+        .copied()
         .map(SelectionTransitionV1::Activate)
         .collect();
     transitions.extend(
@@ -81,12 +84,8 @@ pub(super) fn from_selection(
         successor.services_profile,
     ));
     // Previously compiled descriptors may not yet be published on the network.
-    let needed: std::collections::BTreeSet<_> = successor
-        .bindings
-        .iter()
-        .map(|binding| binding.implementation)
-        .chain(std::iter::once(successor.services_profile))
-        .collect();
+    let mut needed = new;
+    needed.insert(successor.services_profile);
     let publish = catalog
         .definitions
         .iter()

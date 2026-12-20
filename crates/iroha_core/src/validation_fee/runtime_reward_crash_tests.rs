@@ -449,6 +449,7 @@ fn recover(root: &Path, transition: Transition, boundary: Boundary) {
 
 fn assert_cut(fixture: &ScheduledRewardFixture, transition: Transition) {
     let view = fixture.chain.state().view();
+    fixture.assert_supply_preserved(&view.world);
     let key = |leaf: &str| validation_fee_reward_state_key(&fixture.binding, leaf).unwrap();
     let state: ValidationFeeRewardsState =
         norito::decode_canonical(view.world.smart_contract_state.get(&key("State")).unwrap())
@@ -485,11 +486,6 @@ fn assert_cut(fixture: &ScheduledRewardFixture, transition: Transition) {
         let owner = account(seed);
         let paid = transition == Transition::Checkpoint
             || (transition == Transition::NominatorClaim && seed == 3);
-        let principal = if matches!(seed, 2 | 5) {
-            Quantity::from(100_u32)
-        } else {
-            Quantity::zero()
-        };
         let balance = view
             .world
             .assets
@@ -497,22 +493,12 @@ fn assert_cut(fixture: &ScheduledRewardFixture, transition: Transition) {
             .map_or_else(Quantity::zero, |value| value.as_ref().clone());
         assert_eq!(
             balance,
-            principal
-                .checked_add(&if paid {
-                    expected(seed)
-                } else {
-                    Quantity::zero()
-                })
-                .unwrap()
+            if paid {
+                expected(seed)
+            } else {
+                Quantity::zero()
+            }
         );
-        if matches!(seed, 2 | 5) {
-            assert_eq!(
-                view.world
-                    .public_lane_stake_reserves
-                    .get(&AssetId::new(fixture.pool.xor.clone(), owner.clone())),
-                Some(&principal)
-            );
-        }
         if let Some(pending) = crate::validation_fee_rewards::pending_fee_reward(
             &view.world,
             fixture.chain.height(),

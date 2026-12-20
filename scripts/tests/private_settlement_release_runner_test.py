@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import importlib.util
 import io
@@ -1634,6 +1634,43 @@ class CanonicalHashLiteralTests(unittest.TestCase):
 class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
     """Exercise deterministic planning and fail-closed response materialization."""
 
+    def test_state_response_rejects_type_substitution_after_rehash(self) -> None:
+        original = _state_observation(3, 0, label="nonfinalized", finalized=False, full_locks=True)
+        for field, substitute in (
+            ("peer_index", False),
+            ("format_version", True),
+            ("height", float(original["height"])),
+            ("staged_nullifiers", False),
+            ("replicated_staged_locks", 25.0),
+        ):
+            with self.subTest(field=field):
+                row = copy.deepcopy(original)
+                if field == "peer_index":
+                    row[field] = substitute
+                elif field in row["counts"]:
+                    _rewrite_state_observation(row, counts={**original["counts"], field: substitute})
+                    row["counts"] = original["counts"]
+                else:
+                    _rewrite_state_observation(row, **{field: substitute})
+                    row["height"] = original["height"]
+                with self.assertRaises(MODULE.RunnerError):
+                    MODULE._validate_fault_state_response(row, label="registered", expected_peer_index=0)
+
+    def test_state_evidence_counters_and_height_fit_the_native_u64_fields(self) -> None:
+        for name in ("height", "roots"):
+            for value in (2**64 - 1, 2**64):
+                with self.subTest(field=name, value=value):
+                    row = _state_observation(3, 0, label="before", finalized=False, full_locks=False)
+                    if name == "height":
+                        _rewrite_state_observation(row, height=value)
+                    else:
+                        _rewrite_state_observation(row, counts={**row["counts"], name: value})
+                    if value == 2**64:
+                        with self.assertRaises(MODULE.RunnerError):
+                            MODULE._validate_fault_state_response(row, label="state", expected_peer_index=0)
+                    else:
+                        MODULE._validate_fault_state_response(row, label="state", expected_peer_index=0)
+
     def test_smoke_prerequisite_binds_gate_and_execution_source(self) -> None:
         import private_settlement_smoke_campaign as smoke
 
@@ -1865,6 +1902,52 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
             for artifact in artifacts:
                 self.assertTrue((publication / artifact["path"]).is_file())
 
+    def test_fault_polls_bound_local_reservations_before_and_after_finality(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            evidence = Path(temporary)
+            write_fault_evidence(evidence, fault_payload())
+            rows, _ = MODULE.read_bound_jsonl_file(
+                evidence / MODULE.FAULT_OBSERVATION_EVIDENCE_FILE, "fault observations"
+            )
+            controls, _ = MODULE.read_bound_jsonl_file(
+                evidence / MODULE.FAULT_CONTROL_EVIDENCE_FILE, "fault controls"
+            )
+        control_by_record = MODULE.validate_fault_control_records(
+            controls, participants=3, seed=7, run=2
+        )
+        peer = MODULE.GLOBAL_VALIDATORS
+        empty = rows[0]["snapshots"][0]["validators"][peer]["staged_lock_commitment"]
+        occupied = _iroha_hash_literal("7" * 64)
+        # The same local store can carry multiple legs. Repeated polls of a
+        # full store count once for capacity, including during reconciliation.
+        for kind, snapshot_index in (("baseline", 0), ("finalized", 2)):
+            for legs, commitment, error in (
+                (3, occupied, None),
+                (4, occupied, "too many staged legs"),
+                (0, occupied, "empty local"),
+                (1, empty, "empty local"),
+            ):
+                with self.subTest(kind=kind, legs=legs):
+                    row = copy.deepcopy(rows[0])
+                    poll = copy.deepcopy(row["snapshots"][snapshot_index]["validators"][peer])
+                    counts = dict(
+                        poll["counts"],
+                        staged_nullifiers=2 * legs,
+                        staged_output_commitments=3 * legs,
+                        staged_locks=5 * legs,
+                    )
+                    _rewrite_state_observation(poll, counts=counts, staged_lock_commitment=commitment)
+                    phases = row["continuous_observations"][peer]["phase_coverage"]
+                    phase = next(item for item in phases if item["phase"] == "post_recovery")
+                    phase["attempts"] = [
+                        {"class": kind, "evidence": poll["response_hex"], "repetitions": 2}
+                    ]
+                    _refresh_fault_observation_row(row)
+                    with self.assertRaisesRegex(MODULE.RunnerError, error) if error else nullcontext():
+                        MODULE.validate_fault_observation_records(
+                            [row], participants=3, seed=7, run=2, control_by_record=control_by_record
+                        )
+
     def test_fault_continuous_observer_summaries_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             evidence = Path(temporary)
@@ -1890,6 +1973,21 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
                     run=2,
                     control_by_record=control_by_record,
                 )
+
+            # A live sample still has the baseline financial state after Register.
+            # Bind its lock map to the exact nonfinalized snapshot, even when the
+            # response chain and every control-bound phase digest are regenerated.
+            changed_map = copy.deepcopy(rows[0])
+            poll = copy.deepcopy(changed_map["snapshots"][1]["validators"][0])
+            _rewrite_state_observation(
+                poll, replicated_staged_lock_commitment=_iroha_hash_literal("7" * 64)
+            )
+            changed_map["continuous_observations"][0]["phase_coverage"][1]["attempts"][0][
+                "evidence"
+            ] = poll["response_hex"]
+            _refresh_fault_observation_row(changed_map)
+            with self.assertRaisesRegex(MODULE.RunnerError, "replicated Prepare"):
+                validate_observations([changed_map])
 
             too_short = copy.deepcopy(rows)
             too_short[0]["continuous_observations"][0]["check_count"] = 2
@@ -2840,6 +2938,38 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
                 MODULE._validate_leakage_atomicity_observations(archive, rows, 3, 16),
                 48,
             )
+
+            # Rebind each layer of the archive. None of these substitutions changes
+            # the ledger deltas or the separately retained registration snapshot.
+            for name in ("version", "peer_index", "response_peer", "format_version",
+                         "raw_height", "raw_count", "registered_map", "rollback"):
+                with self.subTest(substitution=name):
+                    document = json.loads(valid_source)
+                    poll = document["observations"][1]
+                    if name in ("version", "peer_index"):
+                        document[name] = bool(document[name])
+                    elif name == "response_peer":
+                        poll["peer_index"] = False
+                    elif name == "format_version":
+                        _rewrite_state_observation(poll, format_version=True)
+                    elif name == "raw_height":
+                        _rewrite_state_observation(poll, height=2.0)
+                        poll["height"] = 2
+                    elif name == "raw_count":
+                        counts = poll["counts"]
+                        _rewrite_state_observation(poll, counts={**counts, "receipts": False})
+                        poll["counts"] = counts
+                    elif name == "registered_map":
+                        _rewrite_state_observation(
+                            poll, replicated_staged_lock_commitment=_iroha_hash_literal("7" * 64)
+                        )
+                    else:
+                        empty = copy.deepcopy(document["observations"][0])
+                        _rewrite_state_observation(empty, height=2)
+                        document["observations"].insert(2, empty)
+                    rows = write_atomicity_archive(archive, {0: MODULE.canonical_bytes(document)})
+                    with self.assertRaises(MODULE.RunnerError):
+                        MODULE._validate_leakage_atomicity_observations(archive, rows, 3, 16)
 
             bad_checksum = json.loads(valid_source)
             first_observation = bad_checksum["observations"][0]
@@ -3800,6 +3930,11 @@ class LeakageStorageSchemaV2Tests(unittest.TestCase):
                 "tiered_state_cold_payload",
             ),
             (
+                "tiered_state_cold",
+                f"{n}/private_settlement_padding/7-{h}.bin",
+                "tiered_state_cold_payload",
+            ),
+            (
                 "kura",
                 "private-settlement-sidecars-v1/.inventory/0",
                 "private_settlement_sidecar_inventory",
@@ -3822,6 +3957,7 @@ class LeakageStorageSchemaV2Tests(unittest.TestCase):
             ("sorafs_storage", "unknown-service/unknown-service-state.lock"),
             ("sorafs_storage", "potr-receipts/potr-receipts-state.lock.tmp"),
             ("tiered_state_cold", f"{n}/world_accounts/7-{h}.bin"),
+            ("tiered_state_cold", f"{n}/private_settlement_paddings/7-{h}.bin"),
             ("tiered_state_cold", f"{n}/accounts/07-{h}.bin"),
             ("tiered_state_cold", "99999999999999999999/manifest.json"),
             ("kura", "private-settlement-sidecars-v1/.inventory/01"),

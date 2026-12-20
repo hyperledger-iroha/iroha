@@ -4,6 +4,34 @@ The native VPN bridge wraps IP traffic into fixed 1,024-byte SoraNet cells so
 PacketTunnel clients, exit gateways, and the governance/billing surfaces share
 the same deterministic framing.
 
+## Paid VPN identity boundary
+
+The native paid VPN is an account-authenticated service. The helper selects
+the signed exit endpoint directly. Its operator can associate the connecting
+network address, session, destination traffic and payment evidence. Transport
+encryption and cover traffic do not provide payer anonymity from that exit.
+Production relay QUIC remains gated pending transport qualification.
+
+Torii authenticates the payer for quotes and session reads. The helper ticket
+and signed relay receipt carry the same session-scoped commitment. In
+the first-release candidate, `vpn_account_hash_v1` uses BLAKE3 derive-key
+mode with context `iroha.soranet.vpn.account-hash.v1`, the 16-byte session
+ID, then the canonical Norito account bytes. Settlement recomputes this
+value from the lease. A different session changes the tag even for the
+same payer. The session ID is public, so candidate testing remains possible.
+The quote, lease and payment transaction still identify the payer. A running
+network must adopt a changed settlement rule through governance and honor
+every outstanding obligation before retiring its definition.
+
+Torii marks account-specific quote, session and receipt responses
+`Cache-Control: private, no-store` and redacts these request, response and
+cache types in debug output. Its session cache contains no signed helper
+ticket. Each authorized read reconstructs identical ticket bytes from the
+active lease and the operator signer, preserving the relay's single-use
+replay check. Only byte counters can come from a matching cached session.
+
+## Implementation
+
 - **Cell format:** `crates/iroha_data_model/src/soranet/vpn.rs` pins the header
   (version, class, flags, circuit id, flow label, seq/ack, padding budget,
   payload length) and exposes helpers for padding (`VpnCellV1::into_padded_frame`)
@@ -59,7 +87,7 @@ the same deterministic framing.
   developer proxy; it is not a relay-certificate endpoint.
   The shipping helper currently rejects before parsing the connect payload or
   creating a QUIC endpoint pending complete transport qualification with
-  locked `quinn 0.11.12` / `quinn-proto 0.11.18`. The dependency's memory and
+  locked `quinn 0.11.12` / `quinn-proto 0.11.19`. The dependency's memory and
   panic fixes alone do not activate the dormant shipping path.
 - **Cover scheduling:** `xtask/src/soranet_vpn.rs` builds deterministic cover/data
   plans from the config using a BLAKE3 XOF seeded by all 32 seed bytes, clamps
@@ -296,10 +324,16 @@ the same deterministic framing.
   decimal string whenever a helper-authenticated session closes with an
   accepted voucher. A session that fails to provide fresh vouchers is closed
   rather than retained without a settlement artifact.
-  `soranet-vpn-settlement` signs that artifact with
-  runtime-only operator seed material and prints deterministic Torii headers/body
-  or a ready `curl` command; do not edit the body after signing because Torii
-  verifies the canonical body hash. Runtime counters still split data vs cover
+  `soranet-vpn-settlement` reads the final artifact and operator seed through
+  the same private file checks. Both require absolute paths and single-link
+  regular files with no group or other permissions. Each signing attempt
+  defaults to a fresh 256-bit OS random nonce so header logs carry no
+  session-derived nonce. An explicit `--nonce` must be unique per operator.
+  The signed receipt still identifies the lease and payment. The rendered
+  `curl` command sends headers and body through standard input to keep them
+  out of its process arguments. Keep the entire command and JSON output
+  out of logs and shell history. Preserve the signed body exactly.
+  Runtime counters still split data vs cover
   traffic for frames/bytes
   (`soranet_vpn_{data,cover}_{frames,bytes}_total`), where byte counters track
   payload bytes (derive on-wire bytes as `frames * 1024` when you need padding

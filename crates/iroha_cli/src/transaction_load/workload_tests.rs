@@ -267,8 +267,62 @@ fn complete_effect_check_rejects_missing_wrong_extra_and_final_overwrite_states(
     assert!(verify_account(&expected, &final_only).is_err());
 }
 
-#[test]
-fn account_preflight_and_postreads_cover_every_warmup_and_measurement_effect() {
+#[tokio::test]
+async fn workload_queries_reach_the_sdk_transport_inside_the_collector_runtime() {
+    // A blocking Client query fails locally on an entered runtime. A genuine SDK
+    // read must reach the loopback transport and propagate its refusal without
+    // publishing a baseline or a verified effect.
+    for before in [true, false] {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut clients = Vec::new();
+        let mut signers = Vec::new();
+        for index in 1_u8..=4 {
+            let mut config = crate::fallback_config();
+            config.key_pair = KeyPair::try_from_seed(vec![index; 32], Algorithm::Ed25519).unwrap();
+            config.account = AccountId::new(config.key_pair.public_key().clone());
+            config.torii_api_url = format!("http://{}/", server.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            config.http_transport_policy = iroha::config::HttpTransportPolicy::DirectLoopback;
+            let client = Client::builder(config).build().unwrap();
+            signers.push(client.account_client().unwrap());
+            clients.push(client);
+        }
+        let backend = SdkBackend {
+            local_observer: clients[0].clone(),
+            clients,
+            accounts: signers,
+            metadata: Metadata::default(),
+            fee: FeePaymentIntent::authority(Vec::new(), None),
+            journal: Arc::new(JournalSender(mpsc::sync_channel(1).0)),
+            warmup_count: 0,
+        };
+        let mut planned = rows(&schedule(4, 0, 1), 4);
+        let events = Events::default();
+        let check = async {
+            if before {
+                preflight(&backend, &planned, &events).await.map(drop)
+            } else {
+                settle(&mut planned);
+                verify(&backend, &planned, &Baselines(accounts()), &events).await
+            }
+        };
+        let refuse = async {
+            let (socket, _) = server.accept().await.unwrap();
+            drop(socket);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            futures::join!(check, refuse)
+        })
+        .await
+        .expect("SDK transport must receive the query");
+        assert!(result.is_err());
+        assert!(events.0.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn account_preflight_and_postreads_cover_every_warmup_and_measurement_effect() {
     let pool = accounts();
     let authorities: Vec<_> = pool.iter().map(Account::id).collect();
     let mut planned = rows(&schedule(4, 1, 2), 4);
@@ -279,36 +333,46 @@ fn account_preflight_and_postreads_cover_every_warmup_and_measurement_effect() {
         &planned,
         &Parameters::default(),
         &events,
-        |index, id| {
+        async |index, id| {
+            tokio::task::yield_now().await;
             reads.push(index);
             assert_eq!(pool[index].id(), id);
             Ok(pool[index].clone())
         },
     )
+    .await
     .expect("preflight");
     assert_eq!(reads, vec![0, 1, 2, 3]);
     let mut called = false;
     assert!(
-        verify_accounts(&authorities, &planned, &baselines, &events, |_, _| {
+        verify_accounts(&authorities, &planned, &baselines, &events, async |_, _| {
             called = true;
             unreachable!("unsettled cannot read")
         })
+        .await
         .is_err()
     );
     assert!(!called);
     settle(&mut planned);
     reads.clear();
-    verify_accounts(&authorities, &planned, &baselines, &events, |index, _| {
-        reads.push(index);
-        Ok(expected_account(&pool[index], &planned, index)?.0)
-    })
+    verify_accounts(
+        &authorities,
+        &planned,
+        &baselines,
+        &events,
+        async |index, _| {
+            reads.push(index);
+            Ok(expected_account(&pool[index], &planned, index)?.0)
+        },
+    )
+    .await
     .expect("all individual effects verified");
     assert_eq!(reads, vec![0, 1, 2, 3]);
     assert_eq!(events.0.lock().unwrap().len(), 8);
 }
 
-#[test]
-fn verification_rejects_pool_changes_duplicate_logical_rows_and_partial_read_failures() {
+#[tokio::test]
+async fn verification_rejects_pool_changes_duplicate_logical_rows_and_partial_read_failures() {
     let pool = accounts();
     let authorities: Vec<_> = pool.iter().map(Account::id).collect();
     let mut planned = rows(&schedule(4, 0, 1), 4);
@@ -318,8 +382,9 @@ fn verification_rejects_pool_changes_duplicate_logical_rows_and_partial_read_fai
         &planned,
         &Parameters::default(),
         &events,
-        |index, _| Ok(pool[index].clone()),
+        async |index, _| Ok(pool[index].clone()),
     )
+    .await
     .unwrap();
     assert!(validate_pool(&[authorities[0], authorities[0]], &planned).is_err());
     assert!(
@@ -343,13 +408,20 @@ fn verification_rejects_pool_changes_duplicate_logical_rows_and_partial_read_fai
     settle(&mut planned);
     let mut read_indices = Vec::new();
     assert!(
-        verify_accounts(&authorities, &planned, &baselines, &events, |index, _| {
-            read_indices.push(index);
-            if index == 1 {
-                bail!("read failed");
+        verify_accounts(
+            &authorities,
+            &planned,
+            &baselines,
+            &events,
+            async |index, _| {
+                read_indices.push(index);
+                if index == 1 {
+                    bail!("read failed");
+                }
+                Ok(expected_account(&pool[index], &planned, index)?.0)
             }
-            Ok(expected_account(&pool[index], &planned, index)?.0)
-        })
+        )
+        .await
         .is_err()
     );
     assert_eq!(read_indices, vec![0, 1]);
@@ -361,8 +433,9 @@ fn verification_rejects_pool_changes_duplicate_logical_rows_and_partial_read_fai
             &planned,
             &baselines,
             &events,
-            |_, _| unreachable!("changed pool")
+            async |_, _| unreachable!("changed pool")
         )
+        .await
         .is_err()
     );
 }

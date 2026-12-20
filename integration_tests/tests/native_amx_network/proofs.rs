@@ -1,13 +1,10 @@
 //! Independent destination finality, exact relay execution and complete World balance evidence.
 
 use super::*;
-use iroha::client::{
-    canonical_network_request_signature_message, canonical_request_account_header_value,
-    canonical_request_signature_header_value,
-};
 use iroha_data_model::{
     asset::AssetValue,
     block::SignedBlock,
+    isi::sumeragi_amx::PrepareAmxV1,
     query::CommittedTransaction,
     sumeragi_amx::{
         AmxForeignInstanceV1, AmxRecordV1, approval_proof::MAX_AMX_DEBIT_APPROVAL_PROOF_BYTES_V1,
@@ -535,10 +532,8 @@ pub struct Observer {
     verifier: SumeragiFinalityVerifier,
     global: AmxForeignInstanceV1,
     pub decision: Option<AmxOutcomeV1>,
-    pub delivery: Option<(
-        u64,
-        iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>,
-    )>,
+    pub preparation: Option<CarrierReceipt>,
+    pub delivery: Option<CarrierReceipt>,
     pub decision_source: Option<iroha_data_model::sumeragi_amx::AmxCertifiedBlockV1>,
     pub delivery_result:
         Option<iroha_crypto::HashOf<iroha_data_model::block::execution_output::ExecutionOutputV1>>,
@@ -558,6 +553,7 @@ impl Observer {
                 CertifiedResultScope::TairaGlobal,
             )?,
             decision: None,
+            preparation: None,
             delivery: None,
             decision_source: None,
             delivery_result: None,
@@ -594,24 +590,36 @@ impl Observer {
                     continue;
                 };
                 for instruction in instructions {
-                    let Some(settle) = instruction.as_any().downcast_ref::<SettleAmxV1>() else {
+                    let (source, outcome) = if let Some(prepare) =
+                        instruction.as_any().downcast_ref::<PrepareAmxV1>()
+                    {
+                        if prepare.transaction.id()? != tx {
+                            continue;
+                        }
+                        ensure!(prepare.dataspace == root.scope.dataspace_id());
+                        ensure!(matches!(&prepare.begin.record, AmxRecordV1::Begin(begin)
+                            if begin.matches(&prepare.transaction)));
+                        (&prepare.begin, None)
+                    } else if let Some(settle) = instruction.as_any().downcast_ref::<SettleAmxV1>()
+                    {
+                        let AmxRecordV1::Decision(decision) = &settle.decision.record else {
+                            continue;
+                        };
+                        if decision.tx != tx {
+                            continue;
+                        }
+                        ensure!(settle.dataspace == root.scope.dataspace_id());
+                        (&settle.decision, Some(decision.outcome))
+                    } else {
                         continue;
                     };
-                    let AmxRecordV1::Decision(decision) = &settle.decision.record else {
-                        continue;
-                    };
-                    if decision.tx != tx {
-                        continue;
-                    }
-                    ensure!(settle.dataspace == root.scope.dataspace_id());
-                    self.global.verify_record(&settle.decision)?;
-                    let carrier = evidence(block.block(), index.try_into()?);
-                    let carrier = carrier?;
+                    self.global.verify_record(source)?;
+                    let carrier = evidence(block.block(), index.try_into()?)?;
                     block.verify_transaction_execution(&root.network.network_id(), &carrier)?;
                     if carrier.output.result().is_ok() {
                         ensure!(
                             signed.authority() == &account(&relay(root.index)),
-                            "the actual funded service account must deliver the decision"
+                            "the actual funded service account must deliver each record"
                         );
                         let fee = carrier.output.result().nexus_fee_receipt().ok_or_else(|| {
                             eyre!("successful service carrier has no authenticated fee receipt")
@@ -627,15 +635,22 @@ impl Observer {
                             fee.dataspace_id == root.scope.dataspace_id()
                                 && fee.block_height == block.height()
                         );
+                        signed.verify_signature()?;
+                        let receipt = CarrierReceipt {
+                            height: block.height(),
+                            hash: signed.hash(),
+                            wire: iroha_crypto::Hash::new(signed.encode_wire_v1()?),
+                        };
+                        let Some(outcome) = outcome else {
+                            record_unique_delivery(&mut self.preparation, receipt)?;
+                            continue;
+                        };
                         if let Some(original) = self.decision {
-                            ensure!(original == decision.outcome, "conflicting Global decision");
+                            ensure!(original == outcome, "conflicting Global decision");
                         }
-                        self.decision = Some(decision.outcome);
-                        record_unique_delivery(
-                            &mut self.delivery,
-                            (block.height(), signed.hash()),
-                        )?;
-                        self.decision_source = Some(settle.decision.block.clone());
+                        record_unique_delivery(&mut self.delivery, receipt)?;
+                        self.decision = Some(outcome);
+                        self.decision_source = Some(source.block.clone());
                         self.delivery_result = Some(iroha_crypto::HashOf::new(&carrier.output));
                         self.delivery_fee = Some(fee.clone());
                     }
@@ -783,37 +798,17 @@ pub async fn approval_response(
             .trim_end_matches('/')
     )
     .parse()?;
-    let timestamp = now_ms()?;
     let nonce = format!("amx-bank-cut-{}", NONCE.fetch_add(1, Ordering::Relaxed));
-    let message = canonical_network_request_signature_message(
+    let request = fixture::signed_proof_request(
         &root.network.network_id(),
-        &reqwest::Method::POST,
-        &url,
-        &body,
-        timestamp,
+        &relay(root.index),
+        reqwest::Method::POST,
+        url,
+        body,
         &nonce,
     )?;
-    let signature = iroha_crypto::Signature::new(relay(root.index).private_key(), &message);
     let response = root
-        .authenticate_http(
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?
-                .post(url),
-        )
-        .header("Content-Type", "application/x-norito")
-        .header("Accept", "application/x-norito")
-        .header(
-            "x-iroha-account",
-            canonical_request_account_header_value(&account(&relay(root.index)))?,
-        )
-        .header(
-            "x-iroha-signature",
-            canonical_request_signature_header_value(&signature)?,
-        )
-        .header("x-iroha-timestamp-ms", timestamp.to_string())
-        .header("x-iroha-nonce", nonce)
-        .body(body)
+        .authenticate_http(request)
         .timeout(APPROVAL_REQUEST_TIMEOUT)
         .send()
         .await?;
@@ -881,18 +876,12 @@ async fn approval_proof(
 }
 
 fn record_unique_delivery(
-    retained: &mut Option<(
-        u64,
-        iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>,
-    )>,
-    candidate: (
-        u64,
-        iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>,
-    ),
+    retained: &mut Option<CarrierReceipt>,
+    candidate: CarrierReceipt,
 ) -> Result<()> {
     ensure!(
         retained.is_none(),
-        "one AMX obligation has more than one authenticated successful Settle carrier"
+        "one AMX obligation has multiple successful carriers for the same phase"
     );
     *retained = Some(candidate);
     Ok(())
@@ -903,10 +892,25 @@ fn successful_delivery_inventory_refuses_a_second_success_without_replacing_orig
     let identity = |byte| {
         iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([byte; 32]))
     };
-    let original = (2, identity(0x11));
+    let original = CarrierReceipt {
+        height: 2,
+        hash: identity(0x11),
+        wire: iroha_crypto::Hash::new(b"original witness"),
+    };
     let mut retained = None;
     record_unique_delivery(&mut retained, original).unwrap();
-    for candidate in [original, (3, identity(0x22))] {
+    for candidate in [
+        original,
+        CarrierReceipt {
+            wire: iroha_crypto::Hash::new(b"other witness"),
+            ..original
+        },
+        CarrierReceipt {
+            height: 3,
+            hash: identity(0x22),
+            ..original
+        },
+    ] {
         assert!(record_unique_delivery(&mut retained, candidate).is_err());
         assert_eq!(retained, Some(original));
     }

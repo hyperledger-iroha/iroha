@@ -4,7 +4,8 @@
 //! expected head is scoped per SCCP subject: for a proposal `P` with sorted subjects `S(P)`,
 //! `version = 1 + Σ rev(s)` and `head_root = parliament_governance_head_root_v1(&[(s,
 //! rev(s))])` ([`subject_heads`]; the Parliament code in `world.rs` wraps it). Attempt creation
-//! additionally checks `base_revisions` and every `RegisterRoute` destination word
+//! additionally checks `base_revisions`, every `RegisterRoute` destination word and TON
+//! bootstrap freshness through the qualified latency of the entire attempt
 //! ([`preflight_attempt`]). Enactment ([`enact`]) applies every action in order and increments
 //! `rev(s)` for each subject inside the same effect transaction; any failed precondition fails
 //! the whole enactment, which the pipeline records as `ExecutionFailed` with no SCCP change.
@@ -12,6 +13,9 @@
 #[cfg(test)]
 #[path = "governance/anchor_tests.rs"]
 mod anchor_tests;
+#[cfg(test)]
+#[path = "governance/bootstrap_tests.rs"]
+mod bootstrap_tests;
 #[path = "governance/holds.rs"]
 mod holds;
 #[cfg(test)]
@@ -35,6 +39,7 @@ use iroha_data_model::{
     bridge::SccpNetworkV1,
     governance::{
         GovernanceAnchorV1,
+        anonymous_ballot::{Digest512, PARLIAMENT_BALLOT_QUALIFICATION_V1, framing::frame_digest},
         types::{ProposalKind, SccpRouteGovernanceProposal},
     },
     parameter::{CustomParameter, sccp_operator},
@@ -43,8 +48,8 @@ use iroha_data_model::{
         events::{SccpEvent, SccpGovernanceEnactedV1, SccpStrandedReleasedV1},
         governance::{
             SccpGovernanceActionV1, SccpGovernanceProposalV1, SccpGovernanceSubjectV1,
-            SccpRegisterRouteActionV1, SccpReleaseStrandedActionV1, SccpRouteRevisionActionV1,
-            SccpSwitchRevisionActionV1,
+            SccpInitializeLightClientActionV1, SccpRegisterRouteActionV1,
+            SccpReleaseStrandedActionV1, SccpRouteRevisionActionV1, SccpSwitchRevisionActionV1,
         },
         registry::{SccpRouteActivationV1, SccpRouteRevisionV1},
     },
@@ -55,15 +60,77 @@ fn refuse(reason: impl core::fmt::Display) -> Error {
     Error::InvariantViolation(format!("SCCP governance: {reason}").into())
 }
 
-/// Whether all authenticated quarantine reconciliation paths are implemented (§10.2).
-///
-/// The R1–R6 accounting consumers are implemented. TODO: Parliament must supply the
-/// authenticated remaining budget and position of the shared G1/G2a pass before the
-/// production reconciliation close can run. A separate SCCP budget or an assumed-empty
-/// Parliament prefix cannot open this gate.
-#[must_use]
-pub const fn sccp_reconciliation_available() -> bool {
-    false
+/// A separate release decision on the original shared-pass accounting (§10.2).
+/// TODO: pin the independent review and replay evidence with the qualified ballot it covers.
+/// Neither a successfully closed local window nor operator history supplies that evidence.
+const RECONCILIATION_REVIEW: Option<(Digest512, &[u8])> = None;
+
+fn reviewed_reconciliation(
+    qualification: Option<Digest512>,
+    review: Option<(Digest512, &[u8])>,
+) -> bool {
+    let (Some(ballot), Some((pin, evidence))) = (qualification, review) else {
+        return false;
+    };
+    !evidence.is_empty()
+        && frame_digest(b"SCCP/RECONCILIATION/v1", &[ballot.as_bytes(), evidence]) == Ok(pin)
+}
+
+/// Only the selected accounting definitions and the original, unrestricted pass can
+/// finish quarantined revisions. A review cannot carry across a ballot replacement.
+pub(crate) fn sccp_reconciliation_available(
+    world: &impl WorldReadOnly,
+) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<Error>> {
+    use iroha_data_model::isi::{sccp::FundSccpReconciliationV1, wire_id_of};
+    static REVIEWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*REVIEWED.get_or_init(|| {
+        reviewed_reconciliation(PARLIAMENT_BALLOT_QUALIFICATION_V1, RECONCILIATION_REVIEW)
+    }) {
+        return Ok(false);
+    }
+    let selection = world.runtime_selection();
+    Ok(super::risk::selected(selection)
+        && super::risk::permits_reconciliation(world)
+        && wire_id_of::<FundSccpReconciliationV1>()
+            .is_some_and(|wire| super::risk::executable(selection, wire, u64::MAX))
+        && super::parliament_iface::shared_pass_active(world)?)
+}
+
+/// A stored proposal is data, including after restore. Each Parliament attempt
+/// needs current binding authority and a hold covering its entire service bound.
+/// The immediate genesis-operator path has no Parliament attempt.
+pub(crate) fn require_parliament_attempt(
+    state: &mut StateTransaction<'_, '_>,
+) -> Result<(), Error> {
+    let world = &*state.world;
+    if !super::parliament_iface::parliament_binding_ballot_available(world)
+        .map_err(|error| state.world.attempt_error_to_instruction_error(error))?
+    {
+        return Err(Error::InvariantViolation(
+            "ParliamentBallotUnavailable".into(),
+        ));
+    }
+    let latency =
+        super::parliament_iface::parliament_sccp_attempt_latency_ms(world, state.block_height())
+            .map_err(|error| state.world.attempt_error_to_instruction_error(error))?;
+    require_attempt_hold(world, latency)
+}
+
+fn require_attempt_hold(
+    world: &(impl WorldReadOnly + ?Sized),
+    latency_ms: Option<u64>,
+) -> Result<(), Error> {
+    let parameters = store::parameters::get(world)
+        .as_ref()
+        .ok_or_else(|| refuse("SCCP does not exist on this network"))?;
+    if !latency_ms
+        .is_some_and(|ms| ms != 0 && ms != u64::MAX && ms <= parameters.fast_pause_hold_ms)
+    {
+        return Err(refuse(
+            "fast pause hold requires a covered, finite Parliament attempt latency",
+        ));
+    }
+    Ok(())
 }
 
 /// Return `(version, heads)` of `proposal` against `world`: `heads = [(s, rev(s))]` over the
@@ -98,41 +165,64 @@ fn heads_for_subjects(
     Ok((version, heads))
 }
 
-/// Check the SCCP preconditions of a new Parliament attempt: every `rev(s)` still equals
-/// `base_revisions` and every `RegisterRoute` destination word is unused (§4.14.3 step 2).
+/// Check a production submission or new Parliament attempt (§4.14.3 steps 1–2).
+/// Every retry must still fit inside its original TON signing set's lifetime.
 ///
 /// # Errors
 ///
-/// Fails when the proposal is stale; it can then never get another attempt.
+/// Fails on a stale proposal, unavailable qualified latency, insufficient signing-set
+/// lifetime, invalid TON bootstrap or local verifier refusal.
 pub fn preflight_attempt(
-    state_transaction: &StateTransaction<'_, '_>,
+    state_transaction: &mut StateTransaction<'_, '_>,
     proposal: &SccpGovernanceProposalV1,
 ) -> Result<(), Error> {
-    preflight_attempt_in(&*state_transaction.world, proposal)
+    preflight_parliament(
+        state_transaction,
+        proposal,
+        super::parliament_iface::release_latency_floor_ms(),
+    )
 }
 
-/// [`preflight_attempt`] over any world view (the proposals read API reports it).
+fn ton_initializations(
+    proposal: &SccpGovernanceProposalV1,
+) -> impl Iterator<Item = &SccpInitializeLightClientActionV1> {
+    proposal.actions.iter().filter_map(|action| match action {
+        SccpGovernanceActionV1::InitializeLightClient(init) if init.network.is_ton() => Some(init),
+        _ => None,
+    })
+}
+
+fn preflight_parliament(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    proposal: &SccpGovernanceProposalV1,
+    latency_ms: Option<u64>,
+) -> Result<(), Error> {
+    check_preflight(shared_rejection_in(&*state_transaction.world, proposal))?;
+    for init in ton_initializations(proposal) {
+        let latency = latency_ms
+            .filter(|&ms| ms > 0 && ms < u64::MAX)
+            .ok_or_else(|| PreflightRejection::TonLatencyUnavailable.error())?;
+        let through_ms = state_transaction
+            .block_unix_timestamp_ms()
+            .checked_add(latency)
+            .ok_or_else(|| refuse("TON bootstrap attempt deadline overflows"))?;
+        light_clients::preflight_ton_bootstrap(state_transaction, init, through_ms)?;
+    }
+    Ok(())
+}
+
+/// Scalar preflight for the proposals read API. The charged native proof check runs
+/// only on submission and attempt creation, with the executing block's time and profiles.
 ///
 /// # Errors
 ///
-/// Fails when the proposal is stale.
+/// Fails on stale heads, a reused destination, mixed client changes and progress
+/// attestation for one network, or an unavailable TON latency bound.
 pub fn preflight_attempt_in(
     world: &(impl WorldReadOnly + ?Sized),
     proposal: &SccpGovernanceProposalV1,
 ) -> Result<(), Error> {
-    match preflight_rejection_in(world, proposal) {
-        None => Ok(()),
-        Some(PreflightRejection::Stale {
-            subject,
-            current,
-            base,
-        }) => Err(refuse(format_args!(
-            "stale proposal: subject {subject:?} is at revision {current}, not {base}"
-        ))),
-        Some(PreflightRejection::DestinationUsed) => {
-            Err(refuse("the destination word is already registered"))
-        }
-    }
+    check_preflight(preflight_rejection_in(world, proposal))
 }
 
 /// Scalar outcome of the shared preflight relation, before diagnostic string construction.
@@ -146,10 +236,68 @@ pub(super) enum PreflightRejection {
     },
     /// A requested deployment word is already registered.
     DestinationUsed,
+    /// An attestation would rely on evidence from a client this same proposal changes.
+    MixedClientProgress,
+    /// No qualified bound covers the proposed TON light-client initialization.
+    TonLatencyUnavailable,
 }
 
-/// Check exactly the preflight relation without allocating a diagnostic on rejection.
+impl PreflightRejection {
+    fn error(self) -> Error {
+        match self {
+            Self::Stale {
+                subject,
+                current,
+                base,
+            } => refuse(format_args!(
+                "stale proposal: subject {subject:?} is at revision {current}, not {base}"
+            )),
+            Self::DestinationUsed => refuse("the destination word is already registered"),
+            Self::MixedClientProgress => refuse(
+                "attest deployment progress separately from changes to the same light client",
+            ),
+            Self::TonLatencyUnavailable => {
+                refuse("TON bootstrap requires a qualified Parliament attempt latency")
+            }
+        }
+    }
+}
+
+fn check_preflight(rejection: Option<PreflightRejection>) -> Result<(), Error> {
+    rejection.map_or(Ok(()), |reason| Err(reason.error()))
+}
+
+/// Project the scalar preflight checks without allocating a diagnostic on rejection.
 pub(super) fn preflight_rejection_in(
+    world: &(impl WorldReadOnly + ?Sized),
+    proposal: &SccpGovernanceProposalV1,
+) -> Option<PreflightRejection> {
+    shared_rejection_in(world, proposal).or_else(|| {
+        (ton_initializations(proposal).next().is_some()
+            && super::parliament_iface::release_latency_floor_ms()
+                .is_none_or(|ms| ms == 0 || ms == u64::MAX))
+        .then_some(PreflightRejection::TonLatencyUnavailable)
+    })
+}
+
+/// Each subject revision increments only after the last action. Neither action order
+/// may carry an attestation across a client change under the previous revision.
+fn mixed_client_progress(proposal: &SccpGovernanceProposalV1) -> Option<PreflightRejection> {
+    proposal.actions.iter().find_map(|action| {
+        let SccpGovernanceActionV1::AttestSccpDeploymentProgress(progress) = action else {
+            return None;
+        };
+        let client = SccpGovernanceSubjectV1::LightClient(progress.network);
+        proposal
+            .actions
+            .iter()
+            .any(|a| a.subject() == client)
+            .then_some(PreflightRejection::MixedClientProgress)
+    })
+}
+
+/// Common checks for Parliament and immediate test-network effects.
+fn shared_rejection_in(
     world: &(impl WorldReadOnly + ?Sized),
     proposal: &SccpGovernanceProposalV1,
 ) -> Option<PreflightRejection> {
@@ -170,7 +318,7 @@ pub(super) fn preflight_rejection_in(
             return Some(PreflightRejection::DestinationUsed);
         }
     }
-    None
+    mixed_client_progress(proposal)
 }
 
 fn ensure_word_unused(
@@ -282,8 +430,9 @@ pub(crate) fn is_test_network_operator(
 /// Enact the test-network operator's `ProposeSccpRouteGovernance` at once (§4.14.8).
 ///
 /// The caller has established that `authority` is the genesis-fixed test-network operator
-/// ([`is_test_network_operator`]). The proposal passes the same static validation and attempt
-/// preflight as a Parliament proposal and is then enacted through the same effect as a
+/// ([`is_test_network_operator`]). The proposal passes the same static validation and
+/// revision and destination checks. With no Parliament attempt to wait for, the full
+/// bootstrap is checked at this block's time through the same effect as a
 /// certificate, anchored after every earlier position of the current block. No Parliament
 /// proposal is recorded.
 ///
@@ -301,7 +450,7 @@ pub(in crate::smartcontracts::isi) fn enact_as_operator(
     proposal
         .validate_static(state_transaction.network_id())
         .map_err(|error| refuse(format_args!("invalid proposal: {error}")))?;
-    preflight_attempt(state_transaction, proposal)?;
+    check_preflight(shared_rejection_in(&*state_transaction.world, proposal))?;
     let proposal_id = proposal_fingerprint(proposal);
     // The operator's anchor follows every earlier position of this block, so an operator lift
     // clears every fast pause enacted before it, as a later Parliament ballot would.
@@ -348,6 +497,7 @@ fn enact_as(
     if store::parameters::get(&*state_transaction.world).is_none() {
         return Err(refuse("SCCP does not exist on this network"));
     }
+    check_preflight(mixed_client_progress(proposal))?;
     let proposal_id = proposal_fingerprint(proposal);
     #[cfg(all(test, sumeragi_core_mutation = "HC237"))]
     let certificate_id = {
@@ -540,10 +690,24 @@ fn register_route(
     }
     ensure_word_unused(world, &register.deployment)?;
     registration::validate_available(state_transaction, register)?;
-    let gates = (
-        super::parliament_iface::parliament_binding_ballot_available(),
-        sccp_reconciliation_available(),
-    );
+    let gates = if enactor == Enactor::Parliament {
+        let refusal = |error| {
+            state_transaction
+                .world
+                .attempt_error_to_instruction_error(error)
+        };
+        (
+            super::parliament_iface::parliament_binding_ballot_available(world).map_err(refusal)?,
+            sccp_reconciliation_available(world).map_err(refusal)?,
+            super::parliament_iface::parliament_sccp_attempt_latency_ms(
+                world,
+                state_transaction.block_height(),
+            )
+            .map_err(refusal)?,
+        )
+    } else {
+        (false, false, None)
+    };
     // Only module unit tests can exercise installation before the owners open P0.
     #[cfg(test)]
     let gates = tests::LAUNCH_GATES.with(|override_| override_.get().unwrap_or(gates));
@@ -556,6 +720,10 @@ fn register_route(
         return Err(refuse(
             "RegisterRoute launch/reconciliation authority is unavailable",
         ));
+    }
+    if enactor == Enactor::Parliament {
+        // Eligibility can change between the attempt and this isolated effect.
+        require_attempt_hold(world, gates.2)?;
     }
     let revision = SccpRouteRevisionV1::staged(
         register.revision,
@@ -606,15 +774,7 @@ fn activate_revision(
             action.revision
         )));
     }
-    let now_ms = state_transaction.block_unix_timestamp_ms();
-    let profiles = light_clients::executing_profiles(state_transaction)?;
-    let world = &*state_transaction.world;
-    if !light_clients::is_usable(world, &profiles, action.network, now_ms) {
-        return Err(refuse(format_args!(
-            "the {} light client is not usable",
-            action.network.profile_key()
-        )));
-    }
+    super::risk::check_new_exposure(state_transaction, action.network, action.revision)?;
     registry::set_activation(
         state_transaction,
         action.network,
@@ -632,6 +792,7 @@ fn switch_revision(
     {
         return Err(refuse(format_args!("revision {} is not Staged", action.to)));
     }
+    super::risk::check_new_exposure(state_transaction, action.network, action.to)?;
     registry::set_activation(
         state_transaction,
         action.network,
@@ -669,7 +830,11 @@ fn retire_revision(
             action.revision
         )));
     }
-    if store::pending_count(world, &(action.network, action.revision)) != (0, 0) {
+    let key = (action.network, action.revision);
+    if store::pending_count(world, &key) != (0, 0)
+        || super::risk::get(world, key).pending_inbound_amount != 0
+        || super::reconciliation_store::pending_refunds(world, &key) != 0
+    {
         return Err(refuse(format_args!(
             "revision {} has pending settlements",
             action.revision
@@ -717,6 +882,23 @@ fn remove_staged(
             "revision {} is quarantined or has a reconciliation window",
             action.revision
         )));
+    }
+    // A staged deployment can already have installation evidence. Refuse to
+    // orphan obligations and remove only its unspent, unactivated proof row.
+    let key = (action.network, action.revision);
+    let observation = super::risk::get(&*state_transaction.world, key);
+    if observation != Default::default() {
+        super::risk::require_selected(&*state_transaction.world)?;
+        if observation.pending_inbound_amount != 0 || observation.proof_window.is_some() {
+            return Err(refuse("staged revision retains SCCP obligations"));
+        }
+        state_transaction
+            .world
+            .sccp_risk
+            .remove(iroha_data_model::sccp::risk::risk_key(
+                action.network,
+                action.revision,
+            ));
     }
     // The destination word stays reserved forever.
     route.revisions.remove(&action.revision);
@@ -811,7 +993,8 @@ pub(crate) use registration::reference_pin_rows;
 mod tests {
     use super::*;
     use crate::smartcontracts::isi::sccp::test_support::{
-        blank_state, header, sample_generation_at, sample_pin, sample_proposal,
+        blank_state, header, initialize_route_escrows, sample_generation_at, sample_pin,
+        sample_proposal,
     };
     use iroha_data_model::sccp::{
         deployment::{SccpEvmDeploymentV1, SccpTonCodeRefV1, SccpTonDeploymentV1},
@@ -828,13 +1011,21 @@ mod tests {
         timestamp_ms: 1,
     };
 
+    type LaunchInputs = (bool, bool, Option<u64>);
+
     thread_local! {
-        pub(super) static LAUNCH_GATES: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+        pub(super) static LAUNCH_GATES: std::cell::Cell<Option<LaunchInputs>> = const { std::cell::Cell::new(None) };
     }
 
-    /// Override only the two launch predicates on this unit test's thread.
+    /// Exercise either gate at the inclusive hold boundary.
     pub(super) fn with_launch_gates<R>(gates: (bool, bool), run: impl FnOnce() -> R) -> R {
-        struct Restore(Option<(bool, bool)>);
+        let latency = SccpParametersV1::taira_default().fast_pause_hold_ms;
+        with_launch_inputs((gates.0, gates.1, Some(latency)), run)
+    }
+
+    /// Supply both predicates and the independent service bound on this test's thread.
+    pub(super) fn with_launch_inputs<R>(gates: LaunchInputs, run: impl FnOnce() -> R) -> R {
+        struct Restore(Option<LaunchInputs>);
         impl Drop for Restore {
             fn drop(&mut self) {
                 LAUNCH_GATES.with(|slot| slot.set(self.0));
@@ -878,7 +1069,6 @@ mod tests {
     /// Initialize SCCP with generation 1 current.
     fn setup(stx: &mut StateTransaction<'_, '_>) {
         store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-        escrow::create_route_escrows(stx).expect("escrows");
         crate::smartcontracts::isi::sccp::test_support::install_generation(
             stx,
             1,
@@ -913,6 +1103,7 @@ mod tests {
     #[test]
     fn register_route_refuses_without_authenticated_native_committee_pin() {
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -1008,6 +1199,7 @@ mod tests {
     #[test]
     fn stale_base_revisions_and_taken_words_refuse_attempts() {
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         let id = stx.network_id;
@@ -1015,10 +1207,10 @@ mod tests {
         let route = SccpGovernanceSubjectV1::Route(NETWORK);
         let fresh = proposal(id, vec![(route, 0)], vec![register(1, 7)]);
         assert_eq!(preflight_rejection_in(stx.world(), &fresh), None);
-        preflight_attempt(&stx, &fresh).expect("fresh");
+        preflight_attempt(&mut stx, &fresh).expect("fresh");
         store::destination_words::insert(&mut stx, evm(7).destination_word(), (NETWORK, 9))
             .expect("word");
-        preflight_attempt(&stx, &fresh).expect_err("word taken");
+        preflight_attempt(&mut stx, &fresh).expect_err("word taken");
         assert_eq!(
             preflight_rejection_in(stx.world(), &fresh),
             Some(PreflightRejection::DestinationUsed)
@@ -1034,13 +1226,14 @@ mod tests {
             }),
             "stale revision is reported before a reused destination word"
         );
-        let error = preflight_attempt(&stx, &other).expect_err("stale");
+        let error = preflight_attempt(&mut stx, &other).expect_err("stale");
         assert!(error.to_string().contains("stale"), "{error}");
     }
 
     #[test]
     fn existing_revision_activation_pause_and_subject_counts_follow_their_rules() {
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         let id = stx.network_id;
@@ -1124,6 +1317,8 @@ mod tests {
     #[test]
     fn retirement_removal_and_switching_follow_their_rules() {
         let state = blank_state();
+        crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -1135,6 +1330,21 @@ mod tests {
             network: NETWORK,
             revision,
         };
+        switch_revision(
+            &mut stx,
+            &SccpSwitchRevisionActionV1 {
+                network: NETWORK,
+                from: 1,
+                to: 2,
+            },
+        )
+        .expect_err("no client");
+        assert_eq!(
+            activation(&stx, 1),
+            Some(SccpRouteActivationV1::Bidirectional)
+        );
+        assert_eq!(activation(&stx, 2), Some(SccpRouteActivationV1::Staged));
+        crate::smartcontracts::isi::sccp::test_support::install_exposure_fixture(&mut stx, NETWORK);
         apply_action(
             &mut stx,
             Enactor::Parliament,
@@ -1195,6 +1405,17 @@ mod tests {
         assert_eq!(store::control_messages::len(&*stx.world), 0);
 
         existing_staged(&mut stx, 3, 9);
+        use crate::smartcontracts::isi::sccp::risk;
+        risk::put(
+            &mut stx,
+            (NETWORK, 3),
+            iroha_data_model::sccp::risk::SccpRiskV1 {
+                proven_rotation: Some(sample_pin(&sample_generation_at(2, 2))),
+                rotation_client_revision: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         apply_action(
             &mut stx,
             Enactor::Parliament,
@@ -1205,6 +1426,7 @@ mod tests {
         )
         .expect("remove");
         assert_eq!(activation(&stx, 3), None);
+        assert_eq!(risk::get(&*stx.world, (NETWORK, 3)), Default::default());
         assert!(store::destination_words::contains(
             &*stx.world,
             &evm(9).destination_word()
@@ -1226,6 +1448,7 @@ mod tests {
             native::SccpQuarantineV1, reconciliation::SccpReconciliationStateV1,
         };
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -1290,6 +1513,7 @@ mod tests {
     #[test]
     fn register_route_never_reuses_a_removed_revision_number() {
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -1347,6 +1571,7 @@ mod tests {
     fn profile_activation_is_enacted_under_the_light_client_subject() {
         use iroha_data_model::sccp::governance::SccpActivateLightClientProfileActionV1;
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let subject = SccpGovernanceSubjectV1::LightClient(NETWORK);
         let activate = |version: u32| {
@@ -1381,8 +1606,7 @@ mod tests {
             assert_eq!(store::governance_revision(&*stx.world, &subject), 0);
         }
         {
-            // This release compiles only version 1, so enacting version 2 fails closed: the
-            // node refuses the block instead of recording what it cannot verify.
+            // An unselected verifier rejects the proposal without deferring the block.
             let mut stx = block.transaction();
             let id = stx.network_id;
             setup(&mut stx);
@@ -1393,8 +1617,8 @@ mod tests {
                 S0,
                 &proposal(id, vec![(subject, 0)], vec![activate(2)]),
             )
-            .expect_err("version 2 is not compiled");
-            assert!(stx.is_execution_deferred());
+            .expect_err("no approved runtime verifier for version 2");
+            assert!(!stx.is_execution_deferred());
             assert!(store::light_client_profiles::is_empty(&*stx.world));
         }
     }
@@ -1402,10 +1626,12 @@ mod tests {
     #[test]
     fn enactment_checks_the_network_id_and_sccp() {
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         let id = stx.network_id;
         let proposal = sample_proposal(id);
+        store::parameters::set(&mut stx, None);
         enact(&mut stx, [0x43; 32], [0x45; 32], S0, &proposal).expect_err("no SCCP");
         let mut foreign = proposal;
         foreign.network_id = iroha_data_model::NetworkId::from_genesis_hash(
@@ -1451,6 +1677,7 @@ mod tests {
     fn set_parameters_validates_the_full_pinned_policy_before_writing() {
         let delay = super::super::test_support::SCCP_UNBONDING_DELAY_MS;
         let state = monetary_state(delay);
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -1502,6 +1729,7 @@ mod tests {
         let delay = super::super::test_support::SCCP_UNBONDING_DELAY_MS;
         for original in [None, Some(delay - 1)] {
             let state = original.map_or_else(blank_state, monetary_state);
+            initialize_route_escrows(&state);
             let mut block = state.block(header(5));
             let mut stx = block.transaction();
             setup(&mut stx);
@@ -1537,6 +1765,7 @@ mod tests {
         let delay = super::super::test_support::SCCP_UNBONDING_DELAY_MS;
         for staking_first in [true, false] {
             let state = monetary_state(delay + DAY);
+            initialize_route_escrows(&state);
             let mut block = state.block(header(5));
             let mut stx = block.transaction();
             setup(&mut stx);
@@ -1606,6 +1835,7 @@ mod tests {
     #[test]
     fn enactment_rejects_empty_parliament_bindings_before_effects() {
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);

@@ -52,6 +52,7 @@ use iroha_data_model::{
         PrivateSettlementAuditApprovalV1, PrivateSettlementAuditorViewAttestationBodyV1,
         PrivateSettlementAuditorViewDigestMaterialV1, PrivateSettlementPhaseV1,
     },
+    parameter::system::resource_coherence::validate_private_settlement_continuation_context,
     transaction::{Executable, SignedTransaction},
 };
 use iroha_futures::supervisor::ShutdownSignal;
@@ -785,6 +786,12 @@ mod request_admission_tests {
                 "private_settlement_conflict",
             ),
             (
+                PrivateSettlementSidecarStoreErrorV1::Unavailable,
+                StatusCode::NOT_FOUND,
+                None,
+                "private_settlement_unavailable",
+            ),
+            (
                 PrivateSettlementSidecarStoreErrorV1::AdmissionPending,
                 StatusCode::SERVICE_UNAVAILABLE,
                 Some("1".to_owned()),
@@ -797,10 +804,7 @@ mod request_admission_tests {
                 "the store refusal keeps its typed code"
             );
             assert_eq!(
-                refusal(map_availability_error(
-                    PrivateSettlementAvailabilityErrorV1::AdmissionRefused(inner)
-                ))
-                .await,
+                refusal(map_availability_error(inner.into())).await,
                 (status, retry_after, code.to_owned()),
                 "a refusal from persist_and_sign keeps the store's typed code"
             );
@@ -3459,6 +3463,15 @@ pub async fn handler_bundle_submit(
                     PrivateSettlementManifestStageV1::Certified,
                 )
                 .map_err(|_| invalid())?;
+                // Register creates a lock. Even the first lock must leave room
+                // for cleanup under the generic limits Core checks at commit.
+                let limits = view.world().parameters().transaction();
+                validate_private_settlement_continuation_context(
+                    limits.max_tx_bytes(),
+                    limits.max_signatures(),
+                    &config,
+                )
+                .map_err(|_| invalid())?;
                 let reserved =
                     iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
                         &transaction,
@@ -3854,6 +3867,10 @@ mod tests {
 
     fn abort_carrier_manifest_fixture() -> AtomicPrivateSettlementV1 {
         let sponsor = KeyPair::from_seed(vec![0xD4; 32], Algorithm::Ed25519);
+        carrier_manifest_for_sponsor(AccountId::new(sponsor.public_key().clone()))
+    }
+
+    fn carrier_manifest_for_sponsor(sponsor: AccountId) -> AtomicPrivateSettlementV1 {
         let mut manifest = AtomicPrivateSettlementV1::new(
             AtomicPrivateSettlementV1::VERSION,
             NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
@@ -3862,7 +3879,7 @@ mod tests {
             Hash::new(b"carrier bound bundle"),
             10,
             20,
-            AccountId::new(sponsor.public_key().clone()),
+            sponsor,
             None,
             FeePaymentIntent::authority(Vec::new(), None),
             Hash::new(b"carrier bound fee intent"),
@@ -3968,6 +3985,168 @@ mod tests {
             Some("private_settlement_invalid_carrier")
         );
         assert_eq!(app.queue.active_len(), 0);
+    }
+
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn bundle_submit_enforces_the_register_continuation_reservation() {
+        use std::num::NonZeroU64;
+
+        use crate::tests_runtime_handlers::{
+            mk_native_app_state_for_tests_with_world, world_with_account,
+        };
+        use iroha_core::state::{parameter_cell_block_for_testing, set_parameter_cell_for_testing};
+        use iroha_crypto::{Signature, bls_normal_aggregate_signatures};
+        use iroha_data_model::{
+            crypto_admission_policy::CryptoAdmissionPolicyV1,
+            nexus::{
+                PrivateSettlementPhaseBodyV1, PrivateSettlementPhaseCertificateV1,
+                private_settlement_required_continuation_bytes_v1,
+            },
+            parameter::{Parameter, system::TransactionParameter},
+            privacy::{
+                PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1,
+                PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1, PrivateSettlementPolicyV1,
+            },
+            transaction::TransactionBuilder,
+        };
+        use iroha_test_samples::private_settlement::{
+            finalization_authority_v1, finalization_delta_v1,
+        };
+
+        let key = KeyPair::from_seed(vec![0xD6; 32], Algorithm::MlDsa87);
+        let sponsor = AccountId::new(key.public_key().clone());
+        let app = mk_native_app_state_for_tests_with_world(world_with_account(&sponsor));
+        // Bind the two structural deltas and their signed Prepare certificates to this
+        // network. Only carrier admission runs here, before execution of the private proofs.
+        let mut manifest = carrier_manifest_for_sponsor(sponsor.clone());
+        assert_eq!(manifest.sponsor(), &sponsor);
+        assert!(manifest.sponsor_policy().unwrap().is_none());
+        manifest.network_id = *app.state.network_id_ref();
+        manifest.authority_context_height = view_height_v1(&app.state.view()).unwrap();
+        manifest.bundle_id = manifest.computed_bundle_id().unwrap();
+        let deltas = (0..manifest.legs.len())
+            .map(|index| finalization_delta_v1(&manifest, index))
+            .collect::<Vec<_>>();
+        for (leg, delta) in manifest.legs.iter_mut().zip(&deltas) {
+            leg.delta_digest = delta.digest().unwrap();
+        }
+        let mut authorities = Vec::new();
+        let mut certificates = Vec::new();
+        for leg in &manifest.legs {
+            let (authority, keys) = finalization_authority_v1(leg.route, leg.ordinal);
+            let body = PrivateSettlementPhaseBodyV1 {
+                network_id: manifest.network_id,
+                bundle_id: manifest.bundle_id,
+                manifest_digest: manifest.manifest_digest().unwrap(),
+                leg_ordinal: leg.ordinal,
+                route: leg.route,
+                delta_digest: leg.delta_digest,
+                authority_digest: authority.digest().unwrap(),
+                prepared_bundle_digest: Hash::prehashed([0; Hash::LENGTH]),
+                phase: PrivateSettlementPhaseV1::Prepare,
+                authority_context_height: manifest.authority_context_height,
+                expiry_height: manifest.expiry_height,
+            };
+            let preimage = body.signature_preimage().unwrap();
+            let signatures = keys[..3]
+                .iter()
+                .map(|key| Signature::try_new(key.private_key(), &preimage).unwrap())
+                .collect::<Vec<_>>();
+            let signatures = signatures
+                .iter()
+                .map(Signature::payload)
+                .collect::<Vec<_>>();
+            certificates.push(PrivateSettlementPhaseCertificateV1 {
+                body,
+                authority_catalog_index: leg.ordinal,
+                signers_bitmap: 0b0111,
+                aggregate_signature: bls_normal_aggregate_signatures(&signatures).unwrap(),
+            });
+            authorities.push(authority);
+        }
+        let barrier = iroha::client::Client::build_private_settlement_prepare_barrier_v1(
+            manifest,
+            &authorities,
+            deltas,
+            certificates,
+        )
+        .unwrap();
+        let register = RegisterAtomicPrivateSettlementPrepareV1::new(barrier);
+        let transaction = TransactionBuilder::new(
+            register.barrier.manifest.network_id,
+            sponsor.clone(),
+            register.barrier.manifest.public_fee_intent.clone(),
+        )
+        .with_instructions([register.clone()])
+        .sign(key.private_key());
+        let reserved =
+            private_settlement_required_continuation_bytes_v1(&transaction, &register).unwrap();
+        assert!(u64::try_from(transaction.canonical_frame_len().unwrap()).unwrap() < reserved);
+
+        let pool = app.state.view().execution_budget();
+        let install = |parameter| {
+            let mut parameters = parameter_cell_block_for_testing(&app.state.world).unwrap();
+            set_parameter_cell_for_testing(&mut parameters, parameter, &pool).unwrap();
+            parameters.commit();
+        };
+        install(
+            CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::MlDsa87])
+                .unwrap()
+                .into_parameter()
+                .unwrap(),
+        );
+        let submit = |max_carrier_bytes| {
+            let mut policy = PrivateSettlementPolicyV1::protocol_default();
+            policy.current_limits.max_carrier_bytes = max_carrier_bytes;
+            install(Parameter::Custom(policy.to_custom_parameter().unwrap()));
+            handler_bundle_submit(
+                State(app.clone()),
+                Extension(VerifiedCanonicalRequest {
+                    account: sponsor.clone(),
+                    signer: key.public_key().clone(),
+                    verified_signers: vec![key.public_key().clone()],
+                    offchain_signing_key: false,
+                }),
+                HeaderMap::new(),
+                None,
+                NoritoJson(PrivateSettlementBundleSubmitRequestV1 {
+                    transaction: transaction.clone(),
+                }),
+            )
+        };
+        // The single-key Register itself fits every case. Vary just one
+        // continuation constraint at a time and keep the queue empty on refusal.
+        let cleanup = PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1;
+        let slots = PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1 as u64;
+        assert!(reserved < cleanup);
+        let set_limits = |bytes, signatures| {
+            install(Parameter::Transaction(TransactionParameter::MaxTxBytes(
+                NonZeroU64::new(bytes).unwrap(),
+            )));
+            install(Parameter::Transaction(TransactionParameter::MaxSignatures(
+                NonZeroU64::new(signatures).unwrap(),
+            )));
+        };
+        for (bytes, signatures, carrier) in [
+            (cleanup, slots - 1, reserved),
+            (cleanup - 1, slots, reserved),
+            (cleanup, slots, reserved - 1),
+        ] {
+            set_limits(bytes, signatures);
+            assert!(matches!(
+                submit(carrier).await,
+                Err(crate::Error::AppQueryValidation {
+                    code: "private_settlement_invalid_carrier",
+                    ..
+                })
+            ));
+            assert_eq!(app.queue.active_len(), 0);
+        }
+        set_limits(cleanup, slots);
+        let accepted = submit(reserved).await.expect("exact reservation");
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+        assert_eq!(app.queue.active_len(), 1);
     }
 
     #[test]

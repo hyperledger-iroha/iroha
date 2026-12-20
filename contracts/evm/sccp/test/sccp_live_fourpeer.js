@@ -11,62 +11,22 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const m = require("./sccp_v1_model.js");
 const h = require("./sccp_edr_harness.js");
+const { decodePin, parseExport, verifyCheckpointLogs } = require("./sccp_live_heartbeat.js");
 
-function bytes(value, length, name) {
-  if (typeof value !== "string") {
-    assert(Array.isArray(value), `${name}: bytes must be a JSON array or hex string`);
-    assert(value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255), `${name}: canonical byte values`);
+function decodeCheckpoint(source) {
+  for (const field of ["certificates", "certificate_roles", "generations", "transition", "heartbeat", "idle", "destination_latch"]) {
+    assert(!Object.hasOwn(source, field), "a standalone checkpoint cannot discard handoff history");
   }
-  if (typeof value === "string") {
-    const digits = value.startsWith("0x") ? value.slice(2) : value;
-    assert(/^[0-9a-fA-F]+$/.test(digits) && digits.length % 2 === 0, `${name}: canonical hex bytes`);
-    value = `0x${digits}`;
-  }
-  const encoded = m.ethers.hexlify(typeof value === "string" ? value : Uint8Array.from(value));
-  assert.equal(m.ethers.getBytes(encoded).length, length, name);
-  return encoded;
+  return decodePin(source, source.certificate);
 }
 
 async function replay(file) {
   const raw = fs.readFileSync(file);
-  const source = JSON.parse(raw.toString("utf8"));
-  assert.equal(source.version, 1);
-  assert.equal(typeof source.chain_id, "string");
-  assert(source.chain_id.length > 0);
-  assert(source.signed_genesis_wire.length > 0, "the source retains original SignedBlockWire");
-  const generation = source.initial_generation;
-  const cert = source.certificate;
-  const keys = cert.committee.map((key) => bytes(key, 48, "committee key"));
-  const originalKeys = generation.keys.map((key) => bytes(key, 48, "original generation key"));
-  assert.deepEqual(keys, originalKeys, "the real block is signed by the pinned original generation");
-  const qc = bytes(cert.qc, 116, "original QC");
-  const header = bytes(cert.header, 221, "original X");
-  const parsed = m.parseHeader(header);
-  const network = bytes(source.network_id, 32, "original network id");
-  const instance = bytes(source.consensus_instance, 32, "original consensus instance");
-  assert.equal(parsed.networkId, network);
-  assert.equal(parsed.height, BigInt(cert.height));
-  assert.equal(parsed.active, true);
-  assert.equal(parsed.rotation, false);
-  assert.equal(parsed.generation, BigInt(generation.generation));
-  assert.equal(parsed.committeeRoot, bytes(generation.committee_root, 32, "original root"));
-  assert.equal(m.committeeRoot(keys), parsed.committeeRoot);
-  const indices = m.signerIndices(m.parseQcFixed(qc).signers);
-  assert.equal(indices.length, m.quorum(keys.length), "native exact quorum");
-  const signature = m.bls.G2.Point.fromBytes(m.ethers.getBytes(bytes(cert.aggregate_signature, 96, "original signature")));
-  signature.assertValidity();
-  const certificate = [qc, header, m.g2Evm192(signature), m.ethers.concat(keys), m.signerYs(keys, indices)];
-  const deployment = {
-    tairaNetworkId: network, consensusInstance: instance,
-    networkTag: m.PROFILES.ethereum.tag, routeRevision: 1,
-    maxWrappedSupply: 1_000_000_000_000_000_000n,
-    initialGeneration: BigInt(generation.generation),
-    initialCommitteeRoot: parsed.committeeRoot,
-    initialStartHeight: BigInt(generation.start_height),
-    initialUntilMs: BigInt(generation.deadline_ms),
-  };
+  const source = parseExport(raw.toString("utf8"));
+  const { first, deployment } = decodeCheckpoint(source);
+  const { parsed, encoded: certificate } = first;
+  const [qc, header] = certificate;
   const at = (parsed.timestampMs + 999n) / 1000n;
-  assert(at * 1000n <= deployment.initialUntilMs, "the original generation is live at replay time");
   const results = [];
   for (const hardfork of ["prague", "osaka"]) {
     const chain = await h.Chain.open(m.PROFILES.ethereum, { hardfork, allowBlocksWithSameTimestamp: true });
@@ -86,6 +46,7 @@ async function replay(file) {
       assert.equal(await destination.view("checkpointHeader", [parsed.height]), m.ZERO32);
       const receipt = await destination.tx("submitCheckpoints", [[certificate]], { at });
       assert.equal(await destination.view("checkpointHeader", [parsed.height]), m.checkpointId(header));
+      verifyCheckpointLogs(destination.logs(receipt), first);
       assert.equal((await destination.view("committeeState"))[3], parsed.height);
       // A duplicate carries no progress and is rejected without changing the stored result.
       await h.expectRevert(destination.tx("submitCheckpoints", [[certificate]], { at }), "NothingToDo");
@@ -113,4 +74,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { bytes, replay };
+module.exports = { decodeCheckpoint, replay };

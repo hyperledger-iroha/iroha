@@ -11,7 +11,10 @@ use std::{
 };
 
 use iroha_crypto::HashOf;
-use iroha_data_model::{NetworkId, block::BlockHeader, transaction::TransactionEntrypoint};
+use iroha_data_model::{
+    NetworkId, block::BlockHeader, sumeragi_lanes::SumeragiLaneRecord,
+    transaction::TransactionEntrypoint,
+};
 use iroha_model_base::topology::LaneId;
 use parking_lot::{Condvar, Mutex};
 
@@ -22,7 +25,7 @@ use super::{
 };
 use crate::{
     queue::Queue,
-    state::{State, StateReadOnly},
+    state::{State, StateReadOnly, WorldReadOnly},
 };
 
 /// The global chain's applied tip, published by its executor after each applied block and read
@@ -232,30 +235,227 @@ impl TransactionCheck for StatelessChecks {
 /// given global height is the lane.
 pub struct QueueLaneTransactions {
     lane: LaneId,
+    incarnation: [u8; 32],
+    scan: Mutex<LaneScan>,
     queue: Arc<Queue>,
     state: Arc<State>,
     time_source: iroha_primitives::time::TimeSource,
 }
 
+/// The serialized builder alone advances this advisory cursor. It never owns queue
+/// entries, and disappears with the worker of this exact lane incarnation.
+#[derive(Clone, Copy, Default)]
+struct LaneScan {
+    next: crate::queue::PendingLaneCursor,
+    first_generation: Option<u64>,
+    saw_future: bool,
+}
+
 /// Original Queue admission captured under the lane's execution allocation pool.
 /// Its private lease cannot be decoded or reconstructed from selected transaction hashes.
-pub struct QueueLaneLease(crate::queue::PendingPayloadLease);
+pub struct QueueLaneLease {
+    incarnation: [u8; 32],
+    original: crate::queue::PendingPayloadLease,
+    queue: std::sync::Weak<Queue>,
+    state: std::sync::Weak<State>,
+    generation: u64,
+}
+
+impl super::executor::LaneLease for Option<QueueLaneLease> {
+    fn admits_first_proposal(&self) -> bool {
+        let Some(lease) = self else { return false };
+        let (Some(queue), Some(state)) = (lease.queue.upgrade(), lease.state.upgrade()) else {
+            return false;
+        };
+        // The original publication pins the lane incarnation, anchor policy and
+        // route. A new global cut needs a new selection before a first signature.
+        queue.admits_first_proposal(&lease.original)
+            && crate::state::is_stable_state_view_generation(
+                lease.generation,
+                state.state_view_generation(),
+            )
+    }
+}
 
 impl QueueLaneTransactions {
-    /// The share of `lane` in `queue`, routed with `state` and paced by the proposer clock.
+    /// Bind this queue reader to the original lane worker's pinned incarnation.
     #[must_use]
     pub fn new(
-        lane: LaneId,
+        record: &SumeragiLaneRecord,
         queue: Arc<Queue>,
         state: Arc<State>,
         time_source: iroha_primitives::time::TimeSource,
     ) -> Self {
         Self {
-            lane,
+            lane: record.lane,
+            incarnation: record.incarnation,
+            scan: Mutex::default(),
             queue,
             state,
             time_source,
         }
+    }
+
+    /// Advance through at most one bounded FIFO window. Only an entirely ineligible
+    /// window advances the cursor, so a full batch cannot leapfrog its remaining inputs.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Retain typed publication and execution refusals without boxing them."
+    )]
+    pub(super) fn candidates_in_window(
+        &self,
+        height: u64,
+        max_bytes: usize,
+        skip: &BTreeSet<HashOf<TransactionEntrypoint>>,
+        budget: &iroha_allocation::AllocationBudget,
+        max_scan: NonZeroUsize,
+    ) -> Result<(Vec<TransactionEntrypoint>, Option<QueueLaneLease>), LaneSelectionError> {
+        let generation = self.state.state_view_generation();
+        let view = self
+            .state
+            .try_view_once()
+            .map_err(crate::sumeragi::driver::traits::PublicationError::from)?;
+        // A retiring worker may still be draining when a replacement with this
+        // numeric lane ID activates. It has no claim on the replacement's inputs.
+        if !cfg!(all(test, sumeragi_core_mutation = "HC887"))
+            && !view
+                .world()
+                .sumeragi_lanes()
+                .lane(self.lane)
+                .is_some_and(|record| {
+                    record.incarnation == self.incarnation
+                        && record.admits_anchor(height.saturating_sub(1))
+                })
+        {
+            return Ok((Vec::new(), None));
+        }
+        let selection = self
+            .queue
+            .begin_pending_payload_selection(&self.state, generation)
+            .ok_or(LaneSelectionError::Changed)?;
+        // Each fresh frame merges whole. Reserve its input and executed-byte
+        // slots against the next global block (§4.2), even on later FIFO pages.
+        let next_height = u64::try_from(view.height())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let Some(merge_budget) = super::merge::MergeBudget::at(view.world(), next_height) else {
+            return Ok((Vec::new(), None));
+        };
+        // Inspect shared queue handles; only the selected inputs are copied below.
+        let window = crate::sumeragi::payload::queue_scan_limit(merge_budget.capacity);
+        let scan = *self.scan.lock();
+        let (pending, next) = self
+            .queue
+            .bounded_lane_inputs(&view, max_scan.min(window), scan.next)
+            .ok_or(LaneSelectionError::Changed)?;
+        let routing = RoutingSnapshot::of(&view)?;
+        let inputs = routing.inputs(view.world());
+        let mut selected = Vec::new();
+        let mut bytes = 0usize;
+        let wall_time = self.time_source.now();
+        let mut future = scan.saw_future;
+        for transaction in pending {
+            if selected.len() == merge_budget.capacity {
+                break;
+            }
+            if skip.contains(&transaction.hash_as_entrypoint()) {
+                continue;
+            }
+            let routed_here = inputs.route(transaction.as_accepted(), height)? == Some(self.lane);
+            if (routed_here || cfg!(all(test, sumeragi_core_mutation = "HC888")))
+                && !cfg!(all(test, sumeragi_core_mutation = "HC259"))
+                && transaction
+                    .entrypoint()
+                    .creation_time_ms()
+                    .is_some_and(|created| Duration::from_millis(created) > wall_time)
+            {
+                future = true;
+                continue;
+            }
+            if !routed_here {
+                continue;
+            }
+            // The lane carries the complete original enum, including a reveal
+            // commitment and salt. Admission's inner-variant length is a different bound.
+            let Some(next) = bytes.checked_add(transaction.entrypoint_bytes().len()) else {
+                continue;
+            };
+            if next > max_bytes {
+                continue;
+            }
+            let count = selected.len().saturating_add(1);
+            // SPEC: §13.4 HC819 — lane selection bounds a frame by its merged slot cost.
+            if !cfg!(all(test, sumeragi_core_mutation = "HC819"))
+                && merge_budget.frame_cost(count, lane_payload_bound(next, count))
+                    > merge_budget.capacity
+            {
+                continue;
+            }
+            bytes = next;
+            selected.push(transaction);
+        }
+        if selected.is_empty() {
+            if let Some(next) = next {
+                if !cfg!(all(test, sumeragi_core_mutation = "HC886")) {
+                    *self.scan.lock() = LaneScan {
+                        next,
+                        first_generation: scan.first_generation.or(Some(generation)),
+                        saw_future: future,
+                    };
+                }
+                // Let this worker retry through its normal backoff. Waking all
+                // builders on each page would let idle lanes wake one another forever.
+                return Err(LaneSelectionError::Publication(
+                    crate::sumeragi::driver::traits::PublicationError::Retryable(
+                        "lane queue scan pending".into(),
+                    ),
+                ));
+            }
+            *self.scan.lock() = LaneScan::default();
+            if future {
+                return Err(LaneSelectionError::ClockAhead);
+            }
+            if scan
+                .first_generation
+                .is_some_and(|first| first != generation)
+                || (!cfg!(all(test, sumeragi_core_mutation = "HC873"))
+                    && self.queue.lane_scan_changed(scan.next))
+            {
+                // Routing may have changed, or a replacement build may have lost
+                // the old request's wake for work beyond this pass's frozen bound.
+                return Err(LaneSelectionError::Changed);
+            }
+            return Ok((Vec::new(), None));
+        }
+        let lease = self
+            .queue
+            .capture_pending_payload_lease(&self.state, selection, &view, &selected, budget)
+            .map_err(|error| {
+                let original: crate::execution_attempt::ExecutionDeferred = match error {
+                    iroha_allocation::ChargedBufferError::Admission(original) => original.into(),
+                    iroha_allocation::ChargedBufferError::Allocator { .. } => {
+                        ivm::error::ExecutionDeferral::AllocationUnavailable.into()
+                    }
+                };
+                LaneSelectionError::Publication(
+                    crate::sumeragi::driver::traits::PublicationError::Deferred(original.into()),
+                )
+            })?
+            .ok_or(LaneSelectionError::Changed)?;
+        *self.scan.lock() = LaneScan::default();
+        Ok((
+            selected
+                .iter()
+                .map(|transaction| transaction.entrypoint().clone())
+                .collect(),
+            Some(QueueLaneLease {
+                incarnation: self.incarnation,
+                original: lease,
+                queue: Arc::downgrade(&self.queue),
+                state: Arc::downgrade(&self.state),
+                generation,
+            }),
+        ))
     }
 }
 
@@ -289,108 +489,18 @@ impl LaneTransactions for QueueLaneTransactions {
         skip: &BTreeSet<HashOf<TransactionEntrypoint>>,
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<(Vec<TransactionEntrypoint>, Self::Lease), LaneSelectionError> {
-        let generation = self.state.state_view_generation();
-        let view = self
-            .state
-            .try_view_once()
-            .map_err(crate::sumeragi::driver::traits::PublicationError::from)?;
-        let selection = self
-            .queue
-            .begin_pending_payload_selection(&self.state, generation)
-            .ok_or(LaneSelectionError::Changed)?;
-        // Inspect shared queue handles; only the selected inputs are copied below.
-        let max_inputs = super::merge::block_capacity(view.world());
-        let Some(pending) = self.queue.bounded_pending_inputs(
-            &view,
-            crate::sumeragi::payload::queue_scan_limit(max_inputs),
-        ) else {
-            return Ok((Vec::new(), None));
-        };
-        let routing = RoutingSnapshot::of(&view)?;
-        let inputs = routing.inputs(view.world());
-        let mut selected = Vec::new();
-        let mut bytes = 0usize;
-        // A certified fresh lane frame is merged whole, so it must fit one global block: its
-        // inputs and its executed bytes take at most the block's input slots (§4.2), judged
-        // at the next global height. A frame that does not fit is merged without effect.
-        let next_height = u64::try_from(view.height())
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
-        let Some(merge_budget) = super::merge::MergeBudget::at(view.world(), next_height) else {
-            return Ok((Vec::new(), None));
-        };
-        let wall_time = self.time_source.now();
-        let mut future = false;
-        for transaction in pending {
-            if selected.len() == max_inputs {
-                break;
-            }
-            if skip.contains(&transaction.hash_as_entrypoint()) {
-                continue;
-            }
-            if !cfg!(all(test, sumeragi_core_mutation = "HC259"))
-                && transaction
-                    .entrypoint()
-                    .creation_time_ms()
-                    .is_some_and(|created| Duration::from_millis(created) > wall_time)
-            {
-                future = true;
-                continue;
-            }
-            if inputs.route(transaction.as_accepted(), height)? != Some(self.lane) {
-                continue;
-            }
-            // The lane carries the complete original enum, including a reveal
-            // commitment and salt. Admission's inner-variant length is a different bound.
-            let Some(next) = bytes.checked_add(transaction.entrypoint_bytes().len()) else {
-                continue;
-            };
-            if next > max_bytes {
-                continue;
-            }
-            let inputs = selected.len().saturating_add(1);
-            // SPEC: §13.4 HC819 — lane selection bounds a frame by its merged slot cost.
-            if !cfg!(all(test, sumeragi_core_mutation = "HC819"))
-                && merge_budget.frame_cost(inputs, lane_payload_bound(next, inputs)) > max_inputs
-            {
-                continue;
-            }
-            bytes = next;
-            selected.push(transaction);
-        }
-        if selected.is_empty() && future {
-            return Err(LaneSelectionError::ClockAhead);
-        }
-        if selected.is_empty() {
-            return Ok((Vec::new(), None));
-        }
-        let lease = self
-            .queue
-            .capture_pending_payload_lease(&self.state, selection, &view, &selected, budget)
-            .map_err(|error| {
-                let original: crate::execution_attempt::ExecutionDeferred = match error {
-                    iroha_allocation::ChargedBufferError::Admission(original) => original.into(),
-                    iroha_allocation::ChargedBufferError::Allocator { .. } => {
-                        ivm::error::ExecutionDeferral::AllocationUnavailable.into()
-                    }
-                };
-                LaneSelectionError::Publication(
-                    crate::sumeragi::driver::traits::PublicationError::Deferred(original.into()),
-                )
-            })?
-            .ok_or(LaneSelectionError::Changed)?;
-        Ok((
-            selected
-                .iter()
-                .map(|transaction| transaction.entrypoint().clone())
-                .collect(),
-            Some(QueueLaneLease(lease)),
-        ))
+        self.candidates_in_window(
+            height,
+            max_bytes,
+            skip,
+            budget,
+            crate::sumeragi::payload::MAX_QUEUE_SCAN,
+        )
     }
 
     fn retain_prefix(&self, lease: &mut Self::Lease, count: usize) {
         if let Some(lease) = lease {
-            lease.0.retain_prefix(count);
+            lease.original.retain_prefix(count);
         }
     }
 
@@ -400,12 +510,14 @@ impl LaneTransactions for QueueLaneTransactions {
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<bool, crate::sumeragi::driver::traits::PublicationError> {
         use crate::sumeragi::driver::traits::{PublicationDeferral, PublicationError};
-        let Some(lease) = lease.as_ref().filter(|lease| lease.0.belongs_to(budget)) else {
+        let Some(lease) = lease.as_ref().filter(|lease| {
+            lease.incarnation == self.incarnation && lease.original.belongs_to(budget)
+        }) else {
             return Ok(false);
         };
         let view = self.state.try_view_once()?;
         self.queue
-            .pending_payload_lease_wait(&self.state, &view, &lease.0)
+            .pending_payload_lease_wait(&self.state, &view, &lease.original)
             .map(|wait| wait.is_some())
             .map_err(|release| {
                 PublicationError::Deferred(PublicationDeferral::PublicationBusy(release))

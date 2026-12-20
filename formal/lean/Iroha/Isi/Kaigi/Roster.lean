@@ -1,7 +1,7 @@
 import Iroha.Isi.Kaigi.Create
 
 /-! `JoinKaigi` and `LeaveKaigi`. Private membership is owned by the original account of the rekey
-lineage; each action consumes one participation sequence and one nullifier. -/
+lineage. Host decisions carry no participant proof and never impersonate a member. -/
 
 namespace Iroha.Isi.Kaigi
 
@@ -55,22 +55,36 @@ structure RosterArgs where
 
 /-! ## Join -/
 
+/-- Keys represent the canonical account commitments stored under the host. -/
+def admissionSubject (f : State) (r : Record) (a : AccountId) : AccountId :=
+  if r.isPrivate then
+    ((r.seats.find? fun s => (f.lineage.component a).contains s.account).map (·.account)).getD a
+  else
+    let inactive := if r.authenticated then a else
+      (r.admission.find? fun x => (f.lineage.component a).contains x).getD a
+    (r.participants.find? fun x => (f.lineage.component a).contains x).getD inactive
+
+def targetOk (f : State) (l : Ledger) (r : Record) (a : AccountId) : Bool :=
+  f.lineage.graphOk [a] && active f.lineage l a == some (some a) &&
+  !(f.lineage.component a).contains r.host
+
+def offered (r : Record) (o : AccountId) : Record :=
+  { r with admission := if r.authenticated then insertAccount o r.admission else r.admission.erase o }
+
 def joinContext (ctx : Ctx) (r : Record) (subject : AccountId) (q : Nat) : AuthContext :=
-  ⟨ctx.network, r.id, r.host, subject, q, .join, r.root⟩
+  ⟨ctx.network, r.id, r.host, subject, q, .join,
+    ctx.pure_.participantRoot ctx.network r.id r.host subject q none⟩
 
 def joinedPublic (r : Record) (a : AccountId) : Record :=
-  { r with participants := insertAccount a r.participants }
+  { r with participants := insertAccount a r.participants, admission := r.admission.erase a }
 
 def joinedPrivate (ctx : Ctx) (r : Record) (a : AccountId) (q c n : Nat) : Record :=
   { r with
+    admission := r.admission.erase a
     seats := seatJoined r a q c
     roster := r.roster ++ [c]
     root := ctx.pure_.rosterRoot (r.roster ++ [c])
     nullifiers := r.nullifiers ++ [n] }
-
-/-- The participant itself, or the host inviting it. -/
-def inviterOk (f : State) (l : Ledger) (r : Record) (who participant : AccountId) : Option Bool :=
-  if who = participant then some true else shares f.lineage l who r.host
 
 def joinPublic (f : State) (l : Ledger) (r : Record) (who : AccountId) (a : RosterArgs) :
     Option Edit := do
@@ -78,8 +92,8 @@ def joinPublic (f : State) (l : Ledger) (r : Record) (who : AccountId) (a : Rost
   let h ← shares f.lineage l r.host a.participant
   need (!h)
   need a.artifacts.empty
-  let inviter ← inviterOk f l r who a.participant
-  need inviter
+  need (decide (who = a.participant))
+  need (r.admission.contains (admissionSubject f r a.participant) == r.authenticated)
   let already ← associated f.lineage l r a.participant
   need (!already)
   need (decide (r.participants.length < r.capacity))
@@ -88,6 +102,7 @@ def joinPublic (f : State) (l : Ledger) (r : Record) (who : AccountId) (a : Rost
 def joinPrivate (ctx : Ctx) (f : State) (l : Ledger) (r : Record) (who : AccountId)
     (a : RosterArgs) : Option Edit := do
   let o ← originalSubject f l r who a.participant true
+  need (r.admission.contains o == r.authenticated)
   let q ← joinSequence r o
   let c ← a.artifacts.commitment
   let n ← a.artifacts.nullifier
@@ -101,7 +116,15 @@ def joinPrivate (ctx : Ctx) (f : State) (l : Ledger) (r : Record) (who : Account
 def joinBody (ctx : Ctx) (who : AccountId) (a : RosterArgs) : Body := fun f l r => do
   need (l.account a.participant)
   need (!r.ended)
-  if r.isPrivate then joinPrivate ctx f l r who a else joinPublic f l r who a
+  need (targetOk f l r a.participant)
+  if who ≠ a.participant then
+    let o := admissionSubject f r a.participant
+    if sharesFresh f.lineage l who r.host = some true ∧ a.artifacts.empty = true ∧
+        associated f.lineage l r a.participant = some false ∧
+        (r.authenticated || r.admission.contains o) = true then
+      some ⟨some (offered r o), false, id⟩
+    else none
+  else if r.isPrivate then joinPrivate ctx f l r who a else joinPublic f l r who a
 
 def join (ctx : Ctx) (who : AccountId) (a : RosterArgs) : Prog State Unit :=
   edit ctx a.id who (who == a.participant) (joinBody ctx who a)
@@ -116,15 +139,18 @@ theorem join_within (ctx : Ctx) (who : AccountId) (a : RosterArgs) :
 /-- What an accepted join decided. -/
 inductive Joins (ctx : Ctx) (f : State) (l : Ledger) (r : Record) (who : AccountId) (a : RosterArgs)
     (e : Edit) : Prop
+  | invite (ha : r.ended = false) (hh : sharesFresh f.lineage l who r.host = some true)
+      (hn : a.artifacts.empty = true)
+      (he : e = ⟨some (offered r (admissionSubject f r a.participant)), false, id⟩)
   | transparent (hp : r.isPrivate = false) (hl : l.account a.participant = true) (ha : r.ended = false)
       (hh : shares f.lineage l r.host a.participant = some false)
-      (hi : who = a.participant ∨ shares f.lineage l who r.host = some true)
+      (hi : who = a.participant ∧ (r.admission.contains (admissionSubject f r a.participant) == r.authenticated) = true)
       (hn : associated f.lineage l r a.participant = some false)
       (hc : r.participants.length < r.capacity)
       (he : e = ⟨some (joinedPublic r a.participant), false, id⟩)
   | hidden (o : AccountId) (q c n : Nat) (hp : r.isPrivate = true)
       (hl : l.account a.participant = true) (ha : r.ended = false)
-      (ho : originalSubject f l r who a.participant true = some o) (hq : joinSequence r o = some q)
+      (ho : originalSubject f l r who a.participant true = some o) (hq : joinSequence r o = some q ∧ (r.admission.contains o == r.authenticated) = true)
       (hc : a.artifacts.commitment = some c) (hn : a.artifacts.nullifier = some n)
       (hf : n ∉ r.nullifiers) (hr : c ∉ r.roster)
       (hv : authorized ctx f a.artifacts (joinContext ctx r o q) none = true)
@@ -134,24 +160,25 @@ theorem joinBody_cases {ctx : Ctx} {f : State} {l : Ledger} {r : Record} {who : 
     {a : RosterArgs} {e : Edit} (h : joinBody ctx who a f l r = some e) :
     Joins ctx f l r who a e := by
   simp only [joinBody, Option.bind_eq_bind, Option.bind_eq_some_iff, need_eq] at h
-  obtain ⟨_, hl, _, ha, h⟩ := h
+  obtain ⟨_, hl, _, ha, _, _, h⟩ := h
   have ha : r.ended = false := by simpa using ha
+  split at h
+  · split at h
+    · rename_i hi
+      exact .invite ha hi.1 hi.2.1 (Option.some.inj h).symm
+    · cases h
   split at h
   · rename_i hp
     simp only [joinPrivate, Option.bind_eq_bind, Option.bind_eq_some_iff, need_eq, Bool.and_eq_true,
       Bool.not_eq_true', Option.pure_def, Option.some.injEq] at h
-    obtain ⟨o, ho, q, hq, c, hc, n, hn, _, ⟨h1, h2⟩, _, _, _, _, _, hv, _, _, he⟩ := h
-    exact .hidden o q c n hp hl ha ho hq hc hn (by simpa using h2) (by simpa using h1) hv he.symm
+    obtain ⟨o, ho, _, hg, q, hq, c, hc, n, hn, _, ⟨h1, h2⟩, _, _, _, _, _, hv, _, _, he⟩ := h
+    exact .hidden o q c n hp hl ha ho ⟨hq, hg⟩ hc hn (by simpa using h2) (by simpa using h1) hv he.symm
   · rename_i hp
     simp only [joinPublic, Option.bind_eq_bind, Option.bind_eq_some_iff, need_eq,
       Bool.not_eq_true', decide_eq_true_eq, Option.pure_def, Option.some.injEq] at h
-    obtain ⟨_, _, b, hb, _, hb', _, _, i, hi, _, hi', m, hm, _, hm', _, hc, he⟩ := h
-    subst hb' hi' hm'
-    refine .transparent (by simpa using hp) hl ha hb ?_ hm hc he.symm
-    unfold inviterOk at hi
-    split at hi
-    · exact .inl (by assumption)
-    · exact .inr hi
+    obtain ⟨_, _, b, hb, _, hb', _, _, _, hi, _, hg, m, hm, _, hm', _, hc, he⟩ := h
+    subst hb' hm'
+    exact .transparent (by simpa using hp) hl ha hb ⟨hi, hg⟩ hm hc he.symm
 
 /-- A participant joins itself, or is invited by the host; a private member proves its membership
 with its own active key and a fresh nullifier. -/
@@ -172,12 +199,19 @@ theorem join_nullifier_fresh {ctx : Ctx} {who : AccountId} {a : RosterArgs} {w w
   obtain ⟨r', e, hr', _, hj⟩ := join_authority h
   rw [hr] at hr'; cases hr'
   cases hj with
+  | invite _ _ he =>
+    simp [Artifacts.empty, hn] at he
   | transparent hp' => rw [hp] at hp'; cases hp'
   | hidden o q c n' _ _ _ _ _ _ hn' hf => rw [hn] at hn'; cases hn'; exact hf
 
 isi "iroha.instruction.v1::kaigi::JoinKaigi" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl ExecuteKaigiAuthorized for JoinKaigi",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn process_join",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::fn target",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::fn decision_key",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub fn kaigi_participation_view_v1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::pub(super) fn invite",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::pub(super) fn accept",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn apply_with_record_authorized",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs::pub fn original_participant_v1",
     "crates/iroha_data_model/src/kaigi/participation.rs::pub fn commit_join"]

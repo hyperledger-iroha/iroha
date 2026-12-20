@@ -1242,3 +1242,170 @@ def test_main_refuses_retired_bootstrap_publication_option_without_replacing_out
     else:
         raise AssertionError("accepted retired static bootstrap publication option")
     assert output.read_bytes() == b"retained configuration"
+
+
+TEST_SITE_CID = "bafyr6ihjtvfsyx5nieck2hieoofa677c62drdrmhsoskvphpvpzstnjlf4"
+TEST_SITE_BODY = b"<!doctype html><title>SoraFS</title>"
+TEST_SITE_SHA = MODULE.hashlib.sha256(TEST_SITE_BODY).hexdigest()
+
+
+def test_cid_routes_select_only_serving_approved_replicas(tmp_path, monkeypatch):
+    roster = tmp_path / "roster.toml"
+    _write_roster(roster)
+    probes = []
+
+    def probe(cid, sha256, suffix, *, validator):
+        probes.append(validator.slug)
+        assert (cid, sha256, suffix) == (TEST_SITE_CID, TEST_SITE_SHA, MODULE.DEFAULT_CID_HOST_SUFFIX)
+        return validator.slug != "taira-validator-1"
+
+    monkeypatch.setattr(MODULE, "probe_sorafs_site", probe)
+    output = tmp_path / "edge.conf"
+    site = f"{TEST_SITE_CID}:{TEST_SITE_SHA}=taira-validator-1,taira-validator-2,taira-validator-3"
+    assert MODULE.main(["--roster", str(roster), "--output", str(output), "--sorafs-site", site]) == 0
+    assert probes == ["taira-validator-1", "taira-validator-2", "taira-validator-3"]
+    rendered = output.read_text()
+    selected = rendered.split("upstream taira_cid_read_0 {")[1].split("}")[0]
+    assert ":18081 " in selected and ":18082 " in selected
+    assert ":18080 " not in selected and ":18083 " not in selected
+    assert f"~^/(?:v1/)?sorafs/cid/{TEST_SITE_CID}(?:/|$) taira_cid_read_0;" in rendered
+    assert f"~^{TEST_SITE_CID}\\.sorafs\\.taira\\.sora\\.org$ taira_cid_read_0;" in rendered
+    pinned = _location_block(rendered, "location ^~ /v1/sorafs/storage/")
+    assert "proxy_pass http://taira_public_edge_upstream;" in pinned
+    block = _location_block(rendered, "location ^~ /sorafs/cid/")
+    assert "proxy_pass http://$taira_cid_path_origin;" in block
+    assert "proxy_pass_request_headers off;" in block
+    assert "proxy_pass_request_body off;" in block
+    assert "proxy_ignore_headers X-Accel-Redirect;" in block
+    assert "proxy_next_upstream error timeout;" in block
+    assert "http_503" not in block and "non_idempotent" not in block
+    assert "proxy_pass http://$taira_cid_host_origin;" in rendered
+
+
+def test_cid_renderer_rejects_invalid_or_unavailable_routes_before_publication(tmp_path, monkeypatch):
+    import pytest
+    roster = tmp_path / "roster.toml"
+    _write_roster(roster)
+    validators = MODULE.load_edge_validators(roster)
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        calls.append(kwargs["validator"].slug)
+        return False
+
+    monkeypatch.setattr(MODULE, "probe_sorafs_site", unavailable)
+    spec = f"{TEST_SITE_CID}:{TEST_SITE_SHA}=taira-validator-1"
+    for invalid in [
+        [spec, spec], [spec.upper()], [spec + ",taira-validator-1"],
+        [spec + ",unknown"], [spec + ",https://example.org"],
+        [spec.replace(TEST_SITE_CID, TEST_SITE_CID[:-1] + "7")],
+        [spec.replace(TEST_SITE_SHA, TEST_SITE_SHA[:-1])],
+    ]:
+        with pytest.raises(ValueError):
+            MODULE.render_edge_nginx_conf(validators, sorafs_sites=invalid)
+    assert not calls
+    with pytest.raises(ValueError, match="no verified"):
+        MODULE.render_edge_nginx_conf(validators, sorafs_sites=[spec])
+    assert calls == ["taira-validator-1"]
+
+
+def test_probes_verify_actual_body_and_treat_policy_denials_as_terminal(monkeypatch, capsys):
+    from email.message import Message
+    import io
+    import pytest
+
+    class ProbeResponse(io.BytesIO):
+        status = 200
+        headers = Message()
+
+        def getheader(self, name, default=None):
+            return self.headers.get(name, default)
+
+    requested = []
+    response = None
+
+    class Connection:
+        def __init__(self, host, *, timeout):
+            assert timeout in (3, 5)
+            self.host = host
+
+        def request(self, method, path, *, headers):
+            assert headers == {"Host": f"{TEST_SITE_CID}.{MODULE.DEFAULT_CID_HOST_SUFFIX}", "Accept": "text/html"}
+            requested.append((self.host, method, path))
+
+        def getresponse(self):
+            return response
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(MODULE.http.client, "HTTPConnection", Connection)
+    monkeypatch.setattr(MODULE.http.client, "HTTPSConnection", Connection)
+    validator = MODULE.load_edge_validators(EXAMPLE_ROSTER_PATH)[0]
+    args = TEST_SITE_CID, TEST_SITE_SHA, MODULE.DEFAULT_CID_HOST_SUFFIX
+    for status in (302, 401, 403, 404, 429, 451, 503):
+        response = ProbeResponse()
+        response.status = status
+        with pytest.raises(ValueError, match=f"HTTP {status}"):
+            MODULE.probe_sorafs_site(*args, validator=validator)
+    response = ProbeResponse()
+    response.status = 503
+    response.headers = Message()
+    response.headers["X-SoraFS-Origin-Availability"] = "missing"
+    assert not MODULE.probe_sorafs_site(*args, validator=validator)
+    assert len(requested) == 8
+    response = ProbeResponse(b"wrong")
+    response.headers = Message()
+    response.headers["Sora-Content-Cid"] = TEST_SITE_CID
+    response.headers["Content-Length"] = "5"
+    with pytest.raises(ValueError, match="document verification"):
+        MODULE.probe_sorafs_site(*args, validator=validator)
+    response = ProbeResponse(TEST_SITE_BODY)
+    response.headers = Message()
+    response.headers["Sora-Content-Cid"] = TEST_SITE_CID
+    response.headers["Content-Length"] = str(len(TEST_SITE_BODY))
+    assert MODULE.main(["--verify-sorafs-site", f"{TEST_SITE_CID}:{TEST_SITE_SHA}"]) == 0
+    assert requested[-1] == (f"{TEST_SITE_CID}.{MODULE.DEFAULT_CID_HOST_SUFFIX}", "GET", "/")
+    assert "GET / in " in capsys.readouterr().out
+
+
+def test_origin_probe_over_loopback_reads_cid_host_without_forwarding_credentials():
+    from dataclasses import replace
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    requests = []
+
+    class Origin(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.path, self.headers))
+            self.send_response(200)
+            self.send_header("Sora-Content-Cid", TEST_SITE_CID)
+            self.send_header("Content-Length", str(len(TEST_SITE_BODY)))
+            self.end_headers()
+            self.wfile.write(TEST_SITE_BODY)
+
+        def log_message(self, *_):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Origin) as server:
+        validator = replace(
+            MODULE.load_edge_validators(EXAMPLE_ROSTER_PATH)[0],
+            upstream_address=f"127.0.0.1:{server.server_port}",
+        )
+        server.timeout = 5
+        thread = Thread(target=server.handle_request, daemon=True)
+        thread.start()
+        try:
+            assert MODULE.probe_sorafs_site(
+                TEST_SITE_CID, TEST_SITE_SHA, MODULE.DEFAULT_CID_HOST_SUFFIX, validator=validator
+            )
+        finally:
+            thread.join(timeout=6)
+    assert len(requests) == 1
+    path, headers = requests[0]
+    assert path == "/"
+    assert headers["Host"] == f"{TEST_SITE_CID}.{MODULE.DEFAULT_CID_HOST_SUFFIX}"
+    assert not {"authorization", "cookie", "x-sorafs-stream-token", "x-sorafs-token-id"} & {
+        key.lower() for key in headers
+    }

@@ -60,8 +60,8 @@ pub fn authorization_fixture_v1(
         &record.host,
         subject,
         sequence,
-        action,
-        &record.roster_root(),
+        zk::kaigi_client_v1::KaigiAuthorizationStateV1::from_record(record, subject, action)
+            .unwrap(),
     )
     .unwrap();
     let mut secret = Fp::from(secret).to_repr();
@@ -77,7 +77,7 @@ pub fn authorization_fixture_v1(
         nullifier: KaigiParticipantNullifier {
             digest: KaigiAuthorizationScalarV1::from_le_bytes(outputs.nullifier.to_repr()).unwrap(),
         },
-        root: record.roster_root(),
+        root: Hash::from_marked_bytes(context.pre_roster_root).unwrap(),
         proof: norito::encode_canonical(&envelope).unwrap(),
     }
 }

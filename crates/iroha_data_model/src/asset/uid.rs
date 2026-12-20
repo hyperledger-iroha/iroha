@@ -7,9 +7,13 @@ use norito::codec::{Decode, Encode};
 use std::collections::BTreeSet;
 
 mod binding_custody;
+mod policy_custody;
 pub use binding_custody::{
     AssetUidBindingDecodeError, PendingAssetUidBindingDecodeV1,
     decode_asset_uid_binding_with_owned_controls,
+};
+pub use policy_custody::{
+    AllocatedAssetEnrollmentV1, AllocatedAssetUidPolicyV1, AllocatedAssetUidUsageV1,
 };
 
 /// Deterministic calendar used by an identity's native activity limit.
@@ -116,6 +120,7 @@ fn jerusalem_offset_hours(now: time::OffsetDateTime) -> Result<i64, &'static str
     norito::NoritoSchema,
 )]
 #[norito(deny_unknown_fields)]
+#[norito(decode_fields)]
 #[norito_schema(name = "iroha_data_model::asset::uid::AssetUidPolicyV1")]
 pub struct AssetUidPolicyV1 {
     /// Exact globally scoped asset definition.
@@ -146,14 +151,18 @@ impl AssetUidPolicyV1 {
     /// # Errors
     /// Returns a description of the noncanonical policy.
     pub fn validate_shape(&self) -> Result<(), &'static str> {
-        if self.uid == [0; 32] {
-            return Err("asset UID commitment must be nonzero");
-        }
-        if self.revision == 0 || self.accounts.is_empty() {
-            return Err("asset UID policy requires a positive revision and nonempty membership");
-        }
-        Ok(())
+        validate_uid_shape(&self.uid, self.revision, self.accounts.len())
     }
+}
+
+fn validate_uid_shape(uid: &[u8; 32], revision: u64, members: usize) -> Result<(), &'static str> {
+    if *uid == [0; 32] {
+        return Err("asset UID commitment must be nonzero");
+    }
+    if revision == 0 || members == 0 {
+        return Err("asset UID policy requires a positive revision and nonempty membership");
+    }
+    Ok(())
 }
 
 /// Native account-to-identity binding. It cannot be reassigned or removed.
@@ -196,6 +205,7 @@ pub struct AssetUidBindingV1 {
     norito::NoritoSchema,
 )]
 #[norito(deny_unknown_fields)]
+#[norito(decode_fields)]
 #[norito_schema(name = "iroha_data_model::asset::uid::AssetUidUsageV1")]
 pub struct AssetUidUsageV1 {
     /// Governed definition.

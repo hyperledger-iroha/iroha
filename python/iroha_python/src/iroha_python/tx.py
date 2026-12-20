@@ -1662,7 +1662,9 @@ class TransactionDraft:
                 single_authority_witness("ed25519", keypair.public_key)
             ),
         )
-        quote = validate_fee_quote_response_for_draft(draft_payload, quote)
+        # A delegated client owns its request object. Validate against the
+        # same immutable native JSON that the signer will receive.
+        quote = validate_fee_quote_response_for_draft(json.loads(draft_payload_json), quote)
         intent = quote.get("intent")
         if not isinstance(intent, Mapping):
             raise RuntimeError("fee quote response is missing an intent object")

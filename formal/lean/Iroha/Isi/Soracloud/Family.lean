@@ -4,8 +4,8 @@ import Iroha.Isi.Soracloud.Reach
 
 namespace Iroha.Isi.Soracloud
 
-/-- Every executable soracloud command. Policy registration and rotation, FHE jobs, mailbox messages
-and mailbox results never succeed and therefore have no step. -/
+/-- Every executable Soracloud command. Only Taira can register, rotate or run FHE.
+Mailbox messages and mailbox results never succeed and therefore have no step. -/
 inductive Step : W → W → Prop
   | setConfig {a x v w w'} : (Materials.SetConfig.exec a x v).run w = .ok ((), w') → Step w w'
   | deleteConfig {a x w w'} : (Materials.DeleteConfig.exec a x).run w = .ok ((), w') → Step w w'
@@ -18,6 +18,9 @@ inductive Step : W → W → Prop
   | deployApp {a x w w'} : (AppInfra.DeployApp.exec a x).run w = .ok ((), w') → Step w w'
   | upgradeApp {a x w w'} : (AppInfra.UpgradeApp.exec a x).run w = .ok ((), w') → Step w w'
   | mutate {a x w w'} : (StateMutation.exec a x).run w = .ok ((), w') → Step w w'
+  | registerFhe {a x w w'} : (Fhe.Register.exec a x).run w = .ok ((), w') → Step w w'
+  | rotateFhe {a x w w'} : (Fhe.Rotate.exec a x).run w = .ok ((), w') → Step w w'
+  | runFhe {a x w w'} : (Fhe.Run.exec a x).run w = .ok ((), w') → Step w w'
   | revokeFhe {a x w w'} : (Fhe.Revoke.exec a x).run w = .ok ((), w') → Step w w'
   | decryption {a x w w'} : (Decryption.exec a x).run w = .ok ((), w') → Step w w'
   | advertise {a x w w'} : (InrouHost.Advertise.exec a x).run w = .ok ((), w') → Step w w'
@@ -39,7 +42,7 @@ inductive Step : W → W → Prop
 theorem material_inv {s : State} {d d' : Deployment} {act : ServiceAction} {k n : Nat} (h : Inv s)
     (hd : s.deployment k = some d) (hn : s.next = some n) (hf : d'.fhe = d.fhe) :
     Inv (Materials.step s d' act n) ∧ s.seq ≤ (Materials.step s d' act n).seq :=
-  ⟨h.service (next_le hn) (hf.trans (h.fhe.get hd)), next_le hn⟩
+  ⟨h.service (next_le hn) (fun hp => hf.trans (h.fhe.get hd hp)), next_le hn⟩
 
 /-- Shared-lease steps touch only their own tables and log under fresh sequences. -/
 theorem hf_inv {w w' : W} (hs : Hf.Step w w') (h : Inv w.fam) (hg : Hf.Good w.fam.hf)
@@ -53,7 +56,7 @@ theorem hf_inv {w w' : W} (hs : Hf.Step w w') (h : Inv w.fam) (hg : Hf.Good w.fa
   · rw [f.models]; exact keep
   · rw [f.models]; exact keep
   · rw [f.models]; exact keep
-  · intro d hd; rw [f.svc] at hd; exact h.fhe d hd
+  · intro d hd; rw [f.svc] at hd ⊢; exact h.fhe d hd
 
 theorem agent_inv {w w' : W} (hs : Agent.Step w w') (h : Inv w.fam) :
     Inv w'.fam ∧ w.fam.seq ≤ w'.fam.seq := by
@@ -75,7 +78,7 @@ theorem agent_inv {w w' : W} (hs : Agent.Step w w') (h : Inv w.fam) :
       (Agent.Request.ok ..).1 h'
     exact ⟨h.agentCommit (next_le hn), next_le hn⟩
   | approve h' =>
-    obtain ⟨_, _, _, n, hn, r, _, _, _, q, _, _, _, _, l, _, _, t, _, _, _, rfl⟩ :=
+    obtain ⟨_, _, _, n, hn, r, _, _, _, q, _, _, _, _, l, _, _, _, t, _, _, _, rfl⟩ :=
       (Agent.Approve.ok ..).1 h'
     exact ⟨h.agentCommit (next_le hn), next_le hn⟩
   | enqueue h' =>
@@ -124,11 +127,11 @@ theorem model_inv {w w' : W} (hs : Model.Step w w') (h : Inv w.fam) :
     exact ⟨⟨h.fresh.grow (next_le hn) keep keep keep keep keep
       (added (f := WeightEvent.seq) (Nat.le_refl _)) keep, h.fhe⟩, next_le hn⟩
   | promote h' =>
-    obtain ⟨_, _, _, _, n, hn, d, _, g, _, _, v, _, rfl⟩ := (Model.Promote.ok ..).1 h'
+    obtain ⟨_, _, _, _, n, hn, d, _, g, _, _, v, _, _, rfl⟩ := (Model.Promote.ok ..).1 h'
     exact ⟨⟨h.fresh.grow (next_le hn) keep keep keep keep keep
       (added (f := WeightEvent.seq) (Nat.le_refl _)) keep, h.fhe⟩, next_le hn⟩
   | rollback h' =>
-    obtain ⟨_, _, _, _, n, hn, d, _, g, _, _, _, rfl⟩ := (Model.Rollback.ok ..).1 h'
+    obtain ⟨_, _, _, _, n, hn, d, _, g, _, _, v, _, _, _, rfl⟩ := (Model.Rollback.ok ..).1 h'
     exact ⟨⟨h.fresh.grow (next_le hn) keep keep keep keep keep
       (added (f := WeightEvent.seq) (Nat.le_refl _)) keep, h.fhe⟩, next_le hn⟩
   | upload h' =>
@@ -136,7 +139,7 @@ theorem model_inv {w w' : W} (hs : Model.Step w w') (h : Inv w.fam) :
     have hf := hv.frame
     refine ⟨?_, ?_⟩
     · show Inv (Uploaded.store v.fam _)
-      rw [hf]; exact h.quiet rfl rfl rfl rfl rfl rfl rfl rfl rfl
+      rw [hf]; exact h.quiet rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
     · show _ ≤ v.fam.seq; rw [hf]; exact Nat.le_refl _
   | finalize h' =>
     obtain ⟨_, _, _, n, hn, m, hm, d, _, u, _, _, _, _, _, _, rfl⟩ := (Uploaded.Finalize.ok ..).1 h'

@@ -11,11 +11,97 @@ execution relation and opening proofs are not implemented. One generic nonlinear
 evaluator implements the fixed bounded and Refresh-class arithmetic schedules;
 their committed normalization/execution proofs and production qualification
 remain unfinished.
-Encrypted policy registration, activation, restored-state validation and
-receipts still reject in both signed and proof modes, and no Core, Torii or SDK
-path consumes the canonical V1 types yet. This is an implementation contract
-for the remaining [ZK03 work](zk_first_release_goals.md) under the
-[delivery plan](zk_delivery_plan.md), not a new proof format.
+Taira supports [registered signed BFV programs](#registered-programs-on-taira)
+and the separate [public RNS-BGV evaluation](#taira-affine-evaluation).
+Proof mode remains unavailable. This contract tracks the remaining [ZK03 work](zk_first_release_goals.md)
+under the [delivery plan](zk_delivery_plan.md).
+
+## Registered programs on Taira
+
+Use only public, synthetic inputs and disposable test keys. The exact BFV
+profile leaks information and has no qualified security level. The exception
+uses the [Taira chain ID](../crates/iroha_primitives/src/chain_id.rs)
+`fc56984b-2be7-431d-840e-21514d1883f0` from State, including during snapshot
+restoration. The account address prefix, request body and local configuration
+cannot enable this on another chain.
+
+1. Derive test material with [`taira_bfv_key_material`](../crates/iroha_crypto/src/ram_lfe/taira_bfv.rs),
+   capacity 63, a fresh resolver secret of at least 32 bytes and
+   `norito::encode_canonical(&program_id)` as associated data. Keep the secret,
+   hidden program and resolver signing key in the runtime. For
+   `bfv-affine-v1` use `bfv_affine_policy_commitment`. For
+   `bfv-programmed-v1` bind the exact tape and relinearization key with
+   `try_bfv_programmed_public_parameters_with_program` and
+   `bfv_programmed_policy_commitment_with_program`. Both authorities use ML-DSA-87.
+2. The owner registers the signed policy and activates it. The
+   [Core handlers](../crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs)
+   validate the backend, parameter frame and verification mode. Configure
+   the matching resolver with an explicit positive receipt lifetime of at
+   most 120000 ms.
+3. The owner signs `POST /v1/ram-lfe/programs/{program_id}/execute` with the
+   sole JSON field `input_ciphertext_hex`. Its uppercase hex encodes the
+   canonical 64-slot Norito frame from `encrypt_taira_bfv_input`. The Rust
+   client exposes `Client::execute_taira_bfv_program`. The
+   [resolver](../crates/iroha_torii/src/identifier_resolution/taira_bfv.rs)
+   returns a canonical ciphertext frame as `opaque_output` in uppercase hex.
+   The signed receipt binds the genesis-derived network identity, published
+   commitment, program ID, ciphertexts, parameters, evaluation key and lease.
+   To verify the result, send the returned `receipt` object and the value of
+   `opaque_output` as `output_hex` to `POST /v1/ram-lfe/receipts/verify`.
+   The receipt cannot authorize an identifier claim.
+
+### SoraCloud FHE on Taira
+
+The [job test](../crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs)
+constructs a governed exact-lift policy, writes two ciphertexts, executes
+`RunSoracloudFheJob` and checks the stored sum. Use
+[`taira_public_test_keypair_v1` and `taira_public_test_ciphertext_v1`](../crates/iroha_crypto/src/fhe_bfv/taira.rs)
+for these jobs. Every participant knows the opening key. Registered verifier
+keys and [Taira STARK attachments](../crates/iroha_core_zk/src/stark/taira_fhe.rs)
+bind the public statements. Validators also reconstruct the BFV relations
+with that public key material. The same permissions, provenance, version,
+resource, replay and audit checks apply. One-round encrypted-zero refresh
+requires `taira_public_test_refresh_key_v1`, `TAIRA_PUBLIC_TEST_REFRESH_SEED_V1`
+and a matching bootstrap-key statement. Validators replay the transcript and
+check its zero opening. Full bootstrap still requires its independent refresh
+and execution evidence. This path supplies no private witness proof,
+production qualification or application privacy.
+
+The Taira STARK transcript `iroha:taira:soracloud:bfv:public-opening:shared-paths:v1`
+uses one canonical encoding for shared binary FRI paths. Each fold carries
+the full left path, the right direction bits and only the first right sibling.
+The right path shares the remaining siblings with the left path. The output
+path is empty on the wire. At index `j` it is the next fold's left path for
+even `j` and right path for odd `j`. The last output is the root. The verifier
+bounds the geometry, reconstructs the paths from the last fold back to the
+first and checks every opening. A refresh charges both key proofs to the
+block byte budget and counts both verifications.
+
+## Taira affine evaluation
+
+`POST /v1/ram-lfe/taira/affine` accepts a canonical account signature over a
+Norito JSON [request](../crates/iroha_torii_shared/src/ram_lfe.rs) of at most
+256 bytes. The [handler](../crates/iroha_torii/src/ram_lfe_taira.rs) checks the
+Taira chain UUID, I105 discriminant 369 and the exact genesis identity in
+`network_id`. The `challenge` is **public** and contains 32 synthetic bytes as
+64 lowercase hex digits. Use the [CLI command](../crates/iroha_cli/README.md)
+with a registered account. A node admits one evaluation at a time, including
+work still running after a disconnect.
+
+For each call the [evaluator](../crates/iroha_crypto/src/ram_lfe/taira.rs)
+generates fresh local keys, encrypts the packed input under the N32768 q6
+RNS-BGV review profile, checks a ciphertext square with relinearization and
+evaluates a one-query, 256-instruction affine tape on the original encryption.
+It verifies the memory commitment, opened output and padding. For zero-based
+index `i` in 0..31 the public result is
+`((i + 1) * challenge[i] + 32 + i) mod 257`. The
+[client](../crates/iroha/src/client/taira_affine.rs) checks all 32 scalars,
+the challenge, network, profile identity, output level and Galois count.
+
+The node handles encryption and opening itself. A matching response can also
+be computed in clear and supplies no remote execution proof. The result has
+`production_qualified = false`. This path creates no policy, claim, SoraCloud
+job, or settlement receipt and accepts no application keys or ciphertexts.
 
 ## Current implementation and trust boundary
 
@@ -35,9 +121,9 @@ initializer choices are specified by the compiled protocol and profile descripto
 
 The exact-lift profile is insecure: reducing its public-key equation modulo 257
 removes its plaintext-multiple noise. Signatures and execution proofs cannot
-repair this encryption defect. Public evaluators and Core/Torii boundaries now
-reject both BFV tags before private work; the HKDF PRF remains available.
-Arithmetic regression tests use private diagnostic dispatch. Remaining exported
+repair this encryption defect. Production evaluators and identifier paths
+reject both BFV tags before private work. Signed Taira programs use separate
+entry points. The HKDF PRF remains available. Remaining exported
 low-level BFV utilities still require retirement or a secure replacement.
 
 The separate authenticated-owner HKDF path evaluates the owner's normalized
@@ -48,6 +134,23 @@ restored claims enforce the same signed HKDF policy contract. Restored policy
 registries reject keys that contradict their embedded identifier or program identity,
 including entries with no current claim. This path does not
 provide encrypted-input execution or the canonical V1 execution and opening proofs.
+
+The authenticated-owner path requires ML-DSA-87 for the resolver, output
+opening authority and any phone canonicality attestor. The phone attestor
+must be independent of both other authorities. Each signs the ASCII domain,
+a single zero byte and the complete compact V1 bare Norito payload, in order.
+The FIPS 204 context is empty. The domains are `iroha.ram_lfe.execution.v1`,
+`iroha.ram_lfe.opening.v1`, `iroha.identifier.resolution.v1` and
+`iroha.identifier.phone_retail_canonicality.v1`. The resolver signature
+alone does not verify the opening, phone evidence, policy or expiry.
+
+Provision independent resolver and nullifier keys from OS entropy. Import and
+evaluation reject short (under 32 bytes) and all-zero keys. Length cannot
+establish 256 bits of entropy. Use `RamLfeSecret::generate` for new material.
+The 128-bit quantum target also depends on the complete construction.
+The live identifier hashes, account authentication, network transport,
+ledger and proof system have separate security assumptions. These changes
+do not qualify that composition or establish quantum confidentiality.
 
 Execution produces ciphertext. The former execute response incorrectly signed a
 ciphertext hash as an opened-plaintext hash; that issuer and response field are
@@ -72,13 +175,15 @@ when an SDK row no longer matches its file.
 <!-- ram-lfe-current-paths -->
 | Symbols | File | Current behaviour |
 | --- | --- | --- |
+| `taira_bfv_key_material`, `encrypt_taira_bfv_input`, `evaluate_taira_bfv_with_hidden_program` | `crates/iroha_crypto/src/ram_lfe/taira_bfv.rs` | Taira-only BFV inputs and encrypted outputs. |
+| `taira_bfv_execution_metadata` | `crates/iroha_data_model/src/ram_lfe.rs` | Bind the registered BFV commitment to the serving genesis. |
 | `RamLfeBackend::require_production_support` | `crates/iroha_crypto/src/ram_lfe.rs` | Refuses the two BFV backends with the insecure-profile error. Accepts the HKDF backend. |
 | `require_supported_program_policy`, `issue_execution_receipt`, `issue_receipt` | `crates/iroha_torii/src/identifier_resolution.rs` | Refuses both BFV backend fields before private runtime lookup or receipt signing. |
 | `execute_owner_prf` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Requires signed HKDF and the pinned resolver and opening keys before evaluating the authenticated owner's normalized input. Clears the evaluator input and echoed output, and returns only opaque PRF material. This is cleartext owner evaluation, not encrypted execution. |
 | `derive_owner_prf` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Re-evaluates the exact owner input, checks the original bounded opening lease and signature, and authenticates an independent pinned phone attestor before deriving the identifier. |
 | `owner_prf_opening` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Checks the opening key and original lease before signing, then rechecks that same lease before delivery. |
 | `PROOF_RELATION_UNAVAILABLE`, `validate_program_policy`, `validate_execution_receipt_at` | `crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs` | Proof-mode policies and receipts are refused before any proof or key is parsed. |
-| `RamLfeVerificationMode::Signed` | `crates/iroha_crypto/src/ram_lfe.rs` | The signed execution mode still exists. It does not make a BFV policy admissible. |
+| `RamLfeVerificationMode::Signed` | `crates/iroha_crypto/src/ram_lfe.rs` | Signed BFV execution is confined to registered Taira test programs. |
 | `RamLfeReceiptAttestation::Signed`, `RamLfeOutputOpening::verify_signature` | `crates/iroha_data_model/src/ram_lfe.rs` | Signed receipt types still exist. An opening is a signature by the policy's opening key. |
 | `sign_attestation_payload`, `validate_output_opening` | `crates/iroha_torii/src/identifier_resolution.rs` | The Torii runtime signer and the signature check of an opening. |
 | `PhoneRetailCanonicalityAttestationV1`, `phone_retail_attestor_public_key` | `crates/iroha_data_model/src/identifier.rs` | Phone canonicality is a signature by a pinned attestor. |
@@ -89,8 +194,8 @@ when an SDK row no longer matches its file.
 | `encode_identifier_resolution_receipt_payload`, `verify_identifier_resolution_receipt` | `python/iroha_torii_client/identifier_receipts.py` | Python carries receipt encoding and signature verification only. It has no input-encryption helper. |
 | `ToriiRamLfeOutputOpening`, `ToriiIdentifierResolveRequest` | `csharp/src/Hyperledger.Iroha.Sdk/Torii/IdentifierResolveRequest.cs` | C# carries request and opening models only. It has no input-encryption helper. |
 
-Deleting a refusal in this table would expose an insecure and proof-less
-product. Each row is replaced by its genuine successor, never by removal alone.
+Production qualification still requires secure encryption and a complete
+execution relation. The public Taira tests cannot establish either property.
 The table lists the paths this contract replaces. The complete machine-readable
 consumer inventory, with every importer and every SDK file, is the
 [ownership inventory](fhe_ownership_inventory.json) of the delivery plan's task
@@ -738,6 +843,14 @@ from the function identity and associated data, and returns the ciphertext
 and the execution-context-bound commitment to those lanes. The locally
 computed commitment still requires an execution proof for a remote verifier.
 
+Public affine and nonlinear plan constructors compare the complete parameters
+with `BgvCandidate::review_parameters` for the requested class before planning.
+The local review rings use F257 with N32768/q6 for affine, N65536/q22 for
+bounded and N131072/q32 for refresh. Matching a ring supplies neither
+production admission nor a working bootstrap schedule. The bounded noise and
+refresh precision requirements still apply. Smaller and experimental rings
+are arithmetic controls in private tests.
+
 The default plan accepts the original fresh top-level input. At plan creation
 it selects the lowest level that admits the complete padded arithmetic, and at
 execution it switches the actual ciphertext before routing. An explicit
@@ -749,8 +862,8 @@ well-formedness still require proof. Routing retains its public scratch budget
 of up to 15 cached/temporary ciphertext residue buffers beyond its output.
 No circuit-privacy sanitizer, complete execution/input proof, security approval
 or complete resource qualification is supplied. The explicit
-`bgv_affine_maximum_tests` exercise two 256-instruction tapes on N16384/q6
-and on the proposed N16384/q4 profile. The dense-input and 64-output tapes
+`bgv_affine_maximum_tests` exercise two 256-instruction tapes on N32768/q6
+and the N16384/q6 and N16384/q4 arithmetic controls. The dense-input and 64-output tapes
 each run once at the top level and once at the automatically selected level.
 The tests compare all 128 decrypted slots with independent scalar expectations
 and check the centered inner-product norm through an independent CRT oracle.
@@ -1065,8 +1178,11 @@ compared with the definition in code by a test: the borrowed frames record
 their field order where they are declared, and the public records are read
 from their schema.
 
-Public records use the Iroha Blake2b-256 `Hash`, whose last byte has its low
-bit set. No domain is a prefix of another.
+Canonical V1 commitments here retain all 48 bytes of SHA3-384. Hash the
+domain bytes followed directly by the canonical frame (or the indicated
+descriptor). The domains are prefix-free. This width targets 128 bits of
+generic quantum collision resistance. It does not widen the ledger identities
+inside a frame or change the separate live HKDF receipt format.
 
 | Commitment | Domain | Frame fields, in order |
 | --- | --- | --- |
@@ -1089,9 +1205,8 @@ bit set. No domain is a prefix of another.
 | Opening `RamLfeOpeningCommitmentV1` | `iroha.ram_lfe.v1.opening` | `RamLfeOpeningV1`: `receipt`, `output`, `opening_key`, `prf_key` |
 | Any byte string above | the domain of its role | `RamLfeOpaqueBytesInputV1`: `length`, `digest` |
 
-A byte string is committed through the last row: `length` is a u64 and `digest`
-is the Iroha Blake2b-256 `Hash` of the bytes, with the low bit of its last byte
-set (`Hash::new`); it is not the unmarked Blake2b output. Every byte string
+For a byte string in the last row, `length` is a u64 and `digest` is the full
+SHA3-384 of the bytes. The outer hash includes the role domain. Every byte string
 except associated data must be nonempty. A key commitment covers the public form of its key. The
 opening and PRF secrets never enter a commitment. Each role has its own type, so
 a commitment cannot be used in another role.
@@ -1103,9 +1218,10 @@ widths. Packed kind tags 2 and 3 identify the relinearization and Galois layouts
 in the profile's fixed NTT evaluation order.
 The candidate format is specified in [the encryption replacement design](ram_lfe_encryption_replacement.md#rns-bgv-starting-candidate).
 
-The commitments with a private preimage use BLAKE3 derive-key over the
-canonical frame, with a clearing hash state. They are raw 32-byte values and
-carry no Iroha hash marker.
+For private preimages the SHA3-384 input is the context's ASCII bytes
+followed directly by the canonical frame. The frame streams into a clearing
+hash state. Commitments and the derived memory blinding are raw 48-byte
+values. The initial lane generator retains its separate BLAKE3 XOF.
 
 | Value | Context | Frame fields, in order |
 | --- | --- | --- |
@@ -1514,9 +1630,9 @@ this table or of the V1 tables is a prefix of another.
 | Control evidence of one claim | none of its own | `PhoneControlEvidenceV1`: `challenge`, `credential` |
 
 The provider key identity commits the algorithm tag and the public key bytes.
-The three identities and the policy commitment are Iroha Blake2b-256 `Hash`
-values. The signature is over the domain bytes followed by the frame, not over
-a digest of them.
+The provider key and challenge identities and the provider policy commitment
+use the full SHA3-384 of their domain and canonical frame. The signature covers
+the domain bytes followed directly by the complete credential frame.
 
 ### What the credential binds
 
@@ -1545,12 +1661,10 @@ admitted once the named provider really signs it.
 Rotation of the encryption key changes the policy commitment. An outstanding
 credential then matches no policy, and the client repeats the challenge.
 
-Provider keys are Ed25519 or ML-DSA-65. No other algorithm is admitted.
-Verification is strict for the algorithm of the key. An Ed25519 signature must
-have a canonical `R` in the prime-order subgroup and satisfy the cofactorless
-equation, so a second signature that only an unchecked verifier accepts is
-rejected. An ML-DSA-65 signature must have the exact detached length. A
-provider uses a dedicated key for credentials.
+Provider keys must use ML-DSA-87. A provider uses a dedicated key for
+credentials. Verification checks the complete domain and canonical credential
+frame with a 2,592-byte public key and a 4,627-byte detached signature. Other
+suites are refused for registration, signing and verification.
 
 ### Validity, replay and expiry
 

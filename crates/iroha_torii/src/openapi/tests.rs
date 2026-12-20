@@ -605,6 +605,7 @@ fn expected_operation_effect(method: &str, path: &str) -> &'static str {
                 | "/v1/sorafs/publish/prepare"
                 | "/v1/sorafs/publish/proof"
                 | "/v1/sorafs/repair/source"
+                | "/v1/sorafs/repair/plan"
         )
     {
         return "expensive";
@@ -2380,6 +2381,31 @@ fn public_lane_reward_claim_schema_requires_exact_fee_consent() {
 }
 
 #[test]
+fn registration_metadata_requires_the_complete_delegation_contract() {
+    use iroha_data_model::nexus::DelegationTerms;
+
+    let document = canonical_document();
+    let schemas = component_schemas(&document);
+    let metadata = &schemas["PublicLaneValidatorRecord"]["properties"]["metadata"];
+    assert!(
+        metadata.get("required").is_none(),
+        "self-staking is allowed"
+    );
+    let cap = DelegationTerms::LIMIT;
+    let rate = DelegationTerms::COMMISSION;
+    for (key, other, min, max) in [(cap, rate, 1, u64::MAX), (rate, cap, 0, 9_999)] {
+        let field = &metadata["properties"][key];
+        assert_eq!(field["type"].as_str(), Some("integer"));
+        assert_eq!(field["minimum"].as_u64(), Some(min));
+        assert_eq!(field["maximum"].as_u64(), Some(max));
+        assert_eq!(
+            metadata["dependentRequired"][key],
+            Value::Array(vec![Value::from(other)])
+        );
+    }
+}
+
+#[test]
 fn public_lane_staking_schema_closes_status_variants_and_unbond_cutoff() {
     let document = canonical_document();
     let schemas = component_schemas(&document);
@@ -2400,6 +2426,10 @@ fn public_lane_staking_schema_closes_status_variants_and_unbond_cutoff() {
         .expect("closed public-lane validator status variants");
     let expected = BTreeMap::from([
         ("Active", BTreeSet::from(["type"])),
+        (
+            "AwaitingReadiness",
+            BTreeSet::from(["missed_target_epoch", "type"]),
+        ),
         ("Exited", BTreeSet::from(["type"])),
         ("Exiting", BTreeSet::from(["releases_at_ms", "type"])),
         (
@@ -2461,6 +2491,35 @@ fn public_lane_staking_schema_closes_status_variants_and_unbond_cutoff() {
         );
     }
 
+    for name in ["PublicLaneStakeShare", "PublicLaneUnbonding"] {
+        let record = &schemas[name];
+        let lots = &record["properties"]["lots"];
+        assert_eq!(lots["type"].as_str(), Some("array"));
+        assert_eq!(
+            lots["maxItems"].as_u64(),
+            Some(iroha_data_model::nexus::PublicLaneStakeShare::MAX_LOTS as u64)
+        );
+        assert_eq!(
+            lots["items"]["$ref"].as_str(),
+            Some("#/components/schemas/PublicLaneStakeLot")
+        );
+        assert!(
+            record["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|key| key.as_str() == Some("lots"))
+        );
+    }
+    assert_strict_object_schema(
+        schemas,
+        "PublicLaneStakeLot",
+        &["liability_start_height", "amount"],
+        &[],
+    );
+    let lot = &schemas["PublicLaneStakeLot"]["properties"];
+    assert_eq!(lot["liability_start_height"]["minimum"].as_u64(), Some(1));
+    assert_eq!(lot["amount"]["type"].as_str(), Some("string"));
     let unbonding = schemas["PublicLaneUnbonding"]
         .as_object()
         .expect("public-lane unbonding schema");

@@ -1135,6 +1135,21 @@ fn selected_permission_mutation_allowed(
     {
         return restricted_dataspace_read_owner(state_transaction, authority, permission);
     }
+    if permission.name() == crate::runtime::soracloud_service_permission::NAME
+        && crate::runtime::soracloud_service_permission::selected(
+            state_transaction.world.runtime_selection(),
+        )
+    {
+        return Ok(
+            crate::runtime::soracloud_service_permission::guard_account_change(
+                &state_transaction.world,
+                authority,
+                permission,
+                is_revoke,
+            )
+            .is_ok(),
+        );
+    }
     if permission.name() == crate::runtime::content_publish_permission::NAME
         && crate::runtime::content_publish_permission::selected(
             state_transaction.world.runtime_selection(),
@@ -3317,6 +3332,16 @@ fn normalize_role_permission_for_initial_executor(
     state_transaction: &StateTransaction<'_, '_>,
     permission: &Permission,
 ) -> Result<Permission, ValidationFail> {
+    if crate::runtime::soracloud_service_permission::guard_role_grant(
+        &state_transaction.world,
+        permission,
+    )
+    .is_err()
+    {
+        return Err(ValidationFail::NotPermitted(
+            "CanManageSoracloudService is a direct account permission".to_owned(),
+        ));
+    }
     // The governed content-publishing permission is a direct account permission wherever the
     // root selected it; elsewhere its name stays unknown, as on the frozen baseline.
     if permission.name() == crate::runtime::content_publish_permission::NAME

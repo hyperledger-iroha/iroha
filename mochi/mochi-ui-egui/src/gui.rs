@@ -21,10 +21,11 @@ use iroha_data_model::prelude::Quantity;
 use mochi_core::{
     ManagedBlockStream, ManagedEventStream, StatePage, StateQueryKind, TransactionPreview,
     developer::{
-        ContractInput, DeveloperWorkspace, GeneratedPublishAction, GeneratedPublishOutcome,
-        ManagedAttachmentPhase, ManagedAttachmentStatus, ManagedContext, ManagedDataspaceStatus,
-        ManagedNetwork, ManagedPhase, ManagedStatus, ManagedValidatorStatus, PreparedLocalnet,
-        SavedDeployment, SubmissionOutcome,
+        ContractInput, DEFAULT_LOCALNET_STARTUP_TIMEOUT, DeveloperWorkspace,
+        GeneratedPublishAction, GeneratedPublishOutcome, ManagedAttachmentPhase,
+        ManagedAttachmentStatus, ManagedContext, ManagedDataspaceStatus, ManagedNetwork,
+        ManagedPhase, ManagedStatus, ManagedValidatorStatus, PreparedLocalnet, SavedDeployment,
+        SubmissionOutcome,
     },
     proofs::{NativeRunner, ProofRunner, is_kotodama_source, is_proof_report},
     run_state_query,
@@ -52,8 +53,8 @@ const ATTACHMENT_INTERVAL: Duration = Duration::from_secs(1);
 const LEDGER_INTERVAL: Duration = Duration::from_secs(2);
 const UPDATES_PER_FRAME: usize = 64;
 
-/// Launch the desktop; the optional argument is a workspace directory, never a configuration file.
-pub fn run(workspace: PathBuf) -> eframe::Result<()> {
+/// Launch the desktop with an explicit localnet startup budget and workspace directory.
+pub fn run(workspace: PathBuf, localnet_startup_timeout: Duration) -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Mochi")
         .with_inner_size([1280.0, 840.0])
@@ -67,7 +68,13 @@ pub fn run(workspace: PathBuf) -> eframe::Result<()> {
             viewport,
             ..Default::default()
         },
-        Box::new(move |creation| Ok(Box::new(Desktop::new(creation, workspace)))),
+        Box::new(move |creation| {
+            Ok(Box::new(Desktop::new(
+                creation,
+                workspace,
+                localnet_startup_timeout,
+            )))
+        }),
     )
 }
 
@@ -208,8 +215,10 @@ struct Opened {
     profiles: UiResult<Vec<String>>,
 }
 
-fn open_workspace(path: PathBuf) -> UiResult<Opened> {
-    let workspace = DeveloperWorkspace::open(&path).map_err(|e| e.to_string())?;
+fn open_workspace(path: PathBuf, localnet_startup_timeout: Duration) -> UiResult<Opened> {
+    let workspace = DeveloperWorkspace::open(&path)
+        .and_then(|workspace| workspace.with_localnet_startup_timeout(localnet_startup_timeout))
+        .map_err(|e| e.to_string())?;
     inspect_workspace(workspace)
 }
 
@@ -537,6 +546,7 @@ struct Desktop {
     /// Presentation only: when the pending task started, for its elapsed-time label.
     busy_since: Instant,
     workspace_path: WorkspacePath,
+    localnet_startup_timeout: Duration,
     workspace: Option<DeveloperWorkspace>,
     names: Vec<String>,
     new_name: String,
@@ -626,10 +636,15 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(creation: &eframe::CreationContext<'_>, path: PathBuf) -> Self {
+    fn new(
+        creation: &eframe::CreationContext<'_>,
+        path: PathBuf,
+        localnet_startup_timeout: Duration,
+    ) -> Self {
         theme::install(&creation.egui_ctx);
         theme::install_fonts(&creation.egui_ctx);
         let mut app = Self::model(path);
+        app.localnet_startup_timeout = localnet_startup_timeout;
         app.sender.bind_window(&creation.egui_ctx);
         app.brand = brand::Brand::load(&creation.egui_ctx);
         app.open();
@@ -656,6 +671,7 @@ impl Desktop {
             foreground: false,
             busy_since: Instant::now(),
             workspace_path: WorkspacePath::new(path),
+            localnet_startup_timeout: DEFAULT_LOCALNET_STARTUP_TIMEOUT,
             workspace: None,
             names: Vec::new(),
             new_name: "local".into(),
@@ -837,6 +853,13 @@ impl Desktop {
     }
 
     fn open(&mut self) {
+        self.open_with(open_workspace);
+    }
+
+    fn open_with(
+        &mut self,
+        opener: impl FnOnce(PathBuf, Duration) -> UiResult<Opened> + Send + 'static,
+    ) {
         self.epoch = self.epoch.wrapping_add(1);
         self.clear_network();
         self.workspace = None;
@@ -849,7 +872,8 @@ impl Desktop {
         self.attachment_progress = None;
         self.attachment_poll_pending = false;
         let path = self.workspace_path.native.clone();
-        self.spawn(move || Message::Opened(open_workspace(path)));
+        let timeout = self.localnet_startup_timeout;
+        self.spawn(move || Message::Opened(opener(path, timeout)));
     }
 
     fn select(&mut self, name: String) {
@@ -2493,6 +2517,37 @@ mod tests {
             original.canonicalize().unwrap()
         );
         assert_ne!(desktop.workspace_path.native, displayed);
+    }
+
+    #[test]
+    fn workspace_open_requests_preserve_default_and_explicit_localnet_timeout() {
+        for selected_timeout in [Duration::from_secs(30), Duration::from_secs(180)] {
+            let mut desktop = Desktop::model(PathBuf::from("first"));
+            assert_eq!(desktop.localnet_startup_timeout, Duration::from_secs(30));
+            desktop.localnet_startup_timeout = selected_timeout;
+            for path in [PathBuf::from("first"), PathBuf::from("reopened workspace")] {
+                desktop.workspace_path = WorkspacePath::new(path.clone());
+                // Exercise the real open dispatcher without discovering an installed runtime
+                // or creating managed state. Even a failed open must preserve the launch option.
+                desktop.open_with(move |actual_path, actual_timeout| {
+                    assert_eq!(actual_path, path);
+                    assert_eq!(actual_timeout, selected_timeout);
+                    Err("deliberate workspace-open failure".into())
+                });
+                let completion = desktop
+                    .receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                desktop.sender.send(completion).unwrap();
+                desktop.poll();
+                assert!(!desktop.busy);
+                assert_eq!(desktop.localnet_startup_timeout, selected_timeout);
+                assert_eq!(
+                    desktop.error.as_deref(),
+                    Some("deliberate workspace-open failure")
+                );
+            }
+        }
     }
 
     #[test]

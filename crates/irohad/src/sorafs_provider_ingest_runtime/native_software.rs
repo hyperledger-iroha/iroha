@@ -19,6 +19,36 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+/// Bind the native transport and storage adapter to one in-process certified state.
+#[cfg(test)]
+pub(crate) fn native_ingest_for_testing(
+    state: Arc<State>,
+    node: NodeHandle,
+    provider: ProviderId,
+    key: KeyPair,
+    origins: std::collections::BTreeMap<String, String>,
+) -> (
+    impl ProviderIngestAuthenticatedSourceFetchV1<Fetched = VerifiedProviderIngestPayloadV1>,
+    impl ProviderIngestLocalStorageV1<VerifiedProviderIngestPayloadV1>,
+) {
+    let mut config = super::tests::native_attestation_test_config();
+    let storage = NativeProviderIngestLocalStorageV1::new(
+        node,
+        Arc::clone(&state),
+        Duration::from_millis(config.source_operation_timeout_ms),
+    );
+    config.native_source_origins = origins;
+    config.completion_signer_public_key = key.public_key().clone();
+    let resolver = Arc::new(NativeResolverV1 {
+        config,
+        provider,
+        completion_signer: AccountId::new(key.public_key().clone()),
+        key: Arc::new(key),
+        state: Arc::new(OnceLock::from(state)),
+    });
+    (NativeAssignedSourceV1::new(resolver).unwrap(), storage)
+}
+
 /// Prepared credential custody; State is bound once after authenticated replay and before work starts.
 pub struct NativeProducerV1 {
     resolver: Arc<NativeResolverV1>,
@@ -138,21 +168,9 @@ impl NativeResolverV1 {
         world: &impl iroha_core::state::WorldReadOnly,
         expected: &ProviderIngestCompletionAuthorityV1,
     ) -> bool {
-        expected.is_valid()
-            && world.accounts().get(&expected.provider_owner).is_some()
-            && world.accounts().get(&expected.completion_signer).is_some()
-            && expected.completion_signer == self.completion_signer
+        expected.completion_signer == self.completion_signer
             && expected.signer_policy == self.config.completion_signer_policy
-            && world.provider_owners().get(&self.provider) == Some(&expected.provider_owner)
-            && world
-                .provider_ingest_completion_authorities()
-                .get(&self.provider)
-                == Some(expected)
-            && iroha_core::query::provider_ingest_source::has_provider_completion_permission_v1(
-                world,
-                &self.completion_signer,
-                self.provider,
-            )
+            && super::provider_ingest_authority_matches_v1(world, self.provider, expected)
     }
     fn check_context(
         &self,

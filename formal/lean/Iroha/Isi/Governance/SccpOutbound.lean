@@ -51,7 +51,18 @@ theorem settle_permissionless {e : Env P} {v : Wire} {a b : AccountId} {t} {w w'
     exact this
 
 isi "iroha.instruction.v1::sccp::SettleSccpV1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    SettleSccpV1 => settle::execute_settle,", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub fn execute_settle(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub fn settle_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub(super) fn refund(", "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs::pub fn classify_refund_sender(", "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs::pub fn ensure_refund_sender_registered(", "crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs::pub fn charge_self_claim_fee(", "crates/iroha_core/src/smartcontracts/isi/sccp/conservation.rs::    pub fn verify(self, world: &(impl WorldReadOnly + ?Sized)) -> Result<(), Error> {"]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    SettleSccpV1 => settle::execute_settle,", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub fn execute_settle(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub fn settle_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub(super) fn refund(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs::pub fn classify_refund_sender(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs::pub fn ensure_refund_sender_registered(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs::pub fn charge_self_claim_fee(", "crates/iroha_core/src/smartcontracts/isi/sccp/conservation.rs::    pub fn verify(self, world: &(impl WorldReadOnly + ?Sized)) -> Result<(), Error> {",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn release_allowed(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn permits(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn record_release(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn discharged(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn rotate(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn claim_payout(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn claim_settled(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn reserve_residual("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
@@ -76,7 +87,8 @@ def checks (e : Env P) (a : AccountId) (n r q recipient : Nat) (w : World (State
    (e.laneAmount q n, .policy), (e.validSender a, .malformed),
    (e.validRecipient n ((x.map Rev.deployment).getD 0) recipient, .malformed),
    (x.all (fun x => decide (x.liability + q ≤ u128Max ∧ x.liability + q ≤ x.cap)), .policy),
-   (decide (s.leaves < e.maxLeaves), .policy), (outboundOk e s n r q a recipient, .policy)]
+   (decide (s.leaves < e.maxLeaves), .policy), (s.exposure (n, r), .policy),
+   (outboundOk e s n r q a recipient, .policy)]
 
 def body (e : Env P) (a : AccountId) (n r q recipient : Nat) : Prog (State P) Unit := do
   let w ← view
@@ -147,7 +159,18 @@ theorem conserved {e : Env P} {a n r q recipient w w'} (h : (exec e a n r q reci
     w'.ledger.supply = w.ledger.supply := (within e a n r q recipient).supply_eq rfl rfl rfl h
 
 isi "iroha.instruction.v1::sccp::RecordSccpMessage" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    RecordSccpMessage => outbound::execute_record,", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn execute_record(", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn plan(", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn write_planned(", "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn lock(", "crates/iroha_core/src/smartcontracts/isi/sccp/hold.rs::pub(super) fn forgery_or_quarantine("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    RecordSccpMessage => outbound::execute_record,", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn execute_record(", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn plan(", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn write_planned(", "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn lock(", "crates/iroha_core/src/smartcontracts/isi/sccp/hold.rs::pub(super) fn forgery_or_quarantine(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn check_new_exposure(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn supported_client(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub(super) fn usable_in_transaction(",
+    "crates/iroha_sccp/src/light_client/mod.rs::pub fn weak_subjectivity_deadline_ms_admitted<",
+    "crates/iroha_sccp/src/light_client/mod.rs::fn signing_deadline<",
+    "crates/iroha_sccp/src/light_client/ton.rs::pub(super) fn weak_subjectivity_deadline_ms_native(",
+    "crates/iroha_sccp/src/light_client/ton.rs::fn decode_epoch_native(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(super) fn permits_exposure(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn check_collateral(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs::pub(super) fn prior_pending_cuts<E>(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs::fn offence_pending("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

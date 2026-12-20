@@ -27,7 +27,7 @@ def token : Target → Perm
   | .definition d => ⟨"CanModifyAssetDefinitionMetadata", [d.id]⟩
 
 def reserved (k : String) : Bool :=
-  k.startsWith "kaigi__" || k.startsWith "kaigi_relay__" || k.startsWith "kaigi_relay_feedback__"
+  k.startsWith "kaigi__" || k.startsWith "kaigi_relay__" || k.startsWith "kaigi_relay_lease__" || k.startsWith "kaigi_relay_feedback__"
 
 def issuerKey := "iroha:asset_issuer_usage_policy_v1"
 

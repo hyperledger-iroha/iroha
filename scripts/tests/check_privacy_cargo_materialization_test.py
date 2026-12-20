@@ -20,6 +20,14 @@ OWNER = re.findall(
 assert len(OWNER) == 1
 
 
+def file_identity(info: os.stat_result) -> tuple[int, ...]:
+    """Compare identity and changes at full precision. Reading can update atime."""
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid, info.st_gid,
+        info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
 class CanonicalCargoMaterializationTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="privacy-graph-boundary-")
@@ -124,6 +132,21 @@ privacy_sdk_materialize_canonical_cargo_lock "$2" "$3" "$state" "$4"
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("RUSTC_BOOTSTRAP", result.stderr)
 
+    def test_file_identity_permits_reads_and_detects_changes(self):
+        info = self.lock.stat()
+        observed = types.SimpleNamespace(**{
+            name: getattr(info, name) for name in dir(info) if name.startswith("st_")
+        })
+        observed.st_atime += 1
+        observed.st_atime_ns += 1_000_000_000
+        self.assertEqual(file_identity(observed), file_identity(info))
+        for name in ("st_dev", "st_ino", "st_mode", "st_nlink", "st_uid", "st_gid",
+                     "st_size", "st_mtime_ns", "st_ctime_ns"):
+            with self.subTest(name=name):
+                setattr(observed, name, getattr(info, name) + 1)
+                self.assertNotEqual(file_identity(observed), file_identity(info))
+                setattr(observed, name, getattr(info, name))
+
     def test_snapshot_preserves_bytes_with_independent_readonly_inode(self):
         before = self.lock.stat()
         result = self.invoke()
@@ -132,7 +155,7 @@ privacy_sdk_materialize_canonical_cargo_lock "$2" "$3" "$state" "$4"
         self.assertNotEqual(self.destination.stat().st_ino, before.st_ino)
         self.assertEqual(self.destination.stat().st_nlink, 1)
         self.assertEqual(self.destination.stat().st_mode & 0o777, 0o400)
-        self.assertEqual(self.lock.stat(), before)
+        self.assertEqual(file_identity(self.lock.stat()), file_identity(before))
 
     def test_real_selected_root_graph_matches_owner_and_materializes_independently(self):
         source = ROOT / "Cargo.lock"
@@ -174,7 +197,8 @@ IROHA_PRIVACY_CARGO_LOCKFILE_PATH="$3" privacy_sdk_resolve_cargo_lockfile "$2" "
                             (before[0].st_dev, before[0].st_ino))
         self.assertEqual(self.destination.stat().st_nlink, 1)
         self.assertEqual(self.destination.stat().st_mode & 0o777, 0o400)
-        self.assertEqual((source.stat(), source.read_bytes()), before)
+        self.assertEqual(source.read_bytes(), before[1])
+        self.assertEqual(file_identity(source.stat()), file_identity(before[0]))
 
     def test_stale_graph_owner_rejects_current_authenticated_source(self):
         # Preceding reviewed digests are rejected fixtures, never alternate
@@ -197,14 +221,14 @@ IROHA_PRIVACY_CARGO_LOCKFILE_PATH="$3" privacy_sdk_resolve_cargo_lockfile "$2" "
                 self.assertNotEqual(stale_digest, OWNER[0])
                 state = self.run_python_owner("privacy_sdk_file_seal", [self.lock])
                 self.assertEqual(state.returncode, 0, state.stderr)
-                before = self.lock.stat(), self.lock.read_bytes()
+                before = file_identity(self.lock.stat()), self.lock.read_bytes()
                 result = self.run_python_owner(
                     "privacy_sdk_materialize_canonical_cargo_lock",
                     [self.source, self.destination, "present:" + state.stdout.strip(), stale_digest],
                 )
                 self.assert_rejected(result)
                 self.assertIn("authenticated reviewed state", result.stderr)
-                self.assertEqual((self.lock.stat(), self.lock.read_bytes()), before)
+                self.assertEqual((file_identity(self.lock.stat()), self.lock.read_bytes()), before)
 
     def test_current_owner_rejects_stale_authenticated_state(self):
         state = self.run_python_owner("privacy_sdk_file_seal", [self.lock])
@@ -212,7 +236,7 @@ IROHA_PRIVACY_CARGO_LOCKFILE_PATH="$3" privacy_sdk_resolve_cargo_lockfile "$2" "
         digest, separator, physical_state = state.stdout.strip().partition(":")
         self.assertEqual(digest, OWNER[0])
         self.assertEqual(separator, ":")
-        before = self.lock.stat(), self.lock.read_bytes()
+        before = file_identity(self.lock.stat()), self.lock.read_bytes()
         stale_state = "present:" + ("0" * 64) + ":" + physical_state
         result = self.run_python_owner(
             "privacy_sdk_materialize_canonical_cargo_lock",
@@ -220,7 +244,7 @@ IROHA_PRIVACY_CARGO_LOCKFILE_PATH="$3" privacy_sdk_resolve_cargo_lockfile "$2" "
         )
         self.assert_rejected(result)
         self.assertIn("authenticated reviewed state", result.stderr)
-        self.assertEqual((self.lock.stat(), self.lock.read_bytes()), before)
+        self.assertEqual((file_identity(self.lock.stat()), self.lock.read_bytes()), before)
 
     def test_unreviewed_graph_bytes_are_rejected(self):
         self.lock.write_bytes(self.lock.read_bytes() + b"\n# unreviewed bytes\n")
@@ -337,10 +361,10 @@ os.read = swap_selected_parent
         self.assertIn("path became noncanonical", result.stderr)
 
     def test_root_selection_is_rejected_without_mutation(self):
-        before = self.lock.stat(), self.lock.read_bytes()
+        before = file_identity(self.lock.stat()), self.lock.read_bytes()
         result = self.invoke(self.lock)
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual((self.lock.stat(), self.lock.read_bytes()), before)
+        self.assertEqual((file_identity(self.lock.stat()), self.lock.read_bytes()), before)
 
     def test_in_tree_selection_is_rejected(self):
         destination = self.source / "private/Cargo.lock"
@@ -368,10 +392,10 @@ os.read = swap_selected_parent
             self.destination.symlink_to(other)
         else:
             os.link(other, self.destination)
-        before = self.destination.lstat()
+        before = file_identity(self.destination.lstat())
         result = self.invoke()
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.destination.lstat(), before)
+        self.assertEqual(file_identity(self.destination.lstat()), before)
         self.assertEqual(self.destination.read_bytes(), b"must remain unchanged")
         self.assertEqual(other.read_bytes(), b"must remain unchanged")
 

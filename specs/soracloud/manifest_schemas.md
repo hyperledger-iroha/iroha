@@ -26,6 +26,72 @@ deployment manifests. They extend the Soracloud model plane and point at
 approved SoraFS manifests rather than being encoded as new service/container
 manifests. See `uploaded_private_models.md`.
 
+## Service management and activation
+
+The release catalog publishes `iroha.permission.soracloud_service.v1`. Governance
+must select its definition on the execution root before a scoped grant has
+authority. An operator holding `CanManageSoracloud` may issue a direct
+`CanManageSoracloudService` grant for an existing service. Its Norito JSON payload
+is an exact pair such as `["portal","config"]`. The four supported verbs are
+`config`, `secret`, `state` and `release`. Each covers only that service. The
+normal signatures, revision preconditions and binding policies still apply.
+A release delegate can deploy code that uses existing material. Adding new
+material with the revision also requires the corresponding write grant.
+Public Inrou releases attach discovery configuration and therefore need both
+`release` and `config`. The account permission CLI accepts the exact grant
+object `{"name":"CanManageSoracloudService","payload":["portal","config"]}`.
+Changing allocation, capabilities or quota, creating a service and managing
+application topology remain operator actions.
+
+A delegate cannot confer the grant. A restriction on the definition disables
+use and issuance while operators retain revocation. Parameter authorities
+(`CanSetParameters`) may also revoke a scoped grant if a manager leaves.
+This cleanup authority confers no service access or issuance. Held grants block
+retirement and loss of executable revocation. Activation rejects pre-existing
+tokens with the same name, including role entries.
+
+## Hosted-service quota and admission
+
+The wire fields `deployment_deposit` and `prepaid_runtime_balance` describe a
+nominal admission threshold and a lifetime runtime quota. Neither transfers
+assets, proves payment or creates a withdrawable claim. On upgrade, the quota
+ceiling is the greater of the old ceiling and the approved value. Expiry is
+the greater of the previous expiry and the original lease start plus the
+approved duration. Rollback preserves both. Repeating a release cannot refill
+usage or buy more time. Settlement requires separate custody and funding.
+
+Admission reserves the entire term's runtime and storage charges plus at least
+one shared MiB of traffic. Multiply the sum of the declared disk sizes by the
+replica count and round the total up to GiB once. Multiply the combined
+per-block charge by the declared duration. An extension must fund the added
+blocks without reducing the previous egress allowance. Apply it before expiry.
+If traffic exhausts the quota early, the hosts keep their reservations but
+stop serving. Only a higher cumulative quota that leaves spendable bytes can
+restore service. Reissuing the same terms leaves an exhausted lease exhausted.
+At expiry the host reservation ends and the old lease cannot be revived.
+
+Inrou replaces a revision atomically. An upgrade must explicitly budget for
+all desired replicas in `max_unavailable_replicas`. Promotion records which
+revision was selected. The Torii service snapshot reports `inrou_readiness`
+separately. A healthy replica must match the selected bundle and eligible
+placement, have an open checkpoint for the current lease and epoch, and have
+traffic allowance left in its slot. A terminal report retires the matching
+health observation. After reopening, the host must submit health again.
+The host attests to the probe result. The ledger cannot tell whether a host
+repeated the same measurement in a new transaction. An accepted observation
+may trail later usage reports but cannot lead its checkpoint. A committed
+revision with zero healthy replicas remains unavailable.
+
+A signed heartbeat that extends a continuously eligible advert with identical
+placement inputs refreshes just the host row. New or changed capabilities,
+withdrawals, service mutations and explicit reconciliation still evaluate
+placements. Unchanged placement evidence keeps its original timestamp.
+Ingress rechecks eligibility on every request, including expiry between
+blocks. `advertised_at_ms` records the refresh observation. A client clock
+can trail that observation, so heartbeat validity ends at
+`heartbeat_expires_at_ms` without a local start-time check. Only aggregate
+reservations are cached by committed block hash.
+
 ## Hosted-service reporting epochs
 
 The hosted-service economic lease and its usage-reporting epoch are separate
@@ -40,6 +106,17 @@ remain fixed for one economic lease. An upgrade or rollback that retains that
 lease must reject unit-price drift; a reporting rollover never renews or
 reprices the lease and never changes a leased volume's start or expiry.
 
+Hosts divide the traffic quota into fixed shares for the reporting epoch.
+Let `M` be the number of whole MiB affordable after reserving the term,
+`S` the settled bytes from earlier epochs and `N` the replica count. Each
+slot may account for at most `floor((M * 1048576 - S) / N)` bytes across
+**all** current-epoch revisions, including finalized reporters. At most
+`N - 1` bytes are left unassigned. The implementation compares exact
+decimal costs and bounds intermediate arithmetic. A checkpoint on another
+slot cannot free any of this slot's quota. A rollover repartitions only after
+all previous reporters have finalized. Core and snapshot replay enforce the
+same bound and reject overlapping open custodians for one slot.
+
 Every lease-usage report must bind the exact economic lease incarnation
 (`lease_started_height`), `reporting_epoch`, and `placement_incarnation`.
 Checkpoint lookup, finalization, rollover, and serving authorization use that
@@ -48,13 +125,29 @@ from any prior lease incarnation is rejected even if its epoch, revision, replic
 slot, and validator otherwise match. Every newly
 assigned Inrou reporter must first submit an accepted zero/open checkpoint for
 that exact lease-and-epoch pair before its replica may be marked as serving.
-Reporter counters are monotonic and terminal delivery is explicit. At exactly
-4,096 reporter identities, the exact newly assigned active public-lane
-validator may compare-and-swap the same `lease_started_height` and the exact
-successor `reporting_epoch` only with a zero/open counter, after every prior
-checkpoint has been explicitly finalized and no exact prior reporter remains
-actively placed. A former reporter may include its final monotonic delta in its
-one terminal update; after that, only an exact terminal replay is idempotent. If
+Reporter counters are monotonic and terminal delivery is explicit. Each
+reporting epoch holds at most 4,096 identities. Before a revision opens its
+first checkpoint, the remaining entries must cover its full replica count.
+For three replicas, 4,093 existing entries still fit and 4,094 require
+rollover. A returning revision reuses its exact existing counters. Admission
+rejects a partial return if its missing reporters cannot all fit.
+When all prior reporters have finalized and a fresh revision must roll over,
+admission checks the new equal shares after subtracting the exact accounted
+total. A returning revision or an open prior reporter keeps the existing
+per-slot allowance check. Only the rollover transaction settles those bytes.
+
+When the table is full or cannot fit a fresh revision, a newly assigned
+active public-lane validator can open the exact successor `reporting_epoch`
+at zero with the same `lease_started_height`. Every prior checkpoint must have
+been explicitly finalized and no exact prior reporter may remain actively
+placed. The rollover audit binds the actual number of finalized checkpoints,
+the lease and the opening assignment. Replay checks this count against the
+prior table and the same replica-capacity rule.
+
+A retiring reporter can deliver at most one outstanding
+window of 1 GiB in its terminal update, and zero additional bytes in the same
+block as its prior checkpoint. Waiting longer cannot increase this allowance.
+After finalization only an exact terminal replay is idempotent. If
 the exact assignment becomes active again, it must first reopen at that exact
 terminal byte value and may increase monotonically only in later reports.
 Checkpoint age is never evidence that all usage was delivered, so there is no
@@ -98,19 +191,40 @@ retains the exact validator account, peer ID, guest ISA, and
 or ISA during that lease. If the original advert becomes ineligible, the
 required `host_availability` value becomes `Unavailable` and the slot fails
 closed. Only the exact original host becoming eligible again may change it back
-to `Available`. A new economic lease may select a fresh assignment.
+to `Available`. Exhaustion or suspension also makes retained placements
+unavailable. They keep their reservations without acquiring new hosts until
+expiry. A quota increase before expiry restores eligibility on the same host.
+Restore compares retained slots with all audited assignments under the lease.
+Finalizing a counter or advancing the reporting epoch cannot release a disk
+or change the host, peer, guest ISA or placement incarnation.
 
 Placement records use strictly increasing, unique slot numbers bounded by
 `desired_replica_count`; sparse records are canonical when an earlier slot has
 no assignment. Runtime reconciliation removes state for unavailable or
 identity/incarnation-mismatched placements. Serving health and Torii routing
 require `Available`, the exact placement incarnation and host identity, and
-authoritative `Healthy` state.
+authoritative `Healthy` state and at least one byte left in the slot's share.
+
+For replica health, `updated_at_ms` is the timestamp of the committed ledger
+view reconciled by the daemon. The process start is the deploy, upgrade or
+rollback event at `process_started_sequence`. Torii counts a report only
+between that start and the current committed time, inclusive. This excludes
+delayed observations when a rollback reuses the original revision and disks.
+The daemon republishes out-of-window rows, scopes duplicate suppression to
+the process generation and measures retry delays on its own clock, even if
+the ledger is idle. The host still attests to the observation. The Set and
+Clear instructions do not carry a process-generation precondition.
 
 An upgrade within the same economic lease cannot change the replica count,
-placement-target allowlist, or guest-platform manifest. Admission rekeys the
-existing placements to the new revision without selecting a different host,
-peer, ISA, or placement incarnation.
+placement-target allowlist, or guest-platform manifest. Both upgrade and
+rollback require a complete, unexpired reservation for that lease, an active
+projected lease, and a positive remaining egress allowance on every slot.
+Each pinned peer must currently support its exact guest and the proposed CPU,
+memory and disk reservation, counting VMM overhead once. Admission checks
+these conditions before recording a revision or clearing health. It rekeys
+the placements without changing host, peer, ISA, or placement incarnation.
+An initial deployment may await advertisements. Neither a reservation nor
+a successful switch certifies a running worker.
 
 ## Agent-apartment runtime status
 

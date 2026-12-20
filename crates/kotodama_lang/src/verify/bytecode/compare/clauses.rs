@@ -303,10 +303,9 @@ impl Failures<'_> {
                         .clauses
                         .contradict(arena, self.clauses, b, a, *p)
                 })
+                && candidate.iter().all(|x| a.contains(x) || b.contains(x))
             {
-                if candidate.iter().all(|x| a.contains(x) || b.contains(x)) {
-                    return Some(candidate);
-                }
+                return Some(candidate);
             }
         }
         None

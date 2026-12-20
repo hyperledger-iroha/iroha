@@ -399,9 +399,9 @@ if TYPE_CHECKING:
         @classmethod
         def deactivate_ram_lfe_program_policy(cls, program_id: str) -> Instruction: ...
 
-        @classmethod
+        @staticmethod
         def register_identifier_policy(
-            cls, policy_id: str, owner: str, normalization: str, program_id: str,
+            policy_id: str, owner: str, normalization: str, program_id: str,
             *, chain_discriminant: int, phone_retail_attestor_public_key: Optional[str] = None,
             note: Optional[str] = None,
         ) -> Instruction: ...

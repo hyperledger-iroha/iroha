@@ -2,14 +2,17 @@
 //!
 //! Global staking custody remains owned by the ceremony's specialized receipts.
 //! This audit authenticates every fee and complete final fee inventory, reconciles
-//! supply, and additionally reconstructs each bank's exact fee-account balances.
+//! supply, and reconstructs each bank's exact fee-account and principal balances.
 
 use super::*;
 use iroha::collections::{Collection, ListQuery};
 use iroha_data_model::{
     asset::{Asset, AssetValue},
     block::consensus::NexusFeeSettlementV1,
-    isi::{Burn, BurnBox, Mint, MintBox, TransferBox},
+    isi::{
+        Burn, BurnBox, Mint, MintBox, TransferBox,
+        sumeragi_amx::{PrepareAmxV1, RelayGlobalAmxHandoffV1, SettleAmxV1},
+    },
     nexus::FeeDebitSource,
     query::asset::FindAssetDefinitionById,
     sumeragi_finality::authenticate_signed_genesis_v1,
@@ -23,7 +26,7 @@ type Balances = BTreeMap<AssetId, Quantity>;
 // transfers, three authenticated handoffs, the original Settle and one paid
 // rejection. Each signed carrier can add at most one block; no other bank work
 // is authorized by this scenario. The healthy bank requires fewer carriers.
-const MAX_BANK_HISTORY_HEIGHT: u64 = 1 + 1 + 1 + 2 + 3 + 1 + 1;
+pub(super) const MAX_BANK_HISTORY_HEIGHT: u64 = 1 + 1 + 1 + 2 + 3 + 1 + 1;
 
 fn mint(instruction: &InstructionBox) -> Option<&Mint<Quantity, Asset>> {
     instruction
@@ -131,10 +134,41 @@ fn genesis_funding(root: &amx::Root) -> Result<(Quantity, Balances)> {
     Ok((supply, balances))
 }
 
+// The independent observer matched both signed carriers to the original AMX
+// transaction and certified Commit. Require those exact executions, once each,
+// through the last handoff, including any blocks after the observer's last cut.
+fn consume_phase(expected: &mut &[amx::CarrierReceipt], actual: amx::CarrierReceipt) -> Result<()> {
+    ensure!(
+        expected.first() == Some(&actual),
+        "duplicate or substituted successful AMX carrier at the final rotation cut"
+    );
+    *expected = &expected[1..];
+    Ok(())
+}
+
+fn verify_principal(bank: usize, supply: &Quantity, balances: &Balances) -> Result<()> {
+    let moved = amx::LEG_AMOUNTS[bank];
+    let expected = [(bank, amx::PRINCIPAL - moved), (1 - bank, moved)].map(|(owner, amount)| {
+        let asset = AssetId::with_scope(
+            amx::currency(bank),
+            amx::account(&amx::payer(owner)),
+            AssetBalanceScope::Dataspace(amx::DATASPACES[bank]),
+        );
+        (asset, Quantity::from(amount))
+    });
+    ensure!(
+        supply == &Quantity::from(amx::PRINCIPAL) && balances == &Balances::from(expected),
+        "the final rotation cut must conserve principal with exactly one transfer and no residual custody"
+    );
+    Ok(())
+}
+
 pub(super) fn audit(
     root: &amx::Root,
     height: u64,
     runtime: &tokio::runtime::Runtime,
+    receipts: &amx::ExchangeReceipt,
+    handoffs: &evidence::BankHandoffs,
 ) -> Result<()> {
     let maximum = if root.index == 0 {
         ROTATION_HISTORY_BOUND
@@ -146,23 +180,22 @@ pub(super) fn audit(
         "fee history exceeds its actual workload bound"
     );
     let (initial_supply, mut bank_balances) = genesis_funding(root)?;
+    let bank = root.index.checked_sub(1);
+    let mut prepare = bank.map_or(&[][..], |bank| receipts.preparations[bank].as_slice());
+    let mut settle = bank.map_or(&[][..], |bank| receipts.deliveries[bank].as_slice());
+    let mut handoff = bank.map_or(&[][..], |bank| handoffs[bank].as_slice());
+    ensure!(
+        bank.is_none() || (!prepare.is_empty() && !settle.is_empty()),
+        "the recovered bank lacks original AMX receipts"
+    );
     runtime.block_on(async {
         // Quiescence counts committed blocks; the cut is served from applied State,
         // which a loaded node may still be finishing for the last block. Wait, within
         // a finite bound, for the exact quiescent height; a newer cut is a failure.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        let cut = loop {
-            let cut = amx::fees::world_cut(root).await?;
-            let observed = cut.attestation.body.finality_proof.block_header.height().get();
-            ensure!(observed <= height,
-                "rotation fee audit must retain its exact quiescent cut: expected {height}, observed newer {observed}");
-            if observed == height {
-                break cut;
-            }
-            ensure!(tokio::time::Instant::now() < deadline,
-                "rotation fee audit cut stayed at {observed}, below its quiescent height {height}");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        };
+        let cut = amx::fees::world_cut(root, height).await?;
+        let observed = cut.attestation.body.finality_proof.block_header.height().get();
+        ensure!(observed == height,
+            "rotation fee audit must retain its exact quiescent cut: expected {height}, observed {observed}");
         let mut verifier = root.verifier()?;
         let mut burned = Quantity::zero();
         let mut charged_carriers = 0_u64;
@@ -199,11 +232,30 @@ pub(super) fn audit(
                         "actual rotation fee differs from its authority, root, asset or burn contract");
                     burned = burned.checked_add(&fee.fee_amount)?;
                     charged_carriers = charged_carriers.checked_add(1).ok_or_else(|| eyre!("fee carrier count overflow"))?;
-                    if root.index != 0 {
+                    if let Some(bank) = bank {
                         // Only successful funding transfers affect the bank's fee
                         // principal; rejected carriers still pay their actual fee.
                         if original.output.result().is_ok() {
                             for instruction in instructions {
+                                let phase = if instruction.as_any().is::<PrepareAmxV1>() {
+                                    Some(&mut prepare)
+                                } else if instruction.as_any().is::<RelayGlobalAmxHandoffV1>() {
+                                    Some(&mut handoff)
+                                } else if instruction.as_any().is::<SettleAmxV1>() {
+                                    ensure!(receipts.fees[bank].as_ref() == Some(fee)
+                                        && receipts.results[bank] == Some(iroha_crypto::HashOf::new(&original.output)),
+                                        "the final Settle output and fee must match the recovered receipt");
+                                    Some(&mut settle)
+                                } else {
+                                    None
+                                };
+                                if let Some(phase) = phase {
+                                    consume_phase(phase, amx::CarrierReceipt {
+                                        height: next,
+                                        hash: signed.hash(),
+                                        wire: Hash::new(signed.encode_wire_v1()?),
+                                    })?;
+                                }
                                 if let Some(value) = transfer(instruction).filter(|value| value.source.definition() == &amx::fee_asset()) {
                                     move_funding(&mut bank_balances, value)?;
                                 }
@@ -218,6 +270,7 @@ pub(super) fn audit(
             tip = Some(block);
         }
         ensure!(charged_carriers > 0 && !burned.is_zero());
+        ensure!(prepare.is_empty() && settle.is_empty() && handoff.is_empty(), "the final rotation history lacks a recovered AMX execution");
         let tip = tip.ok_or_else(|| eyre!("rotation has no authenticated final cut"))?;
         let world = cut.world_snapshot.authenticate(&tip)?;
         ensure!(world.schema_hash() == iroha_core::state::State::native_world_schema_hash_v1().map_err(|e| eyre!(e))?);
@@ -228,7 +281,7 @@ pub(super) fn audit(
         // interpreted as balance absence.
         let count = cut.world_snapshot.entries.iter().filter(|entry| entry.field_id == "world.assets").count();
         let client = root.client(&amx::genesis_key(root.index));
-        let (assets, definition) = iroha_test_network::read_on_dedicated_thread(move || -> Result<_> {
+        let (assets, definition, principal) = iroha_test_network::read_on_dedicated_thread(move || -> Result<_> {
             let text = |row: &norito::json::Value, field: &str| -> Result<String> {
                 row.get(field)
                     .and_then(norito::json::Value::as_str)
@@ -248,15 +301,20 @@ pub(super) fn audit(
                 }
             }
             let definition = client.client().query_single(FindAssetDefinitionById::new(amx::fee_asset()))?;
-            Ok((assets, definition))
+            let principal = bank.map(|bank| client.client().query_single(FindAssetDefinitionById::new(amx::currency(bank)))).transpose()?;
+            Ok((assets, definition, principal))
         }).await?;
         ensure!(assets.len() == count, "asset rows differ from exact certified complete table count");
         world.verify_asset_keys_complete(&assets.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>())?;
         let mut fee_balances = Balances::new();
+        let mut principal_balances = Balances::new();
         for (id, quantity) in assets {
             world.verify_table_value("world.assets", &id, &AssetValue::new(quantity.clone()))?;
             if id.definition() == &amx::fee_asset() {
                 ensure!(fee_balances.insert(id, quantity).is_none());
+            } else if let Some(bank) = bank {
+                ensure!(id.definition() == &amx::currency(bank));
+                ensure!(principal_balances.insert(id, quantity).is_none());
             }
         }
         world.verify_table_value("world.asset_definitions", &amx::fee_asset(), &definition)?;
@@ -264,13 +322,83 @@ pub(super) fn audit(
         let actual_sum = fee_balances.values().try_fold(Quantity::zero(), |sum, value| sum.checked_add(value))?;
         ensure!(definition.total_quantity() == &expected_supply && actual_sum == expected_supply,
             "all original carrier burns must reconcile both authenticated supply and the complete fee-asset inventory");
-        if root.index != 0 {
+        if let Some(bank) = bank {
+            let principal = principal.ok_or_else(|| eyre!("missing bank principal definition"))?;
+            world.verify_table_value("world.asset_definitions", &amx::currency(bank), &principal)?;
+            verify_principal(bank, principal.total_quantity(), &principal_balances)?;
             bank_balances.retain(|_, amount| !amount.is_zero());
             ensure!(fee_balances == bank_balances,
                 "every bank fee balance must equal actual genesis funding and successful transfers less every charged carrier");
         }
         Ok(())
     })
+}
+
+#[test]
+fn final_rotation_cut_requires_the_original_signed_phase_once() {
+    let original = amx::CarrierReceipt {
+        height: 3,
+        hash: iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"original intent")),
+        wire: Hash::new(b"original signed carrier"),
+    };
+    let successor = amx::CarrierReceipt {
+        height: 4,
+        ..original
+    };
+    let history = [original, successor];
+    let mut expected = history.as_slice();
+    for replacement in [
+        amx::CarrierReceipt {
+            height: 4,
+            ..original
+        },
+        amx::CarrierReceipt {
+            hash: iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"different intent")),
+            ..original
+        },
+        amx::CarrierReceipt {
+            wire: Hash::new(b"different signature"),
+            ..original
+        },
+    ] {
+        assert!(consume_phase(&mut expected, replacement).is_err());
+        assert_eq!(expected, history.as_slice());
+    }
+    consume_phase(&mut expected, original).unwrap();
+    assert_eq!(expected, &[successor]);
+    assert!(consume_phase(&mut expected, original).is_err());
+    consume_phase(&mut expected, successor).unwrap();
+    assert!(expected.is_empty());
+    assert!(consume_phase(&mut expected, original).is_err());
+}
+
+#[test]
+fn final_rotation_principal_rejects_wrong_supply_double_credit_and_other_holders() {
+    for (bank, moved) in amx::LEG_AMOUNTS.into_iter().enumerate() {
+        let asset = |owner| {
+            AssetId::with_scope(
+                amx::currency(bank),
+                amx::account(&owner),
+                AssetBalanceScope::Dataspace(amx::DATASPACES[bank]),
+            )
+        };
+        let supply = Quantity::from(amx::PRINCIPAL);
+        let holdings = |credit| {
+            Balances::from([
+                (
+                    asset(amx::payer(bank)),
+                    Quantity::from(amx::PRINCIPAL - credit),
+                ),
+                (asset(amx::payer(1 - bank)), Quantity::from(credit)),
+            ])
+        };
+        let mut original = holdings(moved);
+        verify_principal(bank, &supply, &original).unwrap();
+        assert!(verify_principal(bank, &Quantity::from(amx::PRINCIPAL + 1), &original).is_err());
+        assert!(verify_principal(bank, &supply, &holdings(2 * moved)).is_err());
+        original.insert(asset(amx::relay(bank + 1)), Quantity::one());
+        assert!(verify_principal(bank, &supply, &original).is_err());
+    }
 }
 
 #[test]

@@ -8,7 +8,8 @@
 //!
 //! - A list parameter is a copy the callee may change, so it is used only under `old`, where it is
 //!   the caller's argument. A returned list is the caller's decoded copy.
-//! - The callee's proof starts from a ledger whose balances and totals are nonnegative. A clause
+//! - A queued-ledger proof allows arbitrary prior balances and totals. Otherwise
+//!   the callee's proof starts from a ledger whose balances and totals are nonnegative. A clause
 //!   about the ledger therefore holds after the call when the caller's ledger before it was
 //!   nonnegative; `old` reads that ledger. At an outer `Err` the callee's own specification
 //!   already sees the ledger its rollback restores. Code reads balances only from the
@@ -125,7 +126,7 @@ impl Machine<'_> {
                 parts.push(formula);
                 // A callee's postcondition may rest on its own commit facts.
                 let mut fact = self.arena.and(parts);
-                if shape.ledger {
+                if shape.ledger && !callee.queued_ledger {
                     let guard = match guard {
                         Some(guard) => guard,
                         None => {

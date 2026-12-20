@@ -10,14 +10,12 @@ use crate::da::taikai::{
     TAIKAI_ANCHOR_REQUEST_PREFIX, TAIKAI_ANCHOR_REQUEST_SUFFIX, TAIKAI_ANCHOR_SENTINEL_PREFIX,
     TAIKAI_ANCHOR_SENTINEL_SUFFIX, TAIKAI_SPOOL_SUBDIR, TAIKAI_TRM_LINEAGE_PREFIX,
     TAIKAI_TRM_LINEAGE_SUFFIX, TAIKAI_TRM_LOCK_PREFIX, TAIKAI_TRM_LOCK_SUFFIX,
-    TAIKAI_TRM_PENDING_PREFIX, TAIKAI_TRM_PENDING_SUFFIX,
 };
 use crate::da::{
     DaReceiptLog, DaSpoolAction, DaSpoolActionOutput, DaSpoolBatch, DaSpooler, ReplayCursorStore,
 };
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use core::convert::TryInto;
 use flate2::{Compression as FlateCompression, write::GzEncoder};
 use http_body_util::BodyExt as _;
 use iroha_config::parameters::actual::{
@@ -34,7 +32,7 @@ use iroha_data_model::{
     },
     nexus::{DataSpaceCatalog, DataSpaceMetadata, LaneCatalog, LaneConfig as ModelLaneConfig},
     parameter::{Parameter, custom::CustomParameter},
-    sorafs::pin_registry::{ManifestAliasBinding, ManifestDigest},
+    sorafs::pin_registry::ManifestDigest,
     taikai::{
         SegmentTimestamp, TAIKAI_ANCHOR_RECEIPT_SCHEMA_V1, TAIKAI_ANCHOR_RECEIPT_VERSION_V1,
         TaikaiAliasBinding, TaikaiAnchorReceiptBodyV1, TaikaiAnchorReceiptV1,
@@ -57,12 +55,8 @@ use norito::{
 use reqwest::Url;
 use sorafs_car::{CarBuildPlan, PersistedChunkRecord};
 use sorafs_manifest::{
-    BLAKE3_256_MULTIHASH_CODE, ChunkingProfileV1, CouncilSignature, ProviderAdmissionCouncilPolicy,
-    canonical_manifest_root_cid,
+    BLAKE3_256_MULTIHASH_CODE, ChunkingProfileV1,
     pdp::{PdpCommitmentV1, PdpMerkleTreeV1},
-    pin_registry::{
-        AliasBindingV1, AliasProofBundleV1, alias_merkle_root, alias_proof_signature_digest,
-    },
 };
 use std::{
     cell::Cell,
@@ -279,10 +273,15 @@ fn spool_artifact_path_for_key(
 }
 #[test]
 fn source_budget_survives_restart_keeps_busy_custody_and_reclaims_partial_expiry() {
+    for class in [BlobClass::NexusLaneSidecar, BlobClass::TaikaiSegment] {
+        check_source_expiry(class);
+    }
+}
+fn check_source_expiry(class: BlobClass) {
     use iroha_data_model::da::manifest::DaManifestV1;
     let temp = tempdir().unwrap();
     let spool = temp.path().canonicalize().unwrap();
-    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let context = sample_manifest_context_for(class);
     let canonical = normalize_payload(&context.request).unwrap();
     let store = build_chunk_store(&context.request, canonical.as_slice());
     let mut first = context.artifacts.manifest.clone();
@@ -298,28 +297,68 @@ fn source_budget_survives_restart_keeps_busy_custody_and_reclaims_partial_expiry
         .iter()
         .map(|c| (u64::from(c.length).div_ceil(4096) + 1) * 4096)
         .collect();
-    let one = 8192 + extents.iter().sum::<u64>() + *extents.iter().max().unwrap();
+    let media = class == BlobClass::TaikaiSegment;
+    let one = 8192
+        + if media { 8192 } else { 0 }
+        + extents.iter().sum::<u64>()
+        + *extents.iter().max().unwrap();
+    let admissions = std::cell::Cell::new(0);
     let retain = |manifest: &DaManifestV1, assigned, finalized, budget| {
         crate::da::source::retain(
             &spool,
             &context.request,
             &store,
             canonical.as_slice(),
-            manifest,
-            &digest(manifest),
+            (manifest, &digest(manifest)),
             (assigned, finalized, budget),
+            || {
+                admissions.set(admissions.get() + 1);
+                Ok(())
+            },
         )
     };
     assert_eq!(
         retain(&first, 12, 10, one - 1).unwrap_err().0,
         StatusCode::INSUFFICIENT_STORAGE
     );
+    assert_eq!(
+        admissions.get(),
+        0,
+        "a full spool must not freeze the assignment"
+    );
+    let conflict = crate::da::source::retain(
+        &spool,
+        &context.request,
+        &store,
+        canonical.as_slice(),
+        (&second, &digest(&second)),
+        (22, 10, one),
+        || {
+            Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                "another assignment won",
+            ))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(conflict.0, StatusCode::CONFLICT);
     assert!(
         !persistence::ticket_artifact_dir(&spool, &first.storage_ticket)
             .join("source")
             .exists()
     );
     let writer = retain(&first, 12, 10, one).unwrap();
+    assert_eq!(
+        admissions.get(),
+        1,
+        "a failed assignment must not consume capacity"
+    );
+    let confirmations =
+        iroha_fs::PrivateDirectory::open_or_create(spool.join("taikai-published")).unwrap();
+    let confirmation = hex::encode(first.storage_ticket.as_bytes());
+    confirmations
+        .write_atomic(&confirmation, &[7; 32], iroha_fs::PublishMode::CreateNew)
+        .unwrap();
     let ticket_dir = persistence::ticket_artifact_dir(&spool, &first.storage_ticket);
     fs::write(ticket_dir.join("unrelated"), b"preserved receipt metadata").unwrap();
     // The original server assignment extends an older supplied manifest only once.
@@ -359,11 +398,24 @@ fn source_budget_survives_restart_keeps_busy_custody_and_reclaims_partial_expiry
         StatusCode::INSUFFICIENT_STORAGE
     );
     reader.revalidate().unwrap();
+    assert!(
+        confirmations
+            .read_optional(&confirmation, 32)
+            .unwrap()
+            .is_some()
+    );
     drop(reader);
     // An interrupted expiry may leave an original reservation and only some shard files.
     fs::remove_file(ticket_dir.join("source/manifest.blake3")).unwrap();
     fs::remove_file(ticket_dir.join("source/chunk_00000.bin")).unwrap();
     drop(retain(&second, 22, 22, one).unwrap());
+    assert_eq!(
+        confirmations
+            .read_optional(&confirmation, 32)
+            .unwrap()
+            .is_none(),
+        media
+    );
     assert!(!ticket_dir.join("source").exists());
     assert_eq!(
         fs::read(ticket_dir.join("unrelated")).unwrap(),
@@ -392,9 +444,9 @@ fn missing_source_journal_cannot_reset_an_occupied_spool_budget() {
             &context.request,
             &store,
             canonical.as_slice(),
-            manifest,
-            context.artifacts.manifest_hash.as_bytes(),
+            (manifest, context.artifacts.manifest_hash.as_bytes()),
             (0, 0, 1 << 30),
+            || Ok(()),
         )
     };
     drop(retain().unwrap());
@@ -426,13 +478,13 @@ fn retained_da_source_contains_every_committed_shard_and_refuses_replacement() {
             &context.request,
             &store,
             canonical.as_slice(),
-            manifest,
-            context.artifacts.manifest_hash.as_bytes(),
+            (manifest, context.artifacts.manifest_hash.as_bytes()),
             (
                 0,
                 0,
                 iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
             ),
+            || Ok(()),
         )
     };
     retain().expect("initial source publication");
@@ -1344,90 +1396,21 @@ fn sample_pdp_commitment_for_tests() -> PdpCommitmentV1 {
     )
     .expect("fixture PDP commitment")
 }
-fn encode_alias_proof_bytes(
-    (alias_namespace, alias_name): (&str, &str),
-    manifest_cid: &[u8],
-    bound_epoch: u64,
-    expiry_epoch: u64,
-    generated_at_unix: u64,
-    expires_at_hint: u64,
-    council_seeds: &[[u8; 32]],
-) -> Vec<u8> {
-    let binding = AliasBindingV1 {
-        alias: format!("{alias_namespace}/{alias_name}"),
-        manifest_cid: manifest_cid.to_vec(),
-        bound_at: bound_epoch,
-        expiry_epoch,
-    };
-    let mut bundle = AliasProofBundleV1 {
-        binding,
-        registry_root: [0u8; 32],
-        registry_height: 1,
-        generated_at_unix,
-        expires_at_unix: expires_at_hint.max(generated_at_unix + 1),
-        merkle_path: Vec::new(),
-        council_signatures: Vec::new(),
-    };
-    bundle.registry_root =
-        alias_merkle_root(&bundle.binding, &bundle.merkle_path).expect("compute alias proof root");
-    let digest = alias_proof_signature_digest(&bundle);
-    bundle.council_signatures = council_seeds
-        .iter()
-        .map(|seed| {
-            let keypair = alias_council_keypair(seed);
-            let signature = checked_signature(keypair.private_key(), digest.as_ref());
-            let (_, signer_bytes) = keypair
-                .public_key()
-                .try_to_bytes()
-                .expect("fixture public key must be valid");
-            CouncilSignature {
-                signer: signer_bytes.try_into().expect("ed25519 pk length"),
-                signature: signature.payload().to_vec(),
-            }
-        })
-        .collect();
-    bundle
-        .council_signatures
-        .sort_by_key(|signature| signature.signer);
-    to_bytes(&bundle).expect("encode alias proof")
-}
-fn alias_council_keypair(seed: &[u8; 32]) -> KeyPair {
-    let private = PrivateKey::from_bytes(Algorithm::Ed25519, seed).expect("seeded council key");
-    KeyPair::from_private_key(private).expect("derive council keypair")
-}
-fn alias_council_policy(
-    council_seeds: &[[u8; 32]],
-    threshold: usize,
-) -> ProviderAdmissionCouncilPolicy {
-    let trusted_signers = council_seeds.iter().map(|seed| {
-        let keypair = alias_council_keypair(seed);
-        let (_, signer_bytes) = keypair
-            .public_key()
-            .try_to_bytes()
-            .expect("fixture public key must be valid");
-        signer_bytes.try_into().expect("ed25519 pk length")
-    });
-    ProviderAdmissionCouncilPolicy::new(trusted_signers, threshold)
-        .expect("valid fixture council policy")
-}
 fn build_ssm_bytes(
     manifest_hash: BlobDigest,
     car_digest: BlobDigest,
     envelope_hash: BlobDigest,
     segment_sequence: u64,
     generated_at_unix: u64,
-    expires_at_hint: u64,
 ) -> Vec<u8> {
-    build_ssm_bytes_with_alias_council(
-        manifest_hash,
+    build_ssm_with_mutation(
         manifest_hash,
         car_digest,
         envelope_hash,
         segment_sequence,
         generated_at_unix,
-        expires_at_hint,
         Algorithm::Ed25519,
-        &[[0x33; 32]],
+        |_| {},
     )
 }
 fn build_ssm_bytes_with_publisher_algorithm(
@@ -1436,78 +1419,33 @@ fn build_ssm_bytes_with_publisher_algorithm(
     envelope_hash: BlobDigest,
     segment_sequence: u64,
     generated_at_unix: u64,
-    expires_at_hint: u64,
     publisher_algorithm: Algorithm,
 ) -> Vec<u8> {
-    build_ssm_bytes_with_alias_council(
-        manifest_hash,
+    build_ssm_with_mutation(
         manifest_hash,
         car_digest,
         envelope_hash,
         segment_sequence,
         generated_at_unix,
-        expires_at_hint,
         publisher_algorithm,
-        &[[0x33; 32]],
-    )
-}
-#[allow(clippy::too_many_arguments)]
-fn build_ssm_bytes_with_alias_council(
-    manifest_hash: BlobDigest,
-    alias_manifest_hash: BlobDigest,
-    car_digest: BlobDigest,
-    envelope_hash: BlobDigest,
-    segment_sequence: u64,
-    generated_at_unix: u64,
-    expires_at_hint: u64,
-    publisher_algorithm: Algorithm,
-    council_seeds: &[[u8; 32]],
-) -> Vec<u8> {
-    build_ssm_bytes_with_alias_council_and_body_mutation(
-        manifest_hash,
-        alias_manifest_hash,
-        car_digest,
-        envelope_hash,
-        segment_sequence,
-        generated_at_unix,
-        expires_at_hint,
-        publisher_algorithm,
-        council_seeds,
         |_| {},
     )
 }
-
-#[allow(clippy::too_many_arguments)]
-fn build_ssm_bytes_with_alias_council_and_body_mutation<F>(
+fn build_ssm_with_mutation<F>(
     manifest_hash: BlobDigest,
-    alias_manifest_hash: BlobDigest,
     car_digest: BlobDigest,
     envelope_hash: BlobDigest,
     segment_sequence: u64,
     generated_at_unix: u64,
-    expires_at_hint: u64,
     publisher_algorithm: Algorithm,
-    council_seeds: &[[u8; 32]],
     mutate_body: F,
 ) -> Vec<u8>
 where
     F: FnOnce(&mut TaikaiSegmentSigningBodyV1),
 {
-    let manifest_cid = canonical_manifest_root_cid(*alias_manifest_hash.as_bytes());
-    let alias_proof = encode_alias_proof_bytes(
-        ("sora", "docs"),
-        &manifest_cid,
-        1,
-        32,
-        generated_at_unix,
-        expires_at_hint,
-        council_seeds,
+    let stream = iroha_data_model::taikai::TaikaiStreamBindingV1::new(
+        iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"stream")),
     );
-    let alias_binding = ManifestAliasBinding {
-        name: "docs".into(),
-        namespace: "sora".into(),
-        proof: alias_proof,
-    };
     let publisher = checked_random_keypair_with_algorithm(publisher_algorithm);
     let publisher_account = AccountId::new(publisher.public_key().clone());
     let mut body = TaikaiSegmentSigningBodyV1::new(
@@ -1518,7 +1456,7 @@ where
         publisher_account,
         publisher.public_key().clone(),
         generated_at_unix * 1_000,
-        alias_binding,
+        stream,
     );
     mutate_body(&mut body);
     let signature = checked_taikai_segment_signature(publisher.private_key(), &body);
@@ -1560,6 +1498,8 @@ fn sample_trm_manifest_for_envelope(
     envelope: &taikai_ingest::EnvelopeArtifacts,
 ) -> TaikaiRoutingManifestV1 {
     let mut manifest = sample_trm_manifest();
+    manifest.segment_window.end_sequence = envelope.telemetry.segment_sequence;
+    manifest.renditions[0].ssm_range.end_sequence = envelope.telemetry.segment_sequence;
     manifest.renditions[0].latest_manifest_hash = envelope.ingest.manifest_hash;
     manifest.renditions[0].latest_car = envelope.ingest.car.clone();
     manifest
@@ -1573,7 +1513,7 @@ fn taikai_envelope_fixture() -> taikai_ingest::EnvelopeArtifacts {
 /// controller. The data model's signing constructors refuse a key that does not bind a
 /// single-key owner (review DA4), so the witness is pushed by hand (`resign_sample_request`);
 /// the signature bytes are those `try_sign` produced.
-pub(super) fn sample_request() -> DaIngestRequest {
+pub(in crate::da) fn sample_request() -> DaIngestRequest {
     // Golden fixture tests must not depend on OS randomness.
     let payload = b"example".to_vec();
     let mut request = DaIngestRequest {
@@ -1935,6 +1875,24 @@ fn governance_assignment_request() -> DaIngestRequest {
 }
 
 #[test]
+fn paid_media_preflight_reports_a_busy_slot_until_capacity_admission_finishes() {
+    let cache = ReplayCache::new(iroha_core::da::ReplayCacheConfig::new());
+    let mut request = sample_request();
+    request.blob_class = BlobClass::TaikaiSegment;
+    request.sequence = 0;
+    let lane = LaneEpoch::new(request.lane_id, request.epoch);
+    let key = ReplayKey::new(lane, 0, ReplayFingerprint::from([0x81; 32]));
+    let (_, reservation) = cache.reserve(key, Instant::now());
+    let preflight = || {
+        preflight_absent_da_replay_slot(&cache, &request, lane, ResponseFormat::Json)
+            .expect("in-flight paid admission is a client retry, not a missing assignment")
+    };
+    assert_eq!(preflight().unwrap().status(), StatusCode::CONFLICT);
+    assert!(cache.rollback_reservation(reservation.unwrap()));
+    assert!(preflight().is_none());
+}
+
+#[test]
 fn durable_server_assignment_survives_metadata_key_and_rent_policy_rotation() {
     let spool = tempdir().expect("assignment spool");
     let request = governance_assignment_request();
@@ -2056,6 +2014,16 @@ fn concurrent_server_assignment_publishers_converge_on_one_replay_slot() {
     let second_result = second_result.expect("second publisher converges");
     assert_eq!(first_result, second_result);
     assert!(first_result == first || first_result == second);
+    persist_exact_assignment(spool.path(), &request, operator.public_key(), &first_result)
+        .expect("the selected assignment is idempotent");
+    let other = if first_result == first {
+        &second
+    } else {
+        &first
+    };
+    let conflict = persist_exact_assignment(spool.path(), &request, operator.public_key(), other)
+        .expect_err("cannot charge for a losing assignment");
+    assert_eq!(conflict.kind(), ErrorKind::AlreadyExists);
 
     let mut conflicting_request = request.clone();
     conflicting_request.client_blob_id = BlobDigest::new([0xE4; 32]);
@@ -2370,7 +2338,6 @@ fn receipt_pin_retirement_releases_the_selected_pin_before_and_after_append() {
         assert_eq!(
             commit.retire(
                 &snapshot,
-                None,
                 |_| {
                     assert!(log.indexed_sequence_for(key).is_none());
                     assert!(cursor.highest_sequences().is_empty());
@@ -2443,6 +2410,7 @@ fn receipt_pin_retirement_reconciles_a_published_append_error_before_unlink() {
     #[derive(Clone, Copy)]
     enum Case {
         Authorized,
+        PaidStream,
         MissingPolicy,
         OtherProducerGrace,
         ArchiveFailure,
@@ -2451,6 +2419,7 @@ fn receipt_pin_retirement_reconciles_a_published_append_error_before_unlink() {
     }
     for case in [
         Case::Authorized,
+        Case::PaidStream,
         Case::MissingPolicy,
         Case::OtherProducerGrace,
         Case::ArchiveFailure,
@@ -2517,15 +2486,17 @@ fn receipt_pin_retirement_reconciles_a_published_append_error_before_unlink() {
         .recover_append_error(
             key,
             &request.owner,
-            None,
             || {
                 assert_eq!(log.indexed_sequence_for(lane_epoch), Some(0));
                 assert_eq!(cursor.highest_sequences(), vec![(lane_epoch, 0)]);
                 assert!(pin_path.is_file());
-                Ok(DaIngestAdmissionSnapshot {
+                if matches!(case, Case::PaidStream) {
+                    return Ok(None);
+                }
+                Ok(Some(DaIngestAdmissionSnapshot {
                     policy,
                     active_incarnations: BTreeMap::from([(lane, incarnation)]),
-                })
+                }))
             },
             |_| {
                 assert!(!keep_pin);
@@ -2934,8 +2905,13 @@ fn owner_refusal_releases_the_original_frame_and_rechecks_a_replacement() {
     assert!(load(&|_| true).unwrap().is_none());
     assert!(!path.exists());
     fs::write(&path, &fixed).unwrap();
+    let verified = load(&|_| false)
+        .expect("load replacement frame")
+        .expect("both witness sets verify");
+    assert_eq!(verified.intent(), &intent);
+    assert_eq!(verified.commitment_digest(), &FIXTURE_COMMITMENT_DIGEST);
     assert!(
-        keep_stored_pin_intent(spool.path(), intent, |_| true)
+        keep_stored_pin_intent(spool.path(), verified, |_| true)
             .unwrap()
             .is_none()
     );
@@ -3766,13 +3742,25 @@ fn taikai_artifacts_persist_idempotent() {
         sequence,
         &storage_ticket,
         &fingerprint,
+        true,
     )
     .expect("persist readiness marker")
     .expect("readiness path");
     assert_eq!(
         fs::read(&ready_path).expect("read readiness"),
-        b"ready-v1\n"
+        b"window-v1\n"
     );
+    let err = taikai_ingest::persist_anchor_ready(
+        dir.path(),
+        lane_id,
+        epoch,
+        sequence,
+        &storage_ticket,
+        &fingerprint,
+        false,
+    )
+    .expect_err("a published checkpoint cannot turn into a fragment");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     let err = taikai_ingest::persist_envelope(
         dir.path(),
         lane_id,
@@ -3795,6 +3783,7 @@ fn taikai_anchor_readiness_does_not_recreate_retired_sources() {
         11,
         &StorageTicketId::new([0x11; 32]),
         &ReplayFingerprint::from_hash(blake3::hash(b"fingerprint")),
+        false,
     )
     .expect("missing source is an idempotent no-op");
     assert!(path.is_none());
@@ -3887,42 +3876,43 @@ fn taikai_artifact_persistence_converges_under_same_process_writers() {
 fn concurrent_taikai_writers_accept_only_the_winning_bytes() {
     // Each group has the same length. Every writer of the winner must
     // converge, while the other group must be refused without overwriting.
+    const WRITERS: usize = 8;
     let dir = tempdir().expect("spool");
     let ticket = StorageTicketId::new([0x11; 32]);
     let fingerprint = ReplayFingerprint::from_hash(blake3::hash(b"fingerprint"));
     for sequence in 0..16 {
-        let barrier = Barrier::new(8);
+        let barrier = Barrier::new(WRITERS);
         std::thread::scope(|scope| {
             let start = &barrier;
             let spool = dir.path();
             let ticket = &ticket;
             let fingerprint = &fingerprint;
-            let writers: Vec<_> = (0..8)
-                .map(|worker| {
-                    scope.spawn(move || {
-                        let bytes = if worker % 2 == 0 {
-                            b"original"
-                        } else {
-                            b"modified"
-                        };
-                        start.wait();
-                        let result = taikai_ingest::persist_envelope(
-                            spool,
-                            LaneId::new(3),
-                            7,
-                            sequence,
-                            ticket,
-                            fingerprint,
-                            bytes,
-                        );
-                        (bytes, result)
-                    })
+            // Start every barrier participant before joining any of them.
+            let writers = std::array::from_fn::<_, WRITERS, _>(|worker| {
+                scope.spawn(move || {
+                    let bytes = if worker % 2 == 0 {
+                        b"original"
+                    } else {
+                        b"modified"
+                    };
+                    start.wait();
+                    let result = taikai_ingest::persist_envelope(
+                        spool,
+                        LaneId::new(3),
+                        7,
+                        sequence,
+                        ticket,
+                        fingerprint,
+                        bytes,
+                    );
+                    (bytes, result)
                 })
-                .collect();
-            let outcomes: Vec<_> = writers
-                .into_iter()
-                .map(|worker| worker.join().unwrap())
-                .collect();
+            });
+            let outcomes = writers.map(|worker| worker.join().unwrap());
+            assert_eq!(
+                outcomes.iter().filter(|(_, result)| result.is_ok()).count(),
+                WRITERS / 2
+            );
             let target = outcomes
                 .iter()
                 .find_map(|(_, result)| result.as_ref().ok()?.as_ref())
@@ -3959,7 +3949,7 @@ use receipt_journal_and_duplicates::{
 mod replay_manifest_and_metrics;
 use replay_manifest_and_metrics::{
     ManifestFixtureContext, assert_replay_cursor_sequences, format_base_id,
-    sample_manifest_context_for, telemetry_handle_for_tests, zero_sequence_manifest_context_for,
+    sample_manifest_context_for, zero_sequence_manifest_context_for,
 };
 use taikai_validation::taikai_ssm_validation_fixture;
 
@@ -4066,7 +4056,7 @@ fn da_ingest_openapi_matches_signed_request_and_receipt_json() {
     let result = &response_schema["properties"];
     assert_eq!(
         result["status"]["enum"],
-        norito::json!(["pending_pin_authorization", "accepted"])
+        norito::json!(["pending_pin_authorization", "accepted", "published"])
     );
     assert_eq!(
         result["receipt"]["$ref"].as_str(),
@@ -4125,8 +4115,22 @@ fn da_ingest_openapi_binds_direct_and_multipart_finish_representations() {
         request["properties"]["payload"]["minLength"].as_u64(),
         Some(4)
     );
-    let actions = &parts["requestBody"]["content"]["application/json"]["schema"]["properties"]["action"]
-        ["oneOf"];
+    let fields = &parts["requestBody"]["content"]["application/json"]["schema"]["properties"];
+    let upload = &fields["upload"];
+    assert!(
+        upload["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field.as_str() == Some("stream_transaction"))
+    );
+    let transaction = &upload["properties"]["stream_transaction"]["oneOf"];
+    assert_eq!(
+        transaction[0]["$ref"].as_str(),
+        Some("#/components/schemas/DaIrohaHash")
+    );
+    assert_eq!(transaction[1]["type"].as_str(), Some("null"));
+    let actions = &fields["action"]["oneOf"];
     let finish = actions
         .as_array()
         .unwrap()

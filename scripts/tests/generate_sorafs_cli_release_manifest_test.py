@@ -18,11 +18,11 @@ REPOSITORY = "hyperledger/iroha"
 REF = "refs/tags/sorafs-cli-v1.2.3"
 
 
-def _write_candidates(root: Path) -> None:
+def _write_candidates(root: Path, version: str = VERSION) -> None:
     for index, target in enumerate(release_manifest.TARGETS):
-        candidate = root / f"sorafs-cli-{VERSION}-{target}"
+        candidate = root / f"sorafs-cli-{version}-{target}"
         payload_paths = release_manifest.required_candidate_payload_paths(
-            VERSION,
+            version,
             target,
         )
         for relative in sorted(payload_paths):
@@ -34,7 +34,7 @@ def _write_candidates(root: Path) -> None:
                 else str(index)
             )
             payload = (
-                f'release_version = "{VERSION}"\n'
+                f'release_version = "{version}"\n'
                 if relative == "version-map.toml"
                 else f"{prefix}:{relative}\n"
             )
@@ -317,7 +317,7 @@ def test_manifest_rejects_embedded_version_map_mismatch(tmp_path: Path) -> None:
         _build(candidates)
 
 
-@pytest.mark.parametrize("version", ("01.2.3", "1.2", "release-1.2.3"))
+@pytest.mark.parametrize("version", ("01.2.3", "1.2", "release-1.2.3", "1.2.3-rc.01"))
 def test_manifest_rejects_noncanonical_semver(
     tmp_path: Path, version: str
 ) -> None:
@@ -333,6 +333,19 @@ def test_manifest_rejects_noncanonical_semver(
             repository=REPOSITORY,
             ref=REF,
         )
+
+
+def test_tag_binds_the_exact_version_including_build_metadata(tmp_path: Path) -> None:
+    version = "1.0.0-rc.10+001"
+    ref = f"refs/tags/sorafs-cli-v{version}"
+    _write_candidates(tmp_path, version)
+    metadata = dict(version=version, commit=COMMIT, repository=REPOSITORY)
+    manifest = release_manifest.build_manifest(tmp_path, ref=ref, **metadata)
+    assert manifest["version"] == version and manifest["ref"] == ref
+    for other in (REF, ref.removesuffix("+001"), "refs/tags/other"):
+        with pytest.raises(release_manifest.ManifestError, match="tag"):
+            release_manifest.build_manifest(tmp_path, ref=other, **metadata)
+    release_manifest._validate_metadata(version, COMMIT, REPOSITORY, "refs/heads/optimizations")
 
 
 def test_manifest_candidate_discovery_enforces_depth_limit(

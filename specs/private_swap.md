@@ -335,6 +335,21 @@ Pruning at an authoritative height strictly beyond the signed deadline removes t
 before the payment and releases any remaining sponsor charge. The store reclaims a shared object
 only after the last reference and any pending admissions are gone.
 
+Each payment and each staged result occupies a separate slot in the
+[sidecar inventory](private_settlement.md). Before signing availability,
+the writer pins the canonical payment file by its digest. A Prepare or
+registration write first records the old and new stage digests, then
+atomically publishes the stage and acknowledges its exact bytes.
+On restart, only those two outcomes can resolve a pending write. A missing
+payment, missing acknowledged stage, changed registration marker or untracked
+payment stops the store from opening. The shared object is checked by its
+content address in every retained payment.
+
+After the inclusive deadline the writer journals each removal separately,
+starting with the stage. Restart validates the inventory and resolves an
+interrupted removal from the presence or absence of the pinned file. The
+next prune removes expired records and collects unreferenced shared objects.
+
 The in-memory test uses the same four validator keys on both routes. To exercise the
 signer and the ledger together, run
 
@@ -516,7 +531,7 @@ resource and book locks. It rereads the staged result, local payment and shared 
 from disk and checks the original retention commitment.
 The staged body, note keys and shared address must agree with the certified leg. A wrong
 view height, missing local custody, recorded leg, terminal bundle or expired window
-prevents signing. Missing priced records still require a peer repair protocol.
+prevents signing. Missing priced records require exact offline repair from a trusted donor.
 
 After registration no single party may hold a free option on a locked quote:
 

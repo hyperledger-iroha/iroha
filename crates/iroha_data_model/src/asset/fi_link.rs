@@ -23,6 +23,7 @@ use norito::codec::{Decode, Encode};
     norito::NoritoSchema,
 )]
 #[norito(deny_unknown_fields)]
+#[norito(decode_fields)]
 #[norito_schema(name = "iroha_data_model::asset::fi_link::AssetFiV1")]
 pub struct AssetFiV1 {
     /// Exact globally scoped asset.

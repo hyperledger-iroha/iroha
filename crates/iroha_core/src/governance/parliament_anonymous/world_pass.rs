@@ -5,7 +5,8 @@
 //! [`run_governance_pass`] runs once per block of the global chain. It establishes the
 //! mandatory casting clocks, then drives G1 (the height-progress ticket and the family's
 //! draws), G2a (the family's lifecycle items merged with the other owner's rank-three
-//! items), G2b closures, G2c openings and G3 (runtime certificates followed by the other owner's enactments) through the one
+//! items), G2b closures, G2c openings and G3 (Parliament certificates followed by the
+//! other owner's enactments) through the one
 //! [`SharedGovernancePassV1`] cursor. Each segment is listed from the State the earlier
 //! segments left, so a closure frees its casting slot for an opening of the same pass and a
 //! Reflection entry whose opening time has been reached opens in that pass. Each item is
@@ -29,7 +30,7 @@
 //! refusal the node cannot decide ([`AnonymousPassWorldErrorV1::is_local`]) defers the
 //! block and is never a verdict.
 //!
-//! Listing uses the derived due index, bounded by committed `K`. Runtime-upgrade certificates
+//! Listing uses the derived due index, bounded by committed `K`. Runtime and SCCP certificates
 //! list their exact due G3 work. Application consumes the prepared effect only through the
 //! distinct selected result owner (`world_pass::runtime_upgrade`), which admits the complete
 //! receipt before applying it; a root that selects no such owner refuses as unsupported before
@@ -801,6 +802,40 @@ fn stored_attempt(
         .ok_or(PassError::World("an item names no stored attempt"))
 }
 
+/// Only the original, still-open proposal can follow a terminal SCCP attempt. Publish its
+/// status in the same child as the attempt, its board and any G3 effects and receipt.
+fn store_pass_attempt(
+    tx: &mut StateTransaction<'_, '_>,
+    id: GovernanceAttemptId,
+    attempt: Attempt,
+) -> Result<(), PassError> {
+    if attempt.is_terminal()
+        && matches!(
+            attempt.proposal(),
+            iroha_data_model::governance::types::ProposalKind::SccpRouteGovernance(_)
+        )
+    {
+        let status =
+            crate::state::GovernanceProposalStatus::from_attempt_status(attempt.attempt().status);
+        let mut proposal = crate::state::parliament_anonymous_tables::sccp_proposal(
+            &*tx.world,
+            &attempt,
+            tx.network_id(),
+        )
+        .map_err(PassError::World)?
+        .clone();
+        if proposal.status != crate::state::GovernanceProposalStatus::Proposed {
+            return Err(PassError::World("SCCP proposal is no longer open"));
+        }
+        proposal.status = status;
+        tx.world
+            .put_governance_proposal(*attempt.attempt().proposal_content_id.as_bytes(), proposal)
+            .map_err(PassError::World)?;
+    }
+    store_attempt(&mut tx.world, id, attempt);
+    tx.require_storage_admission().map_err(PassError::Storage)
+}
+
 /// G1 height progress: the ticket of this block is consumed. The cursor is the height
 /// itself, so the receipt is the whole effect.
 fn apply_height_progress(
@@ -841,7 +876,7 @@ fn apply_draw(
         vec![receipt(at, item, &attempt, None)?],
     )
     .map_err(PassError::Output)?;
-    store_attempt(&mut tx.world, id, attempt);
+    store_pass_attempt(&mut tx, id, attempt)?;
     tx.apply();
     Ok(())
 }
@@ -916,7 +951,7 @@ fn apply_lifecycle(
     if let Some((scope, record)) = board {
         store_board(&mut tx.world, scope, record);
     }
-    store_attempt(&mut tx.world, id, attempt);
+    store_pass_attempt(&mut tx, id, attempt)?;
     tx.apply();
     Ok(())
 }
@@ -960,7 +995,7 @@ fn apply_close(
     )
     .map_err(PassError::Output)?;
     store_board(&mut tx.world, scope, record);
-    store_attempt(&mut tx.world, id, attempt);
+    store_pass_attempt(&mut tx, id, attempt)?;
     tx.apply();
     Ok(())
 }
@@ -1112,12 +1147,14 @@ pub(crate) fn run_governance_pass<F: ForeignPassOwnerV1>(
     } else {
         0
     };
-    let mut pass = SharedGovernancePassV1::begin(state)?;
-    // No owner's item costs less than one unit: more than the budget plus the
-    // unconditional first item cannot be reached.
-    let limit = usize::try_from(pass.remaining())
-        .unwrap_or(usize::MAX)
-        .saturating_add(1);
+    let mut pass = SharedGovernancePassV1::begin(state).map_err(|error| match error {
+        crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+            parliament_error(PassError::Execution(original))
+        }
+        crate::execution_attempt::ExecutionAttemptError::Rejected(_) => {
+            GovernancePassErrorV1::Policy("invalid committed governance clock policy")
+        }
+    })?;
     let ticket = match &parliament {
         Some(inputs) => height_progress_ticket(
             &due_rows(&state.world).map_err(parliament_error)?.attempts,
@@ -1153,7 +1190,10 @@ pub(crate) fn run_governance_pass<F: ForeignPassOwnerV1>(
         {
             before_enactments(state).map_err(foreign_error)?;
         }
-        let mut items = if parliament.is_some() {
+        // Read the remaining budget only after preceding segments. Even when G1 consumed
+        // it all, run the unpositioned step above and keep checking the cursor's source.
+        let limit = pass.reachable_unit_items();
+        let mut items = if limit != 0 && parliament.is_some() {
             let due = due_rows(&state.world).map_err(parliament_error)?;
             let (attempts, boards) = (due.attempts.as_slice(), due.boards.as_slice());
             match segment {
@@ -1174,13 +1214,13 @@ pub(crate) fn run_governance_pass<F: ForeignPassOwnerV1>(
             Vec::new()
         };
         match segment {
-            Segment::G2a => items.extend(
+            Segment::G2a if limit != 0 => items.extend(
                 foreign
                     .borrow_mut()
                     .g2a_items(state, limit)
                     .map_err(foreign_error)?,
             ),
-            Segment::G3 => {
+            Segment::G3 if limit != 0 => {
                 items.extend(
                     foreign
                         .borrow_mut()
@@ -1188,7 +1228,7 @@ pub(crate) fn run_governance_pass<F: ForeignPassOwnerV1>(
                         .map_err(foreign_error)?,
                 );
             }
-            Segment::G1 | Segment::G2b | Segment::G2c => (),
+            _ => (),
         }
         pass.run_segment(
             state,
@@ -1383,11 +1423,7 @@ pub(crate) fn parliament_next_due_ms(
         if let Some(item) = attempt.lifecycle_items()?.first() {
             consider(item.due_ms);
         }
-        if matches!(
-            attempt.proposal(),
-            iroha_data_model::governance::types::ProposalKind::RuntimeUpgrade(_)
-        ) && let Some(due_ms) = attempt.enactment_due_ms()
-        {
+        if let Some(due_ms) = runtime_upgrade::due_ms(attempt) {
             consider(due_ms);
         }
     }

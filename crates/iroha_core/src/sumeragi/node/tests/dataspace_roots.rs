@@ -2,6 +2,7 @@
 
 use super::*;
 use iroha_data_model::{
+    account::AccountController,
     asset::{AssetBalancePolicy, AssetBalanceScope},
     block::consensus::{RootFeePolicy, SumeragiRootScope},
     nexus::{DataSpaceCatalog, DataSpaceMetadata, LaneCatalog, LaneConfig},
@@ -185,14 +186,12 @@ impl DataspaceChain {
         .append_parameter(Parameter::Sumeragi(
             SumeragiParameter::PayloadRetryIntervalMs(200_u64.try_into().unwrap()),
         ))
-        // Establish the payer at genesis. Every subsequent signed work item
-        // then pays exactly the base and metered work quoted by work_fee.
+        // Reveal the payer in the signed genesis. The first paid log then has
+        // the same base-plus-instruction charge as every log after restart.
         .append_instruction(Register::account(
-            Account::new(ALICE_ID.clone()).with_controller(Some(
-                iroha_data_model::account::AccountController::single(
-                    ALICE_KEYPAIR.public_key().clone(),
-                ),
-            )),
+            Account::new(ALICE_ID.clone()).with_controller(Some(AccountController::single(
+                ALICE_KEYPAIR.public_key().clone(),
+            ))),
         ))
         .append_instruction(Register::domain(Domain::new(owning_domain.clone())))
         .append_instruction(Register::asset_definition(AssetDefinition::numeric(
@@ -466,8 +465,14 @@ impl DataspaceChain {
 
     fn balances(&self, validators: &[Validator], paid: u64) {
         let scope = AssetBalanceScope::Dataspace(self.scope.dataspace_id());
+        let controller = AccountController::single(ALICE_KEYPAIR.public_key().clone());
         for validator in validators {
             let view = validator.state.view();
+            assert_eq!(
+                view.world().account_controller(&ALICE_ID),
+                Some(&controller),
+                "the signed root must already own the payer's controller record"
+            );
             let balance = |account| {
                 view.world()
                     .assets()

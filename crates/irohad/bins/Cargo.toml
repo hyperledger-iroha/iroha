@@ -72,6 +72,11 @@ name = "iroha_test_runtime_provider_broker"
 path = "src/bin/iroha_test_runtime_provider_broker.rs"
 required-features = ["test-network-disposable-broker"]
 
+[[bin]]
+name = "iroha_test_amx_crash"
+path = "src/bin/iroha_test_amx_crash.rs"
+required-features = ["test-network-disposable-broker"]
+
 [dependencies]
 irohad_lib = { path = "..", default-features = false }
 iroha_core = { workspace = true, default-features = false }

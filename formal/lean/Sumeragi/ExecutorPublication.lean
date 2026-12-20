@@ -35,8 +35,8 @@ structure Owner where
   witness : Option Nat
   historical : Bool
 
-/-- Before a pending commit exists the worker checks two live fields in
-addition to all four fields checked by PendingCommit::matches. -/
+/-- Preparation checks the live block and result digests. A pending archive
+retry instead checks the allocation shared by the event and published frame. -/
 def liveMatches (o : Owner) (d : Decision) : Bool :=
   o.blockHash == d.qc.fields.value.blockHash && o.result == d.qc.fields.value.result &&
     o.original == d
@@ -75,7 +75,9 @@ structure Archive where
   isolated : Bool
   contextError : Option Refusal
   transportError : Option Refusal
-  /-- None also represents an absent optional archive destination. -/
+  /-- None also represents an absent optional archive destination. A failed
+  final flush of the context and its proof transport is also a capture failure:
+  the worker reports it for retry and never completes the height. -/
   captureError : Option Failure
   deriving DecidableEq, Repr
 
@@ -150,7 +152,9 @@ private def preparePublication (o : Owner) (i : Inputs) (already : Bool) : Resul
 def commit (o : Owner) (p : Phase) (i : Inputs) (d : Decision) : Result :=
   match p with
   | .recovery => refuse .recovery .recovery
-  | .pending => if o.original == d then finish o i.archive else refuse .pending .retry
+  | .pending =>
+    if o.original == d && o.committed == o.frame.id then finish o i.archive
+    else refuse .pending .retry
   | .unprepared => refuse .unprepared .retry
   | .published => if liveMatches o d then {phase := .published, reply := .ok o.config}
                   else refuse .published .retry
@@ -202,19 +206,19 @@ private theorem prepare_iff (o : Owner) (i : Inputs) (already : Bool) (cfg : Nat
         simp [good.1,good.2,pool,failed,finalize_iff]
 
 /-- Every successful return names the original exact QC and configuration.
-A pending retry needs only capture, a published retry needs neither side effect,
+A pending retry needs the shared frame and capture, a published retry needs neither side effect,
 and a first publication needs the original shared owner and State visibility. -/
 theorem commit_iff (o : Owner) (p : Phase) (i : Inputs) (d : Decision) (cfg : Nat) :
     (commit o p i d).reply = .ok cfg ↔ o.original = d ∧ o.config = cfg ∧
       match p with
       | .recovery | .unprepared => False
-      | .pending => Captured o i.archive
+      | .pending => o.committed = o.frame.id ∧ Captured o i.archive
       | .published => liveMatches o d = true
       | .prepared already => liveMatches o d = true ∧ Custody o i ∧ Metadata o i already ∧
           i.visibility = .published ∧ Captured o i.archive := by
   cases p <;> by_cases same : o.original = d <;>
-    simp [commit,same,failed,finish_iff,liveMatches,and_assoc,and_left_comm,and_comm]
-  all_goals split <;> simp_all [failed,prepare_iff,and_assoc,and_left_comm,and_comm]
+    simp [commit,same,failed,liveMatches,and_assoc,and_left_comm,and_comm]
+  all_goals split <;> simp_all [failed,finish_iff,prepare_iff,and_assoc,and_left_comm,and_comm]
 
 /-- The native entry point first checks admission of both retained byte
 owners. A stopped request/reply channel cannot return a successful config. -/
@@ -271,7 +275,7 @@ theorem archiveRetry (o : Owner) (i later : Inputs) (already : Bool) (failure : 
     (∀ next, commit o .published next o.original = {phase := .published,reply := .ok o.config}) := by
   have captured := (capture_iff o later.archive).mpr ready
   rw [preparedStep o i o.original already matched held metadata]
-  simp [commit,matched,expose,visible,finish,blocked,captured,refuse]
+  simp [commit,matched,expose,visible,finish,blocked,captured,refuse,held.1]
   intro other changed
   simp [Ne.symm changed,Failure.reply]
 
@@ -395,6 +399,7 @@ private def publicationControls : Prop :=
   count o .notifications (.prepared false) calls = 1 ∧
   (commit o (.prepared true) j d).reply = .deferred r ∧
   (commit o .pending i wrong).reply = .retryable ∧
+  (commit {o with committed := 35} .pending i d).reply = .retryable ∧
   (commit o .pending {i with archive := {a with tip := some (9,58)}} d).phase = .pending ∧
   (commit o .pending i d).reply = .ok 7 ∧
   (commit {o with committed := 35} (.prepared true) i d).phase = .recovery ∧
@@ -403,7 +408,7 @@ private def publicationControls : Prop :=
   (commit o .recovery i d).reply = .recoveryRequired
 
 example : publicationControls := by
-  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
+  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
 
 def rustRules : List (String × String) := [
   ("executorAdmission", r#"fn require_body_admission(
@@ -436,11 +441,15 @@ def rustRules : List (String × String) := [
                 ))
             })
     }"#),
-  ("executorPending", r#"fn matches(&self, block: &AvailableBody, qc: &Qc) -> bool {
-        self.header == *block.header()
-            && self.availability == *block.availability()
-            && self.source == *block.source()
-            && self.qc == *qc
+  ("executorPending", r#"fn matches(&self, live: Option<&Live<'_>>, block: &AvailableBody, qc: &Qc) -> bool {
+        live.is_some_and(|live| {
+            live.header == *block.header()
+                && live.availability == *block.availability()
+                && live.source == *block.source()
+                && matches!(&live.phase, PublicationPhase::Published { staged, qc: original, .. }
+                    if original == qc && iroha_data_model::block::SharedSignedBlock::ptr_eq(
+                        &self.event_block, &staged.executed))
+        })
     }"#),
   ("executorWorkerCommit", r#"fn commit(
         &mut self,
@@ -489,7 +498,7 @@ def rustRules : List (String × String) := [
         ) -> crate::state::StatePublicationOutcome,
     ) -> Result<AppliedConfig, PublicationError> {
         if let Some(pending) = &self.pending_commit {
-            if !pending.matches(block, qc) {
+            if !pending.matches(self.live.as_ref(), block, qc) {
                 return Err("another committed decision is awaiting archive capture".into());
             }
             return self.finish_commit();
@@ -546,6 +555,13 @@ def rustRules : List (String × String) := [
             .overlay
             .as_mut()
             .ok_or("prepared publication lost its original overlay")?;
+        // A startup execution may predate Queue attachment. Capture its first attached
+        // owner before metadata finalization and retain it until archive completion.
+        if (state_events.is_none() && live.publication_queue.is_none())
+            || cfg!(all(test, sumeragi_core_mutation = "HC871"))
+        {
+            live.publication_queue.clone_from(&self.queue);
+        }
         if state_events.is_none() {
             // A normal authorization refusal retains the same original and can retry
             // after append. Metadata finalization itself is one-shot and may unwind.
@@ -591,8 +607,8 @@ def rustRules : List (String × String) := [
             );
         }
         self.recovery = Some("publishing original State; recovery required on failure".into());
-        let fees = self
-            .queue
+        let fees = live
+            .publication_queue
             .as_deref()
             .map(|queue| (queue, hashes.as_slice()));
         match publish(overlay, fees) {
@@ -634,17 +650,11 @@ def rustRules : List (String × String) := [
                 .native_contexts
                 .take()
                 .expect("original preapply context projection"),
-            header: live.header.clone(),
-            availability: live.availability.clone(),
-            source: live.source.clone(),
-            qc: qc.clone(),
             state_hash: committed.as_ref().hash(),
-            next: live.applied_config.clone(),
+            queue: live.publication_queue.take(),
             hashes,
-            events: std::mem::take(&mut live.events)
-                .into_iter()
-                .chain(state_events)
-                .collect(),
+            events: std::mem::take(&mut live.events),
+            state_events,
         });
         live.phase = PublicationPhase::Published {
             staged,
@@ -659,80 +669,99 @@ def rustRules : List (String × String) := [
             .pending_commit
             .as_ref()
             .ok_or_else(|| "no committed decision is awaiting completion".to_owned())?;
+        let live = self
+            .live
+            .as_ref()
+            .expect("published execution pinned by pending commit");
+        let height = live.height;
+        let block_hash = live.block_hash;
         let capture = (|| -> Result<(), PublicationError> {
             let view = self.state.view();
-            let height = u64::try_from(view.height()).map_err(|_| "State height exceeds u64")?;
-            if height != pending.header.height
-                || view.latest_block_hash() != Some(pending.state_hash)
-            {
+            let current = u64::try_from(view.height()).map_err(|_| "State height exceeds u64")?;
+            if current != height || view.latest_block_hash() != Some(pending.state_hash) {
                 return Err("State changed while committed archive capture was pending".into());
             }
-            self.context
-                .native_context_archive
-                .publish(&pending.native_contexts)
-                .map_err(|error| {
-                    // The complete original projection was already admitted before State
-                    // publication. This path borrows those bytes and performs only namespace
-                    // and immutable I/O checks; it has no allocation release source to invent.
-                    if self
-                        .context
+            // The context precedes the proof transport that refers to it; one flush then makes
+            // both durable before this height completes.
+            iroha_fs::durable_commit(
+                || -> Result<(), PublicationError> {
+                    self.context
                         .native_context_archive
-                        .retains_isolated_fastpq_source()
+                        .publish(&pending.native_contexts)
+                        .map_err(|error| {
+                            // The complete original projection was already admitted before State
+                            // publication. This path borrows those bytes and performs only namespace
+                            // and immutable I/O checks; it has no allocation release source to invent.
+                            if self
+                                .context
+                                .native_context_archive
+                                .retains_isolated_fastpq_source()
+                            {
+                                PublicationError::Deferred(
+                                    super::driver::traits::PublicationDeferral::IsolatedSourceTransport(
+                                        error,
+                                    ),
+                                )
+                            } else {
+                                PublicationError::from(format!(
+                                    "original native context archive publication failed: {error}"
+                                ))
+                            }
+                        })?;
+                    // Startup replay re-derives already certified history: its optional proof transport
+                    // was captured, or refused, by forward execution. Only an isolated FASTPQ replay
+                    // exists to produce that transport.
+                    let transport = pending.telemetry_origin
+                        != CommitTelemetryOrigin::HistoricalReplay
+                        || self
+                            .context
+                            .native_context_archive
+                            .retains_isolated_fastpq_source();
+                    if transport
+                        && let Err(error) = self
+                            .context
+                            .native_context_archive
+                            .publish_fastpq_source(self.state.kura(), &pending.native_contexts)
                     {
-                        PublicationError::Deferred(
-                            super::driver::traits::PublicationDeferral::IsolatedSourceTransport(
-                                error,
-                            ),
-                        )
-                    } else {
-                        PublicationError::from(format!(
-                            "original native context archive publication failed: {error}"
-                        ))
+                        if self
+                            .context
+                            .native_context_archive
+                            .retains_isolated_fastpq_source()
+                        {
+                            // PendingCommit retains the exact original charged tape. Only
+                            // this isolated destination may defer its local completion.
+                            return Err(PublicationError::Deferred(
+                                super::driver::traits::PublicationDeferral::IsolatedSourceTransport(
+                                    error,
+                                ),
+                            ));
+                        }
+                        // Optional proof transport cannot strand mandatory native publication.
+                        // Missing transport remains unresolved at this exact certified source;
+                        // no outbox cursor or proof acknowledgement is emitted here.
+                        iroha_logger::warn!(%error, height, "FASTPQ source transport remains unresolved");
                     }
-                })?;
-            // Startup replay re-derives already certified history: its optional proof transport
-            // was captured, or refused, by forward execution. Only an isolated FASTPQ replay
-            // exists to produce that transport.
-            let transport = pending.telemetry_origin != CommitTelemetryOrigin::HistoricalReplay
-                || self
-                    .context
-                    .native_context_archive
-                    .retains_isolated_fastpq_source();
-            if transport
-                && let Err(error) = self
-                    .context
-                    .native_context_archive
-                    .publish_fastpq_source(self.state.kura(), &pending.native_contexts)
-            {
-                if self
-                    .context
-                    .native_context_archive
-                    .retains_isolated_fastpq_source()
-                {
-                    // PendingCommit retains the exact original charged tape. Only
-                    // this isolated destination may defer its local completion.
-                    return Err(PublicationError::Deferred(
-                        super::driver::traits::PublicationDeferral::IsolatedSourceTransport(error),
-                    ));
-                }
-                // Optional proof transport cannot strand mandatory native publication.
-                // Missing transport remains unresolved at this exact certified source;
-                // no outbox cursor or proof acknowledgement is emitted here.
-                iroha_logger::warn!(%error, height, "FASTPQ source transport remains unresolved");
-            }
+                    Ok(())
+                },
+                |error| {
+                    PublicationError::from(format!(
+                        "committed native context flush failed: {error}"
+                    ))
+                },
+            )?;
             if let Some(archives) = &self.archives {
                 archives.capture(&view)?;
             }
             Ok(())
         })();
         capture?;
+        let next = live.applied_config.clone();
         let pending = self
             .pending_commit
             .take()
             .ok_or_else(|| "committed completion disappeared".to_owned())?;
-        let height = pending.header.height;
         self.completed_replay = None;
-        self.applied = (height, pending.qc.block_hash);
+        self.applied = (height, block_hash);
         self.cancel_proposal_reads();
         self.proposal_decode = None;
         self.assembly_parent_service = None;
@@ -741,16 +770,19 @@ def rustRules : List (String × String) := [
             .publish(height, pending.state_hash);
         self.results
             .retain(|_, (source, _)| source.height() > height);
-        if let Some(queue) = &self.queue {
-            queue.remove_committed_hashes_with_state(pending.hashes, &self.state);
+        if let Some(queue) = &pending.queue {
+            queue.remove_committed_hashes_with_state(
+                pending.hashes.as_slice().iter().copied(),
+                self.state,
+            );
         }
         self.admit_scheduled(height.saturating_add(1));
         self.admit_scheduled(height.saturating_add(2));
         self.state.publish_c10_event_block(pending.event_block);
-        for event in pending.events {
+        for event in pending.events.into_iter().chain(pending.state_events) {
             let _ = self.context.events.send(event);
         }
-        Ok(pending.next)
+        Ok(next)
     }"#),
   ("executorDispatch", r#"Request::Commit(block, qc, reply) => {
                 let _ = reply.send(self.commit(&block, &qc));

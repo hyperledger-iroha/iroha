@@ -315,6 +315,7 @@
    "fields": [
     {"field": "private_settlement_governance", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_pools", "protocols": ["atomic_settlement"]},
+    {"field": "private_settlement_padding", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_roots", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_nullifiers", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_outputs", "protocols": ["atomic_settlement"]},
@@ -387,7 +388,7 @@
   },
   {
    "id": "race",
-   "title": "RaceV1 and classed RaceV1 execution proofs",
+   "title": "RaceV1 proofs and Stock replay",
    "value_bearing": true,
    "pool": {
     "boundary": "transparent_custody",
@@ -488,9 +489,14 @@
      },
      "correction": {
       "status": "defined",
-      "statement": "A staked session cannot open under an unqualified proof profile, so no stake is held under a relation that is known to need correction.",
+      "statement": "Joining with a stake or resources requires a qualified execution profile. An unqualified profile cannot debit the wallet.",
       "sites": [
-       {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "symbol": "pub const fn race_profile_is_qualified_v1() -> bool {"}
+       {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "symbol": "pub const fn race_profile_is_qualified_v1() -> bool {"},
+       {
+        "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+        "symbol": "if (!session.stake.is_zero() || !self.resources.is_empty()) && !profile.qualified {",
+        "within": "impl Execute for JoinGameSessionV1 {"
+       }
       ],
       "tests": [
        {
@@ -1336,7 +1342,7 @@
        {
         "path": "crates/iroha_core/src/state.rs",
         "symbol": "return Err(PrivateSettlementGlobalStateErrorV1::Conflict);",
-        "within": "pub(crate) fn rotate_private_settlement_pool_policy_v1("
+        "within": "pub(crate) fn rotate_padded_private_settlement_pool_policy_v1("
        }
       ],
       "tests": [
@@ -1351,6 +1357,12 @@
         "test": "active_prepare_registration_blocks_pool_policy_rotation",
         "status": "existing",
         "shows": "A registered bundle blocks a policy rotation of its pool."
+       },
+       {
+        "path": "crates/iroha_core/src/private_settlement/sidecar_store/admission_padding_mask_tests.rs",
+        "test": "private_settlement_padding_rotation_keeps_archive_and_refusals_are_atomic",
+        "status": "existing",
+        "shows": "Rotation retains the prior padding class and refuses a stale predecessor or excluded class without changing the pool root."
        }
       ]
      },
@@ -4840,6 +4852,7 @@
    "id": "atomic_settlement.pool_activation",
    "protocol": "atomic_settlement",
    "operation": "private_settlement::ActivatePrivateSettlementPoolV1",
+   "also_operations": ["private_settlement::ActivatePaddedPrivateSettlementPoolV1"],
    "class": "private_issuance",
    "summary": "Governance activates a settlement pool on one route with an asset-binding commitment, an audit policy and initial commitments.",
    "effect_status": "gated",
@@ -4851,6 +4864,11 @@
      {
       "path": "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs",
       "symbol": "pub(super) fn ensure_privacy_governance("
+     },
+     {
+      "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
+      "symbol": "super::privacy::ensure_privacy_governance(authority, state_transaction)?;",
+      "within": "impl Execute for ActivatePaddedPrivateSettlementPoolV1 {"
      }
     ]
    },
@@ -4865,6 +4883,11 @@
        "path": "crates/iroha_core/src/private_settlement/global_state.rs",
        "symbol": "Err(PrivateSettlementGlobalStateErrorV1::Substitution)",
        "within": "pub fn plan_private_settlement_pool_bootstrap_v1("
+      },
+      {
+       "path": "crates/iroha_core/src/state.rs",
+       "symbol": "self.check_private_settlement_padding_retry_v1(pool_key, incoming, class)?;",
+       "within": "pub(crate) fn bootstrap_padded_private_settlement_pool_v1("
       }
      ],
      "does_not_establish": ["proof_soundness"]
@@ -4920,6 +4943,21 @@
        ]
       },
       {
+       "path": "crates/iroha_core/src/state.rs",
+       "within": "pub(crate) fn bootstrap_padded_private_settlement_pool_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
        "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
        "within": "impl Execute for FinalizeAtomicPrivateSettlementV1 {",
        "forbidden": [
@@ -4955,6 +4993,12 @@
      "test": "policy_rotation_rejects_stale_rollback_and_asset_substitution_without_mutation",
      "status": "existing",
      "shows": "A rotation that is stale, rolls back or substitutes the asset binding is refused without a write."
+    },
+    {
+     "path": "crates/iroha_core/src/private_settlement/sidecar_store/admission_padding_mask_tests.rs",
+     "test": "private_settlement_padding_activation_at_boundary_and_exact_retry",
+     "status": "existing",
+     "shows": "After the selection changes, the classified writer accepts an exact retry and rejects substitution of the padding class."
     }
    ],
    "defects": ["D-SETTLEMENT-GENESIS-COMMITMENTS-UNBOUNDED"]
@@ -5066,6 +5110,21 @@
       {
        "path": "crates/iroha_core/src/state.rs",
        "within": "pub(crate) fn bootstrap_private_settlement_pool_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state.rs",
+       "within": "pub(crate) fn bootstrap_padded_private_settlement_pool_v1(",
        "forbidden": [
         "execute_verified_",
         "withdraw_numeric_asset",
@@ -5311,6 +5370,21 @@
       {
        "path": "crates/iroha_core/src/state.rs",
        "within": "pub(crate) fn bootstrap_private_settlement_pool_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state.rs",
+       "within": "pub(crate) fn bootstrap_padded_private_settlement_pool_v1(",
        "forbidden": [
         "execute_verified_",
         "withdraw_numeric_asset",
@@ -5677,6 +5751,21 @@
       {
        "path": "crates/iroha_core/src/state.rs",
        "within": "pub(crate) fn bootstrap_private_settlement_pool_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state.rs",
+       "within": "pub(crate) fn bootstrap_padded_private_settlement_pool_v1(",
        "forbidden": [
         "execute_verified_",
         "withdraw_numeric_asset",
@@ -6346,7 +6435,7 @@
    "protocol": "race",
    "operation": "game::SettleGameSessionV1",
    "class": "settlement",
-   "summary": "A RaceV1 execution proof of a session's history selects the winners; the session's escrowed stakes are paid to them, or refunded to every participant when no winner is named.",
+   "summary": "A RaceV1 proof or replay of authenticated Stock history determines the outcome. Winners share the session liability. With no winner, each participant receives a refund. Funding requires profile qualification.",
    "effect_status": "gated",
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1"},
    "authorized_issuance_source": {
@@ -6396,9 +6485,14 @@
     {
      "kind": "authorized_source",
      "status": "enforced",
-     "statement": "Staked sessions are refused at open while the compiled proof profile is unqualified.",
+     "statement": "An unqualified execution profile refuses funded entry at join.",
      "sites": [
-      {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "symbol": "pub const fn race_profile_is_qualified_v1() -> bool {"}
+      {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "symbol": "pub const fn race_profile_is_qualified_v1() -> bool {"},
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+       "symbol": "if (!session.stake.is_zero() || !self.resources.is_empty()) && !profile.qualified {",
+       "within": "impl Execute for JoinGameSessionV1 {"
+      }
      ],
      "does_not_establish": ["proof_soundness"],
      "tests": [
@@ -6432,6 +6526,12 @@
      "test": "rejected_transaction_rolls_back_prior_game_claim_balances_awards_and_events",
      "status": "existing",
      "shows": "A rejected transaction rolls back claim balances, awards and events."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+     "test": "stock_nonparticipant_settles_forced_dnf_from_genesis_or_signed_frontier",
+     "status": "existing",
+     "shows": "An unfunded Stock settlement rejects a changed source and a second settlement. This does not exercise the RaceV1 verifier or a funded payout."
     }
    ],
    "defects": ["D-GAME-SETTLEMENT-NO-PROOF-TEST"]
@@ -7504,8 +7604,16 @@
    "reason": "administrative",
    "note": "A governed record of a key, policy, profile, issuer, parameter set or lifecycle state. It creates, moves and locks no unit."
   },
-  "soracloud::RunSoracloudFheJob": {"value_bearing": false, "reason": "refused_no_value", "note": "Refused for every input before any effect."},
-  "soracloud::RecordSoracloudDecryptionRequest": {"value_bearing": false, "reason": "refused_no_value", "note": "Refused for every input before any effect."},
+  "soracloud::RunSoracloudFheJob": {
+   "value_bearing": false,
+   "reason": "record_without_units",
+   "note": "A Taira test job can update a ciphertext and its audit record without creating, moving or locking units."
+  },
+  "soracloud::RecordSoracloudDecryptionRequest": {
+   "value_bearing": false,
+   "reason": "record_without_units",
+   "note": "An authorized Taira request records an audit event without creating, moving or locking units."
+  },
   "verifying_keys::RegisterVerifyingKey": {
    "value_bearing": false,
    "reason": "administrative",
@@ -7689,10 +7797,16 @@
    ]
   },
   "private_settlement::ActivatePrivateSettlementPoolV1": {"value_bearing": true, "effects": ["atomic_settlement.pool_activation"]},
+  "private_settlement::ActivatePaddedPrivateSettlementPoolV1": {"value_bearing": true, "effects": ["atomic_settlement.pool_activation"]},
   "private_settlement::RotatePrivateSettlementPoolPolicyV1": {
    "value_bearing": false,
    "reason": "policy_only",
    "note": "Rotates the audit policy and key epoch of a pool without resetting its frontier or replay state; recorded under the exits of atomic_settlement."
+  },
+  "private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1": {
+   "value_bearing": false,
+   "reason": "policy_only",
+   "note": "Rotates the audit policy and binds the padding class to the new revision without resetting the pool frontier or replay state."
   },
   "private_settlement::RegisterAtomicPrivateSettlementPrepareV1": {"value_bearing": true, "effects": ["atomic_settlement.prepare"]},
   "private_settlement::AbortAtomicPrivateSettlementV1": {"value_bearing": true, "effects": ["atomic_settlement.abort"]},
@@ -8021,7 +8135,7 @@
    "owner": ["P.2", "P.20"],
    "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
    "symbol": ".bootstrap_private_settlement_pool_v1(projection, &self.initial_commitments)",
-   "line": 44,
+   "line": 45,
    "summary": "A settlement pool is activated with initial commitments chosen by governance. Their hidden value is bound only by an opaque asset-binding commitment; no public figure or committed allowance bounds it.",
    "required": "State the issuance source of a settlement pool and how its initial commitments are funded."
   },
@@ -8084,8 +8198,8 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
    "symbol": "crate::execution_proofs::verify_game_proof_for_history_v1(",
    "within": "impl Execute for SettleGameSessionV1 {",
-   "line": 1222,
-   "summary": "No test settles a game session with a proof, real or forced. Staked sessions are refused at open while the compiled profile is unqualified, so only unfunded sessions settle today.",
+   "line": 1296,
+   "summary": "No test settles a session through the history-bound RaceV1 verifier with a real or forced proof. Stock uses public replay. An unqualified profile refuses funding at join.",
    "required": "B.3 delivers the RaceV1 relation on the shared backend with settlement tests, including a forced-success verifier showing that a wrong outcome pays at most the session liability."
   },
   {
@@ -8113,8 +8227,8 @@
  "summary": {
   "protocols": 26,
   "value_bearing_protocols": 12,
-  "operations": 100,
-  "value_bearing_operations": 23,
+  "operations": 102,
+  "value_bearing_operations": 24,
   "effects": 37,
   "effects_by_class": {
    "deposit": 6,
@@ -8127,7 +8241,7 @@
   },
   "effects_by_status": {"absent": 3, "gated": 9, "implemented": 22, "unreachable": 3},
   "invariants_by_status": {"enforced": 101, "enforced_by_absence": 10, "not_applicable": 2, "not_enforced": 13},
-  "cited_tests": 85,
+  "cited_tests": 87,
   "added_tests": 20,
   "defects": 16,
   "suspension_switches": 0

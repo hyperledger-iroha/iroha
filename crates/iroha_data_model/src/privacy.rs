@@ -176,8 +176,10 @@ pub const PRIVACY_ZK_ACE_MAX_POLICIES_V1: usize = 4_096;
 pub const TAIRA_PRIVACY_PROOF_ENVELOPE_METADATA_ALLOWANCE_BYTES_V1: u32 = 512;
 /// Maximum encoded bytes admitted for one Taira privacy action.
 ///
-/// The complete canonical envelope carries one ceiling proof, the bounded whole statement
+/// The canonical inline envelope carries one ceiling proof, the bounded whole statement
 /// (including encrypted outputs), and 512 bytes for fixed identifiers and Norito framing.
+/// Direct X.509 submissions charge the request frame and raw proof against this limit.
+/// Their signed attachment descriptor counts toward the required transaction context.
 /// The signed transaction independently remains bounded by its 10 MiB aggregate cap. The
 /// 1 MiB between the proof ceiling and that cap holds the required context of a ceiling-proof
 /// transaction: up to the committed `max_signatures` signers of any supported algorithm with

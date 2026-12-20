@@ -15,6 +15,17 @@ include!("tests/part_04.rs");
 include!("tests/part_05.rs");
 include!("tests/part_06.rs");
 
+#[path = "tests/availability.rs"]
+mod availability_tests;
+#[path = "tests/readiness.rs"]
+mod readiness_tests;
+#[cfg(unix)]
+#[path = "tests/rolling_preseed.rs"]
+mod rolling_preseed_tests;
+#[path = "tests/wait.rs"]
+mod wait_tests;
+use readiness_tests::mock_commit_app_status;
+
 #[test]
 fn config_set_token_file_is_exclusive_and_command_local() {
     use clap::{Parser as _, error::ErrorKind};
@@ -280,4 +291,56 @@ fn prepared_inrou_deployment_signer_must_bind_the_transaction_authority() {
             .to_string(),
         "prepared Inrou authority must be single-signatory"
     );
+}
+
+#[test]
+fn inrou_lease_projection_checks_current_terms_and_replenishment() {
+    let (dir, _) = service_fixture("inrou_lease_projection", InitTemplate::HttpService);
+    prepare_http_service_bundle(&dir, "upgrade");
+    let mut response =
+        mock_prior_service_status(&dir, &mock_control_plane_status_payload(&["echo_console"]));
+    let bundle = availability_tests::advertise_fixture(
+        &dir,
+        &soracloud_fixture_key_pair(0x3F),
+        &mut response,
+    );
+    let (_, snapshot) = decode_network_control_plane_snapshot(&response).unwrap();
+    let original = &snapshot.services[0];
+    lease_projection::check_upgrade(original, &bundle).unwrap();
+
+    let mut changed = bundle.clone();
+    changed.service.economics.egress_price_per_mib = "314159".parse().unwrap();
+    let error = lease_projection::check_upgrade(original, &changed).unwrap_err();
+    assert!(error.to_string().contains("unit prices"), "{error}");
+    let mut stale = original.clone();
+    let expiry = stale
+        .service_lease
+        .as_ref()
+        .unwrap()
+        .authoritative_state
+        .lease_expires_height;
+    stale.inrou_requirements.as_mut().unwrap().block_height = expiry - 2;
+    lease_projection::check_upgrade(&stale, &bundle).expect("one usable block remains");
+    for height in [expiry - 1, expiry] {
+        stale.inrou_requirements.as_mut().unwrap().block_height = height;
+        let error = lease_projection::check_upgrade(&stale, &bundle).unwrap_err();
+        assert!(error.to_string().contains("lapsed"), "{error}");
+    }
+    stale.inrou_requirements.as_mut().unwrap().block_height = u64::MAX;
+    let error = lease_projection::check_upgrade(&stale, &bundle).unwrap_err();
+    assert!(error.to_string().contains("next block height"), "{error}");
+
+    let mut depleted = original.clone();
+    let lease = &mut depleted.service_lease.as_mut().unwrap().authoritative_state;
+    lease.status = SoraServiceLeaseStatusV1::Exhausted;
+    lease.prepaid_runtime_balance = "0.000000001".parse().unwrap();
+    lease_projection::check_upgrade(&depleted, &bundle).expect("cumulative terms restore quota");
+    depleted
+        .service_lease
+        .as_mut()
+        .unwrap()
+        .authoritative_state
+        .status = SoraServiceLeaseStatusV1::Suspended;
+    let error = lease_projection::check_upgrade(&depleted, &bundle).unwrap_err();
+    assert!(error.to_string().contains("active lease"), "{error}");
 }

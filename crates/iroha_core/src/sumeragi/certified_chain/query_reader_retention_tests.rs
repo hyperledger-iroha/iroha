@@ -130,7 +130,12 @@ fn staged_schedule_custody_covers_maximum_committees_and_checks_spare_backing() 
     schedule_custody::check_epoch(&epoch).unwrap();
     schedule_custody::check_outcome(&outcome).unwrap();
     schedule_custody::check_prefix(&prefix).unwrap();
-    assert!(retained_schedule_bytes().unwrap() >= 17 * maximum + 2 * prefix.retained_slot_bytes());
+    let schedules = schedule_custody::retained_schedule_bytes().unwrap();
+    assert!(schedules >= 17 * maximum + 2 * prefix.retained_slot_bytes());
+    assert_eq!(
+        native_finality_metadata_bytes().unwrap(),
+        schedules + 2 * native_finality_authority_bytes().unwrap()
+    );
     let mut extra = Vec::with_capacity(32);
     extra.extend(entries);
     let oversized = ConsensusSchedule::from_owned_entries(extra).unwrap();
@@ -161,7 +166,7 @@ fn staged_schedule_custody_covers_maximum_committees_and_checks_spare_backing() 
 }
 
 #[test]
-fn staged_boundary_custody_checks_successor_and_frozen_committee_independently() {
+fn projected_schedules_check_spare_capacity_in_every_committee() {
     use crate::sumeragi::schedule::{ChainParamsRecord, ScheduleOutcome, ScheduledConfig};
     use iroha_data_model::{
         nexus::{ValidatorCommitteePreparationV1, ValidatorElectionPolicyV1},
@@ -250,21 +255,36 @@ fn staged_boundary_custody_checks_successor_and_frozen_committee_independently()
     let decoded: ScheduleOutcome = norito::decode_canonical(&wire).unwrap();
     assert_eq!(decoded, original);
     schedule_custody::check_outcome(&decoded).unwrap();
-    for frozen in [false, true] {
-        let mut oversized = decoded.clone();
-        let boundary = oversized.boundary.as_mut().unwrap();
-        let members = if frozen {
-            &mut boundary.preparation.as_mut().unwrap().committee
-        } else {
-            &mut boundary.next.committee
+    let maximum = maximum_committee_bytes().unwrap();
+    for position in 0..5 {
+        let mut changed = decoded.clone();
+        let boundary = changed.boundary.as_mut().unwrap();
+        let committee = match position {
+            0 => &mut changed.current.committee,
+            1 | 2 => {
+                let slot = if position == 1 {
+                    &mut changed.next
+                } else {
+                    &mut changed.after_next
+                };
+                let ScheduledSlot::Ready(config) = slot else {
+                    panic!("fixture has ready slots")
+                };
+                &mut config.epoch.committee
+            }
+            3 => &mut boundary.next.committee,
+            _ => &mut boundary.preparation.as_mut().unwrap().committee,
         };
-        members[0]
-            .proof_of_possession
-            .reserve_exact(maximum_committee_bytes().unwrap());
-        assert_eq!(oversized, decoded);
-        oversized.validate().unwrap();
+        if position % 2 == 0 {
+            committee
+                .reserve_exact(maximum / std::mem::size_of::<ValidatorCommitteeMemberV1>() + 1);
+        } else {
+            committee[0].proof_of_possession.reserve_exact(maximum);
+        }
+        assert_eq!(changed, decoded);
+        changed.validate().unwrap();
         assert!(matches!(
-            schedule_custody::check_outcome(&oversized),
+            schedule_custody::check_outcome(&changed),
             Err(ExecutionAttemptError::Deferred(_))
         ));
     }

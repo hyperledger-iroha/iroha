@@ -16,18 +16,24 @@ identities. The workflow journal may consume additional ordinals before selectio
 -- Rust: crates/irohad/src/amx_relay.rs::async fn deliver(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn select_carrier_identity_native(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn authorize_new_identity_native(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn advance_native(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn carrier_block(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn carrier_index(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn carrier_evidence(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn verified_outcome(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn outcome(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn check_payload(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn check_authorized_payload(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn authorize_debit(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn sign<'a>(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn dispatch<'a>(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn prepare_dispatch<'a>(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn conservative_dispatch(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn rebind_after_durable_rejected_attempt(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn publish_body(
 -- Rust: crates/iroha/src/workflow/journal.rs::impl TransactionOperationV1 {
 -- Rust: crates/iroha/src/workflow/engine.rs::async fn advance_transaction(
+-- Rust: crates/iroha/src/workflow/engine.rs::async fn dispatch_persisted(
 -- Rust: crates/iroha_data_model/src/sumeragi_finality.rs::pub fn into_genesis_verifier(
 
 namespace Amx.RelayDelivery
@@ -90,8 +96,53 @@ structure Cursor where
   tip : Nat
   deriving DecidableEq, Repr
 
-/-- A selected signature starts without a saved prefix. If the corrected target
-is behind the saved tip, Rust reopens the genesis verifier with zero decisions. -/
+/-- The local checkpoint is inspected first. The status index and the applied tip
+are independent observations. Neither certifies a transaction outcome. -/
+inductive Locator where
+  | located (height : Nat)
+  | absent
+  | unavailable
+  deriving DecidableEq, Repr
+
+inductive Search where
+  | walk (height : Nat) (retryOnMiss : Bool)
+  | identicalRetry
+  | wait
+  deriving DecidableEq, Repr
+
+def search (c : Cursor) (locator : Locator) (applied : Option Nat) : Search :=
+  let resume := if c.tip < c.target then Search.walk c.target false else .wait
+  let discover := if c.tip < c.target then resume else
+    match applied with
+    | some h => if c.tip < h ∧ 2 ≤ h then Search.walk h false else .wait
+    | none => .wait
+  match locator with
+  | .located h => if c.tip < h ∧ 2 ≤ h then .walk h false else discover
+  | .absent => match applied with
+    | some h => if c.tip < h ∧ 2 ≤ h then .walk h true else .identicalRetry
+    | none => resume
+  | .unavailable => discover
+
+/-- Every new read advances the same identity. A missing status cannot spend a
+retry before the uninspected suffix has been checked, even on the last read. -/
+theorem search_advances {c locator applied h retry}
+    (walk : search c locator applied = .walk h retry) :
+    c.tip < h ∧ (retry = true → locator = .absent ∧ applied = some h ∧ 2 ≤ h) := by
+  cases locator <;> cases applied <;> simp only [search] at walk <;> grind
+
+theorem pruned_locator_requires_walk {c : Cursor} {h : Nat} (live : c.tip < h) (nonGenesis : 2 ≤ h) :
+    search c .absent (some h) = .walk h true := by
+  simp [search, live, nonGenesis]
+
+/-- A failed or nonfinal lookup cannot strand the carrier after a completed walk.
+Discovery through the independent tip gives no permission to retransmit. -/
+theorem unavailable_locator_discovers_tip {c : Cursor} {h : Nat} (done : c.target ≤ c.tip)
+    (live : c.tip < h) (nonGenesis : 2 ≤ h) :
+    search c .unavailable (some h) = .walk h false := by
+  simp [search, Nat.not_lt.mpr done, live, nonGenesis]
+
+/-- The general service model also allows a new walk from genesis for a lower hint.
+The ordinary carrier search above only uses the strictly advancing branch. -/
 def extend (c : Cursor) (h : Nat) : Cursor :=
   ⟨h, if c.tip = h then h else if c.tip < h then c.tip+1 else 1⟩
 
@@ -109,6 +160,55 @@ def selected (id : Identity) (n : Nat) (prior : List Identity := []) : State :=
 def AtReceipt (p : Plan) (a : Archive) (s : State) (result : Bool) : Prop :=
   2 ≤ s.cursor.target ∧ s.cursor.tip = s.cursor.target ∧
     evidence p a s.cursor.target s.id = some result
+
+/-- The workflow may be interrupted after the final checkpoint is published.
+Reopen that checkpoint under the original genesis and check the selected carrier
+before consulting a locator or dispatching. A wrong target with no such input can
+be corrected. A matching input without valid execution evidence fails closed. -/
+inductive Recovery where
+  | consult
+  | refuse
+  | terminal (applied : Bool)
+  deriving DecidableEq, Repr
+
+def recover (p : Plan) (a : Archive) (s : State) : Recovery :=
+  if s.id.signedHash ≠ s.id.entryHash then .refuse
+  else if 2 ≤ s.cursor.target ∧ s.cursor.tip = s.cursor.target then
+    match evidence p a s.cursor.target s.id with
+    | some result => .terminal result
+    | none =>
+      if (a s.cursor.target).any (fun r => r.external && r.id == s.id) then .refuse else .consult
+  else .consult
+
+/-- A complete receipt determines the outcome even when status has disappeared.
+Both V1 identity words must agree. Partial progress grants no terminal outcome. -/
+theorem recover_terminal_iff {p a s result} :
+    recover p a s = .terminal result ↔
+      s.id.signedHash = s.id.entryHash ∧ AtReceipt p a s result := by
+  unfold recover AtReceipt
+  split
+  · simp_all
+  · split
+    · cases he : evidence p a s.cursor.target s.id with
+      | some value => simp_all
+      | none => simp_all; split <;> simp
+    · simp_all
+
+/-- Publication for one authenticated step of the carrier walk. Stop at the
+first matching external input even if the untrusted locator points higher. -/
+def checkpoint (a : Archive) (id : Identity) (hint height : Nat) : Cursor :=
+  if 2 ≤ height ∧ height < hint ∧ (a height).any (fun r => r.external && r.id == id)
+  then ⟨height, height⟩ else ⟨hint, height⟩
+
+theorem earlier_execution_survives {p a} {s : State} {hint height result}
+    (same : s.id.signedHash = s.id.entryHash) (lo : 2 ≤ height) (early : height < hint)
+    (execution : evidence p a height s.id = some result) :
+    recover p a {s with cursor := checkpoint a s.id hint height} = .terminal result := by
+  obtain ⟨r,mem,ext,eq,_⟩ := evidence_origin execution
+  have hit : (a height).any (fun r => r.external && r.id == s.id) = true :=
+    List.any_eq_true.mpr ⟨r,mem,by simp [ext,eq]⟩
+  rw [recover_terminal_iff]
+  simp [AtReceipt,checkpoint,lo,early,hit,same,execution]
 
 /-- These two numbers stand for the complete independently selected debit approval
 and relay identity. The height is the authenticated destination cut, taken from
@@ -434,6 +534,24 @@ private def carrier (id : Identity) (ok : Bool) : Row :=
   ⟨true, id, some 7, 4, some [30], true, true, true, ok⟩
 private def blocks : Archive := fun h =>
   if h = 3 then [carrier firstId false] else if h = 5 then [carrier nextId true] else []
+
+theorem recovery_controls :
+    let s := { selected nextId 2 [firstId] with cursor := ⟨5,5⟩ }
+    recover route blocks s = .terminal true ∧
+    recover route blocks { selected firstId 1 with cursor := ⟨3,3⟩ } = .terminal false ∧
+    recover route blocks { s with cursor := ⟨5,4⟩ } = .consult ∧
+    recover route blocks { s with cursor := ⟨3,3⟩ } = .consult ∧
+    recover route blocks { s with id := ⟨1,2⟩ } = .refuse ∧
+    recover {route with instruction := 31} blocks s = .refuse := by decide
+
+theorem interrupted_search_controls :
+    search ⟨11,4⟩ .absent (some 5) = .walk 5 true ∧
+    search ⟨5,4⟩ .unavailable none = .walk 5 false ∧
+    search ⟨5,4⟩ (.located 3) (some 7) = .walk 5 false ∧
+    search ⟨11,5⟩ .absent (some 5) = .identicalRetry ∧
+    search ⟨5,5⟩ .unavailable none = .wait ∧
+    search ⟨5,5⟩ (.located 5) (some 6) = .walk 6 false ∧
+    search ⟨0,0⟩ .unavailable (some 2) = .walk 2 false := by decide
 
 /-- Mutating either identity word, the authenticated source payload or its execution
 evidence cannot authorize a replacement or delivery. -/

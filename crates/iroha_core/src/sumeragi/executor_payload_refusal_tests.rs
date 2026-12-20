@@ -10,8 +10,9 @@ fn original_available_payload_global_archive_cap_is_invalid_inside_wider_scope()
         let mut malformed = original.payload().as_slice().to_vec();
         assert_eq!(&malformed[1..5], &norito::core::MAGIC);
         let limit = norito::core::max_archive_len();
+        let declared = limit.checked_add(1).expect("finite test archive limit");
         let length_offset = 1 + 4 + 1 + 1 + 16 + 1;
-        malformed[length_offset..length_offset + 8].copy_from_slice(&(limit + 1).to_le_bytes());
+        malformed[length_offset..length_offset + 8].copy_from_slice(&declared.to_le_bytes());
         let mut header = original.header().clone();
         header.payload_hash = payload_hash(&**worker.context.crypto.as_ref().unwrap(), &malformed);
         header.payload_len = u32::try_from(malformed.len()).unwrap();
@@ -24,20 +25,20 @@ fn original_available_payload_global_archive_cap_is_invalid_inside_wider_scope()
         norito::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
             || {
-                // The generic view checks the envelope first. The signed-block
-                // decoder checks the declared archive bound in its header preflight.
+                // A borrowed archive must establish that the bytes exist before
+                // its configured cap can supply a local refusal. The signed-block
+                // header independently rejects the oversized declaration.
+                let wire = block.payload().as_slice();
                 assert!(matches!(
-                    norito::core::from_bytes_view(&block.payload().as_slice()[1..]),
+                    norito::core::from_bytes_view(&wire[1..]),
                     Err(norito::Error::LengthMismatch)
                 ));
-                let original_error =
-                    iroha_data_model::block::decode_framed_signed_block(block.payload().as_slice())
-                        .unwrap_err()
-                        .into_error();
+                let error = iroha_data_model::block::decode_framed_signed_block(wire).unwrap_err();
+                assert_eq!(error.kind(), norito::core::DecodeAttemptErrorKind::Invalid);
                 assert!(
-                    matches!(original_error, norito::Error::ArchiveLengthExceeded {
-                    length, limit: actual_limit
-                } if length == limit + 1 && actual_limit == limit)
+                    matches!(error.into_error(), norito::Error::ArchiveLengthExceeded {
+                        length, limit: actual_limit
+                    } if length == declared && actual_limit == limit)
                 );
                 assert!(
                     matches!(

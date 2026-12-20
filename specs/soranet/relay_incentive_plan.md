@@ -5,7 +5,7 @@ summary: SNNet-7 bonding, measurement, and XOR payout architecture for the SoraN
 
 # Relay Incentive & Credits (SNNet-7)
 
-SNNet-7 introduces the first production-ready incentive pipeline for SoraNet relays. The workstream
+SNNet-7 defines the incentive pipeline for SoraNet relays. The workstream
 covers bonding requirements for exits, blinded bandwidth attestations, epoch-level scoring, XOR
 treasury payouts, and the observability story needed for Sora Parliament oversight. This document
 tracks the artefacts implemented in this repository and the follow-up items required to complete
@@ -48,7 +48,7 @@ the roadmap milestone.
 - `tools/soranet-relay/src/incentives.rs` introduces `RelayPerformanceAccumulator`, which deduplicates
   measurement flows, tracks the minimum confidence per epoch, and aggregates verified byte counters.
 - `RelayEpochMetricsV1` captures uptime, bandwidth, and compliance inputs for an epoch. The
-  accumulator finalises these metrics and emits Norito payloads ready for treasury ingestion.
+  relay emits intermediate Norito snapshots for operations. These snapshots carry no payout authority.
 - The relay runtime now feeds blinded bandwidth proofs arriving over QUIC into
   `RelayPerformanceAccumulator` in real time, deduplicating measurements and exposing the live state
   via Prometheus for downstream treasury tooling.
@@ -59,6 +59,165 @@ the roadmap milestone.
   checked before retention, and snapshots move one requested epoch rather than
   cloning every resident epoch. Encoded spool records are capped at 4 MiB.
 
+## Closed epoch acceptance
+
+The treasury accepts one canonical Norito `FinalizedRelayEpochV1` per relay and
+epoch. The implementation is in
+[`finalized.rs`](../../crates/sorafs_orchestrator/src/incentives/finalized.rs).
+Reward configuration requires a nonzero `budget_approval_id` and a separate
+`epoch_policy` containing the approved `chain_id`, checked genesis-derived
+`network_id`, `epoch_secs` (3,600 for the relay), `auditor` public key,
+`measurement_verifiers` (1–64 distinct single-key account IDs) and
+`measurements_per_verifier` (the exact positive number of signed flows each
+account must supply per relay per epoch, with at most 65,536 proofs total). Treasury
+obtains these inputs independently of the reports. The auditor, measurement
+signers and measured relay use distinct identities. Operators must establish
+organizational independence separately.
+
+The budget also specifies a `treasury_account` and 1–65,536 `payout_routes`.
+Each route binds an inclusive `first_epoch` through `last_epoch` interval,
+an exact `bond` (`RelayBondLedgerEntryV1`) and a `beneficiary`. Sort routes by
+relay ID and starting epoch. Intervals for one relay must be disjoint.
+The bond must use the policy asset and already be active at the start of
+the interval. A daemon manifest or command-line argument cannot substitute
+another bond or recipient. The auditor and measurement accounts cannot
+receive payouts or act as treasury.
+
+`iroha app sorafs incentives budget-digest --config candidate.json` computes
+a proposal with `budget_approval_id` set to `null` in the input. The result
+is the 32-byte BLAKE3 derive-key hash with context
+`iroha.soranet.relay-reward-budget.v1` over the canonical Norito
+[`RelayRewardBudgetV1`](../../crates/sorafs_orchestrator/src/incentives/approval.rs).
+It covers the epoch and bond policies, scoring parameters, treasury account
+and payout routes. It excludes the digest itself and local `metrics_log_path`.
+
+After Parliament approves the proposal, record that digest in
+`budget_approval_id`. Independently obtain the current approved digest from
+authenticated governance records and pass it in hex as `--approved-budget` to
+`finalize`, `compute`, service `init`, `process`, `record`, `daemon`, `shadow-run`,
+`dispute resolve` and `audit` with scope `budget` or `all`. Never source this
+pin from the candidate configuration or payout state. Offline evidence
+generation and accounting check equality with this pin. Refresh the pin
+and restart the daemon when the approved budget changes.
+
+Measurement clients supply their signed `RelayBandwidthProofV1` records to the
+auditor. The auditor reconciles the full set against the measurement schedule,
+checks uptime and compliance independently, and supplies a
+`RelayEpochEvidenceV1` JSON object with `relay_id` (32 bytes in hex), `epoch`,
+`uptime_seconds`, `compliance` and `proofs`. The auditor signs with the key in
+the client configuration.
+
+```sh
+iroha --config auditor.toml app sorafs incentives finalize \
+  --approved-budget "$APPROVED_BUDGET" \
+  --config reward_config.json --evidence evidence.json --out-dir closed
+```
+
+The command exclusively publishes `closed/relay-<lowercase-hex>-epoch-<n>.to`.
+The signed statement contains the chain, network, approval digest, epoch width,
+closing timestamp and reviewed evidence sorted by measurement ID. The auditor
+signs the 32-byte BLAKE3 derive-key result with context
+`iroha.soranet.finalized-reward-epoch.v1` and the canonical Norito statement
+frame as the input. The reward instruction records this commitment in
+`finalized_epoch_digest`. Input files are bounded to 64 MiB.
+
+For epoch `n`, the Unix interval is `[n * epoch_secs, (n + 1) * epoch_secs)`.
+The signing and accepting clients require the interval to have ended. A
+future signature timestamp or excessive uptime fails admission. Treasury
+verifies the configured auditor signature, matches the bond to the relay and
+checks every signed measurement against its trusted verifier roster, relay,
+epoch and timestamp. It requires 1–65,536 strictly ordered, unique measurement
+IDs, positive sample counts and confidence in 1–1,000. Missing proofs or extra
+proofs from any verifier fail the independently configured schedule. It recomputes bandwidth
+with checked arithmetic and derives the confidence floor and uptime ratio.
+The auditor remains responsible for matching flow IDs to actual assignments,
+identifying selectively substituted samples, actual uptime and the compliance verdict.
+
+`compute`, `service process`, `service record`, `service shadow-run` and
+`service daemon` all require these signed inputs. `record` additionally
+requires `--metrics`, `--bond` and `--beneficiary` to reproduce the exact
+external instruction before exporting or submitting a transfer. Only the
+trusted local ledger is used to restore previously accepted rewards. Batches
+reject duplicate relay epochs before updating the ledger and apply payouts
+in epoch and relay order. A repeated identical daemon report is idempotent.
+A different commitment for an already recorded epoch raises an error. Corrections
+use the dispute process.
+
+### Live submission authority
+
+Governance publishes the active budget as the Global custom parameter
+`soranet_reward_budget_v1`. Its payload is a JSON string containing the
+lowercase hex digest. `RewardConfig::budget_parameter` prepares this value.
+The offline `budget-digest` command prints it as `candidate_parameter` for
+review alongside `candidate_budget_digest`.
+To revoke it, replace the string with `"revoked"`. Absent parameters,
+revocations and different commitments all refuse submission.
+
+`service process` and `service record` with `--submit-transfer` require
+`--approved-budget` plus the following independent evidence.
+
+- `--trusted-checkpoint` supplies a canonical `SumeragiFinalityCheckpoint`
+  retained by the operator. `--checkpoint-blake3` pins the exact bytes using
+  a separately authenticated lowercase hex digest.
+- Repeat `--finality-peer BLS_KEY=URL` for selected validator endpoints.
+  The CLI uses credential-free public clients for these reads. It verifies
+  the contiguous Global prefix from the checkpoint, including committee
+  changes, and requires a fresh challenge-bound quorum at the exact same
+  tip height and block hash. A lagging attestation cannot count toward
+  this quorum. An idle chain can re-attest its existing tip.
+- `--world-snapshot` supplies the complete canonical `WorldStateSnapshotV1`
+  at that tip. The CLI checks the compiled native schema, authenticates the
+  snapshot against the certified block, and verifies the exact
+  `world.parameters` preimage read from the configured treasury client.
+  Any change of tip that invalidates the evidence requires a fresh snapshot.
+
+The ledger retains the accepted height and certified context ID with the
+payout. It rejects a lower height or a conflicting decision at the same
+height, including after a restart. `service init --force` can replace only
+empty state. This check authorizes the CLI at submission time. The ordinary
+transfer instruction itself carries no execution-time budget condition.
+External submitters must independently check current authorization before
+using any offline export.
+
+### Restart and output handling
+
+State writers take an exclusive sidecar lock before reading and atomically
+replace the ledger. The daemon reloads it under the lock on each poll, records
+the approved instructions and a pending export range, then publishes immutable
+files. A restart rechecks the original reports, bonds and beneficiaries against
+that range before filling missing outputs. Existing files must match exactly.
+The daemon clears the pending range durably before archiving any signed input.
+Use separate operator-owned directories for inputs, exports and archives.
+
+An export is an instruction file. Downstream systems must deduplicate by
+network, budget, relay and epoch and retain files while exports are pending.
+Explicit CLI submission requires a treasury client matching the approved
+chain, network and account. Piped instruction input and emit-only mode are
+rejected. For a payable batch both commands obtain the selected fee quote
+and sign the exact transfers before publishing the ledger. The quote must
+match the certified tip's next height and ledger time. The signed TTL is
+bounded by both the configured lifetime and the remaining authorization
+window. A failed preflight leaves the epochs available for processing.
+
+Each submission atomically saves the payout rows, authorization checkpoint
+and an `Unresolved` entry in `submissions` before dispatch. The entry holds
+the signed transaction hash, expiry in Unix milliseconds and half-open
+payout range `[first_payout, end_payout)`. The ledger stores no signed
+transaction bytes. Zero-only batches and offline exports have no submission.
+The CLI submits at most once and records the outcome before printing a
+receipt. `NotDispatched` means the window closed during publication and
+the CLI skipped submission. `Applied`, `Rejected` and `Expired` require
+matching Global state results from the client. An interrupted or ambiguous
+attempt remains `Unresolved`, even after the local expiry time passes.
+
+`iroha app sorafs incentives service submission-status --state <file>`
+reports these local observations and the corresponding nonzero relay
+epochs offline. For an uncertain result, use
+`iroha tx status --hash <transaction_hash> --wait` on the same network.
+The local report is a snapshot and does not update from that query.
+`service reconcile` compares ledger amounts. Neither a missing result
+nor any recorded outcome unlocks an epoch for reissue.
+
 ## Epoch Scoring & Reward Calculation
 
 - `RelayRewardEngine` normalises the metrics using configurable per-mille weights for uptime and
@@ -66,8 +225,8 @@ the roadmap milestone.
   (Norito-friendly XOR payout instructions).
 - The engine clamps bandwidth ratios against a governance-set target and exposes the budget approval
   hash so Parliament can trace payouts back to signed approvals.
-- The orchestrator can persist `RelayEpochMetricsV1` snapshots via the optional
-  `RewardConfig::metrics_log_path`, allowing auditors to replay the scoring pipeline deterministically.
+- The orchestrator can persist reconstructed `RelayEpochMetricsV1` snapshots via the optional
+  `RewardConfig::metrics_log_path` for scoring diagnostics. Retain the signed reports for replay.
   The append-only log contains adjacent canonical V1 frames; replay isolates each complete
   header/padding/payload record and rejects noncanonical, corrupt, or partial trailing records.
   `read_metrics_log(path, MetricsLogReadLimitsV1)` requires positive caller-selected batch limits
@@ -90,14 +249,14 @@ the roadmap milestone.
 - `RelayPayoutService` (`crates/sorafs_orchestrator/src/treasury.rs`) bridges the reward engine with
   `soranet_incentives::RelayPayoutLedger`, records per-epoch payouts, materialises XOR
   transfers, manages `RelayRewardDisputeV1` lifecycles (credit/debit/no-change), and exposes
-  dashboard-ready aggregates for the treasury daemon.【crates/sorafs_orchestrator/src/treasury.rs:1】【crates/iroha_core/src/soranet_incentives.rs:351】
+  dashboard-ready aggregates for the treasury daemon.【crates/sorafs_orchestrator/src/treasury.rs:1】【crates/soranet_incentives/src/lib.rs:351】
 - Operators can now drive the full payout workflow via `iroha app sorafs incentives service <subcommand>`:
-  `init` seeds a Norito state file, `process` records epoch rewards, `record` ingests replayed
+  `init` seeds a JSON state file, `process` records epoch rewards, `record` checks externally prepared
   instructions, `dispute` manages credits/debits, `dashboard` renders live earnings summaries,
-  `daemon` polls a metrics spool to evaluate pending epochs, and `reconcile` compares the recorded
+  `daemon` polls the closed epoch directory, and `reconcile` compares the recorded
   payouts against XOR ledger exports. The CLI calls straight into `RelayPayoutService`, ensuring
   offline tooling stays aligned with the treasury daemon’s ledger rules.【crates/iroha_cli/src/commands/sorafs.rs:1116】
-- The `daemon` subcommand consumes Norito snapshots from `--metrics-dir`, looks up relay metadata
+- The `daemon` subcommand consumes signed reports from `--metrics-dir closed`, looks up relay metadata
   (beneficiary account and bond ledger entry) from a JSON config, emits reward/transfer instructions
   into caller-provided directories, and optionally archives processed snapshots. A minimal config
   looks like:
@@ -129,14 +288,14 @@ the roadmap milestone.
   - `soranet_reward_base_payout_nanos` (gauge capturing the configured XOR base payout per epoch)
 - Snapshots of the running accumulator are persisted in Norito-encoded
   `RelayEpochMetricsV1` files under the configured incentive spool directory
-  (default `artifacts/incentives/`), allowing auditors to replay the scoring
-  pipeline deterministically with the raw inputs the relay observed.
+  (default `artifacts/incentives/`). Keep these files separate from the closed
+  epoch directory. Only the latter feeds the payout daemon.
 - Operators can run `./check_pending_incentive_snapshots.sh --details` to audit
   the spool and highlight epochs missing either the uptime or measurement
-  snapshots before shipping logs to treasury tooling.
+  snapshots before comparing telemetry with independent observations.
 - CLI tooling under `iroha_cli app sorafs incentives` now covers reward evaluation (`compute`),
   dispute authoring (`open-dispute`), and offline dashboard summaries so operators can reconcile
-  payouts before the treasury daemon lands. Dispute authoring binds the reward instruction and
+  payouts against the treasury ledger. Dispute authoring binds the reward instruction and
   submitting account; treasury configuration belongs to payout transfer generation.
 - Operators can pin the production Grafana dashboard shipped in
   `dashboards/grafana/soranet_incentives.json` to visualise uptime, bandwidth, measurement proofs,
@@ -155,13 +314,16 @@ the roadmap milestone.
 
 ## Governance Approval Checklist
 
-Before Sora Parliament authorises automatic payouts, the operations lead must confirm:
+Before Sora Parliament authorises automatic payouts, the operations lead must confirm the following.
 
+- [ ] Finalize the budget parameter with the auditor, verifier roster,
+      network, epoch policy, treasury and registered payout routes.
+- [ ] Repeat the 60-day shadow run using verified closed epochs and reconcile the results.
 - [x] `RelayBondPolicyV1` and `RelayBondLedgerEntryV1` state is current for every exit relay (run
       `iroha app sorafs incentives service audit --scope bond`).
 - [x] `increase(soranet_reward_skips_total{reason="insufficient_bond"}[24h]) == 0` on staging and the
       `SoranetRelayBondDeficit` alert stays green for at least 24 h.
-- [x] Treasury reconciliation via `iroha app sorafs incentives service reconcile --window 3` reports
+- [x] Treasury reconciliation via `iroha app sorafs incentives service reconcile --state <state.json> --ledger-export <ledger.to>` reports
       zero missing transfers and dispute adjustments remain below the 5 % budget guardrail.
 - [x] The Grafana dashboard `dashboards/grafana/soranet_incentives.json` is published to the shared
       Observatory instance with datasource bindings reviewed by SRE.
@@ -179,7 +341,7 @@ Missing `budget_approval_id` is rejected unconditionally, including lab/staging 
 shadow-runs. Replay fixtures must carry the signed Parliament hash used by the expected budget
 approval, keeping the `missing_budget_approval` / `mismatched_budget_approval` counters at zero.
 
-Use `iroha app sorafs incentives service audit --scope all --config <daemon.json> --state <state.json>`
+Use `iroha app sorafs incentives service audit --scope all --approved-budget <trusted-hex> --config <daemon.json> --state <state.json>`
 to gate both bond and budget readiness. The budget scope fails when a payout is missing or carrying
 a mismatched `budget_approval_id` and echoes the configured Parliament hash in the JSON summary so
 operators can lift the digest straight into governance packets.【crates/iroha_cli/src/commands/sorafs.rs:3122】【crates/iroha_cli/src/commands/sorafs.rs:12758】
@@ -200,25 +362,18 @@ operators can lift the digest straight into governance packets.【crates/iroha_c
 
 ## Rollout Steps
 
-1. Wire the treasury daemon to `treasury::RelayPayoutService` so it ingests `RelayRewardInstructionV1`,
-   verifies Norito payloads, and mints XOR payouts deterministically. _Status:_ Implemented via batched
-   payout processing (`RelayPayoutService::process_batch`) and the `iroha app sorafs incentives service process`
-   CLI batch mode that feeds bonded beneficiaries and reconciles multi-epoch exports.【crates/sorafs_orchestrator/src/treasury.rs#L202】【crates/iroha_cli/src/commands/sorafs.rs#L1261】【crates/iroha_cli/bins/tests/cli_smoke.rs:1358】
-2. Publish dashboards + SLOs for the incentives pipeline and run dry-runs on the staging network.
-   _Status:_ Completed — dashboards/alerts are live (`dashboards/grafana/soranet_incentives.json`,
-   `dashboards/alerts/soranet_incentives_rules.yml`), and the 60-day shadow replay report is published
-   with signed artefacts for Parliament review.【specs/soranet/reports/incentive_shadow_run.md:1】
-3. Secure Sora Parliament approval for the bonding/payout parameters and migrate the configuration
-   into production manifests. _Status:_ Completed — the approval packet carries the budget hash and
-   `RewardConfig` now refuses to start without `budget_approval_id`, so payout daemons fail closed
-   until Parliament issues a new digest; rollback keeps using the null hash to halt automation.【crates/sorafs_orchestrator/src/incentives.rs:51】【fixtures/documentation/soranet_incentive_parliament_packet/rollback_plan.md:1】【specs/soranet/reports/incentive_parliament_packet.md:1】
+1. Configure independently approved trust inputs and issue closed reports.
+2. Run the [shadow simulation](reports/incentive_shadow_run.md) against the signed reports.
+3. Submit a new [approval packet](reports/incentive_parliament_packet.md)
+   before enabling automatic payouts. The retained packet predates this trust
+   policy and cannot authorize these reports.
 
 ## Implementation Checklist
 
 - [x] Model bonding, bandwidth proof, epoch metrics, and reward instruction payloads in the SoraNet
   data model.
 - [x] Implement relay-side aggregation (`tools/soranet-relay/src/incentives.rs`), runtime reward
-  calculator (`crates/iroha_core/src/soranet_incentives.rs`), and orchestrator reward engine
+  calculator (`crates/soranet_incentives/src/lib.rs`), and orchestrator reward engine
   (`crates/sorafs_orchestrator/src/incentives.rs`) with unit coverage.
 - [x] Integrate the accumulator and reward engine into the treasury pipeline via
   `treasury::RelayPayoutService`, providing XOR transfer generation, dispute tracking, and earnings dashboards.【crates/sorafs_orchestrator/src/treasury.rs:36】

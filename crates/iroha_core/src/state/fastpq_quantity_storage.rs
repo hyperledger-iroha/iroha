@@ -25,7 +25,7 @@ use iroha_data_model::{
 use iroha_model_base::metadata::Metadata;
 use iroha_primitives::numeric::Quantity;
 
-use super::fastpq_quantity_write_plan::{QuantityWriteKey, QuantityWritePlan};
+use super::fastpq_quantity_write_plan::{QuantityWriteKey, QuantityWritePermit, QuantityWritePlan};
 
 /// A metadata and policy lease with no mutable quantity or identity projection.
 ///
@@ -159,6 +159,26 @@ impl QuantityStorageTransaction<'_, AssetDefinitionId, AssetDefinition> {
 }
 
 impl QuantityStorageTransaction<'_, AssetId, AssetValue> {
+    /// Use a single live lookup for both physical presence and the exact write
+    /// permit. On absence the caller must first emit creation and index the
+    /// holder. No touch, permit consumption or raw-write observation occurs then.
+    pub(super) fn replace_present_balance(
+        &mut self,
+        key: &AssetId,
+        after: AssetValue,
+        plan: Option<&mut QuantityWritePlan<QuantityWriteKey, Quantity>>,
+    ) -> Result<(), AssetValue> {
+        let Some(before) = self.inner.get(key) else {
+            return Err(after);
+        };
+        let permit = plan.and_then(|plan| {
+            plan.consume_balance(key, before.as_ref(), after.as_ref())
+                .ok()
+        });
+        self.apply_balance(key.clone(), Some(after), permit);
+        Ok(())
+    }
+
     /// Replace or remove one original balance under one exact ordered projection permit.
     /// A missing balance has quantity zero; physical absence remains owned by World.
     pub(super) fn write_balance(
@@ -171,14 +191,25 @@ impl QuantityStorageTransaction<'_, AssetId, AssetValue> {
         let before_quantity = self.inner.get(&key).map_or(&zero, AsRef::as_ref);
         let after_quantity = after.as_ref().map_or(&zero, AsRef::as_ref);
         let permit = plan.consume_balance(&key, before_quantity, after_quantity);
-        if permit.is_err() {
+        self.apply_balance(key, after, permit.ok())
+    }
+
+    // Both an absent plan and a refused permit latch a raw mutation. Keep
+    // the exact permit live until the original private MV operation returns.
+    fn apply_balance(
+        &mut self,
+        key: AssetId,
+        after: Option<AssetValue>,
+        permit: Option<QuantityWritePermit<'_, QuantityWriteKey, Quantity>>,
+    ) -> Option<AssetValue> {
+        if permit.is_none() {
             self.raw_write = true;
         }
         let previous = match after {
             Some(value) => self.inner.insert(key, value),
             None => self.inner.remove(key),
         };
-        if let Ok(permit) = permit {
+        if let Some(permit) = permit {
             permit.applied();
         }
         previous
@@ -447,6 +478,51 @@ mod tests {
             definitions.get(&id).unwrap().total_quantity(),
             &Quantity::from(22_u32)
         );
+    }
+
+    #[test]
+    fn present_balance_reuses_only_the_current_private_preimage() {
+        let (id, _) = definition();
+        let payer = AssetId::of(id.clone(), ALICE_ID.clone());
+        let absent = AssetId::of(id, BOB_ID.clone());
+        let value = |amount: u32| AssetValue::new(Quantity::from(amount));
+        let mut store = Storage::<AssetId, AssetValue>::default();
+        store.insert(payer.clone(), value(10));
+        let mut block = store.block();
+        let mut plan = QuantityWritePlan::new(
+            vec![
+                expected(QuantityWriteKey::Balance(payer.clone()), 10, 0),
+                expected(QuantityWriteKey::Balance(payer.clone()), 0, 4),
+                expected(QuantityWriteKey::Balance(payer.clone()), 10, 3),
+            ],
+            3,
+        )
+        .unwrap();
+        let mut child = QuantityStorageTransaction::new(block.transaction());
+        assert_eq!(
+            child.replace_present_balance(&absent, value(9), Some(&mut plan)),
+            Err(value(9))
+        );
+        assert!(child.get(&absent).is_none());
+        for amount in [0, 4] {
+            child
+                .replace_present_balance(&payer, value(amount), Some(&mut plan))
+                .unwrap();
+            assert!(!child.has_raw_write());
+        }
+        child
+            .replace_present_balance(&payer, value(3), Some(&mut plan))
+            .unwrap();
+        assert!(plan.finish().is_err());
+        assert!(child.has_raw_write());
+        assert_eq!(child.get(&payer), Some(&value(3)));
+        drop(child);
+        assert_eq!(block.get(&payer), Some(&value(10)));
+        let mut raw = QuantityStorageTransaction::new(block.transaction());
+        raw.replace_present_balance(&payer, value(0), None).unwrap();
+        assert!(raw.has_raw_write());
+        raw.apply();
+        assert_eq!(block.get(&payer), Some(&value(0)));
     }
 
     #[test]

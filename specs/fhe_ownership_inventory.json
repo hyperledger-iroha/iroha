@@ -152,11 +152,14 @@
  "current_state": [
   {
    "id": "bfv_backends_refused",
-   "claim": "`require_production_support` refuses both BFV backends because the exact-lift profile is insecure: its public-key equation is noiseless modulo the plaintext modulus. Removing the refusal would not make it private.",
+   "claim": "Production refuses both BFV backends. The exact-lift profile has a noiseless public-key equation modulo the plaintext modulus. Taira allows signed BFV test programs and governed SoraCloud tests with public inputs. Neither path supplies confidentiality.",
    "evidence": [
     {"path": "crates/iroha_crypto/src/ram_lfe.rs", "symbol": "RamLfeBackend::require_production_support"},
     {"path": "crates/iroha_crypto/src/ram_lfe.rs", "literal": "Err(RamLfeError::InsecureBfvProfile)"},
-    {"path": "crates/iroha_crypto/src/fhe_bfv.rs", "symbol": "require_ram_lfe_bfv_production_qualification_v1"}
+    {"path": "crates/iroha_crypto/src/fhe_bfv.rs", "symbol": "require_ram_lfe_bfv_production_qualification_v1"},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "validate_program_policy_for_chain"},
+    {"path": "crates/iroha_crypto/src/ram_lfe/taira_bfv.rs", "symbol": "require_taira"},
+    {"path": "crates/iroha_data_model/src/soracloud.rs", "symbol": "require_fhe_support"}
    ]
   },
   {
@@ -164,22 +167,23 @@
    "claim": "Core rejects Proof-mode policies and receipts with the unavailable-relation error; no execution proof is verified anywhere.",
    "evidence": [
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "PROOF_RELATION_UNAVAILABLE"},
-    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "validate_program_policy"},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "validate_policy_header"},
     {"path": "crates/iroha_crypto/src/ram_lfe.rs", "symbol": "RamLfeVerificationMode::Proof"}
    ]
   },
   {
    "id": "signed_mode_and_receipt_attestations_exist",
-   "claim": "The Signed verification mode and resolver-signed receipt attestations still exist; openings and phone canonicality rely on signatures. R.6 retires them with the backend.",
+   "claim": "The resolver signs HKDF receipts and Taira BFV test receipts. The BFV program digest binds the genesis identity and published commitment. Identifier openings and phone canonicality require their own signatures. R.6 retires signed mode.",
    "evidence": [
     {"path": "crates/iroha_crypto/src/ram_lfe.rs", "symbol": "RamLfeVerificationMode::Signed"},
     {"path": "crates/iroha_data_model/src/ram_lfe.rs", "symbol": "RamLfeReceiptAttestation::Signed"},
-    {"path": "tools/kotlin-fixture-gen/src/main.rs", "literal": "RamLfeVerificationMode::Signed"}
+    {"path": "tools/kotlin-fixture-gen/src/main.rs", "literal": "RamLfeVerificationMode::Signed"},
+    {"path": "crates/iroha_data_model/src/ram_lfe.rs", "symbol": "taira_bfv_execution_metadata"}
    ]
   },
   {
    "id": "sdk_input_encryption_unavailable",
-   "claim": "Torii and the Swift, Kotlin, Java and JavaScript SDKs refuse input encryption with the stable code ram_lfe_encryption_unavailable. The Python and C# SDKs carry receipt and policy models only and expose no input-encryption helper.",
+   "claim": "Torii and the Swift, Kotlin, Java and JavaScript SDKs refuse input encryption with ram_lfe_encryption_unavailable. Python and C# expose no encryption helper. The Rust crypto crate can encode public test inputs for Taira only.",
    "evidence": [
     {"path": "crates/iroha_torii/src/lib.rs", "literal": "ram_lfe_encryption_unavailable"},
     {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "literal": "ram_lfe_encryption_unavailable"},
@@ -3103,7 +3107,7 @@
    "component": "Crate-private seeded key generation, encryption and error sampling",
    "tasks": ["C.3", "R.6"],
    "executes": ["key_generation", "encryption"],
-   "note": "pub(crate) and compiled unconditionally: `evaluate_bfv_affine` in ram_lfe.rs derives identifier key material from a seed, and the zero-refresh transcript validators re-derive rotation and bootstrap keys. Randomness is ChaCha20 seeded from a hash without a clearing RNG owner; C.3 replaces the distributions and randomness.",
+   "note": "The affine evaluator derives identifier keys from a seed. Taira encryption uses fresh randomness through the rand feature. The zero-refresh transcript validators re-derive rotation and bootstrap keys. Seeded exact-lift tests provide no confidentiality.",
    "path": "crates/iroha_crypto/src/fhe_bfv.rs",
    "symbols": [
     {"symbol": "keygen_from_seed"},
@@ -3119,7 +3123,10 @@
     {"symbol": "sample_small_poly"},
     {"symbol": "sample_error_poly"},
     {"symbol": "sample_bounded_noise_poly"},
-    {"symbol": "sample_uniform_poly"}
+    {"symbol": "sample_uniform_poly"},
+    {"symbol": "encrypt_identifier_from_seed", "cfg": ["any(test, feature = \"bfv-test-fixtures\", feature = \"rand\")"]},
+    {"symbol": "encode_identifier_slots", "cfg": ["any(test, feature = \"bfv-test-fixtures\", feature = \"rand\")"]},
+    {"symbol": "derive_identifier_slot_seed", "cfg": ["any(test, feature = \"bfv-test-fixtures\", feature = \"rand\")"]}
    ]
   },
   {
@@ -3385,12 +3392,22 @@
    ]
   },
   {
+   "id": "bfv.taira_public_tests",
+   "scheme": "bfv",
+   "component": "Public SoraCloud BFV test inputs and audited bootstrap evaluation",
+   "tasks": ["C.6", "C.9"],
+   "executes": ["key_generation", "encryption", "evaluation"],
+   "note": "The deterministic key, ciphertext and encrypted-zero refresh helpers permit anyone to check test results. Taira full-bootstrap execution still verifies the governed review package and pinned digest. Production profile qualification remains separate.",
+   "path": "crates/iroha_crypto/src/fhe_bfv/taira.rs",
+   "symbols": []
+  },
+  {
    "id": "ram_lfe.backends_and_evaluators",
    "scheme": "ram_lfe",
    "component": "Backend selection, policy commitments and the BFV affine and programmed evaluators",
    "tasks": ["R.6", "R.0", "R.3"],
-   "executes": ["key_generation", "evaluation", "decryption"],
-   "note": "`require_production_support` accepts only HKDF and refuses both BFV backends. Torii executes the plaintext HKDF PRF only through its authenticated owner path. The diagnostic BFV affine evaluator derives identifier key material from a seed and decrypts affine outputs; it remains refused for production.",
+   "executes": ["key_generation", "evaluation"],
+   "note": "Production support is restricted to the HKDF PRF. Taira additionally allows owner-authenticated testing of registered BFV programs. Both diagnostic evaluators return ciphertexts without opening the result.",
    "path": "crates/iroha_crypto/src/ram_lfe.rs",
    "symbols": [
     {"symbol": "RamLfeBackend"},
@@ -3893,6 +3910,26 @@
    "symbols": []
   },
   {
+   "id": "ram_lfe.taira_affine",
+   "scheme": "ram_lfe",
+   "component": "Taira public challenge for RAM-LFE affine evaluation over BGV",
+   "tasks": ["R.3", "R.7", "C.3"],
+   "executes": ["key_generation", "encryption", "evaluation", "decryption"],
+   "note": "The diagnostic uses fresh local keys to encrypt a public challenge on the N32768/q6 F257 review profile. It checks a relinearized square, evaluates a fixed affine function and compares the locally decrypted slots to the cleartext results. It issues no execution proof or receipt and grants no production authorization.",
+   "path": "crates/iroha_crypto/src/ram_lfe/taira.rs",
+   "symbols": []
+  },
+  {
+   "id": "ram_lfe.taira_bfv",
+   "scheme": "ram_lfe",
+   "component": "Taira signed RAM-LFE test inputs and execution",
+   "tasks": ["R.3", "R.6"],
+   "executes": ["key_generation", "encryption", "evaluation"],
+   "note": "The Taira chain check precedes test key derivation, randomized input encryption and evaluation of canonical BFV ciphertexts. Resolver signatures authenticate results without proving execution. The exact-lift profile cannot keep inputs secret.",
+   "path": "crates/iroha_crypto/src/ram_lfe/taira_bfv.rs",
+   "symbols": []
+  },
+  {
    "id": "rns_bgv.local_threshold_opening",
    "scheme": "rns_bgv",
    "component": "Local trusted-owner opening of an exact consumed subset of weighted BGV shares",
@@ -4255,9 +4292,7 @@
     {"symbol": "galois_key_bounded_noise_from_seed", "cfg": ["any(test, feature = \"bfv-test-fixtures\")"], "test_only": true},
     {"symbol": "bootstrap_key_from_seed", "cfg": ["any(test, feature = \"bfv-test-fixtures\")"], "test_only": true},
     {"symbol": "bootstrap_key_bounded_noise_from_seed", "cfg": ["any(test, feature = \"bfv-test-fixtures\")"], "test_only": true},
-    {"symbol": "encrypt_identifier_from_seed", "cfg": ["any(test, feature = \"bfv-test-fixtures\")"], "test_only": true},
     {"symbol": "key_switch_entries_bounded_noise_from_rng", "cfg": ["any(test, feature = \"bfv-test-fixtures\")"], "test_only": true},
-    {"symbol": "encode_identifier_slots", "cfg": ["any(test, feature = \"bfv-test-fixtures\")"], "test_only": true},
     {
      "symbol": "bfv_full_bootstrap_sample_extraction_switch_key_from_seed_v1",
      "cfg": ["any(test, feature = \"bfv-test-fixtures\")"],
@@ -4310,8 +4345,11 @@
    "scheme": "ram_lfe",
    "kind": "protocol_reference",
    "path": "crates/iroha_crypto/src/ram_lfe.rs",
-   "note": "Test-only entry that evaluates the BFV backends without the production refusal.",
-   "symbols": [{"symbol": "evaluate_diagnostic_commitment", "cfg": ["test"], "test_only": true}]
+   "note": "Tests exercise the diagnostic evaluator and open affine output slots locally to check byte semantics. The resolver returns ciphertexts.",
+   "symbols": [
+    {"symbol": "evaluate_diagnostic_commitment", "cfg": ["test"], "test_only": true},
+    {"symbol": "decrypt_affine_outputs", "cfg": ["test"], "test_only": true}
+   ]
   },
   {
    "id": "ram_lfe.clearing_observers",
@@ -5789,6 +5827,7 @@
      "validate_bfv_full_bootstrap_release_audit_field_index_binds_proof_profile_obligations_v1",
      "validate_bfv_full_bootstrap_release_audit_field_index_binds_scalar_proof_profile_obligations_v1",
      "validate_bfv_full_bootstrap_release_audit_generated_circuit_body_digest_v1",
+     "validate_bfv_full_bootstrap_release_audit_integrity_v1",
      "validate_bfv_full_bootstrap_release_audit_key_evidence_digest_aliases_v1",
      "validate_bfv_full_bootstrap_release_audit_key_evidence_distinct_digest_bytes_v1",
      "validate_bfv_full_bootstrap_release_audit_key_evidence_shape_v1",
@@ -5855,7 +5894,8 @@
      "validate_distinct_bfv_full_bootstrap_release_audit_signed_commitments",
      "validate_no_full_bootstrap_placeholder_material_digest",
      "validate_no_full_bootstrap_placeholder_release_audit_evidence_digests",
-     "validate_no_full_bootstrap_placeholder_release_audit_signed_commitments"
+     "validate_no_full_bootstrap_placeholder_release_audit_signed_commitments",
+     "validate_release_audit_integrity_with_digest_source"
     ],
     "bfv.rns_exact_corridor": [
      "BfvParameters::decomposition_base",
@@ -5960,9 +6000,12 @@
      "bootstrap_key_bounded_noise_with_max_refresh_rounds_from_seed",
      "bootstrap_key_with_max_refresh_rounds_from_seed",
      "derive_identifier_key_material_from_seed",
+     "derive_identifier_slot_seed",
      "derive_rng",
+     "encode_identifier_slots",
      "encrypt_bounded_noise_from_seed",
      "encrypt_from_seed",
+     "encrypt_identifier_from_seed",
      "key_switch_entries_from_rng",
      "keygen_from_seed",
      "rotation_key_bounded_noise_from_seed",
@@ -6039,9 +6082,6 @@
      "bfv_full_bootstrap_sample_extraction_switch_key_from_seed_v1",
      "bootstrap_key_bounded_noise_from_seed",
      "bootstrap_key_from_seed",
-     "derive_identifier_slot_seed",
-     "encode_identifier_slots",
-     "encrypt_identifier_from_seed",
      "full_bootstrap_sample_extraction_switch_key_rng",
      "galois_key_bounded_noise_from_seed",
      "galois_key_from_seed",
@@ -6084,6 +6124,20 @@
    "test_gated": {"bfv.inline_unit_tests": ["mod tests"]}
   },
   {
+   "path": "crates/iroha_crypto/src/fhe_bfv/taira.rs",
+   "production": {
+    "bfv.taira_public_tests": [
+     "TairaBfvFullBootstrapAuditV1::evaluate",
+     "TairaBfvFullBootstrapAuditV1::output_bound",
+     "TairaBfvFullBootstrapAuditV1::validate",
+     "taira_public_test_ciphertext_v1",
+     "taira_public_test_keypair_v1",
+     "taira_public_test_refresh_key_v1"
+    ]
+   },
+   "test_gated": {"bfv.inline_unit_tests": ["mod tests"]}
+  },
+  {
    "path": "crates/iroha_crypto/src/ram_lfe.rs",
    "production": {
     "ram_lfe.backends_and_evaluators": [
@@ -6100,7 +6154,6 @@
      "build_policy_commitment",
      "decode_bfv_programmed_public_parameters",
      "decode_bfv_public_parameters",
-     "decrypt_affine_outputs",
      "derive_secret_affine_circuit",
      "evaluate_bfv_affine",
      "evaluate_bfv_programmed",
@@ -6111,6 +6164,8 @@
      "identifier_hashes_from_program_output",
      "map_bfv_error",
      "ram_lfe_output_hash",
+     "require_attestation_key",
+     "taira_bfv_output_hashes",
      "try_bfv_programmed_public_parameters",
      "try_bfv_programmed_public_parameters_with_program",
      "validate_programmed_encryption_capacity",
@@ -6161,14 +6216,16 @@
      "RamLfeSecret::deref",
      "RamLfeSecret::fmt",
      "RamLfeSecret::from_str",
+     "RamLfeSecret::generate",
      "RamLfeSecret::is_empty",
      "RamLfeSecret::json_deserialize",
      "RamLfeSecret::len",
-     "RamLfeSecret::try_from"
+     "RamLfeSecret::try_from",
+     "weak_resolver_secret"
     ]
    },
    "test_gated": {
-    "ram_lfe.diagnostic_evaluation": ["evaluate_diagnostic_commitment"],
+    "ram_lfe.diagnostic_evaluation": ["decrypt_affine_outputs", "evaluate_diagnostic_commitment"],
     "ram_lfe.inline_unit_tests": ["mod phone_retail_nullifier_tests", "mod tests"]
    }
   },
@@ -6189,6 +6246,9 @@
      "RamLfeBgvAffinePlanV1::galois_elements",
      "RamLfeBgvAffinePlanV1::new",
      "RamLfeBgvAffinePlanV1::output_shape",
+     "RamLfeBgvAffinePlanV1::plan_arithmetic",
+     "RamLfeBgvAffinePlanV1::plan_arithmetic_at_level",
+     "RamLfeBgvAffinePlanV1::require_review_parameters",
      "RamLfeBgvAffineProgramV1::evaluate",
      "RamLfeBgvAffineProgramV1::evaluate_preflighted",
      "RamLfeBgvAffineProgramV1::fmt",
@@ -6231,6 +6291,7 @@
      "RamLfeBgvNonlinearPlanV1::operations",
      "RamLfeBgvNonlinearPlanV1::output_shape",
      "RamLfeBgvNonlinearPlanV1::owned_residue_bytes",
+     "RamLfeBgvNonlinearPlanV1::plan_arithmetic",
      "RamLfeBgvNonlinearPlanV1::preparation_requirement",
      "RamLfeBgvNonlinearPlanV1::prepared_refresh_plans",
      "RamLfeBgvNonlinearPlanV1::scalar_word_operations",
@@ -6350,6 +6411,8 @@
    "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
    "production": {
     "ram_lfe.canonical_v1_commitments": [
+     "CommitmentWriter::flush",
+     "CommitmentWriter::write",
      "RamLfeAssociatedDataHashV1::commit",
      "RamLfeFunctionIdentityV1::commit",
      "RamLfeFunctionIdentityV1::id",
@@ -6374,6 +6437,8 @@
      "nonempty_opaque_commitment",
      "opaque_commitment",
      "private_commitment",
+     "private_commitment_into",
+     "private_commitment_into::require_clearing_state",
      "private_commitment_type::as_bytes",
      "public_commitment",
      "public_commitment_type::as_hash",
@@ -6635,6 +6700,18 @@
     ]
    },
    "test_gated": {"ram_lfe.clearing_observers": ["RamLfeReferenceInputV1::from_field_slots"]}
+  },
+  {
+   "path": "crates/iroha_crypto/src/ram_lfe/taira.rs",
+   "production": {"ram_lfe.taira_affine": ["checked_output", "evaluate_taira_affine", "expected_taira_affine", "tape"]},
+   "test_gated": {"ram_lfe.inline_unit_tests": ["mod tests"]}
+  },
+  {
+   "path": "crates/iroha_crypto/src/ram_lfe/taira_bfv.rs",
+   "production": {
+    "ram_lfe.taira_bfv": ["encrypt_taira_bfv_input", "evaluate_taira_bfv_with_hidden_program", "require_taira", "taira_bfv_key_material", "validate_material"]
+   },
+   "test_gated": {"ram_lfe.inline_unit_tests": ["mod tests"]}
   },
   {
    "path": "crates/iroha_crypto/src/ram_lfe/trace.rs",
@@ -7155,6 +7232,7 @@
     "rns_bgv.profile": [
      "BgvCandidate::name",
      "BgvCandidate::parameters",
+     "BgvCandidate::review_parameters",
      "BgvParameters::all_primes",
      "BgvParameters::all_roots",
      "BgvParameters::canonical_bytes",
@@ -12195,7 +12273,7 @@
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
      "kind": "policy_branch",
-     "symbols": [{"symbol": "validate_program_policy"}],
+     "symbols": [{"symbol": "validate_program_policy"}, {"symbol": "validate_program_policy_for_chain"}, {"symbol": "validate_policy_header"}],
      "literals": ["HkdfSha3_512PrfV1"]
     },
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "kind": "policy_branch", "symbols": [{"symbol": "validate_execution_receipt_at"}]},
@@ -12209,6 +12287,30 @@
      "kind": "test",
      "literals": ["register_large_hkdf_program_policy_tx"],
      "test_only": true
+    },
+    {
+     "path": "crates/iroha_torii/src/application_account_auth.rs",
+     "kind": "source_anchor",
+     "literals": ["HKDF"],
+     "note": "The authenticated route permits a larger BFV ciphertext request on Taira. The HKDF parser keeps its smaller body limit."
+    },
+    {
+     "path": "crates/iroha_data_model/src/ram_lfe.rs",
+     "kind": "consumer_rejection",
+     "symbols": [{"symbol": "taira_bfv_parameter_digests"}],
+     "literals": ["HkdfSha3_512PrfV1"]
+    },
+    {
+     "path": "crates/iroha/src/client/taira_bfv.rs",
+     "kind": "consumer_rejection",
+     "symbols": [{"symbol": "Client::execute_taira_bfv_program"}],
+     "literals": ["HkdfSha3_512PrfV1"]
+    },
+    {
+     "path": "crates/iroha_torii_shared/src/ram_lfe.rs",
+     "kind": "wire_tag",
+     "symbols": [{"symbol": "RamLfeExecutionReceiptDto::into_signed_receipt"}],
+     "literals": ["HkdfSha3_512PrfV1"]
     },
     {
      "path": "crates/iroha_torii/src/identifier_resolution.rs",
@@ -12266,12 +12368,6 @@
      "literals": ["hkdf-sha3-512-prf-v1"]
     },
     {
-     "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/address/AccountAddressTests.java",
-     "kind": "test",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "test_only": true
-    },
-    {
      "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/client/HttpClientTransportTests.java",
      "kind": "test",
      "literals": ["hkdf-sha3-512-prf-v1"],
@@ -12286,6 +12382,7 @@
     {"path": "javascript/iroha_js/index.d.ts", "kind": "wire_tag", "literals": ["hkdf-sha3-512-prf-v1"]},
     {"path": "javascript/iroha_js/src/toriiClient.js", "kind": "wire_tag", "literals": ["hkdf-sha3-512-prf-v1"]},
     {"path": "javascript/iroha_js/test/toriiClient.identifier.test.js", "kind": "test", "literals": ["hkdf-sha3-512-prf-v1"], "test_only": true},
+    {"path": "javascript/iroha_js/test/identifierOwnerPrf.test.js", "kind": "test", "literals": ["hkdf-sha3-512-prf-v1"], "test_only": true},
     {"path": "javascript/iroha_js/test/toriiClient.ramLfe.test.js", "kind": "test", "literals": ["hkdf-sha3-512-prf-v1"], "test_only": true},
     {
      "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeWireTags.kt",
@@ -12312,6 +12409,13 @@
     },
     {
      "path": "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/core/model/instructions/ClaimIdentifierWirePayloadEncoderParityTest.kt",
+     "kind": "test",
+     "literals": ["hkdf-sha3-512-prf-v1"],
+     "test_only": true
+    },
+    {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "kind": "wire_tag", "literals": ["hkdf-sha3-512-prf-v1"]},
+    {
+     "path": "python/iroha_python/tests/identifier_native_instruction_test.py",
      "kind": "test",
      "literals": ["hkdf-sha3-512-prf-v1"],
      "test_only": true
@@ -12452,6 +12556,12 @@
      "test_only": true
     },
     {
+     "path": "formal/lean/Iroha/Isi/Identity/Catalog.lean",
+     "kind": "source_anchor",
+     "literals": ["theorem ClaimId.production", "g.backend = .hkdf ∧ g.valid = true"],
+     "note": "The Lean catalog requires a valid production HKDF program for identifier claims, including on Taira."
+    },
+    {
      "path": "formal/lean/Iroha/Isi/Identity/Claim.lean",
      "kind": "source_anchor",
      "literals": ["x.backend == .hkdf"],
@@ -12471,6 +12581,7 @@
     },
     {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "kind": "test", "literals": ["An active production HKDF program"]},
     {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "kind": "test", "literals": ["A production HKDF program owned by alice"]},
+    {"path": "scripts/tests/check_zk_primitive_workloads_test.py", "kind": "test", "literals": ["the live HKDF policy secret"], "test_only": true},
     {
      "path": "formal/lean/report.json",
      "kind": "source_anchor",
@@ -12482,12 +12593,12 @@
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
      "symbol": "validate_program_policy",
-     "note": "Policy registration checks backend/commitment equality, rejects unsupported backends and unavailable proof mode, and accepts the current HKDF policy."
+     "note": "Identifier claims and restores without a known chain require production support. Only signed HKDF passes this check."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
      "symbol": "validate_execution_receipt_at",
-     "note": "Stateless receipt verification checks the current signed HKDF metadata, opaque output and private input commitment, original bounded lease and pinned resolver signature."
+     "note": "Stateless verification checks the signed metadata, input and output commitments, original bounded lease and pinned resolver signature. Taira BFV additionally binds the genesis identity."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/identifier.rs",
@@ -12517,7 +12628,7 @@
     {
      "path": "crates/iroha_torii/src/identifier_resolution.rs",
      "symbol": "require_supported_program_policy",
-     "note": "Unsupported diagnostic BFV backends are refused before private request work or signing."
+     "note": "The HKDF owner and identifier claim paths refuse diagnostic BFV policies before handling private data. Generic Taira BFV execution has a separate ciphertext-only path."
     },
     {
      "path": "crates/iroha_torii/src/identifier_resolution.rs",
@@ -12618,10 +12729,6 @@
     {
      "path": "kotlin/client-android/src/main/java/org/hyperledger/iroha/sdk/IrohaKeyManager.kt",
      "purpose": "Deterministic software key export wrapping."
-    },
-    {
-     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/connect/ConnectCrypto.kt",
-     "purpose": "Connect session direction keys and their dependency."
     },
     {
      "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/crypto/export/DeterministicKeyExporter.kt",
@@ -13342,7 +13449,6 @@
     {"path": "javascript/iroha_js/src/connect.browser.js", "patterns": ["hkdf"]},
     {"path": "javascript/iroha_js/test/connect.browser.test.js", "patterns": ["hkdf"], "test_only": true},
     {"path": "kotlin/client-android/src/main/java/org/hyperledger/iroha/sdk/IrohaKeyManager.kt", "patterns": ["hkdf"]},
-    {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/connect/ConnectCrypto.kt", "patterns": ["hkdf"]},
     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/crypto/export/DeterministicKeyExporter.kt", "patterns": ["hkdf"]},
     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/offline/IrohaPeerNearbyV1.kt", "patterns": ["hkdf"]},
     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/ConfidentialNote.kt", "patterns": ["hkdf"]},
@@ -13463,7 +13569,8 @@
    "files": [
     {"path": "crates/iroha_crypto/src/fhe_bfv.rs", "patterns": ["basis_conversion", "bfv", "fhe", "negacyclic", "ntt", "ram_lfe", "rns"]},
     {"path": "crates/iroha_crypto/src/fhe_bfv/eight_party_decryption.rs", "patterns": ["bfv", "fhe", "rns"]},
-    {"path": "crates/iroha_crypto/src/fhe_bfv/secret_key.rs", "patterns": ["bfv", "fhe", "negacyclic"]}
+    {"path": "crates/iroha_crypto/src/fhe_bfv/secret_key.rs", "patterns": ["bfv", "fhe", "negacyclic"]},
+    {"path": "crates/iroha_crypto/src/fhe_bfv/taira.rs", "patterns": ["basis_conversion", "bfv", "fhe", "ram_lfe", "rns"]}
    ]
   },
   {
@@ -13670,6 +13777,8 @@
      "cfg": ["test"],
      "test_only": true
     },
+    {"path": "crates/iroha_crypto/src/ram_lfe/taira.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
+    {"path": "crates/iroha_crypto/src/ram_lfe/taira_bfv.rs", "patterns": ["bfv", "fhe", "ram_lfe"]},
     {"path": "crates/iroha_crypto/src/ram_lfe/trace.rs", "patterns": ["bfv", "fhe", "ram_lfe"]},
     {"path": "crates/iroha_crypto/src/ram_lfe/trace_tests.rs", "patterns": ["bfv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true}
    ]
@@ -15479,6 +15588,7 @@
     {"path": "crates/iroha_core_zk/src/rns_native_source_v1.rs", "patterns": ["mkhe", "rns"]},
     {"path": "crates/iroha_core_zk/src/stark.rs", "patterns": ["bfv", "fhe"]},
     {"path": "crates/iroha_core_zk/src/stark/bfv_full_bootstrap_tests.rs", "patterns": ["bfv"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_core_zk/src/stark/taira_fhe.rs", "patterns": ["bfv", "fhe"]},
     {"path": "crates/iroha_core_zk/src/stark/tests.rs", "patterns": ["bfv", "fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/verification.rs", "patterns": ["bfv", "fhe"]},
     {"path": "crates/iroha_core_zk/src/verification/tests.rs", "patterns": ["bfv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true}
@@ -15504,7 +15614,7 @@
     {"path": "crates/iroha_data_model/src/json_key_codec.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_data_model/src/lib.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_data_model/src/phone_control.rs", "patterns": ["ram_lfe"]},
-    {"path": "crates/iroha_data_model/src/ram_lfe.rs", "patterns": ["bfv", "ram_lfe"]},
+    {"path": "crates/iroha_data_model/src/ram_lfe.rs", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
     {"path": "crates/iroha_data_model/src/ram_lfe/captured_ram_lfe_schema_tests.rs", "patterns": ["ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_data_model/tests/phone_control_v1.rs", "patterns": ["fhe", "ram_lfe"], "test_only": true},
     {"path": "crates/iroha_data_model/tests/ram_lfe_canonical_v1.rs", "patterns": ["fhe", "ram_lfe"], "test_only": true}
@@ -15620,7 +15730,12 @@
      "cfg": ["test"],
      "test_only": true
     },
-    {"path": "crates/iroha_core/src/state/tests.rs", "patterns": ["fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"], "cfg": ["test"], "test_only": true},
+    {
+     "path": "crates/iroha_core/src/state/tests.rs",
+     "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"],
+     "cfg": ["test"],
+     "test_only": true
+    },
     {"path": "crates/iroha_core/src/state/view_projection_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true}
    ]
   },
@@ -15649,7 +15764,7 @@
    "component": "iroha_core",
    "role": "consumer",
    "tasks": ["C.6", "C.7", "C.9"],
-   "summary": "Core SoraCloud FHE execution and admission: the only node caller of the BFV evaluator API outside iroha_crypto.",
+   "summary": "Core SoraCloud FHE execution and admission, including Taira policy governance, ciphertext envelopes and mandatory proof checks.",
    "files": [
     {"path": "crates/iroha_core/src/block/soracloud_validation_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "patterns": ["basis_conversion", "bfv", "fhe", "ram_lfe", "rns"]},
@@ -15673,6 +15788,12 @@
      "test_only": true
     },
     {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "patterns": ["bfv", "fhe", "ram_lfe"],
+     "cfg": ["test"],
+     "test_only": true
+    },
+    {
      "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_tests.rs",
      "patterns": ["basis_conversion", "bfv", "fhe", "negacyclic", "ram_lfe", "rns"],
      "cfg": ["test"],
@@ -15688,9 +15809,9 @@
    "component": "iroha_torii",
    "role": "consumer",
    "tasks": ["R.6", "R.5"],
-   "summary": "Torii identifier resolution, RAM-LFE execution and receipt routes, signer configuration use and their tests.",
+   "summary": "Torii identifier resolution, the authenticated RAM-LFE execution and receipt routes, signed Taira BFV programs, the public Taira affine challenge, and their tests.",
    "files": [
-    {"path": "crates/iroha_torii/src/application_account_auth.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha_torii/src/application_account_auth.rs", "patterns": ["bfv", "hkdf", "ram_lfe"]},
     {
      "path": "crates/iroha_torii/src/identifier_resolution.rs",
      "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"],
@@ -15701,7 +15822,9 @@
      "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"],
      "cfg": ["feature = \"app_api\""]
     },
+    {"path": "crates/iroha_torii/src/identifier_resolution/taira_bfv.rs", "patterns": ["bfv", "ram_lfe"], "cfg": ["feature = \"app_api\""]},
     {"path": "crates/iroha_torii/src/lib.rs", "patterns": ["bfv", "fhe", "ram_lfe"]},
+    {"path": "crates/iroha_torii/src/ram_lfe_taira.rs", "patterns": ["ram_lfe"], "cfg": ["feature = \"app_api\""]},
     {"path": "crates/iroha_torii/src/routing.rs", "patterns": ["bfv", "fhe", "ram_lfe"]},
     {"path": "crates/iroha_torii/src/test_utils.rs", "patterns": ["ram_lfe"], "cfg": ["any(test, feature = \"test-fixtures\")"]},
     {"path": "crates/iroha_torii/src/tests/lib_runtime_handlers/part_1.rs", "patterns": ["bfv", "ram_lfe"], "cfg": ["test"], "test_only": true},
@@ -15715,7 +15838,7 @@
     },
     {
      "path": "crates/iroha_torii/src/tests/lib_tests/owner_prf_routes.rs",
-     "patterns": ["hkdf", "ram_lfe"],
+     "patterns": ["bfv", "fhe", "hkdf", "ram_lfe"],
      "cfg": ["all(test, feature = \"app_api\")"],
      "test_only": true
     },
@@ -15731,6 +15854,8 @@
      "cfg": ["all(test, feature = \"app_api\")"],
      "test_only": true
     },
+    {"path": "crates/iroha_torii_shared/src/lib.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha_torii_shared/src/ram_lfe.rs", "patterns": ["bfv", "bgv", "hkdf", "hkdf_ram_lfe", "ram_lfe", "rns"]},
     {"path": "crates/iroha_torii_shared/src/route_catalog.rs", "patterns": ["fhe", "ram_lfe"]},
     {
      "path": "crates/iroha_torii_shared/src/route_catalog/authentication_routes_test.rs",
@@ -15770,6 +15895,19 @@
    ]
   },
   {
+   "id": "sdk.taira_affine",
+   "component": "iroha and iroha_cli",
+   "role": "consumer",
+   "tasks": ["R.3", "R.7", "C.3"],
+   "summary": "Rust client and Taira CLI for the public affine challenge. The Rust client also signs BFV ciphertext requests and verifies signed receipts against the supplied program and configured genesis.",
+   "files": [
+    {"path": "crates/iroha/src/client.rs", "patterns": ["bfv", "ram_lfe"]},
+    {"path": "crates/iroha/src/client/taira_affine.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha/src/client/taira_bfv.rs", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
+    {"path": "crates/iroha_cli/src/taira.rs", "patterns": ["bgv", "fhe", "ram_lfe"]}
+   ]
+  },
+  {
    "id": "node.soracloud_runtime",
    "component": "irohad",
    "role": "consumer",
@@ -15779,7 +15917,6 @@
     {"path": "crates/connect_norito_bridge/src/bin/soracloud_request_signer.rs", "patterns": ["fhe"]},
     {"path": "crates/iroha_cli/src/soracloud.rs", "patterns": ["fhe"]},
     {"path": "crates/iroha_cli/src/soracloud/tests/part_05.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
-    {"path": "crates/iroha_cli/src/taira.rs", "patterns": ["fhe"]},
     {"path": "crates/irohad/src/soracloud_runtime.rs", "patterns": ["fhe"]},
     {"path": "crates/irohad/src/soracloud_runtime/response_bounds_tests.rs", "patterns": ["bfv", "fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/irohad/src/soracloud_runtime/tests/part_01.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
@@ -15828,9 +15965,9 @@
    "tasks": ["R.6", "C.9"],
    "summary": "Generated Torii OpenAPI documents and the package-local mirror that carry the RAM-LFE, identifier and SoraCloud FHE schemas.",
    "files": [
-    {"path": "artifacts/openapi/torii.json", "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
-    {"path": "artifacts/openapi/versions/current/torii.json", "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
-    {"path": "crates/iroha_torii/assets/openapi/torii.json", "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]}
+    {"path": "artifacts/openapi/torii.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
+    {"path": "artifacts/openapi/versions/current/torii.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
+    {"path": "crates/iroha_torii/assets/openapi/torii.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]}
    ]
   },
   {
@@ -15863,7 +16000,7 @@
    "summary": "Generated inventories that list RAM-LFE and FHE routes and runtime definitions, environment toggles, panic boundaries and the Makoto crate packages, among them iroha_fhe and the hkdf crate.",
    "files": [
     {"path": "fixtures/sorafs/source_contracts/open_work.tsv", "patterns": ["mkhe"], "test_only": true},
-    {"path": "scripts/panic_recovery_boundaries.inventory", "patterns": ["bfv", "ram_lfe", "rns"]},
+    {"path": "scripts/panic_recovery_boundaries.inventory", "patterns": ["bfv", "fhe", "ram_lfe", "rns"]},
     {"path": "specs/agents/env_var_inventory.json", "patterns": ["bfv", "bgv", "fhe", "mkhe", "ram_lfe", "rns"]},
     {
      "path": "specs/agents/env_var_inventory.md",
@@ -15886,7 +16023,7 @@
     {"path": "IrohaSwift/Sources/IrohaSwift/ToriiIdentifierOwnerContract.swift", "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"]},
     {
      "path": "IrohaSwift/Tests/IrohaSwiftTests/CurrentIdentifierOwnerContractTests.swift",
-     "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"],
+     "patterns": ["fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"],
      "test_only": true
     },
     {
@@ -16033,11 +16170,6 @@
     {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeReceiptVerifyRequest.java", "patterns": ["ram_lfe"]},
     {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeReceiptVerifyResponse.java", "patterns": ["ram_lfe"]},
     {
-     "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/address/AccountAddressTests.java",
-     "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"],
-     "test_only": true
-    },
-    {
      "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/client/DiagnosticIdentifierBfvEnvelopeBuilder.java",
      "patterns": ["bfv", "fhe", "ram_lfe"],
      "test_only": true
@@ -16098,6 +16230,7 @@
      "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "negacyclic", "ram_lfe", "rns"],
      "test_only": true
     },
+    {"path": "javascript/iroha_js/test/identifierOwnerPrf.test.js", "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"], "test_only": true},
     {"path": "javascript/iroha_js/test/toriiClient.ramLfe.test.js", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"], "test_only": true},
     {"path": "javascript/iroha_js/torii.d.ts", "patterns": ["bfv", "ram_lfe"]}
    ]
@@ -16115,10 +16248,24 @@
    "component": "python",
    "role": "sdk",
    "tasks": ["R.6", "S.5"],
-   "summary": "Python Torii client identifier receipts and strict wire profile tests.",
+   "summary": "Python identifier policy and receipt clients, native RAM-LFE instruction builders and their wire profile tests.",
    "files": [
+    {"path": "python/iroha_python/iroha_python_rs/src/identifier.rs", "patterns": ["ram_lfe"]},
+    {"path": "python/iroha_python/iroha_python_rs/src/lib.rs", "patterns": ["ram_lfe"]},
+    {"path": "python/iroha_python/src/iroha_python/crypto.py", "patterns": ["ram_lfe"]},
+    {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"]},
+    {"path": "python/iroha_python/src/iroha_python/tx.py", "patterns": ["ram_lfe"]},
+    {
+     "path": "python/iroha_python/tests/identifier_native_instruction_test.py",
+     "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"],
+     "test_only": true
+    },
     {"path": "python/iroha_torii_client/identifier_receipts.py", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
-    {"path": "python/iroha_torii_client/tests/test_strict_wire_profiles.py", "patterns": ["hkdf", "hkdf_ram_lfe"], "test_only": true}
+    {
+     "path": "python/iroha_torii_client/tests/test_strict_wire_profiles.py",
+     "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"],
+     "test_only": true
+    }
    ]
   },
   {
@@ -16175,7 +16322,7 @@
      "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe"],
      "test_only": true
     },
-    {"path": "scripts/tests/check_zk_primitive_workloads_test.py", "patterns": ["mkhe", "ram_lfe", "rns"], "test_only": true},
+    {"path": "scripts/tests/check_zk_primitive_workloads_test.py", "patterns": ["hkdf", "mkhe", "ram_lfe", "rns"], "test_only": true},
     {"path": "scripts/tests/check_zk_resource_contract_test.py", "patterns": ["bgv", "fhe", "ram_lfe"], "test_only": true},
     {"path": "scripts/tests/check_zk_runtime_validity_test.py", "patterns": ["fhe", "ram_lfe"], "test_only": true},
     {"path": "scripts/tests/large_static_contract_asset_compaction_test.py", "patterns": ["fhe"], "test_only": true},
@@ -16187,8 +16334,7 @@
     {"path": "scripts/tests/soracloud_fhe_proof_validation_matrix_source_test.py", "patterns": ["bfv", "fhe"], "test_only": true},
     {"path": "scripts/tests/soracloud_full_bootstrap_proof_case_matrix_source_test.py", "patterns": ["bfv", "fhe"], "test_only": true},
     {"path": "scripts/zk_ams_prefix_nonzero_vectors_v1.py", "patterns": ["mkhe", "rns"]},
-    {"path": "scripts/zk_ams_security_estimator_v1.py", "patterns": ["mkhe"]},
-    {"path": "pytests/scripts/rust_ci_test.py", "patterns": ["fhe"], "test_only": true}
+    {"path": "scripts/zk_ams_security_estimator_v1.py", "patterns": ["mkhe"]}
    ]
   },
   {
@@ -16221,7 +16367,7 @@
     {"path": "specs/first_release_history_cutover.json", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]},
     {"path": "specs/state_table_inventory.json", "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe", "rns"]},
     {"path": "specs/zk_economic_invariants.json", "patterns": ["fhe", "ram_lfe"]},
-    {"path": "specs/zk_operation_inventory.json", "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]},
+    {"path": "specs/zk_operation_inventory.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]},
     {
      "path": "specs/zk_primitive_workloads.json",
      "patterns": ["basis_conversion", "bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]
@@ -16511,7 +16657,7 @@
    "summary": "Lean models of the instruction handlers (formal/lean/Iroha): the SoraCloud FHE service, permission and witness models, the privacy world-key, BFV parameter and MKHE registry models, the Bootle-Lantern witness that names its negacyclic matrix, and the RAM-LFE identity program models whose hkdf backend constructor stands for HkdfSha3_512PrfV1. They state and prove handler effects on State and execute no FHE, ring or HKDF arithmetic.",
    "files": [
     {"path": "formal/lean/Iroha.lean", "patterns": ["fhe"]},
-    {"path": "formal/lean/Iroha/Isi/Identity/Catalog.lean", "patterns": ["ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Catalog.lean", "patterns": ["bfv", "hkdf", "ram_lfe"]},
     {"path": "formal/lean/Iroha/Isi/Identity/Claim.lean", "patterns": ["hkdf", "ram_lfe"]},
     {"path": "formal/lean/Iroha/Isi/Identity/Policy.lean", "patterns": ["hkdf", "ram_lfe"]},
     {"path": "formal/lean/Iroha/Isi/Identity/State.lean", "patterns": ["bfv", "hkdf", "ram_lfe"]},
@@ -16528,17 +16674,17 @@
     {"path": "formal/lean/Iroha/Isi/Soracloud/Deploy.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/Family.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/FamilyReach.lean", "patterns": ["fhe"]},
-    {"path": "formal/lean/Iroha/Isi/Soracloud/Fhe.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Fhe.lean", "patterns": ["bfv", "fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/HostingTypes.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/LeaseRules.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/Materials.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/Reach.lean", "patterns": ["fhe"]},
-    {"path": "formal/lean/Iroha/Isi/Soracloud/ServiceTypes.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/ServiceTypes.lean", "patterns": ["bfv", "fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/StateMutation.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/Upgrade.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/Witness.lean", "patterns": ["fhe"]},
-    {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "patterns": ["hkdf"]},
-    {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "patterns": ["hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "patterns": ["bfv", "hkdf"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "patterns": ["bfv", "hkdf", "ram_lfe"]},
     {"path": "formal/lean/Iroha/Isi/Witness/PrivacyBootle.lean", "patterns": ["negacyclic"]},
     {"path": "formal/lean/Iroha/Isi/Witness/SoracloudService.lean", "patterns": ["fhe"]}
    ]
@@ -16550,8 +16696,8 @@
    "tasks": [],
    "summary": "Handler anchors and the statement report that scripts/formal/isi_catalog.py keeps for the Lean instruction catalog. They quote handler paths and theorem statements that name SoraCloud FHE, MKHE, RAM-LFE and the HKDF identity backend.",
    "files": [
-    {"path": "formal/lean/anchors.json", "patterns": ["fhe", "mkhe", "ram_lfe"]},
-    {"path": "formal/lean/report.json", "patterns": ["fhe", "hkdf", "mkhe", "ram_lfe"]}
+    {"path": "formal/lean/anchors.json", "patterns": ["bfv", "fhe", "mkhe", "ram_lfe"]},
+    {"path": "formal/lean/report.json", "patterns": ["bfv", "fhe", "hkdf", "mkhe", "ram_lfe"]}
    ]
   }
  ]

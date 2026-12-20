@@ -273,8 +273,11 @@ pass the saved `da_request.json` and `da_response.json` to
 `iroha app da authorize-pin --request da_request.json --response da_response.json --operator-public-key KEY`
 using the producer's CLI configuration and the trusted Torii receipt verification
 key. Set `submission.pinScopeSignature` to the resulting signature bytes and
-resubmit the same request. The final `accepted` status acknowledges local
-admission. Native publication supplies the independent provider evidence.
+resubmit the same request. A finalized `.taikaiSegment` pin returns `published`
+for local stream publication. Other DA classes return `accepted` for local
+admission. A finalized duplicate can return either class's corresponding
+status on the first call. Provider storage confirmation requires independent
+evidence.
 
 Configure the client with its local network signing context and canonical account credentials for prove and verify calls. Use `getDaProofPolicies`,
 `listDaCommitments`, `proveDaCommitment`, `verifyDaCommitment`,
@@ -1272,16 +1275,22 @@ Identifier resolve/claim-receipt and RAM-LFE execute/receipt-verify methods use
 the same required authentication contract; claim receipt additionally requires
 the exact canonical I105 path account to equal `canonicalAuth.accountId`.
 
-RAM execution responses contain ciphertext and an execution receipt. They do not
-supply a plaintext opening; identifier resolution requires the caller's independently
-authenticated `outputOpening`. Production rejects the insecure `bfv-affine-v1` and
-`bfv-programmed-v1` profiles. Private identifier execution remains unavailable until
-a secure encryption profile is implemented and qualified.
-The local `encryptInput` and plaintext `encryptedRequest` entry points throw
-`ToriiClientError.ramLfeEncryptionUnavailable` before handling the input. Public
-seed overrides are removed. Requests constructed from existing ciphertext remain
-DTOs; they do not establish encryption support. Exact-lift arithmetic is retained
-only in test fixtures.
+RAM-LFE owner requests send normalized input and a fresh 32-byte nonce to the
+trusted resolver. Use an authenticated confidential channel. The resolver sees the
+input and returns an opaque HKDF-SHA3-512 PRF result and signed execution receipt.
+Encrypted evaluation remains unavailable. The BFV profiles are codec diagnostics
+only and cannot pass production receipt verification.
+
+Pin an active policy independently before calling
+`verifyExecutionResolverAttestation(using:)` or
+`verifyResolverAttestation(using:intendedNetworkId:)`. Both require ML-DSA-87.
+The signed message is the UTF-8 domain (`iroha.ram_lfe.execution.v1` or
+`iroha.identifier.resolution.v1`), a zero byte and the complete bare Compact V1
+Norito payload. Verification uses pure ML-DSA with an empty context. The identifier
+helper also requires the independently selected network. A valid resolver signature
+does not authenticate the separate opening authority, phone canonicality authority
+or ledger admission. Verify those independently. The phone attestor must have a
+different ML-DSA-87 key from both the resolver and the opener.
 
 ### Sora VPN native lease flow
 
@@ -1379,6 +1388,21 @@ Submission locally verifies Ed25519 authority/signature binding, uses native
 finalization, and requires Torii's final transaction and entrypoint hashes to
 match. `IrohaSDK` forwards the same prepare, submit, and finality methods.
 
+For crash recovery, persist the evidence from `finalizeDetachedAssetTransfer`
+before calling `submitFinalizedDetachedAssetTransfer`. If the response is lost
+or ambiguous, pass that same evidence to `recoverDetachedAssetTransferSubmission`
+on the original network. Recovery checks the exact global hash and can replay
+only the saved signed request. The entire clock confidence interval must fit
+the five-minute creation age and thirty-second future skew limits and end
+before expiry. Otherwise recovery polls without posting. It reports expiry
+only after a fresh global lookup confirms absence beyond that interval.
+
+Detached transfers and clock reads require a direct response from the requested
+URL. A success carrying a rejection code cannot confirm a transfer or supply
+the clock for a replay. The client accepts a healthy `application/json` sample
+of at most 64 KiB from `/v1/time/now` and ignores that endpoint's HTTP `Date`
+header. Keep the evidence across timeouts, cancellations and lookup failures.
+
 For a locally assembled transaction, give `quoteFees` or `quoteAndApplyFees`
 the witness you will attach when signing. For example, for Ed25519 use the
 transaction key even if a separate off-chain key authenticates the HTTP request.
@@ -1448,6 +1472,9 @@ throwing `ToriiContractStateQuery` with one typed target (`.address` or
 non-canonical base64, selector/target substitution, invalid pagination, and the
 retired per-entry `decode_error` shape. A Torii JSON decode failure is instead a
 top-level `ToriiClientError.api` carrying Torii's stable error envelope.
+
+Both phases of a detached contract call require a response from the requested
+URL. An HTTP success carrying a rejection code cannot confirm the call.
 
 Wallets must use the two-step detached call flow when the signing key is held by
 the client. Build the invocation from a trusted contract artifact and argument
@@ -1768,9 +1795,25 @@ Decoding never signs or submits a transaction.
 helpers in `TxBuilder` (for example `submitAndWait(transfer:keypair:)`) wrap the same
 flow. No additional configuration is required when targeting Torii builds that ship the
 pipeline surface. The primary binary submitter rejects noncanonical or non-V1 signed wires before
-network access and accepts only HTTP `202` as admission success.
-If `/v1/pipeline/transactions/status` responds with `404`, Torii likely restarted or
-evicted the in-memory status cache; the SDK treats this as "pending" and continues polling.
+network access. Its HTTP `202` acknowledgment must include both `x-iroha-entrypoint-hash` and
+`x-iroha-signed-transaction-hash` matching the lowercase transaction hash computed from the
+signed payload. Before submitting a saved `SignedTransactionEnvelope`, the SDK verifies
+that its polling hash matches the signed bytes. The JSON submission method checks
+agreement between the headers and any receipt.
+Fee quotes, sponsor program lookups, submissions and pipeline status reads
+require the response URL to match the request and reject a successful HTTP status carrying
+`x-iroha-reject-code`. This also applies to sessions using a custom URL protocol.
+
+When using a custom `ToriiTransactionSubmitting`, `IrohaSDK.submit` accepts
+a minimal acknowledgement or a receipt with both hashes matching the signed
+envelope. If either hash is missing or mismatched, reconcile the envelope
+hash before deciding how to proceed. Cancellation before or during generation
+of the idempotency key prevents dispatch.
+
+Status polling treats HTTP `404` as pending only when Torii returns
+`pipeline_transaction_status_not_found` and the requested hash and global scope in
+`details.pipeline_transaction_status_not_found`. Other `404` responses throw and
+cannot trigger a detached transfer replay.
 Pipeline submissions include an `Idempotency-Key` header derived from the transaction
 hash. This deduplication hint does not authorize replay after an ambiguous outcome;
 reconcile the exact hash first. Override `sdk.pipelineSubmitOptions.idempotencyKeyFactory`
@@ -1799,19 +1842,21 @@ if #available(iOS 15.0, macOS 12.0, *) {
     Task {
         let envelope = try sdk.buildSignedTransfer(transfer: transfer, keypair: kp)
         let status = try await sdk.submitAndWait(envelope: envelope) // POSTS + polls
-        print("final state:", status.content.status.state)
+        print("final state", status.state)
     }
 }
 ```
 
 If you need the immediate submission receipt without waiting for a terminal state,
-call `torii.submitTransaction(data: envelope.norito)` directly. The returned
-`ToriiSubmitTransactionResponse` includes the receipt payload and signature.
-Swift validates the checksummed hash literals in both JSON and NoritoBridge receipts
-and exposes them as lowercase hex. `receipt.hash` is the entrypoint hash
-(`receipt.payload.entrypointHash`). For signed transactions, pass
-`receipt.payload.signedTransactionHash` to `torii.getTransactionStatus(hashHex:)`
-after unwrapping it.
+call `torii.submitTransaction(data: envelope.norito)` directly. An empty acknowledgment
+returns `nil`. For JSON and NoritoBridge receipts, Swift validates the checksummed
+`hash:…#…` literals against the acknowledgment headers and exposes the hashes as
+lowercase hex. For this signed submission, `receipt.hash` (the entrypoint hash) and
+`receipt.payload.signedTransactionHash` both match `envelope.hashHex`. Use
+`receipt.hash` or `envelope.hashHex` with `torii.getTransactionStatus(hashHex:)`.
+The SDK requires a canonical signer multihash and a nonzero signature encoded as
+uppercase hexadecimal bytes. These format checks do not authenticate the signer.
+
 `submitTransaction` validates the transaction submit schema from `/v1/node/capabilities`
 (`data_model_version` + `signed_transaction_schema_hash_hex`) and throws
 `ToriiClientError.dataModelMismatch` or
@@ -1828,15 +1873,14 @@ if #available(iOS 15, macOS 12, *) {
         let balances = try await torii.accountAssets(of: accountId).page()
         print("balances:", balances.items)
 
-        try await sdk.submit(transfer: transfer, keypair: kp)
-
         let status = try await sdk.submitAndWait(transfer: transfer, keypair: kp)
-        print("final status:", status.content.status.kind)
+        print("final status", status.status.kind)
 
         let timeSnapshot = try await sdk.getTimeNow()
         print("network time", timeSnapshot.now)
     }
 }
+```
 
 ### Pipeline status polling
 
@@ -1844,7 +1888,9 @@ if #available(iOS 15, macOS 12, *) {
 POST to `/v1/pipeline/transactions` and poll `/v1/pipeline/transactions/status` until a
 canonical `Applied` status or a failure (`Rejected`/`Expired`) is observed. `Approved` and
 `Committed` remain progress states. Tune only polling timing via
-`PipelineStatusPollOptions` or by setting `sdk.pipelinePollOptions`:
+`PipelineStatusPollOptions` or by setting `sdk.pipelinePollOptions`. A positive
+`timeout` covers both status reads and the waits between them. Zero disables the
+time limit. The SDK checks polling options and REST availability before submitting.
 
 ```swift
 var options = PipelineStatusPollOptions()
@@ -1853,7 +1899,7 @@ options.timeout = 20        // abort if no status within 20 seconds
 
 if #available(iOS 15, macOS 12, *) {
     let status = try await sdk.submitAndWait(envelope: envelope, pollOptions: options)
-    print("hash", status.content.hash, "status", status.content.status.kind)
+    print("hash", status.hash, "status", status.status.kind)
 }
 ```
 
@@ -1861,9 +1907,8 @@ The public status response is deliberately metadata-only: an exact canonical typ
 transaction hash matching `^[0-9a-f]{63}[13579bdf]$`,
 closed status kind, optional committed height, read scope, and resolution source. The
 decoder rejects unknown status kinds and retired rejection, diagnostic, trigger, or batch
-fields. Status lookups request exact `scope=global`; responses accept only the current exact
-`local` or `global` scope values; every other spelling is invalid. Detailed
-committed-transaction data requires an involved account or operator to
+fields. Status lookups request `scope=global` and require the same scope and hash
+in the response. Detailed committed-transaction data requires an involved account or operator to
 submit a canonical signed `FindTransactions` query; Swift does not expose that method until
 its generated signed-query surface is available.
 
@@ -1872,8 +1917,11 @@ polls. The finality policy is not configurable: only a global, state-resolved `A
 observation with a positive block height proves execution. State-resolved failures bubble
 up as `PipelineStatusError.failure` (`Rejected`/`Expired`), while queue/cache hints remain
 pending even when they carry a terminal kind. Other non-final observations eventually yield
-`PipelineStatusError.timeout` when no terminal status arrives in time. Failure errors expose
-the status kind but never public rejection or execution details.
+`PipelineStatusError.timeout` when no terminal status arrives in time.
+`ToriiPipelineTransactionStatus.isTerminal`, `isApplied`, and `isRejected` all require
+global scope and State resolution. For local submission observations, inspect
+`state` to see the reported kind and poll the transaction hash for finality.
+Failure errors expose the status kind but never public rejection or execution details.
 
 Need to monitor a transaction initiated elsewhere? Use the dedicated helper:
 
@@ -1881,12 +1929,43 @@ Need to monitor a transaction initiated elsewhere? Use the dedicated helper:
 if #available(iOS 15, macOS 12, *) {
     do {
         let status = try await sdk.pollPipelineStatus(hashHex: String(repeating: "b", count: 64))
-        print(status.content.status.kind)
+        print(status.status.kind)
     } catch {
         print("pipeline error:", error)
     }
 }
 ```
+
+### Recovering a Nexus transfer
+
+Nexus transfer drafts use the current Unix time in milliseconds when
+`creationTimeMs` is omitted and a 100,000 ms lifetime when `ttlMs` is omitted.
+Both values appear in `draft.input` and the signing payload. Rebuilding from
+`draft.input` preserves the timestamp and reproduces the signing bytes.
+An explicit lifetime or nonce must be positive. The nonce may be absent.
+
+After a failed `NexusAppClient.transferWithWallet` or `finalizeAndSubmit` call,
+inspect `NexusAppError.submissionState`. A `.notSubmitted` failure precedes
+the call to Torii. Both `.unknown(transactionHashHex:)` and
+`.submitted(transactionHashHex:)` carry the local transaction hash. Use it
+to check pipeline status before deciding whether to submit again.
+
+A submitter error or a receipt with a missing or conflicting hash leaves the
+outcome unknown. An ordinary receipt must bind both its entrypoint and signed
+transaction hashes to the local envelope. A successful minimal acknowledgement
+may omit the receipt. Once acknowledged, a cancelled status wait reports
+`status_wait_aborted` and a timeout reports `status_wait_failed`. Both retain
+`.submitted`. Task cancellation detected before dispatch still throws
+`CancellationError`.
+
+Custom `NexusToriiSubmitting` implementations must conform to `Sendable` and
+should check cancellation before dispatching a queued POST. The client
+forwards cancellation synchronously to the submitter. Cancellation while awaiting the
+acknowledgement returns `submit_failed` with `.unknown`, even when final status
+polling was disabled. The transport may still complete the POST. The client
+ignores late replies and never submits a second time. The polling deadline
+starts after acknowledgement. A timeout of zero leaves polling cancellable
+without a deadline.
 
 ### Caller-managed transaction archive
 
@@ -2730,6 +2809,13 @@ or a retained historical payload as an alternate Swift fixture source.
 
 ### Connect (WalletConnect-style relay)
 
+`ConnectQueueJournal` counts the entire Norito envelope against
+`maxBytesPerQueue`. A live record that exceeds the limit on its own throws
+`ConnectQueueError.overflow` and leaves the stored queue unchanged. A record
+that fits exactly can replace older entries after the journal prunes expired ones.
+Journal handles in the same process serialize operations for each session and
+direction. Separate processes must coordinate access to shared files themselves.
+
 For a qualified deployment carrying complete native execution proofs, construct
 `ConnectClient` with `webSocketFactory: .urlSessionForExecutionProofs()`. This
 explicitly sets the URLSession WebSocket message bound to four MiB plus 4,096
@@ -2854,6 +2940,15 @@ for attempt in 0..<5 {
 The Android and JavaScript SDKs use the same seed/attempt mapping, so reconnect back-off remains identical regardless of the client stack.
 
 ### Governance API helpers
+
+For anonymous Parliament, call
+`ToriiClient.draftAnonymousParliamentInstructionV1(_:instructionJSON:expectedFrame:canonicalAuth:)`
+with `.attempts`, `.transitions` or `.credentials`. Supply only public instruction
+JSON and a trusted compact Norito frame from the wallet (for enrollment,
+`registration.nrt`). The SDK checks the exact wire ID and bytes before returning
+the draft. Runtime upgrades use their own signed creator. Keep voter secrets local
+and submit a wallet-produced ballot only through `AnonymousBallotClientV1`.
+The choice and tally are public. The network origin may be visible.
 
 `ToriiClient` now wraps the governance REST endpoints so apps can draft contract deployment proposals, submit ballots, and fetch referendum state without reimplementing the HTTP layer. The responses include Norito transaction skeletons (`tx_instructions`) that you can feed into the SDK transaction builders:
 

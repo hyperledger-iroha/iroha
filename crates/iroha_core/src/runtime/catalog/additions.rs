@@ -27,6 +27,10 @@
 //! descriptors never change after a selection contains them.
 
 use crate::state::WorldTransaction;
+use iroha_data_model::isi::private_settlement::{
+    ActivatePaddedPrivateSettlementPoolV1, ActivatePrivateSettlementPoolV1,
+    RotatePaddedPrivateSettlementPoolPolicyV1, RotatePrivateSettlementPoolPolicyV1,
+};
 
 /// One native implementation a release adds after the frozen baseline.
 #[derive(Clone, Copy, Debug)]
@@ -106,7 +110,66 @@ pub const ADDITIONS: &[Addition] = &[
     MULTISIG_REGISTRATION,
     // Independent of every addition before it: its dependencies are exactly the baseline.
     PRIVATE_SWAP,
+    SORAFS_RELIABILITY,
+    SCCP_RISK,
+    PRIVATE_SETTLEMENT_PADDING,
 ];
+
+/// Commit a pool's capsule class in new governed instructions and storage. The two
+/// digest-only interfaces move to refusal handlers in the same selection.
+pub const PRIVATE_SETTLEMENT_PADDING: Addition = Addition {
+    module: "iroha.private_settlement.padding.v1",
+    instructions: &[
+        ActivatePaddedPrivateSettlementPoolV1::WIRE_ID,
+        RotatePaddedPrivateSettlementPoolPolicyV1::WIRE_ID,
+    ],
+    rebinds: &[
+        ActivatePrivateSettlementPoolV1::WIRE_ID,
+        RotatePrivateSettlementPoolPolicyV1::WIRE_ID,
+    ],
+    storage: &[StorageAddition::Table("world.private_settlement_padding")],
+};
+
+/// SCCP authenticated claim population and per-revision withdrawal budgets.
+pub const SCCP_RISK: Addition = Addition {
+    module: "iroha.sccp.risk.v1",
+    instructions: &[
+        iroha_data_model::isi::sccp::FundSccpReconciliationV1::WIRE_ID,
+        iroha_data_model::isi::sccp::ProveSccpRotationV1::WIRE_ID,
+    ],
+    rebinds: &[
+        "iroha.instruction.v1::sccp::ProveSccpForgedMintV1",
+        "iroha.instruction.v1::sccp::RecordSccpMessage",
+        "iroha.instruction.v1::sccp::SettleSccpV1",
+        "iroha.instruction.v1::sccp::SubmitSccpInboundMessageV1",
+        "iroha.instruction.v1::sccp::SubmitSccpOutboundVoidV1",
+    ],
+    storage: &[
+        StorageAddition::Table("world.sccp_release_at"),
+        StorageAddition::Table("world.sccp_risk"),
+    ],
+};
+
+/// Atomic SoraFS placement, retention, metering and buyer-receipt successor.
+/// All interfaces retain their canonical wire encoding and the same storage owners.
+pub const SORAFS_RELIABILITY: Addition = Addition {
+    module: "iroha.sorafs.reliability.v1",
+    instructions: &[],
+    rebinds: &[
+        "iroha.instruction.v1::sorafs::ApprovePinManifest",
+        "iroha.instruction.v1::sorafs::CompleteReplicationOrder",
+        "iroha.instruction.v1::sorafs::ExpireReplicationOrder",
+        "iroha.instruction.v1::sorafs::IssueReplicationOrder",
+        "iroha.instruction.v1::sorafs::RecordCapacityTelemetry",
+        "iroha.instruction.v1::sorafs::RecordSorafsOrderbookSettlementReceipt",
+        "iroha.instruction.v1::sorafs::RegisterCapacityDeclaration",
+        "iroha.instruction.v1::sorafs::RegisterPinManifest",
+        "iroha.instruction.v1::sorafs::RetirePinManifest",
+        "iroha.instruction.v1::sorafs::ReviseReplicationOrderAssignments",
+        "iroha.sorafs.v1.publication.assert",
+    ],
+    storage: &[],
+};
 
 /// Priced private settlement (`crate::private_swap`, `specs/private_swap.md`): payment
 /// versus payment between two currencies at the price of a swap pool, each currency staying in

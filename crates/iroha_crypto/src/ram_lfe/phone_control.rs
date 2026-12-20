@@ -23,7 +23,10 @@
 //! - TODO(R.5): the one-call claim runs the provider challenge and carries the
 //!   credential; the SDK and JSON forms of these types arrive with it.
 
-use super::{Hash, canonical::commitment_frame, clearing::ClearingArray};
+use super::{
+    canonical::{commitment_frame, public_digest},
+    clearing::ClearingArray,
+};
 use crate::{Algorithm, PrivateKey, PublicKey, Signature};
 use fastpq_isi::{
     FASTPQ_CATALOG_V1, GOLDILOCKS_DIGEST384_BYTES_V1, GOLDILOCKS_DIGEST384_LANES_V1,
@@ -37,7 +40,7 @@ use zeroize::Zeroize as _;
 
 const PROVIDER_KEY_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.phone_control.provider_key";
 
-/// Blake2b domains owned by this crate for provider-backed phone control.
+/// SHA3-384 domains owned by this crate for provider-backed phone control.
 ///
 /// Together with `RAM_LFE_V1_PUBLIC_DOMAINS` and the data model's tables, no
 /// domain is a prefix of another.
@@ -72,8 +75,8 @@ pub enum PhoneControlError {
     /// The commitment does not open to the supplied number and blinding.
     #[error("phone-number commitment does not open to the number and blinding")]
     CommitmentMismatch,
-    /// A provider key is neither Ed25519 nor ML-DSA-65.
-    #[error("provider keys must be Ed25519 or ML-DSA-65")]
+    /// A provider key is outside the ML-DSA-87 suite.
+    #[error("provider keys must be ML-DSA-87")]
     UnsupportedProviderKeyAlgorithm,
     /// A provider key cannot be read.
     #[error("provider key is malformed")]
@@ -562,7 +565,11 @@ pub(super) const COMMITMENT_FRAMES: [(&str, &[&str]); 1] =
 /// Return the algorithm of a provider key when the contract admits it.
 fn provider_key_algorithm(public_key: &PublicKey) -> Result<Algorithm, PhoneControlError> {
     match public_key.try_algorithm() {
-        Ok(algorithm @ (Algorithm::Ed25519 | Algorithm::MlDsa)) => Ok(algorithm),
+        Ok(Algorithm::MlDsa87) => {
+            super::require_attestation_key(public_key)
+                .map_err(|_| PhoneControlError::MalformedProviderKey)?;
+            Ok(Algorithm::MlDsa87)
+        }
         Ok(_) => Err(PhoneControlError::UnsupportedProviderKeyAlgorithm),
         Err(_) => Err(PhoneControlError::MalformedProviderKey),
     }
@@ -587,14 +594,14 @@ fn provider_key_algorithm(public_key: &PublicKey) -> Result<Algorithm, PhoneCont
     norito::NoritoSchema,
 )]
 #[norito_schema(name = "iroha_crypto::ram_lfe::PhoneControlProviderKeyIdV1")]
-pub struct PhoneControlProviderKeyIdV1(Hash);
+pub struct PhoneControlProviderKeyIdV1([u8; 48]);
 
 impl PhoneControlProviderKeyIdV1 {
     /// Commit a provider's public key.
     ///
     /// # Errors
     /// Returns [`PhoneControlError::UnsupportedProviderKeyAlgorithm`] unless
-    /// the key is Ed25519 or ML-DSA-65, and reports a malformed key or a
+    /// the key is ML-DSA-87, and reports a malformed key or a
     /// canonical encoding failure.
     pub fn commit(public_key: &PublicKey) -> Result<Self, PhoneControlError> {
         let algorithm = provider_key_algorithm(public_key)?;
@@ -606,12 +613,12 @@ impl PhoneControlProviderKeyIdV1 {
             public_key: bytes,
         })
         .map_err(|error| PhoneControlError::Encoding(error.to_string()))?;
-        Ok(Self(Hash::new_from_chunks(&[PROVIDER_KEY_DOMAIN, &frame])))
+        Ok(Self(public_digest(PROVIDER_KEY_DOMAIN, &frame)))
     }
 
-    /// Borrow the marked Iroha Blake2b digest.
+    /// Borrow the complete SHA3-384 digest.
     #[must_use]
-    pub const fn as_hash(&self) -> &Hash {
+    pub const fn as_hash(&self) -> &[u8; 48] {
         &self.0
     }
 }
@@ -623,16 +630,13 @@ impl PhoneControlProviderKeyIdV1 {
 ///
 /// # Errors
 /// Returns [`PhoneControlError::UnsupportedProviderKeyAlgorithm`] unless the
-/// key is Ed25519 or ML-DSA-65, and
+/// key is ML-DSA-87, and
 /// [`PhoneControlError::ProviderSigningFailed`] when the backend refuses.
 pub fn phone_control_provider_sign(
     private_key: &PrivateKey,
     message: &[u8],
 ) -> Result<Signature, PhoneControlError> {
-    if !matches!(
-        private_key.algorithm(),
-        Algorithm::Ed25519 | Algorithm::MlDsa
-    ) {
+    if private_key.algorithm() != Algorithm::MlDsa87 {
         return Err(PhoneControlError::UnsupportedProviderKeyAlgorithm);
     }
     Signature::try_new(private_key, message).map_err(|_| PhoneControlError::ProviderSigningFailed)
@@ -640,16 +644,12 @@ pub fn phone_control_provider_sign(
 
 /// Verify one provider signature over a provider message.
 ///
-/// The key must be of an admitted algorithm. [`Signature::verify`] is the one
-/// verifier and it is strict for both: an Ed25519 signature must have a
-/// canonical `R` in the prime-order subgroup and satisfy the cofactorless
-/// equation, so a signature that only an unchecked verifier accepts is
-/// refused; an ML-DSA-65 signature must have the exact detached length. This
-/// function adds no parsing step of its own.
+/// Only ML-DSA-87 is admitted. [`Signature::verify`] checks the detached
+/// signature length and authenticates the complete provider message.
 ///
 /// # Errors
 /// Returns [`PhoneControlError::UnsupportedProviderKeyAlgorithm`] unless the
-/// key is Ed25519 or ML-DSA-65, and
+/// key is ML-DSA-87, and
 /// [`PhoneControlError::BadProviderSignature`] for a malformed signature and
 /// for one that does not verify.
 pub fn phone_control_provider_verify(

@@ -1,5 +1,115 @@
 // Same-scope regression coverage for bounded observational plan construction.
 
+fn prepare_bond_at_cut(
+    state: &impl crate::state::StateReadOnly,
+    validator: &AccountId,
+    staker: &AccountId,
+    amount: Quantity,
+) -> Result<PublicLaneMonetaryPlanV1, Attempt<Error>> {
+    use iroha_data_model::nexus::{
+        PublicLanePreparationOperationV1, PublicLanePreparationRequestV1, PublicLanePrepareBondV1,
+        PublicLanePreparedPlanV1,
+    };
+    let request = PublicLanePreparationRequestV1 {
+        lane_id: LaneId::SINGLE,
+        valid_for_blocks: 1,
+        operation: PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
+            validator: validator.clone(),
+            staker: staker.clone(),
+            amount,
+        }),
+    };
+    let prepared = preparation::prepare_public_lane_plan(state, request)?;
+    let PublicLanePreparedPlanV1::Monetary(plan) = prepared.plan else {
+        panic!("expected a bond plan");
+    };
+    Ok(plan)
+}
+
+#[test]
+fn bond_preparation_respects_self_only_registration_and_closed_status() {
+    let (chain, _, escrow) = signed_incumbent_with_free_xor(Metadata::default(), 1);
+    let owner = escrow.account();
+    let state = chain.state();
+    let plan = prepare_bond_at_cut(&state.view(), owner, owner, Quantity::one()).unwrap();
+    assert_eq!(plan.source_asset, escrow);
+    assert_eq!(plan.destination_asset, escrow);
+    prepare_bond_at_cut(&state.view(), owner, owner, "0.000000001".parse().unwrap())
+        .expect("one XOR minor unit is a valid self top-up");
+    let err = prepare_bond_at_cut(&state.view(), owner, owner, "0.0000000001".parse().unwrap())
+        .unwrap_err();
+    assert!(err.to_string().contains("XOR precision"), "{err}");
+
+    let mut block = state.block(original_staking_header(state));
+    let mut tx = block.transaction_for_callback_testing();
+    let source = AssetId::new(escrow.definition().clone(), ALICE_ID.clone());
+    Mint::asset_quantity(1_u64, source)
+        .execute(&ALICE_ID, &mut tx)
+        .unwrap();
+    let err = prepare_bond_at_cut(&tx, owner, &ALICE_ID, Quantity::one()).unwrap_err();
+    assert!(err.to_string().contains("not opted"), "{err}");
+
+    let key = validator_storage_key(LaneId::SINGLE, owner);
+    let mut record = tx.world.public_lane_validators.get(&key).unwrap().clone();
+    record.status = PublicLaneValidatorStatus::AwaitingReadiness(1);
+    tx.world.public_lane_validators.insert(key, record);
+    let err = prepare_bond_at_cut(&tx, owner, owner, Quantity::one()).unwrap_err();
+    assert!(
+        err.to_string().contains("does not accept new stake"),
+        "{err}"
+    );
+}
+
+#[test]
+fn bond_preparation_counts_pending_nominations_only_toward_capacity() {
+    let (chain, _, escrow) = signed_incumbent_custody(delegation_fixture_terms());
+    let state = chain.state();
+    let owner = escrow.account();
+    let mut block = state.block(original_staking_header(state));
+    let mut tx = block.transaction_for_callback_testing();
+    let staker = ALICE_ID.clone();
+    let source = AssetId::new(escrow.definition().clone(), staker.clone());
+    Mint::asset_quantity(1_010_u64, source.clone())
+        .execute(&staker, &mut tx)
+        .unwrap();
+    let prepare = |tx: &StateTransaction<'_, '_>, amount: &str| {
+        prepare_bond_at_cut(tx, owner, &staker, amount.parse().unwrap())
+    };
+    let err = prepare(&tx, "0.5").unwrap_err();
+    assert!(err.to_string().contains("minimum nomination"), "{err}");
+    let plan = prepare(&tx, "999").unwrap();
+    BondPublicLaneStake {
+        lane_id: LaneId::SINGLE,
+        validator: owner.clone(),
+        staker: staker.clone(),
+        amount: plan.amount.clone(),
+        monetary_plan: plan,
+        metadata: delegation_fixture_terms(),
+    }
+    .execute(&staker, &mut tx)
+    .unwrap();
+    prepare(&tx, "0.5").expect("the active balance already meets the floor");
+    SchedulePublicLaneUnbond {
+        lane_id: LaneId::SINGLE,
+        validator: owner.clone(),
+        staker: staker.clone(),
+        amount: 999_u64.into(),
+        request_id: Hash::new("pending nomination during preparation"),
+        release_at_ms: tx.block_unix_timestamp_ms(),
+    }
+    .execute(&staker, &mut tx)
+    .unwrap();
+    let err = prepare(&tx, "0.5").unwrap_err();
+    assert!(err.to_string().contains("minimum nomination"), "{err}");
+    prepare(&tx, "1").expect("the signed ceiling is inclusive");
+    let err = prepare(&tx, "1.000000001").unwrap_err();
+    assert!(err.to_string().contains("signed capacity"), "{err}");
+    assert_eq!(
+        tx.world.assets.get(&source).unwrap().as_ref(),
+        &Quantity::from(11_u64)
+    );
+}
+
 #[test]
 fn global_staking_eligibility_uses_unequal_authenticated_intervals() {
     // E has an irregular absolute offset; frozen E+1 is ten blocks, while
@@ -138,7 +248,9 @@ fn global_staking_preparation_rejects_a_zero_validity_window() {
     let block = new_block();
     let mut state_block = state.block(block.as_ref().header());
     let mut stx = state_block.transaction_for_callback_testing();
-    let (_, recipient, _, _) = configure_reward_fixture(&mut stx, LaneId::SINGLE, 100);
+    // Fund the global registration at its signed self-bond floor, so this
+    // reaches the preparation-window checks with an eligible recipient.
+    let (_, recipient, _, _) = configure_reward_fixture(&mut stx, LaneId::SINGLE, 1_000);
     let error = validator_eligibility_height(&stx, LaneId::SINGLE, 2, 2).unwrap_err();
     assert!(matches!(
         error,

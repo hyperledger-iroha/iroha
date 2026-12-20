@@ -1,14 +1,17 @@
 """Offline custody/stream tests; no SSH, deployment, build or runtime input access."""
 from __future__ import annotations
 
+import base64
 import copy
 import errno
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import platform
+import shlex
 import stat
 import shutil
 import subprocess
@@ -22,6 +25,33 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import taira_release_transfer as transfer
 import taira_disk_capacity as capacity
+from release_artifact_contract import canonical_json_bytes
+
+
+def elf(machine=62):
+    return b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x02\x00" + machine.to_bytes(2, "little")
+
+
+def validator_route(root, public_key):
+    known_hosts = root / "known_hosts"
+    line = b"[51.161.218.175]:2222 " + public_key + b"\n"
+    transfer.write_new(known_hosts, line, mode=0o600)
+    argv = ["/usr/bin/ssh", "-T", "-p", "2222", "-F", "/dev/null", "-i", str(root / "identity")]
+    for option in ("BatchMode=yes", "IdentitiesOnly=yes", "StrictHostKeyChecking=yes",
+                   "ForwardAgent=no", "ClearAllForwardings=yes", "GlobalKnownHostsFile=/dev/null",
+                   "UpdateHostKeys=no", "VerifyHostKeyDNS=no", "UserKnownHostsFile=" + str(known_hosts)):
+        argv.extend(["-o", option])
+    argv.extend(["ubuntu@51.161.218.175", "/usr/bin/sudo -n -H -u root -- /usr/bin/python3 -I -"])
+    return {"argv": argv, "pins": [{"path": str(known_hosts), "sha256": transfer.sha(line)}]}
+
+
+def fixture_build(artifacts, commit, tree, signer):
+    base = dict.fromkeys(transfer.BASE_FIELDS, "fixture")
+    base.update(commit=commit, tree=tree, signer_fingerprint=signer, native_check_scope="build-only",
+                target=transfer.TARGET, profile="release", jobs=6, source_unchanged=True,
+                toolchain_unchanged=True, release_qualified=False, deployed=False)
+    return dict(base, artifacts=artifacts, timings_seconds={}, attempt="attempts/000001")
+
 
 
 class SourceOwner:
@@ -59,8 +89,12 @@ class TransferTests(unittest.TestCase):
         os.chmod(self.root, 0o700)
         self.runtime = self.root / "runtime"
         self.runtime.mkdir(mode=0o700)
-        result = b'{"public":"prepared result"}\n'
-        self.data = [b"\x7fELF" + bytes([index]) * 64 for index in range(4)] + [
+        binaries = [elf() + bytes([index]) * 64 for index in range(4)]
+        artifacts = [dict(name=name, package=package, path=str(self.root / name),
+                          size=len(raw), sha256=transfer.sha(raw))
+                     for name, package, raw in zip(transfer.NAMES, transfer.PACKAGES, binaries)]
+        result = canonical_json_bytes(fixture_build(artifacts, "a" * 40, "b" * 40, "C" * 40))
+        self.data = binaries + [
             b"public git packet", b'{"public":"manifest"}\n', result,
             b'{"public":"prepared request"}\n', b'{"public":"native checks"}\n', result]
         rows = [{"name": name, "size": len(raw), "sha256": transfer.sha(raw)}
@@ -246,6 +280,8 @@ class TransferTests(unittest.TestCase):
             os.close(outgoing)
 
     def test_sender_streams_fixed_code_and_exact_bytes_through_real_pipe(self):
+        import taira_retry as retry
+
         modules = {name: b"" for name in transfer.MODULES}
         # Real subprocess executes the fixed framing bootstrap locally, without
         # SSH. The authenticated receiver seam only reads and reports exact bytes.
@@ -257,12 +293,37 @@ def remote_entry(e, stream):
         raw = b"bounded payload\x00" * 100000
         transfer.write_new(path, raw, mode=0o600)
         row = {"size": len(raw), "sha256": transfer.sha(raw)}
-        retry = types.SimpleNamespace(validate_ssh=lambda route: [sys.executable, "-c", "unused"])
-        # Existing strict SSH validation is reused in production; replace only
-        # command construction for this no-network real-child transport test.
-        with patch.object(transfer, "REMOTE_COMMAND", transfer.BOOTSTRAP):
-            result = transfer.remote_call({}, {"operation": "import"}, modules,
+        # Substitute the network hop only. Parse the single fixed command as
+        # the remote SSH shell would, then run its Python part in a local child.
+        spawn = subprocess.Popen
+        def local_child(argv, **options):
+            self.assertEqual(argv[:-1], original["argv"][:-1])
+            self.assertEqual(options["env"]["SSH_AUTH_SOCK"], "/fixture/agent")
+            self.assertNotIn("UNRELATED_TEST_VARIABLE", options["env"])
+            command = shlex.split(argv[-1])
+            self.assertEqual(command, ["/usr/bin/sudo", "-n", "-H", "-u", "root", "--",
+                                       "/usr/bin/python3", "-I", "-c", transfer.BOOTSTRAP])
+            return spawn([sys.executable, *command[7:]], **options)
+
+        # RFC 8032 test vector 1, public key only.
+        key = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        wire = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + key
+        route = validator_route(self.root, b"ssh-ed25519 " + base64.b64encode(wire))
+        pin = "SHA256:" + base64.b64encode(hashlib.sha256(wire).digest()).decode().rstrip("=")
+        original = copy.deepcopy(route)
+        with patch.object(retry, "OVH_HOST_KEY_FINGERPRINT", pin), \
+             patch.dict(os.environ, SSH_AUTH_SOCK="/fixture/agent", UNRELATED_TEST_VARIABLE="unused"), \
+             patch.object(subprocess, "Popen", side_effect=local_child) as child:
+            result = transfer.remote_call(route, {"operation": "import"}, modules,
                 self.root / "transport", retry, [(row, path)])
+            self.assertEqual(route, original)
+            for index, replacement in ((3, "22"), (-2, "root@51.161.218.175"),
+                                        (-1, "/usr/bin/python3 -I -"), (-1, route["argv"][-1] + " ; true")):
+                invalid = copy.deepcopy(route)
+                invalid["argv"][index] = replacement
+                with self.assertRaises(retry.RetryError):
+                    transfer.remote_call(invalid, {}, {}, self.root / "rejected", retry)
+            child.assert_called_once()
         self.assertEqual(result, {"size": len(raw), "sha256": transfer.sha(raw)})
 
     def test_signed_module_loader_ignores_poisoned_cached_objects(self):
@@ -278,7 +339,7 @@ def remote_entry(e, stream):
         with self.assertRaisesRegex(transfer.TransferError, "byte closure"):
             transfer.load_signed_modules({"taira_retry": b""}, self.root)
 
-    def preparation_fixture(self, scope="basic", target="aarch64-unknown-linux-gnu", machine=183):
+    def preparation_fixture(self, scope="basic", target="x86_64-unknown-linux-gnu", machine=62, *, payload=None):
         import taira_release as release
         output = self.root / "preparation"
         output.mkdir(mode=0o700)
@@ -286,7 +347,7 @@ def remote_entry(e, stream):
         attempt = output / "attempts/000001"
         attempt.mkdir(mode=0o700)
         (attempt / "bin").mkdir(mode=0o700)
-        header = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x02\x00" + machine.to_bytes(2, "little")
+        header = elf(machine)
         rows = []
         for name, package in zip(transfer.NAMES, transfer.PACKAGES):
             path = attempt / "bin" / name
@@ -300,8 +361,14 @@ def remote_entry(e, stream):
             source_unchanged=True, toolchain_unchanged=True, release_qualified=False, deployed=False,
             source_snapshot_sha256=transfer.sha(release.canonical_json_bytes([])),
             source_root=str(self.root / "source"))
+        if payload:
+            entries = release.commit_entries(payload.repo, payload.commit)
+            source = release.capture_source(payload.repo, self.root / "source", self.root, payload.commit, entries)
+            snapshot = release.frozen_snapshot(source, entries, self.root)
+            base.update(commit=payload.commit, tree=payload.tree, signer_fingerprint=payload.pin,
+                        source_snapshot_sha256=transfer.sha(canonical_json_bytes(snapshot)))
         request = dict(base, schema=release.SESSION_SCHEMA,
-                       repo_root=str(SCRIPTS.parent), target_dir=str(self.root))
+                       repo_root=str(payload.repo if payload else SCRIPTS.parent), target_dir=str(self.root))
         result = dict(base, artifacts=rows, timings_seconds={}, attempt="attempts/000001")
         raw = release.canonical_json_bytes(result)
         for path, value in ((output / "request.json", request),
@@ -310,14 +377,14 @@ def remote_entry(e, stream):
             transfer.write_new(path, release.canonical_json_bytes(value))
         attempt.chmod(0o500)
         output.chmod(0o500)
-        plan = {"expected_commit": "a" * 40, "expected_signer": "C" * 40,
+        plan = {"expected_commit": base["commit"], "expected_signer": base["signer_fingerprint"],
                 "preparation": {"path": str(output / "result.json"), "sha256": transfer.sha(raw)}}
         return release, plan, result, output
 
     def test_preparation_admits_exact_x86_receipt_and_refuses_crossed_elf(self):
         release, plan, expected, output = self.preparation_fixture(target="x86_64-unknown-linux-gnu", machine=62)
         with patch.object(release, "commit_entries", return_value=b""), patch.object(release, "frozen_snapshot", return_value=[]):
-            self.assertEqual(transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40), expected)
+            self.assertEqual(transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40, SCRIPTS.parent), expected)
             # Substitute the target in all locally consistent records and rebind
             # their digest, leaving the real x86 bytes unchanged. ELF must still refuse.
             expected["target"] = "aarch64-unknown-linux-gnu"
@@ -330,47 +397,93 @@ def remote_entry(e, stream):
                 path.write_bytes(release.canonical_json_bytes(value))
                 path.chmod(0o400)
             plan["preparation"]["sha256"] = transfer.sha(release.canonical_json_bytes(expected))
-            with self.assertRaisesRegex(release.PrepareError, "ELF differs from receipt target"):
-                transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40)
+            with self.assertRaisesRegex(transfer.TransferError, "matching maintained preparation"):
+                transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40, SCRIPTS.parent)
 
-    def test_x86_artifact_support_does_not_widen_native_host_authority(self):
-        request = {"build": {"target": "x86_64-unknown-linux-gnu"}}
-        with open(os.devnull, "rb") as stream, patch.object(transfer.sys, "platform", "linux"), patch.object(transfer.platform, "machine", return_value="aarch64"), patch.object(transfer.os, "geteuid", return_value=0), patch.object(transfer, "native_guest") as execute:
-            with self.assertRaisesRegex(transfer.TransferError, "target differs from the admitted AArch64 host"):
-                transfer.remote_entry({"operation": "native-exec", "request": request, "modules": {}}, stream)
+    def test_ovh_refuses_prepared_arm_bytes_even_with_x86_receipt(self):
+        release, plan, _, _ = self.preparation_fixture(machine=183)
+        with self.assertRaisesRegex(release.PrepareError, "ELF differs from receipt target"):
+            transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40, SCRIPTS.parent)
+
+    def test_ovh_receiver_refuses_crossed_elf_and_target_before_publication(self):
+        for kind in ("header", "receipt"):
+            self.runtime = self.root / kind
+            self.runtime.mkdir(mode=0o700)
+            self.request["runtime_root"] = str(self.runtime)
+            build = transfer.decode(self.data[6])
+            if kind == "receipt":
+                build["target"] = "aarch64-unknown-linux-gnu"
+            # Match every supplied digest while crossing the receiver architecture.
+            self.data[3] = elf(183 if kind == "header" else 62)
+            build["artifacts"][3].update(size=len(self.data[3]), sha256=transfer.sha(self.data[3]))
+            self.data[6] = self.data[9] = canonical_json_bytes(build)
+            self.request["result_sha256"] = transfer.sha(self.data[6])
+            for index in (3, 6, 9):
+                self.request["rows"][index].update(size=len(self.data[index]), sha256=transfer.sha(self.data[index]))
+            with self.subTest(kind=kind), self.assertRaisesRegex(transfer.TransferError, "imported ELF|preparation identity"):
+                self.receive()
+            self.assertFalse((self.destination / "completed.json").exists())
+            self.assertFalse((self.destination / "artifacts/verified-manifest.json").exists())
+
+    def test_ovh_host_gate_applies_before_capacity_import_and_native_execution(self):
+        request = {"build": {"target": transfer.TARGET}}
+        envelope = {"provider": "ovh", "target": transfer.TARGET, "request": request, "modules": {}}
+        for system, machine, uid in (("darwin", "x86_64", 0), ("linux", "aarch64", 0), ("linux", "x86_64", 500)):
+            for operation in ("guest-capacity", "import", "native-exec"):
+                with self.subTest(system=system, machine=machine, uid=uid, operation=operation), \
+                     patch.object(transfer.sys, "platform", system), \
+                     patch.object(transfer.platform, "machine", return_value=machine), \
+                     patch.object(transfer.os, "geteuid", return_value=uid), \
+                     self.assertRaisesRegex(transfer.TransferError, "requires x86_64 Linux root"):
+                    transfer.remote_entry(dict(envelope, operation=operation), None)
+        with open(os.devnull, "rb") as stream, patch.object(transfer.sys, "platform", "linux"), \
+             patch.object(transfer.platform, "machine", return_value="x86_64"), \
+             patch.object(transfer.os, "geteuid", return_value=0), patch.object(transfer, "native_guest") as execute:
+            for changed in (dict(provider="macstadium-dublin"), dict(target="aarch64-unknown-linux-gnu"),
+                            dict(request={"build": {"target": "aarch64-unknown-linux-gnu"}})):
+                with self.subTest(changed=changed), self.assertRaises(transfer.TransferError):
+                    transfer.remote_entry(dict(envelope, operation="native-exec", **changed), stream)
             execute.assert_not_called()
-        with open(os.devnull, "rb") as stream, patch.object(transfer.sys, "platform", "linux"), patch.object(transfer.platform, "machine", return_value="x86_64"), patch.object(transfer.os, "geteuid", return_value=0), patch.object(transfer, "native_guest") as execute:
-            with self.assertRaisesRegex(transfer.TransferError, "requires AArch64 Linux root"):
-                transfer.remote_entry({"operation": "native-exec", "request": request, "modules": {}}, stream)
-            execute.assert_not_called()
-        # Provider rejection remains independent of artifact architecture.
-        plan = {"schema": transfer.SCHEMA, "provider": "macstadium-dublin",
+            with self.assertRaisesRegex(transfer.TransferError, "unknown transfer operation"):
+                transfer.remote_entry(dict(envelope, operation="backing-capacity"), stream)
+            transfer.remote_entry(dict(envelope, operation="native-exec"), stream)
+            execute.assert_called_once_with(request)
+            with patch.object(transfer, "capacity_probe") as probe, patch.object(transfer, "receive") as receive:
+                transfer.remote_entry(dict(envelope, operation="guest-capacity"), stream)
+                probe.assert_called_once()
+                transfer.remote_entry(dict(envelope, operation="import"), stream)
+                receive.assert_called_once()
+
+    def test_ovh_plan_requires_both_pins_and_no_backing_route(self):
+        plan = {"schema": transfer.SCHEMA, "provider": "ovh",
                 "preparation": {"path": "/private/result.json", "sha256": "a" * 64},
-                "expected_commit": "b" * 40, "expected_signer": "C" * 40,
-                "guest_ssh": [], "backing_ssh": [], "backing_path": "/private/backing",
-                "runtime_root": "/private/runtime"}
-        transfer.validate_plan(plan)
-        plan["provider"] = "ovh"
-        with self.assertRaisesRegex(transfer.TransferError, "exact MacStadium transfer plan required"):
-            transfer.validate_plan(plan)
+                "controller_commit": "c" * 40, "controller_signer": "D" * 40,
+                "expected_commit": "b" * 40, "expected_signer": "SHA256:" + "A" * 43,
+                "guest_ssh": {}, "runtime_root": "/private/runtime"}
+        self.assertIs(transfer.validate_plan(plan), plan)
+        for change in (dict(provider="macstadium-dublin"), dict(backing_ssh=[]), dict(backing_path="/private"),
+                       dict(expected_signer="SHA256:x"), dict(controller_commit=None), dict(controller_signer=""),
+                       dict(guest_ssh={"argv": ["macstadium-dublin"]})):
+            with self.subTest(change=change), self.assertRaises(transfer.TransferError):
+                transfer.validate_plan({**plan, **change})
 
     def test_preparation_admits_exact_capture_and_refuses_changed_binary_or_native_checkpoint(self):
         release, plan, expected, output = self.preparation_fixture()
         with patch.object(release, "commit_entries", return_value=b""), \
              patch.object(release, "frozen_snapshot", return_value=[]):
-            self.assertEqual(transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40), expected)
+            self.assertEqual(transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40, SCRIPTS.parent), expected)
             binary = Path(expected["artifacts"][0]["path"])
             binary.chmod(0o700)
             binary.write_bytes(b"x" * expected["artifacts"][0]["size"])
             binary.chmod(0o500)
             with self.assertRaisesRegex(release.PrepareError, "captured artifact changed"):
-                transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40)
+                transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40, SCRIPTS.parent)
             checkpoint = output / "checks.json"
             checkpoint.chmod(0o600)
             checkpoint.write_bytes(release.canonical_json_bytes({"passed": False}))
             checkpoint.chmod(0o400)
             with self.assertRaisesRegex(transfer.TransferError, "qualification checkpoint"):
-                transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40)
+                transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40, SCRIPTS.parent)
 
     def test_checks_require_exact_scope_boolean_and_request(self):
         for scope in ("basic", "full", "build-only"):
@@ -395,8 +508,8 @@ def remote_entry(e, stream):
         release, plan, expected, output = self.preparation_fixture("build-only")
         with patch.object(release, "commit_entries", return_value=b""), \
              patch.object(release, "frozen_snapshot", return_value=[]):
-            self.assertEqual(transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40), expected)
-            payloads = transfer.preparation_payloads(plan, expected)
+            self.assertEqual(transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40, SCRIPTS.parent), expected)
+            payloads = transfer.preparation_payloads(plan, expected, SCRIPTS.parent)
             checkpoint = output / "checks.json"
             self.assertEqual(payloads[2][1], checkpoint)
             self.assertIs(release.read_record(checkpoint)["passed"], False)
@@ -404,16 +517,16 @@ def remote_entry(e, stream):
             checkpoint.write_bytes(release.canonical_json_bytes(
                 {"request": release.read_record(output / "request.json"), "passed": True}))
             checkpoint.chmod(0o400)
-            self.assertEqual(transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40), expected)
-            transfer.preparation_payloads(plan, expected)
+            self.assertEqual(transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40, SCRIPTS.parent), expected)
+            transfer.preparation_payloads(plan, expected, SCRIPTS.parent)
             checkpoint.chmod(0o600)
             checkpoint.write_bytes(release.canonical_json_bytes(
                 {"request": release.read_record(output / "request.json"), "passed": 0}))
             checkpoint.chmod(0o400)
             with self.assertRaisesRegex(transfer.TransferError, "qualification checkpoint"):
-                transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40)
+                transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40, SCRIPTS.parent)
             with self.assertRaisesRegex(transfer.TransferError, "checkpoint changed"):
-                transfer.preparation_payloads(plan, expected)
+                transfer.preparation_payloads(plan, expected, SCRIPTS.parent)
     def test_preparation_refuses_foreign_identity_capture_record_and_frozen_source(self):
         release, plan, expected, output = self.preparation_fixture()
         with patch.object(release, "commit_entries", return_value=b""), \
@@ -421,20 +534,20 @@ def remote_entry(e, stream):
             for key, value in (("expected_commit", "e" * 40), ("expected_signer", "F" * 40)):
                 wrong = dict(plan, **{key: value})
                 with self.assertRaisesRegex(transfer.TransferError, "matching maintained preparation"):
-                    transfer.admit_preparation(wrong, {"taira_release": release}, "b" * 40)
+                    transfer.admit_preparation(wrong, {"taira_release": release}, "b" * 40, SCRIPTS.parent)
             with patch.object(release, "frozen_snapshot", return_value=[{"changed": True}]):
                 with self.assertRaisesRegex(transfer.TransferError, "source snapshot differs"):
-                    transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40)
+                    transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40, SCRIPTS.parent)
             capture = output / expected["attempt"] / "capture.json"
             capture.chmod(0o600)
             capture.write_bytes(b"{}\n")
             capture.chmod(0o400)
             with self.assertRaisesRegex(transfer.TransferError, "capture differs"):
-                transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40)
+                transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40, SCRIPTS.parent)
 
     def test_preparation_payloads_bind_actual_proofs_and_refuse_changed_checkpoint(self):
         release, plan, build, output = self.preparation_fixture()
-        payloads = transfer.preparation_payloads(plan, build)
+        payloads = transfer.preparation_payloads(plan, build, SCRIPTS.parent)
         self.assertEqual(tuple(row["name"] for row, _ in payloads), transfer.PROOF_NAMES)
         self.assertEqual(payloads[0][0]["sha256"], plan["preparation"]["sha256"])
         self.assertEqual(payloads[0][1].read_bytes(), payloads[3][1].read_bytes())
@@ -445,7 +558,7 @@ def remote_entry(e, stream):
         checkpoint.write_bytes(release.canonical_json_bytes({"request": release.read_record(output / "request.json"), "passed": 0}))
         checkpoint.chmod(0o400)
         with self.assertRaisesRegex(transfer.TransferError, "checkpoint changed"):
-            transfer.preparation_payloads(plan, build)
+            transfer.preparation_payloads(plan, build, SCRIPTS.parent)
 
     def test_cli_help_has_no_activation_runtime_or_shell_options(self):
         result = subprocess.run([sys.executable, "-B", str(SCRIPTS / "taira_release_transfer.py"), "--help"],
@@ -468,9 +581,9 @@ class NativeInvocationTests(unittest.TestCase):
         patch.object(transfer, "NATIVE_RUNTIME", str(self.runtime)).start()
         release, preparation, self.build, output = self.fixture.preparation_fixture(
             getattr(self, "preparation_scope", "basic"),
-            target=getattr(self, "preparation_target", "aarch64-unknown-linux-gnu"))
+            target=getattr(self, "preparation_target", transfer.TARGET))
         self.preparation = preparation
-        if sys.platform == "linux" or hasattr(self, "native_image"):
+        if (sys.platform == "linux" and platform.machine() == "x86_64") or hasattr(self, "native_image"):
             image = (self.native_image if hasattr(self, "native_image")
                      else Path(sys.executable).resolve().read_bytes())
             for row in self.build["artifacts"]:
@@ -499,10 +612,12 @@ class NativeInvocationTests(unittest.TestCase):
             path = self.root / name
             transfer.write_new(path, raw, mode=mode)
             return {"path": str(path), "sha256": transfer.sha(raw)}
-        self.plan = {"schema": transfer.NATIVE_SCHEMA, "provider": "macstadium-dublin",
+        self.plan = {"schema": transfer.NATIVE_SCHEMA, "provider": "ovh",
+            "controller_commit": "c" * 40, "controller_signer": "D" * 40,
             "invocation_id": "d" * 32, "expected_commit": "a" * 40, "expected_signer": "C" * 40,
             "descriptor": reference("descriptor.json", {"schema": "taira.runtime-deployment.v1", "runtime_root": str(self.runtime),
-                "public_origin": "https://taira.sora.org", "guest_ssh": {"test": "pinned route"}}, 0o600),
+                "public_origin": "https://taira.sora.org", "provider": "ovh", "guest_ssh": {"test": "pinned route"},
+                "edge_ssh": {"test": "pinned edge"}}, 0o600),
             "preparation": preparation["preparation"],
             "import_request": reference("request.json", self.request),
             "import_completed": reference("completed.json", self.completed),
@@ -531,8 +646,7 @@ class NativeInvocationTests(unittest.TestCase):
         # Exercise actual files, hashes and import/preparation receipts through
         # native_guest. Only the child execution is substituted: this portable
         # header control grants no host authority and executes no fixture image.
-        for target, machine in [("aarch64-unknown-linux-gnu", 183),
-                                ("x86_64-unknown-linux-gnu", 62)]:
+        for target, machine in [(transfer.TARGET, 62), (transfer.TARGET, 183)]:
             for offset, byte in [(None, None), (4, 1), (5, 2), (6, 0), (16, 1),
                                  (17, 1), (18, 0), (19, 1)]:
                 header = bytearray(64)
@@ -544,11 +658,13 @@ class NativeInvocationTests(unittest.TestCase):
                 case = NativeInvocationTests(methodName="runTest")
                 case.preparation_target, case.native_image = target, bytes(header)
                 try:
-                    case.setUp()
-                    with self.subTest(target=target, offset=offset), \
+                    # Isolate the native recheck from the independently tested import gate.
+                    with patch.object(transfer, "verify_receiver_payloads"):
+                        case.setUp()
+                    with self.subTest(target=target, machine=machine, offset=offset), \
                          patch.object(transfer.os, "supports_fd", {os.execve}), \
                          patch.object(transfer, "native_child", return_value={"state": "fixture-header-admitted"}) as child:
-                        if offset is None:
+                        if offset is None and machine == 62:
                             result = transfer.native_guest(case.value)
                             self.assertEqual(result["executable_sha256"], transfer.sha(header))
                             child.assert_called_once()
@@ -564,7 +680,7 @@ class NativeInvocationTests(unittest.TestCase):
 
     def test_native_preparation_target_substitution_breaks_original_digest_binding(self):
         build = copy.deepcopy(self.build)
-        build["target"] = "x86_64-unknown-linux-gnu"
+        build["target"] = "aarch64-unknown-linux-gnu"
         with self.assertRaisesRegex(transfer.TransferError, "native preparation identity differs"):
             transfer.admit_native_records(self.plan, "b" * 40, build, self.request, self.completed)
         build["target"] = "x86_64-unknown-linux-musl"
@@ -628,7 +744,7 @@ class NativeInvocationTests(unittest.TestCase):
                 pass
 
     def test_local_transport_loss_retains_durable_attempt_and_never_replays(self):
-        route = types.SimpleNamespace(validate_ssh=lambda value: value)
+        route = types.SimpleNamespace(validate_ovh_routes=lambda guest, edge: (guest, edge))
         calls = []
         output = self.root / "attempt"
         def loss(*args, **kwargs):
@@ -637,9 +753,9 @@ class NativeInvocationTests(unittest.TestCase):
             raise OSError("transport interrupted")
         with patch.object(transfer, "remote_call", side_effect=loss):
             with self.assertRaisesRegex(transfer.TransferError, "do not replay"):
-                transfer.invoke_native_admitted(self.plan, output, "b" * 40, {}, {"taira_retry": route})
+                transfer.invoke_native_admitted(self.plan, output, "b" * 40, {}, {"taira_retry": route}, SCRIPTS.parent)
             with self.assertRaises(FileExistsError):
-                transfer.invoke_native_admitted(self.plan, output, "b" * 40, {}, {"taira_retry": route})
+                transfer.invoke_native_admitted(self.plan, output, "b" * 40, {}, {"taira_retry": route}, SCRIPTS.parent)
         self.assertEqual(len(calls), 1)
         result = transfer.decode((output / "result.json").read_bytes())
         self.assertEqual((result["state"], result["exit_code"]), ("indeterminate", None))
@@ -649,7 +765,7 @@ class NativeInvocationTests(unittest.TestCase):
         descriptor.write_bytes(b"{}\n")
         with patch.object(transfer, "remote_call") as remote:
             with self.assertRaisesRegex(transfer.TransferError, "digest"):
-                transfer.invoke_native_admitted(self.plan, self.root / "attempt", "b" * 40, {}, {})
+                transfer.invoke_native_admitted(self.plan, self.root / "attempt", "b" * 40, {}, {}, SCRIPTS.parent)
             remote.assert_not_called()
         receipt = self.fixture.destination / "artifacts/verified-manifest.json"
         receipt.chmod(0o600)
@@ -685,8 +801,8 @@ class NativeInvocationTests(unittest.TestCase):
                         transfer.native_child(executable.fileno(), path, self.plan, [], None, self.runtime)
                 self.assertEqual(descriptors(), before)
 
-    @unittest.skipUnless(sys.platform == "linux" and platform.machine() in ("aarch64", "arm64")
-                         and os.execve in os.supports_fd, "AArch64 Linux descriptor exec required")
+    @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64"
+                         and os.execve in os.supports_fd, "x86_64 Linux descriptor exec required")
     def test_linux_held_executable_fd_mapping_collision_and_private_stdout(self):
         first, second = self.runtime / "first", self.runtime / "second"
         transfer.write_new(first, b"secret-three", mode=0o600)
@@ -725,8 +841,8 @@ class NativeInvocationTests(unittest.TestCase):
         self.assertEqual(result["exit_code"], 0)
         self.assertEqual(transfer.base64.b64decode(result["stdout_base64"]), b"held inode\n")
 
-    @unittest.skipUnless(sys.platform == "linux" and platform.machine() in ("aarch64", "arm64")
-                         and os.execve in os.supports_fd, "AArch64 Linux descriptor exec required")
+    @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64"
+                         and os.execve in os.supports_fd, "x86_64 Linux descriptor exec required")
     def test_linux_public_output_is_bounded_nonzero_exit_and_timeout_stay_distinct(self):
         for nonce, code, expected in (("1", "import os; os.write(1,b'x'*1000000); os.write(2,b'y'*1000000); raise SystemExit(7)", 7),
                                       ("2", "import time; time.sleep(10)", -9)):
@@ -740,6 +856,95 @@ class NativeInvocationTests(unittest.TestCase):
                 self.assertEqual(result["output_truncated"], {"stdout": True, "stderr": True})
                 for key in ("stdout_base64", "stderr_base64"):
                     self.assertEqual(len(transfer.base64.b64decode(result[key])), transfer.NATIVE_OUTPUT_LIMIT)
+
+
+@unittest.skipUnless(shutil.which("git") and shutil.which("ssh-keygen"), "Git/OpenSSH required")
+class SignedOvhTransferTests(unittest.TestCase):
+    """Sign independent temporary Git trees, then exercise the OVH controller offline."""
+
+    def signed_payload(self):
+        spec = importlib.util.spec_from_file_location(
+            "transfer_source_fixture", Path(__file__).with_name("test_taira_source_capture.py"))
+        fixtures = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixtures)
+        payload = fixtures.SshSourceCaptureTests(methodName="runTest")
+        payload.setUp()
+        self.addCleanup(payload.doCleanups)
+        return payload
+
+    def test_single_host_import_validates_signed_ssh_payload_and_stays_inactive(self):
+        import taira_retry as retry
+        import taira_source_capture as source
+        payload = self.signed_payload()
+        fixture = TransferTests(methodName="runTest")
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        release, preparation, _, _ = fixture.preparation_fixture("build-only", payload=payload)
+        plan = {**preparation, "schema": transfer.SCHEMA, "provider": "ovh",
+                "controller_commit": "c" * 40, "controller_signer": "D" * 40,
+                "guest_ssh": validator_route(fixture.root, payload.key), "runtime_root": str(fixture.runtime)}
+        loaded = dict(taira_retry=retry, taira_source_capture=source, taira_disk_capacity=capacity, taira_release=release)
+        operations = []
+
+        def local_receiver(route, envelope, modules, output, retry, payloads=()):
+            self.assertEqual(route, plan["guest_ssh"])
+            operations.append(envelope["operation"])
+            if envelope["operation"] == "guest-capacity":
+                return transfer.capacity_probe(envelope["request"], fixture.capacity)
+            self.assertEqual(envelope["operation"], "import")
+            stream = io.BytesIO(b"".join(path.read_bytes() for _, path in payloads))
+            return transfer.receive(envelope["request"], stream, source, fixture.capacity)
+
+        evidence = fixture.root / "evidence"
+        with patch.object(retry, "OVH_HOST_KEY_FINGERPRINT", payload.pin), \
+             patch.object(transfer, "remote_call", side_effect=local_receiver):
+            result = transfer.transfer_admitted(plan, payload.repo, evidence, payload.tree, {}, loaded)
+        self.assertEqual(operations, ["guest-capacity", "import"])
+        self.assertEqual(transfer.decode((evidence / "plan.json").read_bytes()), plan)
+        self.assertFalse(result["activated"])
+        self.assertTrue(result["source"]["signature_verified"])
+        self.assertEqual(result["source"]["signer_fingerprint"], payload.pin)
+        self.assertEqual((Path(result["source"]["source_root"]) / "source").read_bytes(), b"Signed source\n")
+
+    def test_controller_and_payload_are_independently_pinned_before_transfer(self):
+        payload = self.signed_payload()
+        controller = payload.case / "controller"
+        scripts = controller / "scripts"
+        scripts.mkdir(parents=True, mode=0o700)
+        for name in transfer.CONTROLLERS:
+            transfer.write_new(scripts / (name + ".py"), (SCRIPTS / (name + ".py")).read_bytes(), mode=0o644)
+        key = payload.case / "controller-key"
+        public = key.with_suffix(".pub")
+
+        def run(*argv):
+            return subprocess.run(argv, cwd=controller, env=payload.env, capture_output=True,
+                                  timeout=30, check=True, umask=0o077).stdout.decode().strip()
+
+        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key))
+        fingerprint = run("ssh-keygen", "-lf", str(public)).split()[1]
+        run("git", "init", "-b", "optimizations", "--template=")
+        run("git", "add", "scripts")
+        run("git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "gpg.format=ssh", "-c", "user.signingkey=" + str(key), "commit", "-S", "-m", "controller")
+        key.unlink()
+        plan = dict(expected_commit=payload.commit, expected_signer=payload.pin,
+                    controller_commit=run("git", "rev-parse", "HEAD"), controller_signer=fingerprint)
+        with patch.dict(sys.modules), patch.object(transfer, "__file__", str(scripts / "taira_release_transfer.py")):
+            tree, modules, loaded = transfer.authenticate_release(plan, payload.repo, public)
+            self.assertEqual(tree, payload.tree)
+            self.assertEqual(set(modules), set(transfer.CONTROLLERS))
+            self.assertEqual(loaded["taira_release_transfer"].TARGET, "x86_64-unknown-linux-gnu")
+            self.assertNotEqual(plan["controller_signer"], plan["expected_signer"])
+            # All failures precede dispatch and the capture of any release bytes.
+            with self.assertRaisesRegex(transfer.TransferError, "requires --controller-public-key"):
+                transfer.authenticate_release(plan, payload.repo, None)
+            with self.assertRaisesRegex(transfer.TransferError, "actual commit signer"):
+                transfer.authenticate_release(dict(plan, controller_signer=payload.pin), payload.repo, public)
+            with self.assertRaisesRegex(RuntimeError, "expected signing fingerprint"):
+                transfer.authenticate_release(dict(plan, expected_signer=fingerprint), payload.repo, public)
+            (scripts / "taira_source_capture.py").write_bytes(b"raise AssertionError('unsigned code')\n")
+            with self.assertRaisesRegex(transfer.TransferError, "controller differs"):
+                transfer.authenticate_release(plan, payload.repo, public)
 
 
 @unittest.skipUnless(shutil.which("git") and shutil.which("gpg"), "Git/GnuPG required")
@@ -771,15 +976,12 @@ class SignedTransferIntegrationTests(unittest.TestCase):
         binary_rows = []
         for index, (name, package) in enumerate(zip(transfer.NAMES, transfer.PACKAGES)):
             path = self.fixture.case / name
-            raw = b"ELF fixture payload" + bytes([index]) * 64
+            raw = elf() + bytes([index]) * 64
             transfer.write_new(path, raw, mode=0o500)
             binary_rows.append({"name": name, "package": package, "path": str(path),
                                 "size": len(raw), "sha256": transfer.sha(raw)})
-        from release_artifact_contract import canonical_json_bytes
-        base = dict.fromkeys(transfer.BASE_FIELDS, "fixture")
-        base.update(commit=self.fixture.commit, tree=self.fixture.tree, signer_fingerprint=self.fixture.fingerprint,
-                    native_check_scope="build-only")
-        build = dict(base, artifacts=binary_rows, timings_seconds={}, attempt="attempts/000001")
+        build = fixture_build(binary_rows, self.fixture.commit, self.fixture.tree, self.fixture.fingerprint)
+        base = {key: build[key] for key in transfer.BASE_FIELDS}
         preparation = self.fixture.case / "preparation"
         attempt = preparation / "attempts/000001"
         attempt.mkdir(parents=True, mode=0o700)
@@ -795,7 +997,7 @@ class SignedTransferIntegrationTests(unittest.TestCase):
         plan = {"expected_signer": self.fixture.fingerprint, "preparation": {
                     "path": str(preparation / "result.json"), "sha256": transfer.sha(canonical_json_bytes(build))},
                 "runtime_root": str(runtime)}
-        request, payloads = transfer.make_request(plan, build, exported)
+        request, payloads = transfer.make_request(plan, build, exported, SCRIPTS.parent)
         raw = b"".join(path.read_bytes() for _, path in payloads)
         checker = types.SimpleNamespace(PLAN_SCHEMA=capacity.PLAN_SCHEMA,
             inspect_filesystem=lambda path: {"fragment_bytes": 4096},

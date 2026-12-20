@@ -31,7 +31,15 @@ fn the_lapse_reason_names_the_rule_activation_applies() {
     };
     let (unattested, other_height, unknown) = reasons(&mut fixture);
     assert!(unattested.unwrap().contains("attested"));
-    assert!(other_height.unwrap().contains("effective height"));
+    // A certified plan has exactly one support height. The next height is
+    // outside that window even when the same committee remains in office.
+    assert_eq!(
+        other_height,
+        Some(format!(
+            "height {} is outside its support window",
+            height + 1
+        ))
+    );
     assert!(unknown.unwrap().contains("not recorded"));
     attest_all(&mut fixture, &change);
     let (attested, _, _) = reasons(&mut fixture);

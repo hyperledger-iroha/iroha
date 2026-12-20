@@ -152,7 +152,7 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(len(observed['filesystems']), 2)
         self.assertIn('inodes', observed['errors'][0])
 
-    def test_guest_free_does_not_override_full_sparse_backing_host(self):
+    def test_later_observation_rejects_exhaustion_on_same_host(self):
         allocation = plan(row('/disk', 80))
         self.assertTrue(capacity.evaluate(allocation, inspect=lambda _: fs(size=100))['passed'])
         self.assertFalse(capacity.evaluate(allocation, inspect=lambda _: fs(size=70))['passed'])
@@ -204,12 +204,12 @@ class CoreDerivationTests(unittest.TestCase):
             "native_sf1_manifest_bindings": None,
         }
         self.build = {"commit": "a" * 40, "source_unchanged": True, "toolchain_unchanged": True,
-                      "target": "aarch64-unknown-linux-gnu", "profile": "release", "jobs": 6,
+                      "target": "x86_64-unknown-linux-gnu", "profile": "release", "jobs": 6,
                       "deployed": False, "release_qualified": False,
                       "artifacts": [{"name": name, "size": size} for name, size in (
                           ("iroha", 101), ("iroha3d_taira", 103), ("sorafs-node", 107), ("kagami", 109))]}
         self.kwargs = dict(expected_commit="a" * 40, coordinator_path="/coordinator", upload_path="/uploads", service_path="/services",
-                           store_paths=[], runtime_paths=[], guest_headroom_path="/runtime", backing_path="/backing")
+                           store_paths=[], runtime_paths=[], guest_headroom_path="/runtime", edge_service_path="/home/edge/service")
 
     def derive(self, runtime=None):
         return capacity.derive_capacity(self.inputs, runtime, self.build, **self.kwargs)
@@ -224,13 +224,36 @@ class CoreDerivationTests(unittest.TestCase):
         self.assertEqual(result["derivation"]["required_bytes"], expected)
         self.assertEqual(len(result["derivation"]["artifact_role_sizes"]), 34)
         self.assertEqual(result["derivation"]["artifacts"]["inodes"], 34 + 64)
-        self.assertEqual(len(result["guest_plan"]["allocations"]), 4)
-        self.assertEqual(sum(row["bytes"] for row in result["backing_plan"]["allocations"]), expected + 2 * 1024**3)
+        self.assertEqual(len(result["guest_plan"]["allocations"]), 6)
+        self.assertNotIn("backing_plan", result)
+        self.assertNotIn("backing_required_bytes", result["derivation"])
         self.assertIsNone(result["derivation"]["per_replica_runtime"])
         self.assertFalse(result["derivation"]["reservation_created"])
         self.assertFalse(result["derivation"]["existing_inputs_credited"])
         self.inputs["artifacts"][6]["bytes"] += 4096
         self.assertEqual(self.derive()["derivation"]["required_bytes"] - expected, 3 * 4096)
+
+    def test_edge_capacity_is_charged_once_on_its_actual_filesystem(self):
+        result = self.derive()
+        plan = result["guest_plan"]
+        edge = capacity.allocation_bound(101 + 128, 2, 8, 4096)
+        by_label = {row["label"]: row for row in plan["allocations"]}
+        for role in ("artifact uploads", "installed artifacts"):
+            self.assertEqual(by_label["edge " + role], {"path": "/home/edge/service",
+                                                       "label": "edge " + role, **edge})
+            for unit in ("bytes", "inodes"):
+                self.assertEqual(by_label["per-role " + role][unit] + edge[unit],
+                                 result["derivation"]["artifacts"][unit])
+        observed = capacity.evaluate(plan, inspect=lambda path:
+            fs(device=2, size=2 * edge["bytes"] - 1, inodes=1000)
+            if str(path).startswith("/home/") else fs(device=1, size=1 << 40, inodes=100000))
+        self.assertFalse(observed["passed"])
+        self.assertEqual(len(observed["filesystems"]), 2)
+
+    def test_rejects_foreign_build_architecture(self):
+        self.build["target"] = "aarch64-unknown-linux-gnu"
+        with self.assertRaises(capacity.CapacityError):
+            self.derive()
 
     def test_capacity_inventory_tracks_native_required_artifact_roles(self):
         # This join makes native role additions fail here even if a hand-written
@@ -257,8 +280,7 @@ class CoreDerivationTests(unittest.TestCase):
         new = self.derive()
         self.assertEqual(new["derivation"]["required_bytes"] - old["derivation"]["required_bytes"],
                          3 * 4 * 1024**2)
-        self.assertEqual(new["derivation"]["backing_required_bytes"] - old["derivation"]["backing_required_bytes"],
-                         3 * 4 * 1024**2)
+        self.assertNotIn("backing_required_bytes", new["derivation"])
 
     def test_missing_duplicate_or_foreign_kagami_role_rejected(self):
         original = self.inputs["artifacts"]

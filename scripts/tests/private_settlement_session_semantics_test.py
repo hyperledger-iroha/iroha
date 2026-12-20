@@ -7,6 +7,7 @@ from __future__ import annotations
 
 
 import copy
+import math
 import sys
 from pathlib import Path
 from unittest import mock
@@ -36,7 +37,7 @@ class SemanticControls(unittest.TestCase):
                 'primary_payment_count': self.request['participants'],
                 'monetary_movement_count': self.request['participants']+1,
                 'successful_leg_applications': self.request['participants'],
-                'stages_ms': {stage: (10 if stage == 'end_to_end' else 1.25)
+                'stages_ms': {stage: {'end_to_end': 10, 'restricted_upload_availability': 4}.get(stage, 1.25)
                               for stage in semantics.runner.benchmark_report.REQUIRED_PRIVATE_STAGES},
                 'proof_bytes': 100, 'receipt_bytes': 200, 'storage_growth_bytes': 300,
                 'finalized_receipt_observed': True, 'each_leg_applied_exactly_once': True,
@@ -45,10 +46,10 @@ class SemanticControls(unittest.TestCase):
             observations=mock.Mock(images={'worker': mock.Mock()}), packet_utility={'fixture': True},
             cwd=fixture.ROOT, deadline=lambda: 10**18, outer_timeout_ms=60000)
 
-    def terminal(self, outcome=None):
+    def terminal(self, outcome=None, *, elapsed_ms=100):
         value = {key: self.result[key] for key in ('version', 'protocol', 'request_id', 'invocation_nonce',
                                                   'request_sha256', 'commit', 'participants')}
-        value.update(elapsed_ms=100, outcome=outcome or {'kind': 'succeeded', 'result': self.result})
+        value.update(elapsed_ms=elapsed_ms, outcome=outcome or {'kind': 'succeeded', 'result': self.result})
         raw = semantics.measurement_bytes(value)
         ref = self.records.publish(self.row['output_directory']+'/evidence/benchmark-protocol/rust-result.json', raw)
         return raw, ref
@@ -59,8 +60,8 @@ class SemanticControls(unittest.TestCase):
                                        control.canonical({'fixture_only': True}))
         return {'reference': ref, 'execution': receipt, 'result': self.vector}
 
-    def drive(self):
-        raw, ref = self.terminal()
+    def drive(self, *, elapsed_ms=100):
+        raw, ref = self.terminal(elapsed_ms=elapsed_ms)
         window = self.records.publish(self.row['output_directory']+'/measurement-window.json',
                                       control.canonical({'fixture_only': True}))
         verified = self.synthetic_verification()
@@ -112,8 +113,48 @@ class SemanticControls(unittest.TestCase):
         result = copy.deepcopy(self.result)
         result['payload'].update(proof_bytes=0, stages_ms={'global_finality': 1, 'end_to_end': 2})
         semantics.native_payload(result, request, self.ready, self.vector)
+        with self.assertRaises(control.SessionProtocolError):
+            empty = copy.deepcopy(result)
+            empty['payload']['stages_ms']['global_finality'] = 0
+            semantics.native_payload(empty, request, self.ready, self.vector)
         result['payload']['monetary_movement_count'] -= 1
         with self.assertRaises(control.SessionProtocolError): semantics.native_payload(result, request, self.ready, self.vector)
+
+    def test_serial_timing_must_fit_while_concurrent_observers_can_overlap(self):
+        # The registered SDK timer brackets the entire operation. Availability
+        # extends into Prepare, and auditors and proof reads overlap across legs.
+        stages = self.result['payload']['stages_ms']
+        self.assertGreater(sum(v for k, v in stages.items() if k != 'end_to_end'), stages['end_to_end'])
+        semantics.native_payload(self.result, self.request, self.ready, self.vector)
+        for name, value in (
+                ('prepare_registration', 0), ('proof_generation', 6), ('commit', 6),
+                ('restricted_upload_availability', 1), ('restricted_upload_availability', 9),
+                ('auditor_response', 5.001), ('committee_verification', 5.001)):
+            with self.subTest(stage=name, elapsed=value):
+                altered = copy.deepcopy(self.result)
+                altered['payload']['stages_ms'][name] = value
+                with self.assertRaises(control.SessionProtocolError):
+                    semantics.native_payload(altered, self.request, self.ready, self.vector)
+
+    def test_journal_bounds_allow_independent_float_rounding(self):
+        # The durable availability timestamp may equal either the proof
+        # timestamp or the final promotion timestamp on a coarse clock.
+        for proof, upload, total in ((5, 4, math.nextafter(10, 0)),
+                                     (1.25, 3.75, math.nextafter(10, math.inf))):
+            with self.subTest(proof=proof, upload=upload):
+                self.result['payload']['stages_ms'].update(
+                    proof_generation=proof, restricted_upload_availability=upload, end_to_end=total)
+                semantics.native_payload(self.result, self.request, self.ready, self.vector)
+
+    def test_terminal_cannot_finish_before_the_verified_receipt(self):
+        with self.assertRaisesRegex(control.SessionProtocolError, 'native elapsed'):
+            self.drive(elapsed_ms=9)
+        self.assertFalse(self.owner.completed)
+
+    def test_native_elapsed_reports_truncated_whole_milliseconds(self):
+        self.result['payload']['stages_ms']['end_to_end'] = 10.125
+        _, _, sample = self.drive(elapsed_ms=10)
+        self.assertEqual(sample['stages_ms']['end_to_end'], 10.125)
 
     def test_failed_attempt_publishes_no_response_or_invented_exit(self):
         raw, ref = self.terminal({'kind': 'failed', 'stage': 'benchmark_worker', 'reason': 'execution_error'})

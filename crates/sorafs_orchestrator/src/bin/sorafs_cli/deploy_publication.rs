@@ -894,7 +894,9 @@ fn provider_completion_progress(
     let Some(completion) = matching.next() else {
         return Ok(false);
     };
-    if matching.next().is_some() || completion.assignment_revision != expected.assignment_revision {
+    if matching.next().is_some()
+        || !expected.accepts_retained_revision(completion.assignment_revision)
+    {
         return Err("provider completion progress has an invalid revision or duplicate".to_owned());
     }
     Ok(true)
@@ -1636,11 +1638,11 @@ mod tests {
             );
         }
         let requests = server.join().unwrap();
-        let expected = canonical_request_public_key_header(&config.public_key).unwrap();
-        assert_eq!(sent_public_keys(&requests[0]), [expected.clone()]);
+        let expected = [canonical_request_public_key_header(&config.public_key).unwrap()];
+        assert_eq!(sent_public_keys(&requests[0]), expected);
         // A multisig authority's request is signed by the same key, which it
         // names the same way.
-        assert_eq!(sent_public_keys(&requests[1]), [expected]);
+        assert_eq!(sent_public_keys(&requests[1]), expected);
     }
 
     fn publication_test_config() -> DeployClientConfig {

@@ -44,9 +44,10 @@ resource limits and source-bound deployment qualification remain mandatory.
   signatures, and four-validator deployment record while retaining explicit
   sequence, allocation, field, and depth ceilings. Catalog cardinality is checked
   separately from the nested sequence budget.
-- The C bridge has six privacy symbols: compiled-profile getter and validator,
-  Exact12 fixture getter and validator, capability-manifest validator, and buffer
-  free. The capability validator accepts supplied bytes and returns the shared
+- The C bridge exports seven privacy functions covering the compiled-profile
+  getter and validator, Exact12 fixture getter and validator, capability-manifest
+  validator, Exact12 submit proof construction validator, and buffer release.
+  The capability validator accepts supplied bytes and returns the shared
   Rust validation status. It does not obtain or synthesize network state.
   Swift and C# must call it before projecting a manifest or issuing admission;
   an old library without the symbol is unavailable. No managed validation
@@ -329,10 +330,15 @@ Both source and executable remain unchanged during execution. Evidence is in
 `core-retry-14/retained-kats-result.json` and
 `core-retry-15/compact-metal-result.json` under the recovery evidence directory.
 
-The new [Kaigi lifecycle gate](kaigi_four_validator_lifecycle_v1.md) submits real
-governed-key, authorization and usage instructions to four validators and checks
-typed rejection, retained participation and two cold restarts. It is implemented
-but the network harness and ordinary daemon still await a successful composed
-build and execution. The retained Core fixture test passes with both governed
-keys, all five generated authorization/usage proofs, and the malformed-envelope
-control. This is local verifier evidence, not a deployment result.
+The [Kaigi lifecycle gate](kaigi_four_validator_lifecycle_v1.md) covers real
+governed-key, authorization and usage instructions on four validators, typed
+rejection, retained participation and cold restarts. A local debug run passed
+subject-specific concurrent joins, authenticated admission, eviction, SDK group
+delivery, call expiry, relay lease renewal and expiry, key rotation, retirement
+and two validator restarts. A separate [Torii loopback test](../crates/iroha_torii/src/tests/lib_runtime_handlers/kaigi_membership_http.rs)
+used a fixture with an initial private roster and keyed State. Three SDK readers
+signed HTTP requests and verified the returned row proofs against certified
+Global blocks. The test covered missing and revoked grants, stale height, access restoration
+and exclusion from the new encrypted stream after eviction. Four-daemon reads
+after governed keyed State activation and SoraNet transport remain open.
+Release evidence requires the final signed candidate.

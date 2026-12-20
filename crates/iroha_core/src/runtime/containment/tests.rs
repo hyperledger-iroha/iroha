@@ -104,6 +104,11 @@ fn state_with(panel: Option<&RuntimeEmergencyPanelV1>) -> State {
         Kura::blank_kura_for_testing(),
         LiveQueryStore::start_test(),
     );
+    commit_panel(&state, panel);
+    state
+}
+
+fn commit_panel(state: &State, panel: Option<&RuntimeEmergencyPanelV1>) {
     let mut block = state.block(header(1, 0));
     if let Some(panel) = panel {
         let mut stx = block.transaction();
@@ -115,7 +120,6 @@ fn state_with(panel: Option<&RuntimeEmergencyPanelV1>) -> State {
         stx.apply();
     }
     block.commit_empty_block_for_testing().expect("commit");
-    state
 }
 
 /// Run `instruction` in a block at `height` and committed time `ms`, committing on success.
@@ -130,6 +134,150 @@ fn submit(state: &State, height: u64, ms: u64, instruction: ContainRuntimeV1) ->
 
 fn committed_restriction(state: &State, definition: &DefinitionId) -> Option<RestrictionV1> {
     restriction_of(state.world.runtime_selection.view().get(), definition)
+}
+
+#[test]
+fn sccp_containment_preserves_executing_and_pending_verifier_hooks() {
+    use crate::{
+        runtime::catalog::sccp as verifier, smartcontracts::isi::sccp::store::light_client_profiles,
+    };
+    use iroha_data_model::{bridge::SccpNetworkV1, sccp::light_client::SccpLcProfileActivationV1};
+    use iroha_sccp::light_client::profile::SccpLcProfileRefV1;
+
+    let primary = members(1..8);
+    let state = state_with(Some(&panel(&primary, &members(21..28))));
+    let mut block = state.block(header(4, NOW_MS));
+    let mut tx = block.transaction();
+    let external = SccpNetworkV1::EthereumMainnet;
+    let mut original = tx.world.runtime_selection.canonical().clone();
+    // Publish synthetic post-genesis hooks independently of this release's
+    // compiled profile inventory. Version 3 executes until 4 takes over at h+1.
+    let [superseded, current, pending] = [2_u8, 3, 4].map(|v| {
+        let profile = SccpLcProfileRefV1 {
+            version: u32::from(v),
+            profile_hash: [v; 32],
+        };
+        let descriptor = verifier::descriptor(original.services_profile, external, profile);
+        let id = descriptor.id().unwrap();
+        tx.world.runtime_definitions.insert(id, descriptor);
+        original.active.push(id);
+        light_client_profiles::insert(
+            &mut tx,
+            (external, profile.version),
+            SccpLcProfileActivationV1 {
+                activation_height: u64::from(v) + 1,
+                profile_hash: profile.profile_hash,
+                proposal_id: [v; 32],
+            },
+        )
+        .unwrap();
+        id
+    });
+    original.active.sort_unstable();
+    *tx.world.runtime_selection.get_mut() = original.clone();
+    let network = tx.network_id;
+    let signed = |target, kind| {
+        let value = ContainmentV1 {
+            network,
+            root: RootScopeV1::Universal,
+            incident: [0x53; 32],
+            targets: vec![target],
+            kind,
+            lease_until_ms: NOW_MS + 72 * HOUR_MS,
+        };
+        ContainRuntimeV1 {
+            endorsements: endorse(&value, &primary[..6], NOW_MS),
+            containment: value,
+        }
+    };
+    for target in [current, pending] {
+        for kind in [
+            ContainmentKindV1::AdmissionClosed,
+            ContainmentKindV1::CompletionOnly,
+        ] {
+            let error = contain(&mut tx, signed(target, kind)).unwrap_err();
+            assert!(error.to_string().contains("SCCP verifier"), "{error}");
+            assert_eq!(tx.world.runtime_selection.canonical(), &original);
+            assert!(tx.world.runtime_containments.iter().next().is_none());
+        }
+    }
+    contain(
+        &mut tx,
+        signed(superseded, ContainmentKindV1::AdmissionClosed),
+    )
+    .unwrap();
+    assert_eq!(
+        restriction_of(tx.world.runtime_selection.canonical(), &superseded),
+        Some(RestrictionV1::AdmissionClosed(5)),
+    );
+    assert!(verifier::retains_profiles(
+        &*tx.world,
+        tx.world.runtime_selection.canonical()
+    ));
+}
+
+#[test]
+fn sccp_containment_can_stop_deposits_but_must_leave_settlement_available() {
+    use crate::smartcontracts::isi::sccp::test_support::{
+        ONE_XOR, authority, funded_route_state, install_value_route,
+    };
+    use iroha_data_model::{
+        bridge::SccpNetworkV1,
+        isi::{
+            sccp::{RecordSccpMessage, SettleSccpV1},
+            wire_id_of,
+        },
+        sccp::registry::SccpRouteActivationV1,
+    };
+
+    let primary = members(1..8);
+    // Route escrow creation requires the original crypto policy and XOR definition.
+    let state = funded_route_state(&authority(1), ONE_XOR);
+    commit_panel(&state, Some(&panel(&primary, &members(21..28))));
+    let mut block = state.block(header(2, NOW_MS));
+    let mut tx = block.transaction();
+    install_value_route(
+        &mut tx,
+        SccpNetworkV1::EthereumMainnet,
+        1,
+        SccpRouteActivationV1::InboundOnly,
+        100,
+    );
+    let original = tx.world.runtime_selection.canonical().clone();
+    let network = tx.network_id;
+    let signed = |wire: &str, incident| {
+        let target = original
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == wire)
+            .unwrap()
+            .interface;
+        let value = ContainmentV1 {
+            network,
+            root: RootScopeV1::Universal,
+            incident: [incident; 32],
+            targets: vec![target],
+            kind: ContainmentKindV1::AdmissionClosed,
+            lease_until_ms: NOW_MS + 72 * HOUR_MS,
+        };
+        ContainRuntimeV1 {
+            endorsements: endorse(&value, &primary[..6], NOW_MS),
+            containment: value,
+        }
+    };
+    let settlement = signed(wire_id_of::<SettleSccpV1>().unwrap(), 0x51);
+    let error = contain(&mut tx, settlement).unwrap_err();
+    assert!(error.to_string().contains("SCCP obligations"), "{error}");
+    assert_eq!(tx.world.runtime_selection.canonical(), &original);
+    assert!(tx.world.runtime_containments.iter().next().is_none());
+
+    let deposits = signed(wire_id_of::<RecordSccpMessage>().unwrap(), 0x52);
+    let target = deposits.containment.targets[0];
+    contain(&mut tx, deposits).unwrap();
+    assert_eq!(
+        restriction_of(tx.world.runtime_selection.canonical(), &target),
+        Some(RestrictionV1::AdmissionClosed(3)),
+    );
 }
 
 #[test]

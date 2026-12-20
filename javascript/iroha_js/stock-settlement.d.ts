@@ -235,6 +235,39 @@ export function verifyNativeStockFinalityV1(input: {
   readonly sessionRecordBytes: Uint8Array;
 };
 
+/** Page-by-page verification from the wallet's pinned policy. Heights are decimal strings. */
+export interface NativeStockHistoryV1 {
+  /** Starts at "0" even when the wallet requires a previous position. */
+  readonly height: string;
+  /** Create an independent reader for tentative progress. */
+  fork(): NativeStockHistoryV1;
+  clearReview(): void;
+  advance(input: { readonly pageBytes: Uint8Array; readonly through: string }): string;
+  review(input: {
+    readonly observationBytes: Uint8Array;
+    readonly sessionId: string;
+  }): ReturnType<typeof verifyNativeStockFinalityV1>;
+  receipt(input: {
+    readonly observationBytes: Uint8Array;
+    readonly sessionId: string;
+    readonly transactionHashHex: string;
+    readonly opening: boolean;
+  }): ReturnType<typeof verifyNativeStockFinalityV1>;
+}
+
+/** Start a native reader. A retained position sets a lower bound on acceptable observations. */
+export function createNativeStockHistoryV1(input: Pick<
+  Parameters<typeof verifyNativeStockFinalityV1>[0],
+  "networkId" | "networkPrefix" | "policyBytes" | "previous"
+>): NativeStockHistoryV1;
+
+/** Split an archive into unverified transport frames with 1 to 256 decisions per page. */
+export function splitNativeStockEvidenceV1(evidenceBytes: Uint8Array, maxDecisions: number): {
+  readonly height: string;
+  readonly pages: readonly Uint8Array[];
+  readonly observationBytes: Uint8Array;
+};
+
 /** The evidence must end at the signed transaction's execution height.
  * Retain both the approval evidence and the locally calculated transaction hash.
  */

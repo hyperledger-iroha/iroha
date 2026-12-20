@@ -42,6 +42,11 @@ structure Validator where
   lane : Nat
   validator : AccountId
   stake : AccountId
+  /-- Read-only liability projections for this exact validator tenure. The first includes
+  retained participant assignments and pending evidence. The second includes every
+  still-liable SCCP generation and pending penalty. Invalid joins fail closed. -/
+  laneHeld : Bool
+  sccpHeld : Bool
   rest : Nat
 
 structure Share where

@@ -97,7 +97,6 @@ AVAILABILITY_KINDS = {"PayloadManifest", "PayloadRow"}
 # ---------------------------------------------------------------------------
 # Items
 
-_HEADER = re.compile(r"fn (.+?)\(((?:_\d+: .*?)?)\) -> (.+) \{")
 _TOKEN = re.compile(r"::(sign|sign_prepare|sign_proposal)\b")
 _CORE_SIGN = re.compile(r"(?:\w+::)*(?:<impl Core>|Core)::sign")
 _SIGNER = re.compile(r"<(.+) as (?:[\w:]+::)?Signer>::(\w+)")
@@ -119,13 +118,12 @@ def _lines(mir):
 def _body(mir, lineno):
     """(name, params, ret, body) of the function whose header is at `lineno` (1-based)."""
     lines = _lines(mir)
-    m = _HEADER.fullmatch(lines[lineno - 1])
-    require(m, f"function header at line {lineno}")
+    name, params, result = reader.function_header(lines[lineno - 1])
     end = lineno
     while end < len(lines) and lines[end] != "}":
         end += 1
-    require(end < len(lines), f"unterminated {m[1]}")
-    return m[1], m[2], m[3], "\n".join(lines[lineno:end])
+    require(end < len(lines), f"unterminated {name}")
+    return name, params, result, "\n".join(lines[lineno:end])
 
 
 def _unique(mir, pattern, what):
@@ -169,11 +167,10 @@ def scan(mir):
     current = None
     for lineno, line in enumerate(_lines(mir), 1):
         if line.startswith("fn "):
-            m = _HEADER.fullmatch(line)
-            require(m, f"function header at line {lineno}")
-            current = (display(m[1]), lineno)
-            if _TOKEN.search(m[1]):
-                definitions.append((display(m[1]), lineno, m[1], m[2], m[3]))
+            name, params, result = reader.function_header(line)
+            current = (display(name), lineno)
+            if _TOKEN.search(name):
+                definitions.append((display(name), lineno, name, params, result))
             continue
         if line == "}" or line.startswith(("const ", "static ", "alloc", "// ")):
             current = None

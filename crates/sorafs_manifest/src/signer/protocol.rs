@@ -215,6 +215,53 @@ impl fmt::Display for SignerRoleV1 {
         formatter.write_str(self.as_str())
     }
 }
+
+/// Canonical account frame in a Musubi signer binding.
+///
+/// The binding never grows these frames. Store only the slice and delegate to
+/// Norito's raw byte sequence codec so the signed V1 bytes and decode accounting
+/// are identical to those of the original byte vector.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MusubiAccountFrameV1(Box<[u8]>);
+
+impl From<Vec<u8>> for MusubiAccountFrameV1 {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes.into_boxed_slice())
+    }
+}
+
+impl std::ops::Deref for MusubiAccountFrameV1 {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl norito::SerializePayload for MusubiAccountFrameV1 {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+        self.0.as_ref().serialize(writer)
+    }
+
+    fn encoded_len_hint(&self) -> Option<usize> {
+        self.0.as_ref().encoded_len_hint()
+    }
+
+    fn encoded_len_exact(&self) -> Option<usize> {
+        self.0.as_ref().encoded_len_exact()
+    }
+}
+
+impl<'de> norito::DeserializePayload<'de> for MusubiAccountFrameV1 {
+    fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
+        Vec::<u8>::deserialize(archived.cast()).into()
+    }
+
+    fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> Result<Self, norito::Error> {
+        Vec::<u8>::try_deserialize(archived.cast()).map(Self::from)
+    }
+}
+
 /// Public role-specific authority pinned into independently qualified custody.
 ///
 /// The signer service validates this value itself, so an authenticated client
@@ -293,12 +340,12 @@ pub enum SignerPurposeBindingV1 {
         /// Admitted provider whose completed bundles may be approved.
         provider_id: [u8; 32],
         /// Canonical provider-owner account identity.
-        provider_owner_account_id: Vec<u8>,
+        provider_owner_account_id: MusubiAccountFrameV1,
         /// Canonical Norito `AccountController` of the provider owner, which
         /// must control `provider_owner_account_id`.
         provider_owner_controller: Vec<u8>,
         /// Canonical completion-signing account identity.
-        completion_signer_account_id: Vec<u8>,
+        completion_signer_account_id: MusubiAccountFrameV1,
         /// Canonical Norito `AccountController` of the completion signer,
         /// which must control `completion_signer_account_id`; its keys, member
         /// weights and threshold are the approval quorum.
@@ -919,6 +966,32 @@ mod production_identity_tests;
 mod musubi_purpose_tests {
     use super::*;
     #[test]
+    fn account_frames_use_the_exact_norito_byte_payload() {
+        use norito::{DeserializePayload as _, SerializePayload as _};
+
+        for raw in [Vec::new(), vec![0, 1, 255], vec![42; 8 * 1024]] {
+            let frame = MusubiAccountFrameV1::from(raw.clone());
+            assert_eq!(&*frame, raw.as_slice());
+            assert_eq!(frame.encode(), raw.encode());
+            assert_eq!(frame.encoded_len_hint(), raw.encoded_len_hint());
+            assert_eq!(frame.encoded_len_exact(), raw.encoded_len_exact());
+            let bytes = norito::core::to_bytes(&raw).unwrap();
+            let view = norito::core::from_bytes::<Vec<u8>>(&bytes).unwrap();
+            let archived = view.archived().cast();
+            norito::core::with_payload_ctx(view.bytes(), || {
+                assert_eq!(MusubiAccountFrameV1::deserialize(archived), frame);
+                assert_eq!(
+                    MusubiAccountFrameV1::try_deserialize(archived).unwrap(),
+                    frame
+                );
+            });
+            norito::core::with_payload_ctx(&view.bytes()[..0], || {
+                assert!(MusubiAccountFrameV1::try_deserialize(archived).is_err());
+            });
+        }
+    }
+
+    #[test]
     fn musubi_purpose_keeps_exact_subject_and_policy_tuple() {
         let role = SignerRoleV1::MusubiProviderAttestation;
         assert_eq!(role.as_str().parse::<SignerRoleV1>().unwrap(), role);
@@ -928,9 +1001,9 @@ mod musubi_purpose_tests {
         let binding = SignerPurposeBindingV1::MusubiProviderAttestation {
             network_id: [1; 32],
             provider_id: [2; 32],
-            provider_owner_account_id: vec![3; 32],
+            provider_owner_account_id: vec![3; 32].into(),
             provider_owner_controller: vec![8; 40],
-            completion_signer_account_id: vec![7; 32],
+            completion_signer_account_id: vec![7; 32].into(),
             completion_signer_controller: vec![9; 40],
             policy_id: [4; 32],
             policy_revision: 2,
@@ -964,14 +1037,14 @@ mod musubi_purpose_tests {
             match index {
                 0 => *network_id = [0; 32],
                 1 => *provider_id = [0; 32],
-                2 => provider_owner_account_id.clear(),
+                2 => *provider_owner_account_id = MusubiAccountFrameV1::default(),
                 3 => *policy_id = [0; 32],
                 4 => *policy_revision = 1,
                 5 => *predecessor_digest = None,
                 6 => *policy_digest = [0; 32],
-                7 => completion_signer_account_id.clear(),
-                8 => *completion_signer_account_id = vec![7; 8 * 1024 + 1],
-                9 => *provider_owner_account_id = vec![3; 8 * 1024 + 1],
+                7 => *completion_signer_account_id = MusubiAccountFrameV1::default(),
+                8 => *completion_signer_account_id = vec![7; 8 * 1024 + 1].into(),
+                9 => *provider_owner_account_id = vec![3; 8 * 1024 + 1].into(),
                 10 => provider_owner_controller.clear(),
                 11 => *provider_owner_controller = vec![8; 8 * 1024 + 1],
                 12 => completion_signer_controller.clear(),
@@ -983,22 +1056,11 @@ mod musubi_purpose_tests {
 
     #[test]
     fn musubi_purpose_carries_each_controller_after_its_account() {
-        // The same variant order as `SignerPurposeBindingV1`: the Musubi variant is the twelfth,
-        // and each controller follows its account.
+        // Pin the V1 discriminant independently of the production variant order.
+        // Each controller follows its account, with all four frames encoded as byte vectors.
         #[derive(Encode)]
-        #[allow(dead_code)]
         enum ExpectedLayout {
-            NativeOrPromotion,
-            ReleaseManifest,
-            GovernanceDag,
-            PotrGateway,
-            PotrProvider,
-            BillingStatement,
-            EvidenceViewer,
-            StreamToken,
-            PopCredentials,
-            FinalPromotionProvenance,
-            FinalPromotionAccountTransaction,
+            #[codec(index = 11)]
             MusubiProviderAttestation {
                 network_id: [u8; 32],
                 provider_id: [u8; 32],
@@ -1015,9 +1077,9 @@ mod musubi_purpose_tests {
         let binding = SignerPurposeBindingV1::MusubiProviderAttestation {
             network_id: [1; 32],
             provider_id: [2; 32],
-            provider_owner_account_id: vec![3; 32],
+            provider_owner_account_id: vec![3; 32].into(),
             provider_owner_controller: vec![8; 40],
-            completion_signer_account_id: vec![7; 32],
+            completion_signer_account_id: vec![7; 32].into(),
             completion_signer_controller: vec![9; 40],
             policy_id: [4; 32],
             policy_revision: 1,
@@ -1037,6 +1099,19 @@ mod musubi_purpose_tests {
             policy_digest: [6; 32],
         };
         assert_eq!(binding.encode(), expected.encode());
+        for flags in (0..=norito::core::supported_header_flags())
+            .filter(|flags| norito::core::validate_header_flags(*flags).is_ok())
+        {
+            let _flags = norito::core::DecodeFlagsGuard::enter(flags);
+            let encoded = norito::codec::encode_with_header_flags(&binding);
+            assert_eq!(encoded, norito::codec::encode_with_header_flags(&expected));
+            let (bytes, actual) = encoded;
+            let _actual = norito::core::DecodeFlagsGuard::enter(actual);
+            let (decoded, used) =
+                norito::core::decode_field_canonical::<SignerPurposeBindingV1>(&bytes).unwrap();
+            assert_eq!(used, bytes.len());
+            assert_eq!(decoded, binding);
+        }
         // The controllers are part of the canonical binding, so any custody binding,
         // enrollment or policy digest over it covers them.
         let mut other = binding.clone();

@@ -32,6 +32,21 @@ I105 and `PaymentFields`. Call `render(chain_discriminant)` for a symbol or
 and discriminant to `PaymentQrV1::decode`. The [payment request](../../specs/payment_qr.md)
 is unsigned and requires payer review.
 
+`Client::execute_taira_bfv_program(&policy, b"public fixture")` runs a
+registered affine or programmed BFV policy using the configured Taira owner
+account. Supply the active `RamLfeProgramPolicy` from a trusted view of the
+same genesis. The client encrypts the input, signs the exact request and
+checks the resolver's ML-DSA-87 receipt, network, expiry and input and output
+hashes locally. The result contains the original `receipt` and canonical
+Norito `output_ciphertext` bytes. This diagnostic BFV profile provides no
+confidentiality. Use disposable keys and synthetic public data only.
+
+`Client::post_taira_ram_lfe_affine([u8; 32])` signs a public test challenge
+with the configured Taira account. The client checks the genesis, challenge,
+RNS-BGV profile, all 32 affine outputs, ciphertext level and Galois count.
+Use synthetic inputs only. The response provides no proof of execution,
+security qualification or settlement receipt.
+
 `Client::resolve_account_alias_rekey_authenticated(alias, anchor)` resolves an
 alias only when its current controller is the pinned account or a native rekey
 descendant. Ordinary alias reassignment breaks continuity. The signed request
@@ -83,7 +98,9 @@ See the [bridge evidence contract](../connect_norito_bridge/README.md#fee-payout
 for its exact grants and three-original acknowledgement inputs.
 
 `AccountClient::native_payment` composes that verification with submission and
-durable recovery. Supply a `NativePaymentRequest` with the complete intent and
+durable recovery. It accepts one payer-owned Global movement without escrow
+legs. A settlement that also funds an escrow requires the composite settlement
+path and does not open a payment return allowance. Supply a `NativePaymentRequest` with the complete intent and
 fee authorization, durable `WorkflowStorage`, an `Arc<FileNativePaymentFinality>`,
 and an independently rooted `SumeragiFinalityVerifier`. Open finality custody in
 its own directory with a caller-retained encryption key and explicit byte allowance.
@@ -99,8 +116,13 @@ replacement payment.
 `NativePaymentFullReturnRequest` derives one receiver-owned reverse payment
 from a verified original. It preserves the original receipt and requires
 separate authorization, fees and successful execution evidence for the return.
-Partial returns are unsupported until consensus enforces a cumulative return
-allowance. An ISO return report alone does not authorize a reverse movement.
+For a partial return, use `NativePaymentPartialReturnRequest::new` with the
+verified original, a stable nonzero part number, the exact amount, expiry and fee
+authorization. Reuse that part number across gateways and restarts for one
+return. Changing the amount under the same part changes the signed intent and
+prevents recovery of the old receipt under the new terms. Consensus enforces
+the original principal as the combined ceiling for full and partial returns.
+An ISO return report alone never authorizes a reverse movement.
 
 `PaymentInbox` demonstrates the durable bank boundary over the existing
 `WorkflowStorage` compare-and-store contract. Use a dedicated
@@ -189,6 +211,14 @@ native certificate-store loading; `localhost` resolves to loopback addresses. Th
 policy remains fixed through cloning, authority views and `to_builder()`, and
 validates every HTTP request before dispatch, including injected transports. Remote
 clients retain ordinary HTTP/HTTPS handling. This policy has no environment override.
+
+The built-in blocking transport uses a fixed-length reader for private settlement
+availability shares and leg uploads larger than 1 MiB at the exact cleartext
+loopback routes without a prefix or query. This limits bursts of socket-buffer
+use during parallel proof uploads. The bytes, `Content-Length`, headers, transport
+policy and deadline stay unchanged. Torii authenticates the full body before
+settlement admission. A connection closed earlier may surface as an upload
+error. A lost response never authorizes the transport to replay a POST.
 
 Bind account operations with `client.account_client()?` and privileged operations
 with `client.operator_client(operator_key_pair)?`. Synchronous applications use
@@ -423,6 +453,62 @@ receive on the same subscription. Blocking calls reject execution inside an asyn
 runtime. Custom stream connectors implement `StreamTransport` and `StreamSocket`;
 the SDK retains request signing, protocol checks, deadlines and typed decoding.
 
+## Kaigi media
+
+`iroha::kaigi` encrypts pairwise and group frames over an application-provided
+transport. Each endpoint needs an authenticated roster and current committed
+time for every operation. A public Torii summary lacks those inputs.
+
+For private rooms on native keyed State, keep one
+[`CertifiedKaigiMediaRoster`](src/kaigi/certified.rs) per endpoint and call.
+Pass a fresh independently verified Global block and the trusted selected
+schema to `refresh`. The reader needs signed access to the entire domain row
+and each active original signer's account row. Joining grants no read access.
+The view's `host_signer()` and `signers()` return the verified signing account
+IDs. Supply the corresponding public keys at handshake time. To require a
+specific peer, check its key with `AccountId::bind_signer_key` first.
+After a failed or cancelled read, discard all offers and sessions. A later
+successful read requires new handshakes even if the same members return.
+
+With independent membership evidence, use `KaigiMediaRoster::from_private_record`
+for private rooms or `from_committed` with an authenticated membership change
+counter for transparent rooms. Resolve each original account to its current
+signer. Refresh the snapshot on every change, including billing updates, and
+pass current committed time via `roster.at(ledger_ms)`. Revoke on loss of
+trusted state.
+
+The publisher sends the bytes from `KaigiMediaOffer::start`. The viewer returns
+the answer from `KaigiMediaSession::accept`. The publisher calls `finish` and
+sends the first frame with `seal`. After `open` authenticates that frame, both
+parties can transmit. Frames may skip sequence numbers, and late or repeated
+frames are rejected. The [loopback tests](src/kaigi/tests.rs) exercise both
+directions, revocation, and rekeying.
+
+Repeat the handshake after every membership or signer change. A pair of
+directional keys carries at most 64 MiB of combined plaintext for at most
+five minutes, measured by both committed time and a local monotonic clock.
+`KaigiMediaError::Rekey` requires a fresh handshake. Derive a separate
+session for each pair of participants.
+
+For [group media](src/kaigi/group.rs), each speaker establishes a fresh,
+unused pairwise session with every other signer. `KaigiGroupPublisher::start`
+consumes these sessions and returns one key packet per listener. Each listener
+installs its own packet with `KaigiGroupReceiver::accept`. The speaker can
+then send one signed ciphertext to all listeners. After eviction, stop sending
+on the old stream and distribute a new key to the remaining members.
+
+For a host-published stream, the viewer can call `acknowledge_usage` after
+authenticating new frames. The host calls `verify_usage_receipt` with its own
+measured duration and cumulative spending limit. Refresh committed meter state
+after each report without changing the membership epoch. These signatures show
+agreement on a report. They do not authorize payment or prove media quality.
+
+Account signatures authenticate ephemeral X25519 key exchange. Media uses
+ChaCha20-Poly1305 with a separate key per direction and frame. ML-DSA account
+signatures do not make this encryption post-quantum. Transport addresses,
+timing, frame sizes and ledger-visible membership remain observable. This
+module provides no relay service or media codec.
+
 ## Subscription drafts
 
 Subscription preparation returns a typed `SubscriptionDraft`; its payload variant
@@ -519,8 +605,12 @@ retains exact carrier identities and a bounded completion locator, whose evidenc
 is reverified from authenticated custody or the network after restart. Separate bounded finality custody retains
 the original payment's authenticated prefix and pinned outcome evidence, so a
 cold restart can continue beyond one proof-read allowance. It remains bound to
-the original genesis, payment and exact carrier; its encrypted bytes alone grant
-no outcome authority. A rejected duplicate carrier remains
+the original genesis, payment and exact carrier. Encrypted bytes alone grant
+no outcome authority. Within a single read, identical
+complete checkpoints may share one verified block. Each carrier and business
+pin still has its identity and outcome checked independently. An enclosing
+decoder budget retains every original verification charge. A rejected duplicate
+carrier remains
 rejected even when original business success is recovered. Status-only expiry,
 local read limits and failed reads never authorize a new payment identity.
 Before signing or dispatching restored bytes, the operation checks their exact
@@ -529,13 +619,16 @@ grant no monetary authority. See
 [`specs/zk_durable_workflow.md`](../../specs/zk_durable_workflow.md) for the exact
 first-release layout, scope and online recovery contract.
 
-`NativePaymentFullReturnRequest` derives one receiver-owned ID from an opaque
-verified original and prepares its exact full reverse payment.
-`AccountClient::native_payment_return` uses separate finality custody for the
-reverse payment, reuses the same durable operation and
-exposes the same `submit`, `resume` and read-only `recover` boundary. It returns
-`VerifiedPaymentReturn`, retaining both successful receipts. Partial
-returns require a future consensus-owned cumulative allowance.
+`NativePaymentFullReturnRequest` and `NativePaymentPartialReturnRequest`
+derive receiver-owned identities from a verified original. A partial return
+also binds the receiver's part number.
+Call `open_finality` on either request to open a record for its exact terms
+and fees. Use `AccountClient::native_payment_return` with an independent verifier
+or `AccountClient::native_payment_return_with_session` to reuse a verified
+prefix. Each return keeps its own workflow identity and finality record.
+Both operations support `submit`, `resume` and read-only `recover`.
+`VerifiedPaymentReturn` retains both successful receipts. A return needs its
+own explicit authorization and cannot serve as another return's original.
 
 `AccountClient::private_settlement` accepts already prepared confidential
 settlement materials, durable workflow storage, caller-key

@@ -263,7 +263,19 @@ fn measured_delta(manifest: &AtomicPrivateSettlementV1, index: usize) -> Private
 }
 
 pub fn measured_receipt(count: usize) -> PrivateSettlementReceiptV1 {
+    measured_receipt_at(count, network(1), 10, 50)
+}
+
+pub(super) fn measured_receipt_at(
+    count: usize,
+    network_id: NetworkId,
+    authority_context_height: u64,
+    finalized_height: u64,
+) -> PrivateSettlementReceiptV1 {
     let mut manifest = manifest(count);
+    manifest.network_id = network_id;
+    manifest.authority_context_height = authority_context_height;
+    manifest.bundle_id = manifest.computed_bundle_id().unwrap();
     let deltas = (0..count)
         .map(|index| measured_delta(&manifest, index))
         .collect::<Vec<_>>();
@@ -328,7 +340,7 @@ pub fn measured_receipt(count: usize) -> PrivateSettlementReceiptV1 {
         manifest,
         authority_catalog,
         legs,
-        finalized_height: 50,
+        finalized_height,
     }
 }
 
@@ -3906,3 +3918,77 @@ fn anchor_window_admits_retained_epochs_up_to_the_bound_behind_the_head() {
 
 #[path = "tests/account_ticket.rs"]
 mod account_ticket;
+
+#[test]
+fn public_padding_records_require_the_original_restricted_opening_and_distinct_wires() {
+    use crate::isi::{
+        InstructionBox,
+        private_settlement::{
+            ActivatePaddedPrivateSettlementPoolV1 as Activate,
+            RotatePaddedPrivateSettlementPoolPolicyV1 as Rotate,
+        },
+    };
+    let (policy, mapping, _) = pool_governance_fixture();
+    let mut record = PrivateSettlementPaddedPoolGovernanceV1::new(mapping, &policy).unwrap();
+    assert_eq!(
+        format!("{record:?}"),
+        "PrivateSettlementPaddedPoolGovernanceV1(<restricted>)"
+    );
+    let bytes = norito::encode_canonical(&record).unwrap();
+    assert_eq!(
+        norito::decode_canonical::<PrivateSettlementPaddedPoolGovernanceV1>(&bytes).unwrap(),
+        record
+    );
+    let commitments = vec![PrivacyCommitmentV1::new([41; 32])];
+    let activation = Activate::from_restricted(&record, &policy, commitments.clone()).unwrap();
+    assert_eq!(activation.capsule_padding, policy.body.capsule_padding);
+    let registry = crate::isi::registry::default();
+    assert!(registry.is_tolerant(Activate::WIRE_ID));
+    assert!(registry.is_tolerant(Rotate::WIRE_ID));
+    let boxed = InstructionBox::from(activation.clone());
+    let wire = norito::encode_canonical(&boxed).unwrap();
+    let restored = norito::decode_canonical::<InstructionBox>(&wire).unwrap();
+    assert_eq!(
+        restored.as_any().downcast_ref::<Activate>(),
+        Some(&activation)
+    );
+
+    let mut body = policy.body.clone();
+    body.revision += 1;
+    body.key_epoch += 1;
+    body.capsule_padding = if record.capsule_padding == PrivateSettlementCapsulePaddingV1::KiB256 {
+        PrivateSettlementCapsulePaddingV1::KiB4
+    } else {
+        PrivateSettlementCapsulePaddingV1::KiB256
+    };
+    let replacement = PrivateSettlementAuditPolicyV1::new(body).unwrap();
+    let original = &record.governance.body;
+    let next = PrivateSettlementPoolGovernanceV1::from_restricted_mapping(
+        original.route,
+        original.pool_id,
+        original.asset_definition_id.clone(),
+        original.asset_binding_salt,
+        &replacement,
+        PrivateSettlementPoolGovernanceLifecycleV1 {
+            governance_revision: 2,
+            activation_height: 20,
+            retirement_height: Some(400),
+        },
+    )
+    .unwrap();
+    let next = PrivateSettlementPaddedPoolGovernanceV1::new(next, &replacement).unwrap();
+    let previous = record.governance.governance_digest;
+    let rotation = Rotate::from_restricted(previous, &next, &replacement).unwrap();
+    assert_eq!(rotation.capsule_padding, replacement.body.capsule_padding);
+    let wire = norito::encode_canonical(&InstructionBox::from(rotation.clone())).unwrap();
+    let restored = norito::decode_canonical::<InstructionBox>(&wire).unwrap();
+    assert_eq!(restored.as_any().downcast_ref::<Rotate>(), Some(&rotation));
+
+    record.capsule_padding = next.capsule_padding;
+    assert_eq!(
+        record.validate(&policy),
+        Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+    );
+    assert!(Activate::from_restricted(&record, &policy, commitments).is_err());
+    assert!(Rotate::from_restricted(previous, &next, &policy).is_err());
+}

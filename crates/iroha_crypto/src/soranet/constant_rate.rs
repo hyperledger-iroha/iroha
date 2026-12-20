@@ -1,18 +1,17 @@
 //! Authenticated fixed-size cells for strict `SoraNet` constant-rate transport.
 //!
-//! QUIC DATAGRAMs are unreliable and may be reordered.  Strict `SoraNet` does
-//! not try to disguise that property as reliable delivery: every scheduled
-//! tick, including cover, consumes the post-handshake record sequence.  A
-//! missing, duplicated, reordered, or unauthenticated cell therefore makes the
-//! next received tick fail closed instead of letting application traffic fall
-//! back to an unscheduled stream.
+//! Every tick uses a fresh authenticated record number. A separate delivery
+//! sequence covers only mux transitions. The receiver can therefore tolerate
+//! lost cover and reorder data, while repairs consume ordinary scheduled
+//! slots. Exhausted repair budgets fail closed without an alternate stream.
 
 use super::record::{
-    DuplexRecordLayer, RECORD_HEADER_LEN, RECORD_TAG_LEN, RecordEndpoint, RecordError, RecordLayer,
-    RecordOpener, RecordSealer, RecordStreamContext, RecordStreamKind,
+    DatagramRecordOpener, DuplexRecordLayer, RECORD_HEADER_LEN, RECORD_TAG_LEN, RecordEndpoint,
+    RecordError, RecordLayer, RecordSealer, RecordStreamContext, RecordStreamKind,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
     time::Duration,
 };
 use thiserror::Error;
@@ -29,13 +28,23 @@ pub const CONSTANT_RATE_CELL_RECORD_BYTES: usize =
 /// Two ticks tolerate ordinary scheduler and network jitter while preventing an authenticated peer
 /// from turning the fixed-rate receiver into a line-rate record-opening loop.
 pub const CONSTANT_RATE_RECEIVE_EARLY_GRACE_TICKS: u32 = 2;
+/// Fresh-cell silence deadline in ticks. Also bounds how many current and
+/// delayed slots can be consumed together, before the early jitter allowance.
+pub const STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS: u32 = 8;
 
 const CELL_TYPE_DATA: u8 = 1;
 const CELL_CLASS_CONTROL: u8 = 0;
 const CELL_CLASS_INTERACTIVE: u8 = 1;
 const CELL_CLASS_BULK: u8 = 2;
-const MUX_MAGIC: [u8; 4] = *b"SNM1";
-const MUX_HEADER_BYTES: usize = 18;
+// The sole V1 strict mux layout includes delivery and ACK fields.
+const MUX_MAGIC: [u8; 4] = *b"SNF1";
+const MUX_HEADER_BYTES: usize = 34;
+/// Maximum outstanding or out-of-order mux transitions per direction.
+pub const CONSTANT_RATE_DELIVERY_WINDOW: usize = 64;
+const REPAIR_AFTER_TICKS: u64 = 48;
+const MAX_REPAIRS: u8 = 4;
+const MAX_GAP_TICKS: u64 =
+    REPAIR_AFTER_TICKS * (MAX_REPAIRS as u64 + 1) + CONSTANT_RATE_DELIVERY_WINDOW as u64;
 const MUX_ALLOWED_FLAGS: u8 = MuxFlags::OPEN | MuxFlags::FIN | MuxFlags::RESET;
 const CONSTANT_RATE_RECORD_CONTEXT_INDEX: u64 = u64::MAX;
 
@@ -43,16 +52,16 @@ const CONSTANT_RATE_RECORD_CONTEXT_INDEX: u64 = u64::MAX;
 pub const CONSTANT_RATE_MAX_PAYLOAD_BYTES: usize =
     CONSTANT_RATE_CELL_RECORD_BYTES - RECORD_HEADER_LEN - RECORD_TAG_LEN - MUX_HEADER_BYTES;
 
-/// Cumulative arrival envelope for a strict constant-rate receiver.
+/// Bounded arrival envelope for a strict constant-rate receiver.
 ///
-/// The first observed cell establishes time zero. Cell index `n` is accepted only after elapsed
-/// time plus [`CONSTANT_RATE_RECEIVE_EARLY_GRACE_TICKS`] ticks reaches `n * tick_duration`.
-/// Comparing against the cumulative schedule, instead of requiring a minimum gap between adjacent
-/// arrivals, lets delayed datagrams arrive together without granting a sender an unbounded burst.
+/// The first cell establishes time zero. A receiver can accept the current
+/// slot and two early slots immediately. Lost cells leave room for delayed
+/// arrivals, limited to the current and seven preceding ticks. This bounds
+/// a coalesced burst at ten cells even after prolonged sparse traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConstantRateReceivePacer {
-    tick_duration: Duration,
-    next_cell_index: u128,
+    tick_nanos: u128,
+    next_due_nanos: u128,
 }
 
 impl ConstantRateReceivePacer {
@@ -63,28 +72,27 @@ impl ConstantRateReceivePacer {
             return None;
         }
         Some(Self {
-            tick_duration,
-            next_cell_index: 0,
+            tick_nanos: tick_duration.as_nanos(),
+            next_due_nanos: 0,
         })
     }
 
     /// Admit one received cell at the supplied elapsed time since the first cell.
     ///
-    /// Returns `false` when accepting the cell would put the peer more than two ticks ahead of the
-    /// negotiated cumulative schedule. A rejected observation does not advance the schedule.
+    /// Returns `false` when accepting the cell would exceed the two-tick lead.
+    /// A rejected observation does not advance the schedule. The transport
+    /// separately enforces the deadline for a fresh authenticated cell.
     #[must_use]
     pub fn admit(&mut self, elapsed_since_first: Duration) -> bool {
-        let tick_nanos = self.tick_duration.as_nanos();
-        let early_grace_nanos =
-            tick_nanos.saturating_mul(u128::from(CONSTANT_RATE_RECEIVE_EARLY_GRACE_TICKS));
-        let maximum_cell_index = elapsed_since_first
-            .as_nanos()
-            .saturating_add(early_grace_nanos)
-            / tick_nanos;
-        if self.next_cell_index > maximum_cell_index {
+        let now = elapsed_since_first.as_nanos();
+        let lead = self.tick_nanos * u128::from(CONSTANT_RATE_RECEIVE_EARLY_GRACE_TICKS);
+        if self.next_due_nanos > now + lead {
             return false;
         }
-        self.next_cell_index = self.next_cell_index.saturating_add(1);
+        // Expire older unused slots. Keep the fractional tick so crossing
+        // a clock boundary cannot immediately refill a depleted allowance.
+        let delay = self.tick_nanos * u128::from(STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS - 1);
+        self.next_due_nanos = self.next_due_nanos.max(now.saturating_sub(delay)) + self.tick_nanos;
         true
     }
 }
@@ -288,7 +296,7 @@ impl MuxFrame {
         Ok(())
     }
 
-    fn encode(&self) -> Result<Vec<u8>, ConstantRateError> {
+    fn encode(&self, delivery: u64, ack: u64) -> Result<Vec<u8>, ConstantRateError> {
         self.validate()?;
         let payload_len =
             u16::try_from(self.payload.len()).map_err(|_| ConstantRateError::PayloadTooLarge {
@@ -303,11 +311,13 @@ impl MuxFrame {
         encoded.push(0);
         encoded.extend_from_slice(&self.lane_id.to_be_bytes());
         encoded.extend_from_slice(&payload_len.to_be_bytes());
+        encoded.extend_from_slice(&delivery.to_be_bytes());
+        encoded.extend_from_slice(&ack.to_be_bytes());
         encoded.extend_from_slice(&self.payload);
         Ok(encoded)
     }
 
-    fn decode(encoded: &[u8]) -> Result<Self, ConstantRateError> {
+    fn decode(encoded: &[u8]) -> Result<(Self, u64, u64), ConstantRateError> {
         if encoded.len() < MUX_HEADER_BYTES {
             return Err(ConstantRateError::TruncatedMux {
                 actual: encoded.len(),
@@ -338,13 +348,19 @@ impl MuxFrame {
                 actual: encoded.len().saturating_sub(MUX_HEADER_BYTES),
             });
         }
-        Self::new(
+        let delivery = u64::from_be_bytes(encoded[18..26].try_into().expect("mux delivery width"));
+        let ack = u64::from_be_bytes(encoded[26..34].try_into().expect("mux ack width"));
+        if (delivery == 0) != (channel == MuxChannel::Cover) {
+            return Err(ConstantRateError::InvalidDelivery);
+        }
+        let frame = Self::new(
             channel,
             class,
             lane_id,
             flags,
             encoded[MUX_HEADER_BYTES..].to_vec(),
-        )
+        )?;
+        Ok((frame, delivery, ack))
     }
 }
 
@@ -719,55 +735,192 @@ impl WireCell {
     }
 }
 
+/// Traffic selected for a scheduled DATAGRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickKind {
+    /// First transmission of a logical transition.
+    Data,
+    /// A retained transition retransmitted with a fresh record number.
+    Repair,
+    /// No logical transition, including when the delivery window is full.
+    Cover,
+}
+
+// Both halves belong to exactly one codec. The only shared state consists of
+// monotonic counters. No lock is held across application callbacks or I/O.
+#[derive(Default)]
+struct Progress {
+    sent: u64,
+    acknowledged: u64,
+    received: u64,
+}
+
+struct Pending {
+    delivery: u64,
+    frame: MuxFrame,
+    last_sent: u64,
+    repairs: u8,
+}
+
 /// Sending half of the strict authenticated cell codec.
 pub struct ConstantRateSealer {
     records: RecordSealer,
+    progress: Arc<parking_lot::Mutex<Progress>>,
+    pending: VecDeque<Pending>,
+    tick: u64,
 }
 
 impl ConstantRateSealer {
-    /// Seal one application or cover transition into an exact-size wire cell.
+    /// Seal exactly one scheduled cell. The producer is polled only when the
+    /// window admits new payload and no repair is due. Cover also carries ACKs.
     ///
     /// # Errors
-    /// Returns mux, record, or fixed-cell validation failures.
-    pub fn seal(&mut self, frame: &MuxFrame) -> Result<WireCell, ConstantRateError> {
-        let plaintext = frame.encode()?;
-        let record = self.records.seal(&plaintext)?;
-        WireCell::new(frame.class, record)
+    /// Rejects malformed transitions and exhausted sequence, memory or repair budgets.
+    pub fn seal_tick(
+        &mut self,
+        next: impl FnOnce() -> MuxFrame,
+    ) -> Result<(WireCell, TickKind), ConstantRateError> {
+        let (sent, acked, received) = {
+            let progress = self.progress.lock();
+            (progress.sent, progress.acknowledged, progress.received)
+        };
+        while self
+            .pending
+            .front()
+            .is_some_and(|item| item.delivery <= acked)
+        {
+            self.pending.pop_front();
+        }
+        let tick = self.tick;
+        let next_tick = tick.checked_add(1).ok_or(RecordError::SequenceExhausted)?;
+        let (frame, delivery, kind) = if let Some(item) = self
+            .pending
+            .front()
+            .filter(|item| tick - item.last_sent >= REPAIR_AFTER_TICKS)
+        {
+            if item.repairs == MAX_REPAIRS {
+                return Err(ConstantRateError::RepairExhausted);
+            }
+            (item.frame.clone(), item.delivery, TickKind::Repair)
+        } else if self.pending.len() == CONSTANT_RATE_DELIVERY_WINDOW {
+            (MuxFrame::cover(), 0, TickKind::Cover)
+        } else {
+            let frame = next();
+            if frame.channel == MuxChannel::Cover {
+                (frame, 0, TickKind::Cover)
+            } else {
+                self.pending
+                    .try_reserve(1)
+                    .map_err(|_| ConstantRateError::QueueAllocation)?;
+                let delivery = sent.checked_add(1).ok_or(RecordError::SequenceExhausted)?;
+                (frame, delivery, TickKind::Data)
+            }
+        };
+        let plaintext = frame.encode(delivery, received)?;
+        let cell = WireCell::new(frame.class, self.records.seal(&plaintext)?)?;
+        self.tick = next_tick;
+        match kind {
+            TickKind::Data => {
+                self.pending.push_back(Pending {
+                    delivery,
+                    frame,
+                    last_sent: tick,
+                    repairs: 0,
+                });
+                self.progress.lock().sent = delivery;
+            }
+            TickKind::Repair => {
+                let item = self.pending.front_mut().expect("selected pending repair");
+                item.last_sent = tick;
+                item.repairs += 1;
+            }
+            TickKind::Cover => {}
+        }
+        Ok((cell, kind))
     }
 }
 
 /// Receiving half of the strict authenticated cell codec.
 pub struct ConstantRateOpener {
-    records: RecordOpener,
+    records: DatagramRecordOpener,
+    progress: Arc<parking_lot::Mutex<Progress>>,
+    buffered: HashMap<u64, MuxFrame>,
+    gap_ticks: u64,
 }
 
 impl ConstantRateOpener {
-    /// Authenticate and decode one exact-size wire cell.
-    ///
-    /// Record sequencing makes every cell, including cover, part of one
-    /// continuity contract. Loss, duplication, or reordering therefore fails
-    /// with [`RecordError::SequenceMismatch`].
+    /// Authenticate one cell and release the newly contiguous transitions in order.
+    /// Cover and repeated deliveries release no data. A wire replay is explicitly
+    /// reported so it cannot refresh a transport's liveness deadline.
     ///
     /// # Errors
-    /// Returns fixed-cell, record-authentication, continuity, or mux failures.
-    pub fn open(&mut self, encoded: &[u8]) -> Result<MuxFrame, ConstantRateError> {
+    /// Rejects stale slots, authentication failures, invalid acknowledgements,
+    /// conflicting transitions and exhausted reordering or repair budgets.
+    pub fn open(&mut self, encoded: &[u8]) -> Result<Vec<MuxFrame>, ConstantRateError> {
         let cell = WireCell::decode(encoded)?;
-        let plaintext = self.records.open(&cell.record)?;
-        let frame = MuxFrame::decode(&plaintext)?;
+        let plaintext = self
+            .records
+            .open(&cell.record)?
+            .ok_or(ConstantRateError::Replay)?;
+        let (frame, delivery, ack) = MuxFrame::decode(&plaintext)?;
         if frame.class != cell.class {
             return Err(ConstantRateError::ClassMismatch {
                 outer: cell.class,
                 authenticated: frame.class,
             });
         }
-        Ok(frame)
+        let mut progress = self.progress.lock();
+        if ack > progress.sent {
+            return Err(ConstantRateError::InvalidAcknowledgement);
+        }
+        let mut ready = Vec::new();
+        if delivery > progress.received {
+            let distance = delivery - progress.received;
+            if distance > CONSTANT_RATE_DELIVERY_WINDOW as u64 {
+                return Err(ConstantRateError::InvalidDelivery);
+            }
+            if distance == 1 {
+                ready
+                    .try_reserve_exact(1 + self.buffered.len())
+                    .map_err(|_| ConstantRateError::QueueAllocation)?;
+                ready.push(frame);
+                progress.received = delivery;
+                while let Some(next) = progress.received.checked_add(1) {
+                    let Some(queued) = self.buffered.remove(&next) else {
+                        break;
+                    };
+                    ready.push(queued);
+                    progress.received = next;
+                }
+            } else if let Some(previous) = self.buffered.get(&delivery) {
+                if *previous != frame {
+                    return Err(ConstantRateError::InvalidDelivery);
+                }
+            } else {
+                self.buffered
+                    .try_reserve(1)
+                    .map_err(|_| ConstantRateError::QueueAllocation)?;
+                self.buffered.insert(delivery, frame);
+            }
+        }
+        if self.buffered.is_empty() || !ready.is_empty() {
+            self.gap_ticks = 0;
+        } else {
+            self.gap_ticks = self.gap_ticks.saturating_add(1);
+            if self.gap_ticks > MAX_GAP_TICKS {
+                return Err(ConstantRateError::RepairExhausted);
+            }
+        }
+        // Delayed cells may contain a stale cumulative ACK.
+        progress.acknowledged = progress.acknowledged.max(ack);
+        Ok(ready)
     }
 }
 
 /// Derive the one reserved record context used by strict constant-rate cells.
 ///
-/// The context index is outside QUIC's stream-index space, so it cannot collide
-/// with the ordinary stream record contexts used during handshake migration.
+/// The context index is outside QUIC's stream-index space. Each direction has
+/// an independent slot sequence and logical delivery window.
 ///
 /// # Errors
 /// Forwards record-layer key derivation and context-uniqueness failures.
@@ -779,15 +932,38 @@ pub fn codec(
         RecordStreamKind::Bidirectional,
         CONSTANT_RATE_RECORD_CONTEXT_INDEX,
     ))?;
+    let progress = Arc::new(parking_lot::Mutex::new(Progress::default()));
     Ok((
-        ConstantRateSealer { records: sealer },
-        ConstantRateOpener { records: opener },
+        ConstantRateSealer {
+            records: sealer,
+            progress: Arc::clone(&progress),
+            pending: VecDeque::new(),
+            tick: 0,
+        },
+        ConstantRateOpener {
+            records: DatagramRecordOpener::new(opener),
+            progress,
+            buffered: HashMap::new(),
+            gap_ticks: 0,
+        },
     ))
 }
 
 /// Strict constant-rate framing failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ConstantRateError {
+    /// Duplicate or stale DATAGRAM record slot.
+    #[error("constant-rate record slot was already spent")]
+    Replay,
+    /// The delivery identifier conflicts with the mux or receive window.
+    #[error("invalid constant-rate delivery identifier")]
+    InvalidDelivery,
+    /// A cumulative acknowledgement exceeded the number of sealed transitions.
+    #[error("constant-rate acknowledgement exceeds sent data")]
+    InvalidAcknowledgement,
+    /// A missing transition could not be recovered within the fixed schedule.
+    #[error("constant-rate repair budget exhausted")]
+    RepairExhausted,
     /// Fixed cell did not have the negotiated size.
     #[error("constant-rate cell has {actual} bytes; expected {expected}")]
     CellLength {
@@ -954,75 +1130,168 @@ mod tests {
         (client_sealer, client_opener, relay_sealer, relay_opener)
     }
 
-    #[test]
-    fn authenticated_payload_and_cover_round_trip_both_directions() {
-        let (mut client_sealer, mut client_opener, mut relay_sealer, mut relay_opener) = codecs();
-        let open = MuxFrame::new(
-            MuxChannel::Vpn,
-            CellClass::Interactive,
-            7,
-            MuxFlags::new(MuxFlags::OPEN).expect("flags"),
-            b"packet".to_vec(),
-        )
-        .expect("frame");
-        let encoded = client_sealer.seal(&open).expect("seal").encode();
-        assert_eq!(encoded.len(), CONSTANT_RATE_CELL_BYTES);
-        assert_eq!(relay_opener.open(&encoded).expect("open"), open);
-
-        let cover = MuxFrame::cover();
-        let encoded = relay_sealer.seal(&cover).expect("seal cover").encode();
-        assert_eq!(client_opener.open(&encoded).expect("open cover"), cover);
+    fn send(sealer: &mut ConstantRateSealer, frame: MuxFrame) -> [u8; CONSTANT_RATE_CELL_BYTES] {
+        sealer.seal_tick(|| frame).expect("seal tick").0.encode()
     }
 
     #[test]
-    fn loss_duplication_and_reordering_fail_closed() {
-        let (mut client_sealer, _, _, mut relay_opener) = codecs();
-        let first = client_sealer
-            .seal(&MuxFrame::cover())
-            .expect("first")
-            .encode();
-        let second = client_sealer
-            .seal(&MuxFrame::cover())
-            .expect("second")
-            .encode();
-        let third = client_sealer
-            .seal(&MuxFrame::cover())
-            .expect("third")
-            .encode();
+    fn authenticated_payload_and_cover_round_trip_both_directions() {
+        let (mut client_sealer, mut client_opener, mut relay_sealer, mut relay_opener) = codecs();
+        let open = frame(
+            MuxChannel::Vpn,
+            CellClass::Interactive,
+            7,
+            MuxFlags::OPEN,
+            b"packet",
+        );
+        let encoded = send(&mut client_sealer, open.clone());
+        assert_eq!(encoded.len(), CONSTANT_RATE_CELL_BYTES);
+        assert_eq!(relay_opener.open(&encoded).expect("open"), [open]);
+        let encoded = send(&mut relay_sealer, MuxFrame::cover());
+        assert!(client_opener.open(&encoded).expect("open cover").is_empty());
+        assert_eq!(client_sealer.progress.lock().acknowledged, 1);
+    }
 
-        relay_opener.open(&first).expect("first opens");
-        let error = relay_opener
-            .open(&third)
-            .expect_err("skipping a tick must fail continuity");
-        assert!(matches!(
-            error,
-            ConstantRateError::Record(RecordError::SequenceMismatch {
-                expected: 1,
-                actual: 2
-            })
-        ));
-        relay_opener
-            .open(&second)
-            .expect("expected tick remains valid");
-        let error = relay_opener
-            .open(&second)
-            .expect_err("duplicate tick must fail continuity");
-        assert!(matches!(
-            error,
-            ConstantRateError::Record(RecordError::SequenceMismatch {
-                expected: 2,
-                actual: 1
-            })
-        ));
+    #[test]
+    fn lost_cover_reordering_and_replay_preserve_exactly_once_delivery() {
+        let (mut sealer, _, _, mut opener) = codecs();
+        let lost_cover = send(&mut sealer, MuxFrame::cover());
+        let first = frame(
+            MuxChannel::Application,
+            CellClass::Bulk,
+            1,
+            MuxFlags::OPEN,
+            b"a",
+        );
+        let last = frame(
+            MuxChannel::Application,
+            CellClass::Bulk,
+            1,
+            MuxFlags::FIN,
+            b"z",
+        );
+        let earlier = send(&mut sealer, first.clone());
+        let later = send(&mut sealer, last.clone());
+        assert!(opener.open(&later).expect("buffer").is_empty());
+        assert_eq!(opener.open(&later), Err(ConstantRateError::Replay));
+        assert_eq!(opener.open(&earlier).expect("release"), [first, last]);
+        assert!(opener.open(&lost_cover).expect("late cover").is_empty());
+        assert_eq!(opener.open(&earlier), Err(ConstantRateError::Replay));
+        assert!(opener.buffered.is_empty());
+    }
+
+    #[test]
+    fn scheduled_repair_reseals_payload_and_cover_repeats_lost_ack() {
+        let (mut tx, mut back, mut reply, mut rx) = codecs();
+        let first = frame(MuxChannel::Exit, CellClass::Bulk, 1, MuxFlags::OPEN, b"one");
+        let second = frame(MuxChannel::Exit, CellClass::Bulk, 1, MuxFlags::FIN, b"two");
+        let lost = send(&mut tx, first.clone());
+        let next = send(&mut tx, second.clone());
+        assert!(rx.open(&next).expect("gap").is_empty());
+        let stale_ack = send(&mut reply, MuxFrame::cover());
+        for _ in 2..REPAIR_AFTER_TICKS {
+            assert!(
+                rx.open(&send(&mut tx, MuxFrame::cover()))
+                    .expect("cover")
+                    .is_empty()
+            );
+        }
+        let (repair, kind) = tx
+            .seal_tick(|| panic!("repair may not dequeue a payload"))
+            .expect("repair");
+        assert_eq!(kind, TickKind::Repair);
+        let repair = repair.encode();
+        // Distinct authenticated record numbers mean distinct nonces.
+        assert_ne!(lost[8..16], repair[8..16]);
+        assert_eq!(rx.open(&repair).expect("repair fills gap"), [first, second]);
+        assert!(rx.open(&lost).expect("delayed original").is_empty());
+        assert_eq!(rx.open(&repair), Err(ConstantRateError::Replay));
+        let _lost_ack = send(&mut reply, MuxFrame::cover());
+        let ack = send(&mut reply, MuxFrame::cover());
+        assert!(back.open(&ack).expect("repeated ack").is_empty());
+        assert!(back.open(&stale_ack).expect("out of order ack").is_empty());
+        assert_eq!(tx.progress.lock().acknowledged, 2);
+        let (_, kind) = tx.seal_tick(MuxFrame::cover).expect("idle");
+        assert_eq!(kind, TickKind::Cover);
+        assert!(tx.pending.is_empty());
+    }
+
+    #[test]
+    fn strict_window_is_bounded_and_missing_ack_exhausts_repair_budget() {
+        let (mut tx, _, _, _) = codecs();
+        let mut repairs = 0;
+        let mut payloads = 0;
+        for _ in 0..REPAIR_AFTER_TICKS * (u64::from(MAX_REPAIRS) + 1) {
+            let (_, kind) = tx
+                .seal_tick(|| {
+                    payloads += 1;
+                    frame(MuxChannel::Exit, CellClass::Bulk, 1, 0, b"retained")
+                })
+                .expect("budget remaining");
+            repairs += u8::from(kind == TickKind::Repair);
+            assert!(tx.pending.len() <= CONSTANT_RATE_DELIVERY_WINDOW);
+        }
+        assert_eq!(payloads, CONSTANT_RATE_DELIVERY_WINDOW);
+        assert_eq!(repairs, MAX_REPAIRS);
+        assert_eq!(
+            tx.seal_tick(MuxFrame::cover),
+            Err(ConstantRateError::RepairExhausted)
+        );
+    }
+
+    #[test]
+    fn strict_mux_rejects_unbound_delivery_future_ack_and_conflicts() {
+        let (mut tx, _, _, mut rx) = codecs();
+        let make = |frame: &MuxFrame, delivery, ack| frame.encode(delivery, ack).expect("encode");
+        let payload = frame(MuxChannel::Exit, CellClass::Bulk, 2, 0, b"payload");
+        let cover = MuxFrame::cover();
+        let mut open = |bytes: &[u8]| {
+            let wire = WireCell::new(CellClass::Bulk, tx.records.seal(bytes).expect("seal"))
+                .expect("cell");
+            rx.open(&wire.encode())
+        };
+        assert_eq!(
+            open(&make(&cover, 1, 0)),
+            Err(ConstantRateError::InvalidDelivery)
+        );
+        assert_eq!(
+            open(&make(&payload, 0, 0)),
+            Err(ConstantRateError::InvalidDelivery)
+        );
+        assert_eq!(
+            open(&make(&cover, 0, 1)),
+            Err(ConstantRateError::InvalidAcknowledgement)
+        );
+        assert_eq!(
+            open(&make(&payload, CONSTANT_RATE_DELIVERY_WINDOW as u64 + 1, 0)),
+            Err(ConstantRateError::InvalidDelivery)
+        );
+        let mut obsolete = make(&cover, 0, 0);
+        obsolete[..4].copy_from_slice(b"SNM1");
+        assert_eq!(open(&obsolete), Err(ConstantRateError::InvalidMuxMagic));
+        assert!(open(&make(&payload, 2, 0)).expect("buffer").is_empty());
+        let conflicting = frame(MuxChannel::Exit, CellClass::Bulk, 2, 0, b"changed");
+        assert_eq!(
+            open(&make(&conflicting, 2, 0)),
+            Err(ConstantRateError::InvalidDelivery)
+        );
+        for _ in 1..MAX_GAP_TICKS {
+            assert!(
+                open(&make(&cover, 0, 0))
+                    .expect("waiting within budget")
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            open(&make(&cover, 0, 0)),
+            Err(ConstantRateError::RepairExhausted)
+        );
     }
 
     #[test]
     fn tampering_and_noncanonical_padding_fail_closed() {
         let (mut client_sealer, _, _, mut relay_opener) = codecs();
-        let mut encoded = client_sealer
-            .seal(&MuxFrame::cover())
-            .expect("seal")
-            .encode();
+        let mut encoded = send(&mut client_sealer, MuxFrame::cover());
         encoded[CONSTANT_RATE_CELL_HEADER_BYTES + RECORD_HEADER_LEN] ^= 1;
         assert!(matches!(
             relay_opener.open(&encoded),
@@ -1030,10 +1299,7 @@ mod tests {
         ));
 
         let (mut client_sealer, _, _, mut relay_opener) = codecs();
-        let mut encoded = client_sealer
-            .seal(&MuxFrame::cover())
-            .expect("seal")
-            .encode();
+        let mut encoded = send(&mut client_sealer, MuxFrame::cover());
         encoded[CONSTANT_RATE_CELL_BYTES - 1] = 1;
         assert_eq!(
             relay_opener.open(&encoded),
@@ -1363,21 +1629,20 @@ mod tests {
             MuxFrame::cover(),
         ];
         for expected in frames {
-            let first_wire = first_sealer
-                .seal(&expected)
-                .expect("seal first hop")
-                .encode();
+            let first_wire = send(&mut first_sealer, expected.clone());
             assert_eq!(first_wire.len(), CONSTANT_RATE_CELL_BYTES);
-            let forwarded = first_opener.open(&first_wire).expect("open first hop");
-            let second_wire = second_sealer
-                .seal(&forwarded)
-                .expect("seal second hop")
-                .encode();
-            assert_eq!(second_wire.len(), CONSTANT_RATE_CELL_BYTES);
-            assert_eq!(
-                second_opener.open(&second_wire).expect("open second hop"),
-                expected
+            let mut forwarded = first_opener.open(&first_wire).expect("open first hop");
+            let second_wire = send(
+                &mut second_sealer,
+                forwarded.pop().unwrap_or_else(MuxFrame::cover),
             );
+            assert_eq!(second_wire.len(), CONSTANT_RATE_CELL_BYTES);
+            let received = second_opener.open(&second_wire).expect("open second hop");
+            if expected.channel == MuxChannel::Cover {
+                assert!(received.is_empty());
+            } else {
+                assert_eq!(received, [expected]);
+            }
         }
     }
 
@@ -1418,6 +1683,55 @@ mod tests {
                 "elapsed time must earn slots for a coalesced delivery"
             );
         }
+    }
+
+    #[test]
+    fn receive_pacer_expires_unused_slots_after_sparse_arrivals() {
+        let tick = Duration::from_millis(5);
+        let mut pacing = ConstantRateReceivePacer::new(tick).expect("non-zero tick");
+        // Each fresh arrival precedes the 40 ms silence deadline. Previously
+        // the missed slots accumulated for the lifetime of the connection.
+        for index in 0..100_u32 {
+            assert!(pacing.admit(tick * (7 * index)));
+        }
+        let arrived = tick * 700;
+        for _ in 0..10 {
+            assert!(pacing.admit(arrived));
+        }
+        assert!(!pacing.admit(arrived));
+        assert!(pacing.admit(arrived + tick));
+        assert!(!pacing.admit(arrived + tick));
+    }
+
+    #[test]
+    fn receive_pacer_refills_one_tick_after_a_fractional_catch_up() {
+        let tick = Duration::from_millis(5);
+        let mut pacing = ConstantRateReceivePacer::new(tick).expect("non-zero tick");
+        assert!(pacing.admit(Duration::ZERO));
+        assert!(pacing.admit(tick * 7));
+        let arrived = (tick * 14).checked_sub(Duration::from_nanos(1)).unwrap();
+        for _ in 0..10 {
+            assert!(pacing.admit(arrived));
+        }
+        let exhausted = pacing;
+        assert!(!pacing.admit(tick * 14));
+        let refill = arrived + tick;
+        assert!(!pacing.admit(refill.checked_sub(Duration::from_nanos(1)).unwrap()));
+        assert_eq!(pacing, exhausted);
+        assert!(pacing.admit(refill));
+        assert!(!pacing.admit(refill));
+    }
+
+    #[test]
+    fn receive_pacer_handles_extreme_tick_lengths_without_overflow() {
+        assert!(ConstantRateReceivePacer::new(Duration::ZERO).is_none());
+        let mut pacing = ConstantRateReceivePacer::new(Duration::MAX).unwrap();
+        for _ in 0..3 {
+            assert!(pacing.admit(Duration::ZERO));
+        }
+        assert!(!pacing.admit(Duration::ZERO));
+        assert!(pacing.admit(Duration::MAX));
+        assert!(!pacing.admit(Duration::MAX));
     }
 
     #[test]

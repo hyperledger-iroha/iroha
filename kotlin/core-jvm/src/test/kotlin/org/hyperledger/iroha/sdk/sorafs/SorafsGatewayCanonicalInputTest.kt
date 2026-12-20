@@ -28,7 +28,7 @@ private const val PROVIDER_ID_HEX =
 private val GATEWAY_PUBLIC_KEY_HEX = TestEd25519Keys.publicKeyHex(0x2B)
 private val ED25519_IDENTITY_KEY_HEX = "01" + "00".repeat(31)
 private const val MANIFEST_CID_HEX =
-    "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    "01711f20cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
 private const val CHUNKER_HANDLE = "sorafs.sf1@1.0.0"
 private const val STREAM_TOKEN_BASE64 = "c3RyZWFtLXRva2Vu"
 
@@ -265,6 +265,15 @@ class SorafsGatewayCanonicalInputTest {
         assertNull(options.rolloutPhase)
     }
 
+    @Test
+    fun manifestEnvelopeLimitAppliesToEncodedHeader() {
+        val exact = "A".repeat(64 * 1024)
+        assertEquals(exact, GatewayFetchOptions(manifestEnvelopeBase64 = exact).manifestEnvelopeBase64)
+        assertThrows(IllegalArgumentException::class.java) {
+            GatewayFetchOptions(manifestEnvelopeBase64 = exact + "AAAA")
+        }
+    }
+
     @ParameterizedTest(name = "manifest envelope rejects [{0}]")
     @MethodSource("nonCanonicalBase64")
     fun optionsRejectNonCanonicalManifestEnvelope(value: String) {
@@ -274,7 +283,7 @@ class SorafsGatewayCanonicalInputTest {
     }
 
     @ParameterizedTest(name = "manifest CID rejects [{0}]")
-    @MethodSource("nonCanonicalHex32")
+    @MethodSource("nonCanonicalManifestRootCid")
     fun optionsRejectNonCanonicalManifestCid(value: String) {
         assertThrows(IllegalArgumentException::class.java) {
             GatewayFetchOptions(manifestCidHex = value)
@@ -344,6 +353,35 @@ class SorafsGatewayCanonicalInputTest {
                 providers = List(257) { sampleProvider() },
             )
         }
+    }
+
+    @Test
+    fun strictTransportFailsBeforeGatewayDispatch() {
+        val calls = AtomicBoolean(false)
+        val executor = object : HttpTransportExecutor {
+            override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
+                calls.set(true)
+                return NoopExecutor.execute(request)
+            }
+        }
+        SorafsGatewayClient(URI.create("https://gateway.example/"), executor).use { client ->
+            for (options in listOf(
+                GatewayFetchOptions(transportPolicy = TransportPolicy.SORANET_STRICT),
+                GatewayFetchOptions(
+                    transportPolicy = TransportPolicy.DIRECT_ONLY,
+                    writeModeHint = WriteModeHint.UPLOAD_PQ_ONLY,
+                ),
+            )) {
+                val request = GatewayFetchRequest(
+                    MANIFEST_ID_HEX, CHUNKER_HANDLE, options, listOf(sampleProvider()),
+                )
+                for (requestFuture in listOf(client.fetch(request), client.fetchSummary(request))) {
+                    val error = assertThrows(CompletionException::class.java) { requestFuture.join() }
+                    assertEquals("soranet-strict requires an established SoraNet route", error.cause?.message)
+                }
+            }
+        }
+        assertEquals(false, calls.get())
     }
 
     @Test
@@ -547,6 +585,16 @@ class SorafsGatewayCanonicalInputTest {
             MANIFEST_ID_HEX + "00",
             MANIFEST_ID_HEX.substring(0, 62) + "gg",
             "00".repeat(32),
+        )
+
+        @JvmStatic
+        fun nonCanonicalManifestRootCid(): Stream<String> = Stream.of(
+            MANIFEST_ID_HEX, "", MANIFEST_CID_HEX.uppercase(),
+            "0x$MANIFEST_CID_HEX", " $MANIFEST_CID_HEX", "$MANIFEST_CID_HEX ",
+            "00711f20" + "ab".repeat(32), "01551f20" + "ab".repeat(32),
+            "01711220" + "ab".repeat(32), "01711f1f" + "ab".repeat(32),
+            "01711f20" + "00".repeat(32), MANIFEST_CID_HEX + "00",
+            "8100711f20" + "ab".repeat(32),
         )
 
         @JvmStatic

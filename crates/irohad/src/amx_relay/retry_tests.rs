@@ -1,17 +1,23 @@
 //! Authenticated rejection replacement and bounded exhaustion through the existing journal.
 
+use super::super::crash::{self, CUTS, INTERRUPTED, InterruptedStore};
 use super::*;
 use iroha::workflow::{
     BuiltStepPayload, DriverIdentityV1, FileWorkflowStorage, SignedStepTransaction, StepContext,
-    StepDescriptorV1, StepFailure, WorkflowAccount, WorkflowBindingV1, WorkflowClock,
-    WorkflowDriver, WorkflowEngine, WorkflowErrorCode, WorkflowKindV1, WorkflowPlanV1,
-    WorkflowRunOptions,
+    StepDescriptorV1, StepFailure, TransactionStateV1, WorkflowAccount, WorkflowBindingV1,
+    WorkflowClock, WorkflowDriver, WorkflowEngine, WorkflowErrorCode, WorkflowJournalV1,
+    WorkflowKindV1, WorkflowPlanV1, WorkflowRunOptions, WorkflowStorage, WorkflowStorageDurability,
 };
 use iroha_data_model::{
     executor::ValidationFail, sumeragi_finality::test_fixtures::NativeFinalityFixture,
     transaction::error::TransactionRejectionReason,
 };
-use std::{collections::BTreeMap, sync::atomic::AtomicU64, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::atomic::AtomicU64,
+    time::Duration,
+};
 
 struct RetrySource {
     proofs: BTreeMap<u64, SumeragiFinalityProof>,
@@ -20,7 +26,9 @@ struct RetrySource {
 }
 impl Source for RetrySource {
     fn applied_height(&self) -> WorkflowFuture<'_, Result<u64>> {
-        Box::pin(async { Ok(self.proofs.keys().next_back().copied().unwrap_or(0)) })
+        // One block per transport submission. A crash before transport must
+        // not expose the precomputed future certificate through the tip hint.
+        Box::pin(async { Ok(1 + self.sent.load(Ordering::Relaxed) as u64) })
     }
     fn locate(&self, hash: HashOf<SignedTransaction>) -> WorkflowFuture<'_, Result<Location>> {
         Box::pin(async move {
@@ -47,9 +55,28 @@ impl Source for RetrySource {
 struct Account {
     transactions: Vec<SignedTransaction>,
     identities: Vec<TransactionIdentityV1>,
+    // External effects outlive the interrupted relay process. Keep only the
+    // public identity in the test's independent signer and transport receipts.
+    receipts: Option<PathBuf>,
     signs: AtomicUsize,
     sent: Arc<AtomicUsize>,
 }
+impl Account {
+    fn receipt(identity: &TransactionIdentityV1) -> Vec<u8> {
+        norito::encode_canonical(&[identity.signed_transaction_hash, identity.entrypoint_hash])
+            .unwrap()
+    }
+
+    fn record_once(&self, name: &str, identity: &TransactionIdentityV1) {
+        use std::io::Write as _;
+        if let Some(root) = &self.receipts {
+            let mut file = std::fs::File::create_new(root.join(name)).unwrap();
+            file.write_all(&Self::receipt(identity)).unwrap();
+            file.sync_all().unwrap();
+        }
+    }
+}
+
 impl WorkflowAccount for Account {
     fn binding(&self) -> WorkflowBindingV1 {
         WorkflowBindingV1 {
@@ -70,6 +97,7 @@ impl WorkflowAccount for Account {
                 })
                 .unwrap();
             assert_eq!(self.signs.fetch_add(1, Ordering::Relaxed), index);
+            self.record_once("signed", &self.identities[index]);
             Ok(SignedStepTransaction {
                 signed_transaction: self.transactions[index].encode_wire_v1().unwrap(),
                 identity: self.identities[index],
@@ -96,6 +124,7 @@ impl WorkflowLedger for Account {
             assert_eq!(self.identify(bytes).unwrap(), *identity);
             let index = self.sent.fetch_add(1, Ordering::Relaxed);
             assert_eq!(self.identities[index], *identity);
+            self.record_once("admitted", identity);
             DispatchOutcome::Accepted
         })
     }
@@ -150,7 +179,10 @@ impl WorkflowClock for Clock {
     }
 }
 
-async fn replacement_case(rejections: &[bool]) {
+fn retry_fixture(
+    rejections: &[bool],
+    receipts: Option<&Path>,
+) -> (RelayLedger, Arc<Account>, Hash) {
     let mut fixture = NativeFinalityFixture::start("relay-funded-replacement");
     let verifier = fixture.verifier();
     let mut proofs: BTreeMap<_, _> = [(1, fixture.genesis_proof().clone())].into();
@@ -176,25 +208,57 @@ async fn replacement_case(rejections: &[bool]) {
             entrypoint_hash: *Hash::from(transaction.hash_as_entrypoint()).as_ref(),
         })
         .collect();
-    let sent = Arc::new(AtomicUsize::new(0));
+    let count = |name: &str| {
+        let Some(root) = receipts else { return 0 };
+        assert_eq!(identities.len(), 1);
+        let path = root.join(name);
+        if !path.try_exists().unwrap() {
+            return 0;
+        }
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            Account::receipt(&identities[0])
+        );
+        1
+    };
+    let signs = count("signed");
+    let sent = Arc::new(AtomicUsize::new(count("admitted")));
     let account = Arc::new(Account {
         transactions,
         identities: identities.clone(),
-        signs: AtomicUsize::new(0),
+        receipts: receipts.map(Path::to_path_buf),
+        signs: AtomicUsize::new(signs),
         sent: sent.clone(),
     });
     let Executable::Instructions(instructions) = account.transactions[0].instructions() else {
         panic!("native fixture")
     };
     let digest = instruction_digest(&instructions[0]).unwrap();
-    let ledger = Arc::new(RelayLedger {
+    let ledger = RelayLedger {
         source: Arc::new(RetrySource {
             proofs,
             identities,
             sent,
         }),
         dispatch: account.clone(),
-        custody: PendingCustody::for_test(&verifier, account.transactions[0].authority().clone()),
+        custody: match receipts {
+            Some(root) => Arc::new(
+                PendingCustody::open(
+                    root.join("pending"),
+                    iroha_crypto::KeyPair::from_seed(
+                        vec![71; 32],
+                        iroha_crypto::Algorithm::Ed25519,
+                    ),
+                    account.transactions[0].authority().clone(),
+                    verifier.clone(),
+                    16,
+                )
+                .unwrap(),
+            ),
+            None => {
+                PendingCustody::for_test(&verifier, account.transactions[0].authority().clone())
+            }
+        },
         original: verifier.into_genesis_verifier(),
         network: fixture.network_id(),
         authority: account.transactions[0].authority().clone(),
@@ -206,7 +270,13 @@ async fn replacement_case(rejections: &[bool]) {
         test_lease: Mutex::new(None).into(),
         max_reads: 8,
         reads: AtomicUsize::new(0).into(),
-    });
+    };
+    (ledger, account, digest)
+}
+
+async fn replacement_case(rejections: &[bool]) {
+    let (ledger, account, digest) = retry_fixture(rejections, None);
+    let ledger = Arc::new(ledger);
     let directory = tempfile::tempdir().unwrap();
     let storage =
         Arc::new(FileWorkflowStorage::open_or_create(directory.path().join("relay")).unwrap());
@@ -271,4 +341,168 @@ async fn relay_authenticated_rejection_allows_funded_fresh_source_retry() {
 #[tokio::test]
 async fn relay_replacement_bound_exhaustion_never_claims_delivery() {
     replacement_case(&[true, true, true]).await;
+}
+
+#[tokio::test]
+async fn relay_reopens_each_durable_workflow_boundary_with_one_exact_effect() {
+    use TransactionStateV1 as S;
+    const CHILD: &str = "IROHA_TEST_AMX_RELAY_CRASH_CUT";
+    if let Ok(index) = std::env::var(CHILD) {
+        let index = index.parse::<usize>().unwrap();
+        let root = std::env::current_dir().unwrap();
+        run_boundary(&root, index, Interruption::Crash).await;
+        panic!("isolated relay missed the publication boundary");
+    }
+    let module = module_path!().split_once("::").unwrap().1;
+    for (index, (cut, after)) in CUTS.into_iter().enumerate() {
+        // Check both an ambiguous store error and abrupt process exit.
+        let refused = tempfile::tempdir().unwrap();
+        run_boundary(refused.path(), index, Interruption::WriteUncertain).await;
+        run_boundary(refused.path(), index, Interruption::Resume).await;
+
+        let crashed = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!(
+                "{module}::relay_reopens_each_durable_workflow_boundary_with_one_exact_effect"
+            ))
+            .env(CHILD, index.to_string())
+            .current_dir(crashed.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(INTERRUPTED),
+            "child missed {cut:?} after={after}"
+        );
+        let receipt = crashed.path().join(format!("relay.crash-{index}"));
+        let id = std::fs::read_to_string(&receipt).unwrap();
+        assert_eq!(id.len(), 64);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(receipt).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        let path = crashed.path().join("relay").join(&id).join("journal");
+        let journal = WorkflowJournalV1::decode_record(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(journal.id().to_hex(), id);
+        let durable = match (cut, after) {
+            (S::Pending, false) => S::Submitting,
+            (S::Finalized, false) => S::Pending,
+            (state, true) => state,
+            _ => panic!("missing expected predecessor"),
+        };
+        assert_eq!(
+            journal.steps[0].transaction.as_ref().unwrap().state,
+            durable
+        );
+        run_boundary(crashed.path(), index, Interruption::Resume).await;
+    }
+}
+
+enum Interruption {
+    WriteUncertain,
+    Crash,
+    Resume,
+}
+
+async fn run_boundary(root: &Path, index: usize, mode: Interruption) {
+    let (cut, after) = CUTS[index];
+    let (ledger, account, digest) = retry_fixture(&[false], Some(root));
+    let path = root.join("relay");
+    let plan = WorkflowPlanV1 {
+        kind: WorkflowKindV1::AmxRelay,
+        instance: "interrupted_source".into(),
+        driver: super::super::driver_identity(),
+        request_context_digest: *digest.as_ref(),
+        steps: vec![StepDescriptorV1::transaction("relay", *digest.as_ref())],
+    };
+    let options = WorkflowRunOptions {
+        observation_timeout: Duration::from_millis(2),
+        poll_interval: Duration::from_millis(1),
+        retransmit_identical_bytes: true,
+        retry_rejected_step: true,
+    };
+    let restart = matches!(mode, Interruption::Resume);
+    let files: Arc<dyn WorkflowStorage> =
+        Arc::new(FileWorkflowStorage::open_or_create(&path).unwrap());
+    let network = account.binding().network;
+    let storage: Arc<dyn WorkflowStorage> = match mode {
+        Interruption::Resume => files,
+        Interruption::WriteUncertain => Arc::new(InterruptedStore {
+            files,
+            cut: (cut, after),
+            network,
+            receipt: None,
+        }),
+        Interruption::Crash => {
+            crash::install_test_amx_crash(index, path.clone(), network.clone()).unwrap();
+            assert!(crash::install_test_amx_crash(index, path.clone(), network.clone()).is_err());
+            assert!(crash::validate_target(root, [network.clone()].into_iter()).is_err());
+            assert!(crash::validate_target(&path, ["foreign".into()].into_iter()).is_err());
+            crash::validate_target(&path, [network.clone()].into_iter()).unwrap();
+            let unselected =
+                crash::scoped_storage(files.clone(), "foreign", ledger.custody.clone()).unwrap();
+            assert!(Arc::ptr_eq(&files, &unselected));
+            let stale = root.join(format!("relay.crash-{index}"));
+            std::fs::write(&stale, b"stale").unwrap();
+            assert!(
+                crash::scoped_storage(files.clone(), &network, ledger.custody.clone()).is_err()
+            );
+            assert_eq!(std::fs::read(&stale).unwrap(), b"stale");
+            std::fs::remove_file(stale).unwrap();
+            crash::scoped_storage(files, &network, ledger.custody.clone()).unwrap()
+        }
+    };
+    assert_eq!(storage.durability(), WorkflowStorageDurability::Durable);
+    ledger.begin_test_observation(digest, None).unwrap();
+    let current = Arc::new(ledger.clone());
+    let engine = WorkflowEngine::new(
+        storage,
+        Arc::new(RelayAccount {
+            account: account.clone(),
+            ledger: current.clone(),
+        }),
+        current,
+        Arc::new(Clock::default()),
+    );
+    let driver = ReauthenticatedDriver {
+        payload: Mutex::new(Some(
+            norito::encode_canonical(account.transactions[0].payload()).unwrap(),
+        )),
+        ordinal: 1,
+    };
+    let result = engine
+        .workflow(plan.clone())
+        .unwrap()
+        .run(&driver, &options)
+        .await;
+    if !restart {
+        assert_eq!(
+            result.unwrap_err().detail,
+            "interrupted relay publication",
+            "{cut:?} {after}"
+        );
+        return;
+    }
+    let progress = result.unwrap();
+    assert_eq!(progress.partial_completion.confirmed_steps, [0]);
+    let attempts = &progress.steps[0].identities;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].identity, Some(account.identities[0]));
+    assert_eq!(
+        ledger.committed_outcome(&account.identities[0]).await,
+        CommittedOutcome::Applied {
+            block_height: Some(2)
+        },
+    );
+    assert_eq!(account.signs.load(Ordering::Relaxed), 1, "{cut:?} {after}");
+    assert_eq!(account.sent.load(Ordering::Relaxed), 1, "{cut:?} {after}");
 }

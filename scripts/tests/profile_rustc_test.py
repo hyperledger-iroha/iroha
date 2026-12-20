@@ -23,6 +23,30 @@ MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
 
+def test_compiler_environment_only_repairs_a_missing_darwin_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    toolchain = tmp_path / "Rust toolchain's directory"
+    library = toolchain / "lib"
+    library.mkdir(parents=True)
+    compiler = str(toolchain / "bin/rustc")
+    key = "DYLD_FALLBACK_LIBRARY_PATH"
+    monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert MODULE.compiler_environment(compiler) is None
+    (library / "libLLVM.dylib").touch()
+    assert MODULE.compiler_environment("bin/rustc") is None
+    assert MODULE.compiler_environment(str(toolchain / "tools/rustc")) is None
+    child = MODULE.compiler_environment(compiler)
+    assert child == dict(os.environ, DYLD_FALLBACK_LIBRARY_PATH=str(library))
+    assert key not in os.environ
+    monkeypatch.setenv(key, "/existing/path")
+    assert MODULE.compiler_environment(compiler) is None
+    monkeypatch.delenv(key)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert MODULE.compiler_environment(compiler) is None
+
+
 def fake_compiler(path: Path) -> None:
     """Write a compiler that forwards diagnostics, allocates RAM, and emits a file."""
     path.write_text(

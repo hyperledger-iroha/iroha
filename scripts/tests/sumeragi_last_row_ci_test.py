@@ -12,6 +12,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "ci/sumeragi_last_row.sh"
 SELECTOR = "rs16_last_row::observer_recovers_on_the_last_required_signed_row"
+LARGE_HOLD = "rs16_last_row::production_committee_recovers_on_the_last_required_signed_row"
+SMALL_LOSS = "rs16_validator_loss::four_voters_recover_signed_rows_after_exact_quorum_finality"
+LARGE_LOSS = "rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality"
 ATTEMPT = "sumeragi-last-row-96-1"
 
 
@@ -39,6 +42,7 @@ def checkout(tmp_path):
         "import sys\nfrom pathlib import Path\n"
         "assert sys.argv[1] == '--transcript'\n"
         "assert 'RS16_LAST_ROW recovered' in Path(sys.argv[2]).read_text()\n"
+        "assert [Path(p).name for p in sys.argv[3:]] == [f'hold-{n}.log' for n in range(7,32,3)]\n"
     )
     executable(bin_dir / "git", """#!/bin/sh
 case "$*" in
@@ -53,24 +57,64 @@ esac
         executable(bin_dir / binary, "#!/bin/sh\nexit 0\n")
     executable(bin_dir / "sumeragi", f"""#!/bin/sh
 set -eu
-test "$1" = '{SELECTOR}'
+n=${{IROHA_RS16_QUALIFICATION_COMMITTEE:-4}}
+case "$1" in
+  '{SELECTOR}'|'{SMALL_LOSS}') test "$n" = 4 ;;
+  '{LARGE_HOLD}'|'{LARGE_LOSS}')
+    test "$n" -gt 4
+    case " $* " in *' --ignored '*) ;; *) exit 3 ;; esac ;;
+  *) exit 2 ;;
+esac
 test "$(basename "$PWD")" = integration_tests
 test "$0" = "$RUNNER_TEMP/{ATTEMPT}/sumeragi"
 test "$TEST_NETWORK_BIN_IROHAD" = "$RUNNER_TEMP/{ATTEMPT}/iroha3d"
 test "$TEST_NETWORK_BIN_IROHA" = "$RUNNER_TEMP/{ATTEMPT}/iroha"
+if [ "${{CHECK_CONTROLS:-}}" = 1 ]; then
+    test "${{IROHA_TEST_NETWORK_START_ATTEMPTS:-}}" = 1
+    test -z "${{IROHA_TEST_NETWORK_BASE_SEED+set}}"
+    test -z "${{RUST_TEST_NOCAPTURE+set}}"
+fi
 case " $* " in
   *' --list '*)
     # Simulate another build replacing Cargo's warm executable after discovery.
     printf '#!/bin/sh\nexit 99\n' > "$FAKE_BIN/sumeragi"
-    echo '{SELECTOR}: test'
+    echo "$1: test"
     ;;
   *)
-    echo '---- {SELECTOR} stdout ----'
-    echo 'RS16_LAST_ROW certified block=123'
+    echo "${{RUNNING-running 1 test}}"
+    printf '%s\\n' "${{TERMINAL-test $1 ... ok}}"
+    echo 'successes:'
+    echo "---- $1 stdout ----"
+    if [ "$1" = '{SMALL_LOSS}' ] || [ "$1" = '{LARGE_LOSS}' ]; then
+      f=$(((n-1)/3))
+      q=$((n-f))
+      if [ "${{WRONG_QUORUM:-}}" = "$n" ]; then q=$((q+1)); fi
+      if [ "${{ALTER_LOSS_AT:-}}" = "$n" ]; then
+        printf '%s\\n' "$LOSS_PHASES"
+      else
+        elapsed=0
+        for phase in submitted survivors_applied certified survivors_verified; do
+          echo "RS16_VOTER_LOSS_PHASE committee=$n phase=$phase elapsed_ms=$elapsed"
+          elapsed=$((elapsed+1))
+        done
+      fi
+      echo "RS16_VOTER_LOSS committee=$n stopped=$f exact_signers=$q height=2"
+      echo "RS16_TRANSPORT_HOLD_CLEAN_EXITS $((n+f))"
+    else
+    echo "RS16_LAST_ROW certified committee=$n block=123"
+    if [ -n "${{FOREIGN_HOLD_PHASE:-}}" ]; then echo "$FOREIGN_HOLD_PHASE"; fi
     echo 'RS16_LAST_ROW held block=123'
+    echo 'RS16_DA_EXPECTED block=123'
+    echo 'RS16_DA_AUDIT 0 {{}}'
+    if [ "${{EARLY_EXITS:-}}" = 1 ]; then echo 'RS16_TRANSPORT_HOLD_CLEAN_EXITS 6'; fi
     if [ -z "${{OMIT_RELEASE:-}}" ]; then echo 'RS16_LAST_ROW recovered block=123'; fi
-    echo '    {SELECTOR}'
-    echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+    for count in ${{CLEAN_EXITS-$((n+2))}}; do echo "RS16_TRANSPORT_HOLD_CLEAN_EXITS $count"; done
+    fi
+    echo 'successes:'
+    if [ "${{EXTRA_SUCCESS:-}}" = before ]; then echo "    another_test"; fi
+    echo "    $1"
+    if [ "${{EXTRA_SUCCESS:-}}" = after ]; then echo "    another_test"; fi
+    echo "test result: ok. 1 passed; 0 failed; 0 ignored; ${{MEASURED:-0}} measured; 104 filtered out; finished in 81.03s"
     ;;
 esac
 """)
@@ -110,7 +154,7 @@ print(json.dumps(dict(reason='build-finished', success=True)))
 
 def test_workflow_receipt_joins_exact_programs_and_trace(checkout):
     run, receipt, programs = checkout
-    for step in ("build-daemons", "run"):
+    for step in ("build-daemons", "run", "committees"):
         result = run(step)
         assert result.returncode == 0, result.stderr
     for line in (receipt / "binaries.sha256").read_text().splitlines():
@@ -124,6 +168,11 @@ def test_workflow_receipt_joins_exact_programs_and_trace(checkout):
     log = (receipt / "proof.log").read_text()
     assert "lake env leanchecker Sumeragi.Availability" in log
     assert f"--transcript {receipt}/libtest.log" in log
+    final = receipt / "committees/hold-31.log"
+    original = final.read_bytes()
+    final.write_bytes(original + b"changed after upload\n")
+    assert run("prove", RS16_TEST_ATTEMPT="1").returncode != 0
+    final.write_bytes(original)
     (receipt / "libtest.log").write_text("changed after upload\n")
     assert run("prove", RS16_TEST_ATTEMPT="1").returncode != 0
 
@@ -142,9 +191,57 @@ def test_unqualified_run_fails(checkout, failure):
         (programs / "iroha3d").write_text("#!/bin/sh\nexit 5\n")
     if failure == "failed-kernel":
         assert run("run").returncode == 0
+        assert run("committees").returncode == 0
         assert run("prove", RS16_TEST_ATTEMPT="1", FAIL_LAKE="env leanchecker Sumeragi.Availability").returncode != 0
         return
     assert run("run", BAD_ARTIFACT=failure, OMIT_RELEASE="1" if failure == "missing-phase" else "").returncode != 0
+
+
+@pytest.mark.parametrize(("counts", "early"), [
+    ("", "0"), ("5", "0"), ("6 6", "0"), ("6 5", "0"), ("", "1"),
+])
+def test_receipt_requires_one_clean_exit_per_boot_after_recovery(checkout, counts, early):
+    run, receipt, _ = checkout
+    assert run("build-daemons").returncode == 0
+    result = run("run", CLEAN_EXITS=counts, EARLY_EXITS=early)
+    assert result.returncode != 0
+    assert not (receipt / "inputs.sha256").exists()
+
+
+@pytest.mark.parametrize("changes", [
+    {"RUNNING": ""},
+    {"RUNNING": "running 1 test\nrunning 1 test"},
+    {"RUNNING": "running 2 tests"},
+    {"TERMINAL": ""},
+    {"TERMINAL": "ok"},
+    {"TERMINAL": "test foreign ... ok"},
+    {"TERMINAL": f"test {SELECTOR} ... FAILED"},
+    {"TERMINAL": f"test {SELECTOR} ... ignored, missing fixture"},
+    {"TERMINAL": f"test {SELECTOR} ... DEBUG startup"},
+    {"TERMINAL": f"test {SELECTOR} ... DEBUG startup\nFAILED\nok"},
+    {"TERMINAL": f"test {SELECTOR} ... ok\nok"},
+    {"TERMINAL": f"test {SELECTOR} ... ok\ntest {SELECTOR} ... ok"},
+    {"TERMINAL": f"test {SELECTOR} ... DEBUG startup\ntest foreign ... ok"},
+    {"MEASURED": "1"},
+    {"EXTRA_SUCCESS": "before"},
+    {"EXTRA_SUCCESS": "after"},
+    {"FOREIGN_HOLD_PHASE": "RS16_VOTER_LOSS_PHASE committee=4 phase=submitted elapsed_ms=1"},
+])
+def test_daemon_markers_cannot_replace_a_single_successful_terminal(checkout, changes):
+    run, receipt, _ = checkout
+    assert run("build-daemons").returncode == 0
+    assert run("run", **changes).returncode != 0
+    assert not (receipt / "inputs.sha256").exists()
+
+
+def test_logger_split_terminal_remains_bound_to_the_original_boot(checkout):
+    run, _, _ = checkout
+    assert run("build-daemons").returncode == 0
+    result = run("run", CHECK_CONTROLS="1", IROHA_TEST_NETWORK_START_ATTEMPTS="3",
+                 IROHA_TEST_NETWORK_BASE_SEED="override", RUST_TEST_NOCAPTURE="1",
+                 TERMINAL=f"test {SELECTOR} ... DEBUG startup\n"
+                          f"test {SELECTOR} has been running for over 60 seconds\nok")
+    assert result.returncode == 0, result.stderr
 
 
 def test_nightly_uses_producer_attempt_for_the_proof_job():
@@ -157,3 +254,55 @@ def test_nightly_uses_producer_attempt_for_the_proof_job():
     assert 'RS16_TEST_ATTEMPT: ${{ needs.lane_soak.outputs.last_row_attempt }}' in consumer
     assert 'name: sumeragi-last-row-${{ github.run_id }}-${{ env.RS16_TEST_ATTEMPT }}' in consumer
     assert 'bash ci/install_pinned_lean.sh' in consumer and 'bash ci/sumeragi_last_row.sh prove' in consumer
+
+
+@pytest.mark.parametrize("change", [
+    "equal-times", "absent", "reordered", "repeated", "wrong-size", "backwards", "malformed", "foreign",
+])
+def test_voter_loss_requires_the_original_survivor_phases(checkout, change):
+    run, receipt, _ = checkout
+    for phase in ("build-daemons", "run"):
+        assert run(phase).returncode == 0
+    records = [
+        f"RS16_VOTER_LOSS_PHASE committee=13 phase={phase} elapsed_ms={elapsed}"
+        for phase, elapsed in zip(
+            ("submitted", "survivors_applied", "certified", "survivors_verified"), (1, 2, 2, 3), strict=True
+        )
+    ]
+    if change == "absent":
+        records.clear()
+    elif change == "reordered":
+        records[1], records[2] = records[2], records[1]
+    elif change == "repeated":
+        records.insert(1, records[0])
+    elif change == "wrong-size":
+        records[2] = records[2].replace("committee=13", "committee=16")
+    elif change in ("backwards", "malformed"):
+        records[2] = records[2].replace("elapsed_ms=2", "elapsed_ms=1" if change == "backwards" else "elapsed_ms=-1")
+    elif change == "foreign":
+        records.append("RS16_DA_EXPECTED height=3")
+    result = run("committees", ALTER_LOSS_AT="13", LOSS_PHASES="\n".join(records))
+    assert (result.returncode == 0) == (change == "equal-times"), result.stderr
+    assert (receipt / "committees.sha256").exists() == (change == "equal-times")
+    assert (receipt / "committees/loss-31.log").exists()
+
+
+@pytest.mark.parametrize("changes", [{}, {"WRONG_QUORUM": "13"}, {"CLEAN_EXITS": "6"}])
+def test_committee_recovery_covers_every_size_and_checks_each_exit(checkout, changes):
+    run, receipt, _ = checkout
+    for phase in ("build-daemons", "run"):
+        result = run(phase)
+        assert result.returncode == 0, result.stderr
+    result = run("committees", **changes)
+    assert (result.returncode == 0) == (not changes), result.stderr
+    if not changes:
+        cases = {f"loss-{n}" for n in range(4, 32, 3)} | {f"hold-{n}" for n in range(7, 32, 3)}
+        matrix = receipt / "committees"
+        assert {p.stem for p in matrix.glob("*.log")} == cases
+        for case in cases:
+            kind, n = case.split("-")
+            selector = LARGE_HOLD if kind == "hold" else SMALL_LOSS if n == "4" else LARGE_LOSS
+            assert (matrix / f"{case}.txt").read_text() == f"{selector}: test\n"
+        assert "bash ci/sumeragi_last_row.sh committees" in (
+            ROOT / ".github/workflows/nightly_sumeragi_soak.yml"
+        ).read_text()

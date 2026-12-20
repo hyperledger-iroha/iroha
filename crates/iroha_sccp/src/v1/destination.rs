@@ -670,7 +670,7 @@ pub enum DestinationEvent {
         /// The signature as presented: 192 bytes on EVM, 96 on TON.
         signature: Vec<u8>,
     },
-    /// `SccpCheckpointed`: a checkpoint was recorded.
+    /// `SccpCheckpointed`: a checkpoint was recorded or its exact handoff is being installed.
     Checkpointed {
         /// `X.height`.
         height: u64,
@@ -1347,12 +1347,7 @@ impl Destination {
     /// Record `checkpoint[height] = id` if the height is absent. TON keeps three entries: a
     /// new height enters only above the lowest stored one, which it evicts. Returns whether
     /// the checkpoint was recorded.
-    fn record_checkpoint(
-        &mut self,
-        height: u64,
-        id: [u8; 32],
-        events: &mut Vec<DestinationEvent>,
-    ) -> bool {
+    fn record_checkpoint(&mut self, height: u64, id: [u8; 32]) -> bool {
         let checkpoints = &mut self.state.checkpoints;
         if checkpoints.contains_key(&height) {
             return false;
@@ -1367,7 +1362,6 @@ impl Destination {
             checkpoints.pop_first();
         }
         checkpoints.insert(height, id);
-        events.push(DestinationEvent::Checkpointed { height, id });
         true
     }
 
@@ -1401,7 +1395,13 @@ impl Destination {
                 rotation,
                 live,
             } => {
-                let recorded = self.record_checkpoint(header.height(), id, events);
+                let height = header.height();
+                let recorded = self.record_checkpoint(height, id);
+                // A handoff first stored inline still needs its exact X in the
+                // installation receipt. A fresh installation emits the pair once.
+                if recorded || rotation.is_some() {
+                    events.push(DestinationEvent::Checkpointed { height, id });
+                }
                 if let Some(rotation) = rotation {
                     if needs_keys {
                         // The error reverts the call, and with it the rotation applied above.
@@ -1442,7 +1442,10 @@ impl Destination {
                     .committee
                     .apply_inline(&header, stored.as_ref(), now_ms)
                     .map_err(committee_error)?;
-                self.record_checkpoint(header.height(), id, events);
+                let height = header.height();
+                if self.record_checkpoint(height, id) {
+                    events.push(DestinationEvent::Checkpointed { height, id });
+                }
                 Ok(header)
             }
             CertificateSourceV1::Checkpoint(reference) => {
@@ -3302,10 +3305,11 @@ mod tests {
                 DestinationError::BadSignature
             );
         }
+    }
 
-        // A handoff whose `X` an inline call stored is installed by `submitCheckpoints`
-        // through the cheap path, with no second publication.
-        // One pass per flavour, each on the route of its own profile.
+    #[test]
+    fn cached_rotation_repeats_the_checkpoint_without_republishing_the_certificate() {
+        let world = World::new();
         for flavor in FLAVORS {
             let _route = on(flavor);
             let mut ledger = Ledger::default();
@@ -3337,6 +3341,7 @@ mod tests {
                 let committee = destination.state().committee;
                 assert_eq!((committee.generation, committee.high), (5, 1100));
                 assert_eq!(committee.root, world.k0.root());
+                let stored = destination.state().checkpoints.clone();
 
                 let done = destination
                     .submit_checkpoints(
@@ -3345,16 +3350,93 @@ mod tests {
                         now_ms,
                     )
                     .unwrap();
+                assert_eq!(destination.state().checkpoints, stored);
                 assert_eq!(
                     done.events,
-                    [DestinationEvent::CommitteeRotated(RotationV1 {
-                        generation: 6,
-                        root: world.k1.root(),
-                        until_ms: handoff.timestamp_ms() + VALIDITY,
-                        start: 1101,
-                    })]
+                    [
+                        checkpointed(&handoff),
+                        DestinationEvent::CommitteeRotated(RotationV1 {
+                            generation: 6,
+                            root: world.k1.root(),
+                            until_ms: handoff.timestamp_ms() + VALIDITY,
+                            start: 1101,
+                        })
+                    ]
                 );
                 assert_eq!(done.stopped, None);
+                assert_installation_decodes(flavor, &done.events, now_ms);
+            }
+        }
+    }
+
+    // Open only the events of the installing call, without the earlier inline receipt.
+    fn assert_installation_decodes(
+        flavor: DestinationFlavor,
+        events: &[DestinationEvent],
+        now_ms: u64,
+    ) {
+        let [
+            DestinationEvent::Checkpointed { height, id },
+            DestinationEvent::CommitteeRotated(pin),
+        ] = events
+        else {
+            panic!("expected an adjacent checkpoint and rotation");
+        };
+        match flavor {
+            EVM => {
+                use crate::v1::{evm_abi::decode_rotation_logs, hashes::word_u64};
+
+                let (installed, checkpoint) = decode_rotation_logs(
+                    &[events[0].topic0(), word_u64(*height)],
+                    id,
+                    &[events[1].topic0(), word_u64(pin.generation)],
+                    &[pin.root, word_u64(pin.until_ms), word_u64(pin.start)].concat(),
+                )
+                .unwrap();
+                assert_eq!(checkpoint, *id);
+                assert_eq!(installed.generation, pin.generation);
+                assert_eq!(installed.committee_root, pin.root);
+                assert_eq!(installed.start_height, pin.start);
+                assert_eq!(installed.until_ms, pin.until_ms);
+            }
+            TON => {
+                use crate::{
+                    test_support::ton::{SyntheticTonChainV1, SyntheticTonEventV1},
+                    ton_native::{TonSccpEventV1, ton_open_sccp_event},
+                };
+
+                let chain = SyntheticTonChainV1::new([0x54; 32]);
+                let genesis = chain.genesis_shard();
+                let event = SyntheticTonEventV1::Rotation {
+                    generation: pin.generation,
+                    committee_root: pin.root,
+                    start_height: pin.start,
+                    until_ms: pin.until_ms,
+                    now: u32::try_from(now_ms / SECOND).unwrap(),
+                    checkpoint: Some((TON_WORD, *height, *id)),
+                };
+                let block =
+                    chain.shard_block(10, &genesis, &genesis, &TON_WORD, Some(&(500, event, true)));
+                let opened = ton_open_sccp_event(
+                    block.link.block_id,
+                    &block.link.header_proof,
+                    block.transaction.as_deref().unwrap(),
+                    TON_WORD,
+                    500,
+                    1,
+                )
+                .unwrap();
+                assert_eq!(
+                    opened,
+                    TonSccpEventV1::Rotation {
+                        generation: pin.generation,
+                        committee_root: pin.root,
+                        start_height: pin.start,
+                        until_ms: pin.until_ms,
+                        checkpoint_id: *id,
+                        source_time_ms: now_ms,
+                    }
+                );
             }
         }
     }

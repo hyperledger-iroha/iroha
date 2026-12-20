@@ -130,12 +130,12 @@ theorem Step.positive_custody (h : Step w v) (hw : PositiveCustody w.fam) : Posi
     rw [storeShare_custody]
     exact transfer_positive _ _ _ _ _ _ _ _ hpos ht
   | schedule x =>
-    obtain ⟨_,_,s,ds,hs,_,rfl⟩ := (schedule_ok ..).mp h
+    obtain ⟨_,s,hs,_,ds,_,rfl⟩ := (schedule_ok ..).mp h
     change PositiveCustody s
     unfold PositiveCustody
     rw [lifecycle_custody _ _ hs]; exact hw
   | finalize x =>
-    obtain ⟨_,_,s,u,m,out,hs,_,ht,hp,rfl⟩ := (finalize_ok ..).mp h
+    obtain ⟨_,s,hs,_,u,m,out,_,ht,hp,rfl⟩ := (finalize_ok ..).mp h
     have hpos : PositiveCustody s := by unfold PositiveCustody; rw [lifecycle_custody _ _ hs]; exact hw
     unfold PositiveCustody
     rw [prune_custody _ _ hp,storeShare_custody]

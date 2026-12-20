@@ -284,7 +284,12 @@ fn native_lane_queue_bounds_a_frame_by_its_merged_slot_cost() {
     let state = Arc::clone(fixture.chain.state());
     let (_, clock) = TimeSource::new_mock(Duration::from_millis(GENESIS_MS + 3_000));
     let queue = Arc::new(Queue::test(Default::default(), &clock));
-    let lane = QueueLaneTransactions::new(LANE, Arc::clone(&queue), Arc::clone(&state), clock);
+    let lane = QueueLaneTransactions::new(
+        &fixture.record(),
+        Arc::clone(&queue),
+        Arc::clone(&state),
+        clock,
+    );
     let budget = state.ivm_execution_budget();
     // Two bulky transactions fit the queue's retained-byte budget, not one global block.
     let expected = (0..2)

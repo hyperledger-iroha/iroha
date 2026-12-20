@@ -88,6 +88,7 @@ fn run_with_voter_loss(n: usize) -> Result<()> {
             .commit_qc()
             .ok_or_else(|| eyre!("missing exact-survivor commit certificate"))?;
         let committee = &committed.commitment().schedule.current.committee;
+        ensure!(committee.len() == n && qc.signers.count_ones() == q);
         for (index, seat) in committee.iter().enumerate() {
             let survivor = peers[..q].iter().any(|peer| peer.id() == seat.validator);
             ensure!(
@@ -221,9 +222,17 @@ fn four_voters_recover_signed_rows_after_exact_quorum_finality() -> Result<()> {
 #[test]
 #[ignore = "multi-daemon committee qualification, select one size on a provisioned host"]
 fn production_committee_recovers_signed_rows_after_exact_quorum_finality() -> Result<()> {
+    run_with_voter_loss(qualification_committee()?)
+}
+
+/// Select a single larger committee for the two real-process acquisition tests.
+pub(super) fn qualification_committee() -> Result<usize> {
     let n = std::env::var("IROHA_RS16_QUALIFICATION_COMMITTEE")
         .map_err(|_| eyre!("select one of 7, 10, 13, 16, 19, 22, 25, 28, 31 validators"))?
         .parse::<usize>()?;
-    ensure!(n > 4, "four votes have a dedicated mandatory test");
-    run_with_voter_loss(n)
+    ensure!(
+        (7..=31).step_by(3).any(|size| size == n),
+        "invalid larger committee size"
+    );
+    Ok(n)
 }

@@ -347,8 +347,8 @@ fn validate_plan(plan: &AdoptionPlanV1, request: &AdoptionRequestV1) -> Result<(
     if plan.schema != PLAN_SCHEMA
         || plan_operation(nginx)? != request.operation_id
         || nginx.get("publication") != Some(&norito::json!({"kind":"create"}))
-        || nginx.get("provider").and_then(json::Value::as_str) != Some("macstadium-dublin")
-        || nginx.get("host_kind").and_then(json::Value::as_str) != Some("macos")
+        || nginx.get("provider").and_then(json::Value::as_str) != Some("ovh")
+        || nginx.get("host_kind").and_then(json::Value::as_str) != Some("linux")
         || nginx
             .get("native")
             .and_then(|value| value.get("owner_uid"))
@@ -656,7 +656,6 @@ pub fn adopt<W: Write>(args: &AdoptNativeEdgeOwner, output: &mut W) -> Result<()
             pins: &pins,
             source_plan: &plan_pin,
         },
-        deadline,
     )?;
     let mut inherited = vec![&lock, &host_lock];
     inherited.push(plan_pin.retained.file());
@@ -811,7 +810,6 @@ fn adoption_packet(
     request: &AdoptionRequestV1,
     authorization_sha256: &str,
     custody: AdoptionCustody<'_>,
-    deadline: Instant,
 ) -> Result<AdoptionAdmissionV1> {
     let AdoptionCustody {
         operation,
@@ -823,11 +821,6 @@ fn adoption_packet(
     } = custody;
 
     let native = &request.hosts.native_edge;
-    let started = canonical_parent_start(&run_host_command(
-        "/bin/ps",
-        &["-p", &std::process::id().to_string(), "-o", "lstart="],
-        deadline,
-    )?)?;
     if pins[0].reference.sha256 != native.dispatcher_sha256 {
         return Err(eyre!("native adoption parent changed"));
     }
@@ -844,7 +837,8 @@ fn adoption_packet(
         parent: protocol::NativeParentV1 {
             pid: std::process::id(),
             uid: native.owner_uid,
-            started,
+            start_ticks: native_parent_start_ticks()?,
+            boot_id: host_boot_id()?,
             executable: pins[0].inherited()?,
         },
         host_lock: lock_reference(edge, "host-operation.lock", host_lock)?,
@@ -1048,20 +1042,17 @@ mod tests {
             not_before_unix_ms: 1,
             expires_at_unix_ms: 1_000,
         };
-        let publication = reference(
-            "/opt/homebrew/etc/nginx/servers/taira-public.conf".into(),
-            &request.hosts,
-        );
+        let publication = reference("/etc/nginx/conf.d/taira-public.conf".into(), &request.hosts);
         let opaque = reference(
             format!(
-                "/opt/homebrew/etc/nginx/.taira-native-nginx-apply-{}.receipt.ndjson",
+                "/etc/nginx/.taira-native-nginx-apply-{}.receipt.ndjson",
                 "c".repeat(32)
             ),
             &request.hosts,
         );
         let plan = AdoptionPlanV1 {
             schema: PLAN_SCHEMA.into(),
-            nginx: norito::json!({"operation_id":(&request.operation_id),"provider":"macstadium-dublin","host_kind":"macos", "publication":{"kind":"create"},"candidate":{"sha256":(&publication.sha256)},"native":{"owner_uid":(request.hosts.native_edge.owner_uid),"directory":{"path":"/opt/homebrew/etc/nginx"}},"destination":{"directory":{"path":"/opt/homebrew/etc/nginx/servers"},"basename":"taira-public.conf"}}),
+            nginx: norito::json!({"operation_id":(&request.operation_id),"provider":"ovh","host_kind":"linux", "publication":{"kind":"create"},"candidate":{"sha256":(&publication.sha256)},"native":{"owner_uid":(request.hosts.native_edge.owner_uid),"directory":{"path":"/etc/nginx"}},"destination":{"directory":{"path":"/etc/nginx/conf.d"},"basename":"taira-public.conf"}}),
             publication,
             opaque_journals: vec![opaque],
         };
@@ -1132,7 +1123,7 @@ mod tests {
                 1 => changed
                     .opaque_journals
                     .push(changed.opaque_journals[0].clone()),
-                2 => changed.publication.file.path = "/opt/homebrew/etc/nginx/nginx.conf".into(),
+                2 => changed.publication.file.path = "/etc/nginx/nginx.conf".into(),
                 3 => changed.opaque_journals[0].file.path = "/private/foreign.ndjson".into(),
                 4 => {
                     changed
@@ -1263,13 +1254,13 @@ mod tests {
             trusted_public_key: PathBuf::from("/this-selected-input-must-not-be-opened/key.json"),
         };
         let error = adopt(&args, &mut Vec::new()).unwrap_err().to_string();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "linux")]
         assert!(
             error.contains("independently installed custodian"),
             "{error}"
         );
-        #[cfg(not(target_os = "macos"))]
-        assert!(error.contains("Darwin OS account authority"), "{error}");
+        #[cfg(not(target_os = "linux"))]
+        assert!(error.contains("Linux OS account authority"), "{error}");
     }
 
     #[test]

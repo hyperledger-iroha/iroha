@@ -235,10 +235,17 @@ jobs:
         with:
           image: ${{ needs.ci_image.outputs.image }}
       - name: Complete canonical envelopes and exact/one-over contract bounds
-        run: cargo test --locked -p iroha_data_model --features privacy-exact12-conformance --test resource_contract_v1
+        run: |
+          cargo test --locked -p iroha_data_model --features privacy-exact12-conformance --test resource_contract_v1
+          cargo test --locked -p iroha_core_privacy --lib maximum_carrier_ownership_
       - name: Committed policy coherence, chain frame and sync bounds, complete maximum frames
         run: |
-          cargo test --locked -p iroha_data_model --lib -- parameter::system::resource_coherence parameter::system::tests::sumeragi_parameter_defaults_match_the_consensus_core
+          cargo test --locked -p iroha_data_model --lib -- \
+            parameter::system::resource_coherence \
+            parameter::system::tests::sumeragi_parameter_defaults_match_the_consensus_core \
+            nexus::private_settlement::tests::cleanup_envelope:: \
+            private_pool_padding_snapshot_preserves_the_row_and_undo_at_the_exact_byte_limit \
+            private_pool_public_keys_roundtrip_once_with_exact_canonical_json_spelling
           cargo test --locked -p iroha_genesis --lib -- effective_resource_parameters effective_chain_parameters_fit_the_protocol_transport_limit
           cargo test --locked -p iroha_config --test iroha_config_integration -- fixtures::network_defaults_carry_maximal_sumeragi_frames
           cargo test --locked -p iroha_sumeragi --lib -- pacemaker:: machine::sync::tests:: message::tests::generic_maximum_frames_fit_every_admissible_transport message::tests::source_complete_maximum_certificate_and_header_fit_declared_frame_allowance
@@ -249,6 +256,8 @@ jobs:
           cargo test --locked -p iroha_core --lib -- \
             resource_coherence:: \
             state::deserialize::state_snapshot_decode_error_tests::resource_restore_ \
+            keyed_snapshot_checks_x509_transport_at_the_current_and_undo_limits \
+            signed_prepare_registration_binds_barrier_fee_and_complete_transaction \
             gossiper::tests::shipped_gossip_frames_carry_the_maximum_admitted_signed_transaction \
             gossiper::tests::ordinary_gossip_exact_frame_boundary_preserves_original_body_on_requeue \
             queue::tests::default_limits_admit_and_select_the_largest_includable_transaction \
@@ -259,6 +268,8 @@ jobs:
             sumeragi::driver::serve::tests::admitted_maximum_frames_fit_frame_overhead_and_the_block_sync_frame \
             sumeragi::driver::serve::tests::generic_maximum_control_frames_fit_the_control_topic \
             privacy::tests::privacy_block_counts_and_actual_aggregate_bytes_are_independent
+      - name: Private settlement Register admission at the signed continuation limit
+        run: cargo test --locked -p iroha_torii --lib -- bundle_submit_enforces_the_register_continuation_reservation
 
   norito_rpc_verify:
     needs: ci_image
@@ -704,6 +715,14 @@ jobs:
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
+      - name: Verify the signed proof policy boundary and restart all four validators
+        if: matrix.lane == 'integration'
+        run: |
+          case_name=resource_policy_network::four_validators_agree_on_resource_policy_bounds_and_coherence
+          # An exact filter also succeeds with zero tests if the case moves.
+          cargo test --locked -p integration_tests --test core_api -- --ignored --exact "$case_name" --list |
+            grep -Fx "$case_name: test"
+          cargo test --locked -p integration_tests --test core_api -- --ignored --exact "$case_name"
       - name: Upload failed test-network artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

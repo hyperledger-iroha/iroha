@@ -3,7 +3,8 @@
 //! These values are public circuit inputs, not authorization evidence. Core
 //! reconstructs them from the trusted network, stored call and host, and the
 //! authenticated subject. Each account binding retains all 32 native digest bytes
-//! over the complete canonical Norito frame, including its controller policy.
+//! over the canonical Norito frame of the account ID. That ID commits to the
+//! controller. Verifying the controller witness is a separate admission step.
 
 use std::io::{self, Write};
 
@@ -115,9 +116,9 @@ impl norito::json::JsonDeserialize for KaigiIdentityDigestV1 {
 
 /// Public identity inputs for the final Kaigi authorization relation.
 ///
-/// Host and subject use the same account domain, so equality means the exact
-/// same canonical controller identity. The separate network value must also be
-/// absorbed by the circuit; these account and call digests are network-neutral.
+/// Host and subject use the same digest domain for their canonical account IDs.
+/// The circuit absorbs the network value separately because account and call
+/// digests are network-neutral.
 #[derive(
     Clone,
     Copy,
@@ -171,7 +172,7 @@ impl KaigiAuthorizationIdentitiesV1 {
     }
 }
 
-/// Bind the complete canonical account controller for stable Kaigi lookup.
+/// Bind the complete canonical account ID for stable Kaigi lookup.
 ///
 /// No display prefix, alias, routing domain, seed, or reduced scalar is used.
 /// The host and subject bindings both call this exact function.

@@ -31,17 +31,22 @@ public struct FilePendingTransactionQueueConfiguration: Sendable {
 }
 
 /// File-backed queue that stores base64-encoded JSON records (one per line).
+/// Handles in the same process coordinate appends, drains and clears. Use one
+/// writer process per archive. A partial final line requires explicit repair.
 public final class FilePendingTransactionQueue: PendingTransactionQueue {
     private let fileURL: URL
     private let configuration: FilePendingTransactionQueueConfiguration
-    private let ioQueue = DispatchQueue(label: "org.hyperledger.irohaSwift.FilePendingTransactionQueue")
+    // The complete check-and-append and read-and-truncate operations must be
+    // serialized even when callers open the same archive through different links.
+    private static let ioQueue = DispatchQueue(label: "org.hyperledger.irohaSwift.FilePendingTransactionQueue")
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
     public init(fileURL: URL, configuration: FilePendingTransactionQueueConfiguration = .init()) throws {
-        self.fileURL = fileURL
+        guard fileURL.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
+        self.fileURL = fileURL.resolvingSymlinksInPath()
         self.configuration = configuration
-        try ioQueue.sync {
+        try Self.ioQueue.sync {
             try prepareFile()
         }
     }
@@ -51,46 +56,58 @@ public final class FilePendingTransactionQueue: PendingTransactionQueue {
     }
 
     public func enqueue(_ record: PendingTransactionRecord) throws {
-        try ioQueue.sync {
-            let data = try encoder.encode(record)
-            let lineData = data.base64EncodedData()
-            let projectedSize = try projectedFileSize(additionalBytes: lineData.count + 1)
-            if projectedSize > configuration.maxBytes {
-                throw FilePendingTransactionQueueError.overflowBytes(limit: configuration.maxBytes)
-            }
-            if try currentSize() >= configuration.maxRecords {
+        try Self.ioQueue.sync {
+            // Keep the size checks, tail validation and write on the same
+            // file even if another archive is renamed onto this path.
+            let handle = try FileHandle(forUpdating: fileURL)
+            defer { try? handle.close() }
+            let (count, tail) = try scan(handle)
+            if count >= configuration.maxRecords {
                 throw FilePendingTransactionQueueError.overflowRecords(limit: configuration.maxRecords)
             }
-            try appendLine(lineData)
+            var bytes = Data()
+            if let tail {
+                // An interrupted append can leave either a complete record
+                // without its newline or an unreadable fragment.
+                _ = try decodeRecord(tail, index: count - 1)
+                bytes.append(0x0A)
+            }
+            bytes.append(try encoder.encode(record).base64EncodedData())
+            bytes.append(0x0A)
+            try appendBytes(bytes, to: handle)
         }
     }
 
     public func drain() throws -> [PendingTransactionRecord] {
-        try ioQueue.sync {
+        try Self.ioQueue.sync {
             guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
+            let handle = try FileHandle(forUpdating: fileURL)
+            defer { try? handle.close() }
             var records: [PendingTransactionRecord] = []
-            try forEachLine { line, index in
-                guard !line.isEmpty else {
-                    throw FilePendingTransactionQueueError.corruptedEntry(index: index)
-                }
-                guard let decoded = Data(base64Encoded: line) else {
-                    throw FilePendingTransactionQueueError.corruptedEntry(index: index)
-                }
-                let record = try decoder.decode(PendingTransactionRecord.self, from: decoded)
-                records.append(record)
+            try scan(handle) { line, index in
+                records.append(try self.decodeRecord(line, index: index))
             }
-            try clearFile()
+            // Truncate only the decoded archive, including any hard links to it.
+            try handle.truncate(atOffset: 0)
             return records
         }
     }
 
     public func size() throws -> Int {
-        try ioQueue.sync { try currentSize() }
+        try Self.ioQueue.sync {
+            guard FileManager.default.fileExists(atPath: fileURL.path) else { return 0 }
+            let handle = try FileHandle(forReadingFrom: fileURL)
+            defer { try? handle.close() }
+            return try scan(handle).count
+        }
     }
 
     public func clear() throws {
-        try ioQueue.sync {
-            try clearFile()
+        try Self.ioQueue.sync {
+            try prepareFile()
+            let handle = try FileHandle(forWritingTo: fileURL)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: 0)
         }
     }
 
@@ -100,51 +117,46 @@ public final class FilePendingTransactionQueue: PendingTransactionQueue {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
         if !FileManager.default.fileExists(atPath: fileURL.path) {
-            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+            try Data().write(to: fileURL, options: .withoutOverwriting)
+        }
+        let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular else {
+            throw FilePendingTransactionQueueError.unreadableData
         }
     }
 
-    private func appendLine(_ line: Data) throws {
-        var data = line
-        data.append(0x0A)
-        let handle = try FileHandle(forWritingTo: fileURL)
-        defer { handle.closeFile() }
-        handle.seekToEndOfFile()
-        handle.write(data)
-    }
-
-    private func clearFile() throws {
-        try Data().write(to: fileURL, options: .atomic)
-    }
-
-    private func projectedFileSize(additionalBytes: Int) throws -> Int {
-        let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
-        let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
-        return size + additionalBytes
-    }
-
-    private func currentSize() throws -> Int {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return 0 }
-        var count = 0
-        try forEachLine { _, _ in
-            count += 1
-            if count > configuration.maxRecords {
-                throw FilePendingTransactionQueueError.overflowRecords(limit: configuration.maxRecords)
-            }
+    private func decodeRecord(_ line: Data, index: Int) throws -> PendingTransactionRecord {
+        guard let decoded = Data(base64Encoded: line),
+              let record = try? decoder.decode(PendingTransactionRecord.self, from: decoded) else {
+            throw FilePendingTransactionQueueError.corruptedEntry(index: index)
         }
-        return count
+        return record
     }
 
-    private func forEachLine(_ body: (Data, Int) throws -> Void) throws {
-        let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
-        let fileSize = (attributes[.size] as? NSNumber)?.intValue ?? 0
-        if fileSize > configuration.maxBytes {
+    private func appendBytes(_ data: Data, to handle: FileHandle) throws {
+        let end = try handle.seekToEnd()
+        guard let size = Int(exactly: end), size <= configuration.maxBytes,
+              data.count <= configuration.maxBytes - size else {
             throw FilePendingTransactionQueueError.overflowBytes(limit: configuration.maxBytes)
         }
-        guard fileSize > 0 else { return }
+        do {
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+        } catch {
+            try handle.truncate(atOffset: end)
+            throw error
+        }
+    }
 
-        let handle = try FileHandle(forReadingFrom: fileURL)
-        defer { try? handle.close() }
+    /// Count records and return the unterminated final line, if present.
+    @discardableResult
+    private func scan(_ handle: FileHandle,
+                      _ body: ((Data, Int) throws -> Void)? = nil) throws -> (count: Int, tail: Data?) {
+        guard let fileSize = Int(exactly: try handle.seekToEnd()), fileSize <= configuration.maxBytes else {
+            throw FilePendingTransactionQueueError.overflowBytes(limit: configuration.maxBytes)
+        }
+        guard fileSize > 0 else { return (0, nil) }
+        try handle.seek(toOffset: 0)
         var buffer = Data()
         var lineIndex = 0
         let newline: UInt8 = 0x0A
@@ -156,7 +168,7 @@ public final class FilePendingTransactionQueue: PendingTransactionQueue {
                 if lineIndex >= configuration.maxRecords {
                     throw FilePendingTransactionQueueError.overflowRecords(limit: configuration.maxRecords)
                 }
-                try body(Data(line), lineIndex)
+                try body?(Data(line), lineIndex)
                 lineIndex += 1
             }
             if buffer.count > configuration.maxBytes {
@@ -167,7 +179,9 @@ public final class FilePendingTransactionQueue: PendingTransactionQueue {
             if lineIndex >= configuration.maxRecords {
                 throw FilePendingTransactionQueueError.overflowRecords(limit: configuration.maxRecords)
             }
-            try body(buffer, lineIndex)
+            try body?(buffer, lineIndex)
+            return (lineIndex + 1, buffer)
         }
+        return (lineIndex, nil)
     }
 }

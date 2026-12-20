@@ -74,14 +74,14 @@ clap = { workspace = true, features = ["derive"] }
 iroha_cli_docs = { workspace = true }
 humantime = { workspace = true }
 norito = { workspace = true, default-features = false, features = ["node-codec"] }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "net", "time"] }
 futures = { workspace = true, features = ["async-await", "std"] }
 base64 = { workspace = true }
 hex = { workspace = true }
 iroha_i18n = { workspace = true }
 rand = { version = "0.10.3", features = ["std"] }
 sorafs_manifest = { workspace = true }
-sorafs_car = { workspace = true, features = ["cli"] }
+sorafs_car = { workspace = true, features = ["cli", "da-ipa"] }
 sorafs_chunker = { workspace = true }
 sorafs_orchestrator = { workspace = true }
 soranet_pq = { workspace = true }

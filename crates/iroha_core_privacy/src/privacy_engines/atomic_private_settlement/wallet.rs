@@ -2016,6 +2016,7 @@ pub(super) mod tests {
         use crate::privacy_engines::atomic_private_settlement::{
             audit::{
                 PrivateSettlementAuditCryptoErrorV1, open_private_settlement_audit_capsule_v1,
+                smallest_capsule_padding_v1,
             },
             relation::validate_audit_openings_v1,
             test_fixtures::{
@@ -2063,6 +2064,10 @@ pub(super) mod tests {
         let canonical_plaintext =
             Zeroizing::new(norito::encode_canonical(&plaintext).expect("canonical ML-DSA leg"));
         assert_eq!(canonical_plaintext.len(), 45_500);
+        assert_eq!(
+            smallest_capsule_padding_v1(canonical_plaintext.len()),
+            Some(KiB64)
+        );
         assert_eq!(capsule.padding, KiB64);
         assert_eq!(capsule.ciphertext.len(), KiB64.ciphertext_bytes());
         assert_eq!(policy.body.capsule_padding, KiB64);
@@ -2235,7 +2240,7 @@ pub(super) mod tests {
             fixture.hybrid.secret(),
         )
         .expect("the governed auditor opens the ML-DSA leg's capsule");
-        assert_eq!(opened.as_slice(), canonical_plaintext.as_slice());
+        assert!(opened.as_slice() == canonical_plaintext.as_slice());
         let decoded = norito::decode_canonical::<PrivateSettlementAuditPlaintextV1>(&opened)
             .expect("opened plaintext decodes");
         assert!(

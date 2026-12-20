@@ -125,9 +125,8 @@ pub(crate) use retained_query_authority::{
 mod query_reader;
 mod schedule_custody;
 pub(crate) use query_reader::{
-    QueryCertifiedChain, native_finality_authority_bytes, native_finality_source_control_bytes,
+    QueryCertifiedChain, native_finality_metadata_bytes, native_finality_source_control_bytes,
 };
-pub(crate) use schedule_custody::retained_schedule_bytes;
 mod current_cut;
 mod portable_resume;
 mod query_projection;
@@ -275,6 +274,12 @@ impl core::ops::Deref for PrefixHeader {
     }
 }
 
+impl core::borrow::Borrow<BlockHeader> for PrefixHeader {
+    fn borrow(&self) -> &BlockHeader {
+        self
+    }
+}
+
 /// The consensus-visible receipt of a committed height: identical on every honest node, derived
 /// from the stored block, its core header and its result preimage (never from the `CommitQC`).
 #[derive(Clone, Debug)]
@@ -313,6 +318,17 @@ impl CommittedBlock {
     #[must_use]
     pub fn header(&self) -> Option<&BlockHeader> {
         self.header.as_deref()
+    }
+
+    /// Split a verified ancestor for the evidence walk. The demotion window keeps its
+    /// original header owner, and only the grandparent contributes a schedule.
+    pub(super) fn into_demotion_parts(
+        self,
+    ) -> (
+        Option<impl core::borrow::Borrow<BlockHeader>>,
+        CertifiedResultV1,
+    ) {
+        (self.header, self.certified_result)
     }
 
     /// The core block hash: the hash of the core header, or the iroha hash bytes for genesis.
@@ -3017,17 +3033,27 @@ fn authenticate_genesis_with(
     Ok((epoch, instance, root_scope))
 }
 
-// Borrow representations only: both feed the same pinned native decoder and
+// Borrow representations only: all feed the same pinned native decoder and
 // signed-genesis prefix verifier. Neither a journal nor a hash grants authority.
 enum PinnedHashes<'v> {
     Slice(&'v [HashOf<IrohaHeader>]),
     Captured(&'v dyn crate::state::BlockHashRead),
+    // The successor certifies the restored publication but is not part of it.
+    Snapshot {
+        prefix: &'v dyn crate::state::BlockHashRead,
+        successor: HashOf<IrohaHeader>,
+    },
 }
 impl PinnedHashes<'_> {
     fn get(&self, index: usize) -> Option<&HashOf<IrohaHeader>> {
         match self {
             Self::Slice(hashes) => hashes.get(index),
             Self::Captured(hashes) => hashes.get(index),
+            Self::Snapshot { prefix, successor } => match index.cmp(&prefix.len()) {
+                core::cmp::Ordering::Less => prefix.get(index),
+                core::cmp::Ordering::Equal => Some(successor),
+                core::cmp::Ordering::Greater => None,
+            },
         }
     }
 }
@@ -3851,6 +3877,29 @@ impl<'v> CertifiedChain<'v, StateView<'v>> {
             network,
             hashes,
             frames,
+        })
+    }
+
+    /// Borrow the original snapshot journal plus exactly one separately pinned successor.
+    /// Like `from_pinned`, this never borrows authority from a live State or its cursor cache.
+    pub(crate) fn for_snapshot(
+        chain_id: &'v ChainId,
+        network: &'v NetworkId,
+        prefix: &'v dyn crate::state::BlockHashRead,
+        successor: HashOf<IrohaHeader>,
+        kura: &'v Kura,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<Self, ExecutionAttemptError<ChainReadError>> {
+        if prefix.is_empty() || prefix.len().checked_add(1).is_none() {
+            return Err(ChainReadError::ForeignGenesis.into());
+        }
+        Self::from_source(ChainSource::Pinned {
+            chain_id,
+            network,
+            hashes: PinnedHashes::Snapshot { prefix, successor },
+            kura,
+            budget: budget.clone(),
+            maximum_wire_bytes: usize::MAX,
         })
     }
 

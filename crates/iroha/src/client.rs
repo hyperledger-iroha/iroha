@@ -1,6 +1,7 @@
 //! End-point querying logic, including custom public and authenticated routes.
 mod account_alias_readers;
 mod anonymous_ballot;
+pub use anonymous_ballot::AnonymousBallotPeerUnavailable;
 mod authority_originals;
 pub(crate) mod bounded_async_response;
 #[cfg(test)]
@@ -46,8 +47,10 @@ mod reputation_journal;
 mod reserve;
 mod resource_names_state;
 mod sorafs_authority;
+mod sorafs_recovery;
 pub use authority_originals::NativeAuthorityOriginalsReadV1;
 pub use resource_names_state::NativeReadHttpError;
+pub use sorafs_recovery::SorafsRecoveryPlan;
 mod runtime_governance_client_auth;
 /// Public SCCP v1 read API.
 pub mod sccp;
@@ -65,6 +68,9 @@ pub mod status;
 #[cfg(test)]
 mod status_http_tests;
 pub(crate) mod subscriptions;
+mod taira_affine;
+mod taira_bfv;
+pub use taira_bfv::TairaBfvExecution;
 mod transaction_dispatch_error;
 mod transaction_wait;
 mod validator_committee;
@@ -77,8 +83,10 @@ pub use native_payment::{
 };
 pub use payment_inbox::{PaymentCreditEntry, PaymentCreditStatus, PaymentInbox, PaymentInboxError};
 pub use payment_return::{
-    NativePaymentFullReturnRequest, NativePaymentReturnLink, NativePaymentReturnOperation,
-    NativePaymentReturnRecovery, NativePaymentReturnSettlement, VerifiedPaymentReturn,
+    NativePaymentFullReturnRequest, NativePaymentPartialReturnLink,
+    NativePaymentPartialReturnRequest, NativePaymentReturnLink, NativePaymentReturnOperation,
+    NativePaymentReturnRecovery, NativePaymentReturnRequest, NativePaymentReturnSettlement,
+    VerifiedPaymentReturn,
 };
 pub use private_settlement::{
     FilePrivateSettlementFinality, MAX_PRIVATE_SETTLEMENT_FINALITY_BYTES,
@@ -189,6 +197,7 @@ pub use iroha_torii_shared::private_settlement_api::{
     PrivateSettlementPhaseCertificateResponseV1, PrivateSettlementPhaseCertificatesResponseV1,
     PrivateSettlementPhaseVoteResponseV1, PrivateSettlementPrepareVoteRequestV1,
 };
+pub use iroha_torii_shared::ram_lfe::TairaAffineResponse;
 #[cfg(test)]
 use iroha_torii_shared::status::Status;
 #[cfg(test)]
@@ -5585,7 +5594,7 @@ pub struct SorafsTokenOverrides {
 /// Response returned after submitting a DA ingest request via [`Client::submit_da_blob`].
 #[derive(Debug, Clone)]
 pub struct DaIngestSubmitResult {
-    /// Status string reported by Torii (typically `accepted`).
+    /// Torii reports `published` for paid live custody and `accepted` for generic DA.
     pub status: String,
     /// Whether the submission reused an existing manifest/sequence pair.
     pub duplicate: bool,
@@ -6431,12 +6440,6 @@ fn parse_signed_transaction_schema_hash_hex(
             actual: advertised,
         })
     }
-}
-fn parse_required_u64(value: Option<&JsonValue>, context: &str) -> Result<u64> {
-    let Some(raw) = value else {
-        return Err(eyre!("{context} is missing"));
-    };
-    parse_u64(raw, context)
 }
 fn parse_optional_u64(value: Option<&JsonValue>, context: &str) -> Result<Option<u64>> {
     match value {
@@ -12524,6 +12527,19 @@ mod evidence_http_tests {
         assert_status_scope(&snapshots[0], "global");
     }
     #[test]
+    fn pipeline_status_requires_positive_block_height_for_state_applied() {
+        let hash = transaction_hash(0x23).to_string();
+        for status in [
+            norito::json!({ "kind": "Applied" }),
+            norito::json!({ "kind": "Applied", "block_height": 0 }),
+        ] {
+            let response = pipeline_response(&hash, &status, "global", "state");
+            let (result, _) = captured_pipeline_status(0x23, response, true);
+            let error = result.expect_err("Applied requires a positive block height");
+            assert!(error.to_string().contains("block height"), "{error:#}");
+        }
+    }
+    #[test]
     fn pipeline_status_cached_applied_is_not_confirmation() {
         let hash = transaction_hash(0x25).to_string();
         let response = pipeline_response(
@@ -12992,27 +13008,39 @@ mod evidence_http_tests {
     ) -> (Result<TransactionWaitOutcome>, String, Vec<RequestSnapshot>) {
         let hash = transaction_hash(seed);
         let expected_hash = hash.to_string();
-        let payload = norito::json!({
-            "hash": expected_hash,
-            "status": status,
-            "scope": "global",
-            "resolved_from": resolved_from
-        });
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_string(&payload).expect("status payload"),
-        );
-        let (outcome, snapshots) = capture_requests(response, |mock_transport| {
+        // A terminal state response must stop after the first read. A cache hit
+        // must advance to the second read, whose distinct height identifies it.
+        let responses = [
+            pipeline_response(&expected_hash, status, "global", resolved_from),
+            pipeline_response(
+                &expected_hash,
+                &norito::json!({ "kind": "Applied", "block_height": 9 }),
+                "global",
+                "state",
+            ),
+        ];
+        let snapshots: SnapshotStore = Arc::default();
+        let observed = Arc::clone(&snapshots);
+        let responder = move |snapshot| {
+            let mut requests = observed.lock().expect("snapshot store");
+            let response = responses
+                .get(requests.len())
+                .expect("unexpected third poll");
+            requests.push(snapshot);
+            Ok(response.clone())
+        };
+        let outcome = with_mock_http(responder, |mock_transport| {
             client_with_base_url(base_url())
-                .with_test_http_transport(mock_transport.clone())
+                .with_test_http_transport(mock_transport)
                 .wait_for_transaction_applied(
                     hash,
                     TransactionWaitOptions {
-                        timeout: Duration::from_millis(25),
+                        timeout: Duration::from_secs(5),
                         poll_interval: Duration::from_millis(1),
                     },
                 )
         });
+        let snapshots = snapshots.lock().expect("snapshot store").clone();
         (outcome, expected_hash, snapshots)
     }
     #[test]
@@ -13025,41 +13053,77 @@ mod evidence_http_tests {
         let outcome = outcome.expect("state-resolved Applied should be returned");
         assert_eq!(outcome.hash, expected_hash);
         assert_eq!(outcome.terminal_kind, "Applied");
+        assert_eq!(outcome.block_height, Some(7));
         assert_eq!(outcome.attempts, 1);
         assert_eq!(snapshots.len(), 1);
         assert_status_scope(&snapshots[0], "global");
     }
+    fn assert_cached_status_waits_for_state(seed: u8, status: &Value) {
+        let (result, expected_hash, snapshots) = wait_status_case(seed, status, "cache");
+        let outcome = result.expect("a cache hit must leave the wait open for state");
+        assert_eq!(outcome.hash, expected_hash);
+        assert_eq!(outcome.terminal_kind, "Applied");
+        assert_eq!(outcome.resolved_from, "state");
+        assert_eq!(outcome.block_height, Some(9));
+        assert_eq!(outcome.attempts, 2);
+        assert_eq!(snapshots.len(), 2);
+        for snapshot in &snapshots {
+            assert_status_scope(snapshot, "global");
+            assert_eq!(snapshot.url.path(), "/v1/pipeline/transactions/status");
+            assert!(
+                snapshot
+                    .url
+                    .query_pairs()
+                    .any(|(key, value)| { key == "hash" && value == expected_hash })
+            );
+        }
+    }
     #[test]
     fn wait_for_transaction_applied_ignores_cached_applied() {
-        let (result, _, snapshots) = wait_status_case(
+        assert_cached_status_waits_for_state(
             0x37,
             &norito::json!({ "kind": "Applied", "block_height": 7 }),
-            "cache",
         );
-        let err = result.expect_err("cached Applied must not confirm finality");
-        assert!(err.to_string().contains("state-resolved Applied"));
-        assert!(snapshots.len() > 1);
-        assert!(snapshots.iter().all(|snapshot| {
-            snapshot
-                .url
-                .query_pairs()
-                .any(|(key, value)| key == "scope" && value == "global")
-        }));
     }
     #[test]
     fn wait_for_transaction_applied_ignores_cached_failures() {
         for (seed, kind) in [(0x3b, "Rejected"), (0x3d, "Expired")] {
-            let (result, _, snapshots) =
-                wait_status_case(seed, &norito::json!({ "kind": kind }), "cache");
-            let error = result.expect_err("cached failure must not terminalize the wait");
-            assert!(error.to_string().contains("state-resolved Applied"));
-            assert!(snapshots.len() > 1);
-            assert!(snapshots.iter().all(|snapshot| {
-                snapshot
-                    .url
-                    .query_pairs()
-                    .any(|(key, value)| key == "scope" && value == "global")
-            }));
+            assert_cached_status_waits_for_state(seed, &norito::json!({ "kind": kind }));
+        }
+    }
+    #[test]
+    fn wait_for_transaction_applied_cache_only_timeout_stays_unresolved() {
+        let hash = transaction_hash(0x37);
+        for kind in ["Applied", "Rejected", "Expired"] {
+            let response = pipeline_response(
+                &hash.to_string(),
+                &norito::json!({ "kind": kind, "block_height": 7 }),
+                "global",
+                "cache",
+            );
+            let (result, snapshots) = capture_requests(response, |transport| {
+                // Spend the remaining budget in the first sleep. The timeout
+                // assertion never depends on fitting two reads into a deadline.
+                let timeout = Duration::from_millis(250);
+                client_with_base_url(base_url())
+                    .with_test_http_transport(transport)
+                    .wait_for_transaction_applied(
+                        hash,
+                        TransactionWaitOptions {
+                            timeout,
+                            poll_interval: timeout,
+                        },
+                    )
+            });
+            let error = result.expect_err("cache alone cannot settle the wait");
+            let report = format!("{error:#}");
+            assert!(
+                report.contains("did not reach state-resolved Applied"),
+                "{report}"
+            );
+            assert!(report.contains(&format!("last_status={kind}")), "{report}");
+            assert_eq!(snapshots.len(), 1);
+            assert_status_scope(&snapshots[0], "global");
         }
     }
     #[test]
@@ -13983,7 +14047,7 @@ pub struct TransactionWaitOutcome {
     pub attempts: u64,
     /// Wall-clock time spent waiting, in milliseconds.
     pub elapsed_ms: u64,
-    /// Block height reported for the terminal status when available.
+    /// Positive block height reported for the state-resolved `Applied` status.
     pub block_height: Option<u64>,
     /// Status read scope used by Torii.
     pub scope: String,
@@ -18697,9 +18761,12 @@ impl Client {
         operator: &PublicKey,
     ) -> Result<(DaIngestSubmitResult, Option<DaIngestRequest>)> {
         let prepared_result = self.submit_prepared_da_request_once(request)?;
-        if prepared_result.status == "accepted" {
+        if prepared_result.status == crate::da::publication_status(request.blob_class) {
             let scope = prepared_result.pin_scope.as_ref().ok_or_else(|| {
-                eyre!("Torii returned `accepted` without the durable DA pin scope")
+                eyre!(
+                    "Torii returned `{}` without the durable DA pin scope",
+                    prepared_result.status
+                )
             })?;
             let receipt =
                 Self::validate_da_ingest_scoped_response(request, scope, &prepared_result)?;
@@ -18743,7 +18810,7 @@ impl Client {
         let authorized_request = self.authorize_da_pin_scope(request, scope, receipt, operator)?;
         let result = self.submit_prepared_da_request_once(&authorized_request)?;
         eyre::ensure!(
-            result.status == "accepted",
+            result.status == crate::da::publication_status(request.blob_class),
             "Torii failed to accept the authorized DA pin scope"
         );
         if Self::validate_da_ingest_scoped_response(request, scope, &result)? != receipt {
@@ -18758,7 +18825,9 @@ impl Client {
         expected_scope: &DaPinScopeProposalV1,
         result: &'a DaIngestSubmitResult,
     ) -> Result<&'a DaIngestReceipt> {
-        if result.status != "accepted" && result.status != "pending_pin_authorization" {
+        if result.status != crate::da::publication_status(request.blob_class)
+            && result.status != "pending_pin_authorization"
+        {
             return Err(eyre!(
                 "Torii returned unexpected DA ingest status `{}` for a scoped response",
                 result.status
@@ -22275,7 +22344,7 @@ fn validate_pipeline_status_response(
     payload: &PipelineTransactionStatusResponse,
     expected_hash: HashOf<SignedTransaction>,
     expected_scope: &str,
-) -> Result<()> {
+) -> Result<TxConfirmationStatus> {
     let expected_hash = expected_hash.to_string();
     if !is_canonical_signed_transaction_hash_text(&payload.hash) {
         return Err(eyre!(
@@ -22301,27 +22370,27 @@ fn validate_pipeline_status_response(
             payload.resolved_from
         ));
     }
-    tx_confirmation_status_from_pipeline_response(payload).map_or_else(
-        || {
-            Err(eyre!(
-                "unsupported pipeline status kind `{}` for transaction {expected_hash}",
-                payload.status.kind
-            ))
-        },
-        |_| Ok(()),
-    )
+    let status = tx_confirmation_status_from_pipeline_response(payload).ok_or_else(|| {
+        eyre!(
+            "unsupported pipeline status kind `{}` for transaction {expected_hash}",
+            payload.status.kind
+        )
+    })?;
+    if status == TxConfirmationStatus::Applied
+        && payload.resolved_from == "state"
+        && !matches!(payload.status.block_height, Some(1..))
+    {
+        return Err(eyre!(
+            "state-resolved Applied requires a positive block height for transaction {expected_hash}"
+        ));
+    }
+    Ok(status)
 }
 fn validate_global_pipeline_status_response(
     payload: &PipelineTransactionStatusResponse,
     expected_hash: HashOf<SignedTransaction>,
 ) -> Result<TxConfirmationStatus> {
-    validate_pipeline_status_response(payload, expected_hash, "global")?;
-    tx_confirmation_status_from_pipeline_response(payload).ok_or_else(|| {
-        eyre!(
-            "unsupported pipeline status kind `{}` for transaction {expected_hash}",
-            payload.status.kind
-        )
-    })
+    validate_pipeline_status_response(payload, expected_hash, "global")
 }
 fn elapsed_ms_u64(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -24356,7 +24425,7 @@ mod tests {
         },
         expected_prepared_transaction_metadata, eyre, faucet_claim_hash, fmt, join_torii_url,
         join_torii_url_with_path_segments, mk_response, parse_canonical_i105_account_id,
-        parse_canonical_validation_fee_u64, parse_prepared_submit_response, parse_required_u64,
+        parse_canonical_validation_fee_u64, parse_prepared_submit_response, parse_u64,
         sccp_route_governance_proposal_kind, signed_transaction_schema_hash_hex, status,
         test_network_id, to_bytes, torii_routes, transaction_batch_outcomes,
         tx_rejection_to_report, validate_account_faucet_claim,
@@ -31371,6 +31440,7 @@ mod tests {
             super::data_availability::submit_ingest_phase(&endpoint, &request, |url, body| {
                 assert_eq!(url.path(), "/v1/da/ingest/parts");
                 let message: DaUploadRequest = norito::json::from_slice(&body)?;
+                assert!(message.upload.stream_transaction.is_none());
                 assert_eq!(
                     message.upload.wire_hash,
                     BlobDigest::from_hash(blake3::hash(&request.payload))
@@ -31581,6 +31651,138 @@ mod tests {
         );
         assert!(request.pin_scope_signatures.is_empty());
     }
+    #[test]
+    fn taikai_multipart_admission_carries_the_exact_stream_through_finish() {
+        use iroha_data_model::{
+            da::types::{BlobClass, MetadataEntry, MetadataVisibility},
+            taikai::TaikaiStreamBindingV1,
+        };
+        use iroha_torii_shared::da::upload::{
+            DA_UPLOAD_PART_BYTES, DaUploadAction, DaUploadDescriptor, DaUploadRequest,
+        };
+        let stream = TaikaiStreamBindingV1::new(iroha_crypto::HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::new(b"paid broadcast"),
+        ));
+        let client = client_with_base_url(base_url());
+        let mut request = client
+            .build_da_ingest_request(
+                vec![0x91; DA_UPLOAD_PART_BYTES + 1],
+                &DaIngestParams {
+                    epoch: stream.epoch(),
+                    blob_class: BlobClass::TaikaiSegment,
+                    ..DaIngestParams::default()
+                },
+                ExtraMetadata {
+                    items: vec![MetadataEntry::new(
+                        "taikai.stream_transaction",
+                        stream.transaction_hash.to_string().into_bytes(),
+                        MetadataVisibility::Public,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+        let endpoint = base_url().join("v1/da/ingest").unwrap();
+        let result =
+            super::data_availability::submit_ingest_phase(&endpoint, &request, |_, bytes| {
+                let part: DaUploadRequest = norito::json::from_slice(&bytes)?;
+                assert_eq!(
+                    part.upload.stream_transaction,
+                    Some(stream.transaction_hash)
+                );
+                match part.action {
+                    DaUploadAction::Begin => Ok((br#"{"next_part":1}"#.to_vec(), ())),
+                    DaUploadAction::Put(_) => Ok((br#"{"next_part":2}"#.to_vec(), ())),
+                    DaUploadAction::Finish(meta) => {
+                        assert_eq!(
+                            DaUploadDescriptor::stream_for_request(&meta),
+                            Ok(part.upload.stream_transaction)
+                        );
+                        Ok((b"published".to_vec(), ()))
+                    }
+                    DaUploadAction::Release => panic!("unexpected release"),
+                }
+            })
+            .unwrap();
+        assert_eq!(result.0, b"published");
+        request.epoch ^= 1;
+        assert!(DaUploadDescriptor::stream_for_request(&request).is_err());
+        request.epoch ^= 1;
+        request
+            .metadata
+            .items
+            .push(request.metadata.items[0].clone());
+        assert!(DaUploadDescriptor::stream_for_request(&request).is_err());
+        request.metadata.items.clear();
+        assert!(DaUploadDescriptor::stream_for_request(&request).is_err());
+    }
+
+    #[test]
+    fn taikai_pin_authorization_rejects_substituted_manifest_and_generic_acceptance() {
+        let client = client_with_base_url(base_url());
+        let manifest = b"signed Taikai manifest".to_vec();
+        let request = client
+            .build_da_ingest_request(
+                vec![0xD1, 0xD2, 0xD3],
+                &DaIngestParams {
+                    blob_class: iroha_data_model::da::types::BlobClass::TaikaiSegment,
+                    ..DaIngestParams::default()
+                },
+                ExtraMetadata::default(),
+                Some(manifest.clone()),
+            )
+            .unwrap();
+        let mut scope = sample_pin_scope(&request);
+        let wrong = sample_ingest_receipt_for_scope(&request, &scope);
+        let operator = sample_da_operator();
+        let error = client
+            .authorize_da_pin_scope(&request, &scope, &wrong, operator.public_key())
+            .unwrap_err();
+        assert!(error.to_string().contains("signed DA manifest"));
+        scope = DaPinScopeProposalV1::new(
+            iroha_data_model::da::ingest::DaPinScopeV1::new(
+                &request.authorization(),
+                scope.storage_ticket,
+                ManifestDigest::new(*blake3::hash(&manifest).as_bytes()),
+                None,
+            ),
+            BlobDigest::default(),
+        );
+        let receipt = sample_ingest_receipt_for_scope(&request, &scope);
+        scope.commitment_digest = receipt.pin_scope_commitment_digest(request.sequence);
+        for status in ["accepted", "published"] {
+            let body = norito::json::to_vec(&DaIngestResponsePayload {
+                status: status.into(),
+                duplicate: true,
+                receipt: Some(receipt.clone()),
+                pin_scope: Some(scope.clone()),
+            })
+            .unwrap();
+            let response = HttpResponse::builder()
+                .status(StatusCode::OK)
+                .header("content-type", APPLICATION_JSON)
+                .body(body)
+                .unwrap();
+            let (result, snapshots) = capture_requests(response, |mock_transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(mock_transport.clone())
+                    .authorize_and_retry_da_ingest(
+                        &request,
+                        &scope,
+                        &receipt,
+                        operator.public_key(),
+                    )
+            });
+            assert_eq!(snapshots.len(), 1);
+            if status == "published" {
+                assert_eq!(result.unwrap().status, status);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
     #[test]
     fn authorize_and_retry_da_ingest_submits_one_scoped_request() {
         let client = client_with_base_url(base_url());
@@ -32887,9 +33089,11 @@ mod tests {
                 .get_node_capabilities_json()
                 .expect("node capabilities should decode");
             assert_eq!(
-                parse_required_u64(
-                    capabilities.get("data_model_version"),
-                    "node capabilities data_model_version"
+                parse_u64(
+                    capabilities
+                        .get("data_model_version")
+                        .expect("node capabilities must include data_model_version"),
+                    "node capabilities data_model_version",
                 )
                 .expect("data model version field"),
                 u64::from(DATA_MODEL_VERSION)

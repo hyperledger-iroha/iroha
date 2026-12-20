@@ -55,9 +55,12 @@ class HappyDayEvidenceTests(unittest.TestCase):
     def test_scope_is_bound_to_request_and_terminal_marker(self):
         with self.assertRaises(H.CampaignError):
             H.validate_request(F.request(0), F.COMMIT, 0)
-        output = f"running 1 test\ntest {H.TEST_NAME} ... APS happy_day completed: synthetic\nok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s\n"
+        output = (f"running 1 test\ntest {H.TEST_NAME} ... APS_N3_CADENCE_MS 4000\n"
+                  "APS happy_day completed: synthetic\nok\n"
+                  "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s\n")
         H.terminal_success(output)
         for bad in (output.replace("happy_day", "smoke"), output + "APS smoke completed: synthetic\n",
+                    output.replace("APS_N3_CADENCE_MS 4000", "APS_N3_CADENCE_MS 1000"),
                     output.replace("1 passed", "0 passed")):
             with self.assertRaises(H.CampaignError):
                 H.terminal_success(bad)
@@ -109,7 +112,8 @@ class HappyDayEvidenceTests(unittest.TestCase):
         before = H.shared.state_identity(F.observation(0, False), 0, "before")
         after = H.shared.state_identity(clean, 0, "after")
         with self.assertRaisesRegex(H.CampaignError, "terminal phase observation"):
-            H.shared.validate_continuous(value, 0, bundle, before, after)
+            H.shared.validate_continuous(value, 0, bundle, before, after,
+                                         registered=F.hash_literal(14), finalized_height=306)
 
 
 if __name__ == "__main__":

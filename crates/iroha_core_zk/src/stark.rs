@@ -23,6 +23,7 @@ use iroha_data_model::privacy::{
 };
 use norito::derive::{JsonDeserialize, JsonSerialize};
 use std::collections::{BTreeMap, BTreeSet};
+pub mod taira_fhe;
 /// An unsuccessful STARK producer retaining original local codec/verification causes.
 /// This is a local operation result, never an invalid incoming-proof verdict.
 #[derive(Debug, thiserror::Error)]

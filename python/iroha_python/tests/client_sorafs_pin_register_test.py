@@ -6,7 +6,7 @@ import pytest
 
 from iroha_python import SorafsPinRegisterResponse, ToriiClient
 
-from .helpers import RecordingSession, StubResponse
+from .helpers import RecordingSession, StubResponse, signed_transaction_fixture
 
 
 def test_pin_register_posts_only_versioned_signed_transaction() -> None:
@@ -74,8 +74,11 @@ def test_pin_register_rejects_transaction_hash_without_iroha_marker() -> None:
 
 
 def test_generic_signed_transaction_submission_remains_available() -> None:
-    signed_transaction = b"\x01signed-transaction"
-    session = RecordingSession(StubResponse(202, None))
+    signed_transaction, hash_hex = signed_transaction_fixture()
+    response = StubResponse(202, None)
+    response.headers["x-iroha-entrypoint-hash"] = hash_hex
+    response.headers["x-iroha-signed-transaction-hash"] = hash_hex
+    session = RecordingSession(response)
     client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
     client._ensure_data_model_validation = lambda: None  # type: ignore[method-assign]
 

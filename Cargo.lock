@@ -1773,15 +1773,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam-queue"
-version = "0.3.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4453,7 +4444,6 @@ dependencies = [
  "concread",
  "criterion",
  "crossbeam-epoch",
- "crossbeam-queue",
  "dashmap",
  "displaydoc",
  "expect-test",
@@ -5542,7 +5532,6 @@ dependencies = [
  "iroha_operation_journal",
  "iroha_sccp",
  "iroha_sccp_rpc",
- "iroha_wallet",
  "norito",
  "rustix 1.1.6",
  "tempfile",
@@ -10049,6 +10038,7 @@ dependencies = [
  "iroha_model_base",
  "iroha_primitives",
  "iroha_service_model",
+ "iroha_zkp_halo2",
  "norito",
  "rand 0.10.3",
  "rcgen",

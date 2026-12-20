@@ -151,7 +151,12 @@ impl Harness {
     }
 
     fn bound_rounds(&self) -> [Option<Digest32>; 2] {
-        let reservations = open_wallet(self.path.path()).load().unwrap().0.reservations;
+        let reservations = open_wallet(self.path.path())
+            .load()
+            .unwrap()
+            .0
+            .inputs
+            .reservations;
         core::array::from_fn(|ordinal| {
             let id = crate::wallet_store::reservation_id(
                 self.request.intent(),

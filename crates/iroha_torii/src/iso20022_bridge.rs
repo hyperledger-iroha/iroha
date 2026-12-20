@@ -2495,6 +2495,13 @@ impl Iso20022BridgeRuntime {
             });
         }
         Self::validate_amount_minor_units(message_profile, parsed)?;
+        if message_type == "pacs.004" {
+            let (amount, currency) = reported_return_amount(parsed)?;
+            let original = lifecycle_referenced_message_id(message_type, parsed)?
+                .and_then(|id| self.records.get(id));
+            let original_type = original.as_ref().and_then(|r| r.metadata.message_type());
+            validate_return_precision(profile, original_type, &currency, amount)?;
+        }
         if let (Some(currency), Some(amount)) = (
             parsed.field_text("IntrBkSttlmCcy"),
             parsed.field_text("IntrBkSttlmAmt"),
@@ -3492,6 +3499,7 @@ impl Iso20022BridgeRuntime {
                 .get(&binding.message_id)
                 .ok_or(MsgError::ValidationFailed)?;
             Some(reported_return_context(
+                self,
                 binding,
                 &authorization.parties,
                 &original,
@@ -5573,19 +5581,27 @@ impl Iso20022BridgeRuntime {
         profile: &MessageProfile,
         parsed: &ParsedMessage,
     ) -> Result<(), MsgError> {
-        let Some(currency) = parsed.field_text("IntrBkSttlmCcy") else {
-            return Ok(());
-        };
-        let Some(amount) = parsed.field_text("IntrBkSttlmAmt") else {
-            return Ok(());
-        };
-        let currency = normalise_currency(currency);
-        let minor_units = profile.minor_units_for(&currency);
-        if amount_fraction_digits(amount) > usize::from(minor_units) {
-            return Err(MsgError::InvalidValue {
-                field: "IntrBkSttlmAmt".to_owned(),
-                kind: InvalidValueKind::Amount,
-            });
+        // Select only currency-denominated amounts. Securities quantities and
+        // collateral haircuts have independent precision rules.
+        for (amount_field, currency_field) in [
+            ("IntrBkSttlmAmt", "IntrBkSttlmCcy"),
+            ("CashLeg/Amt", "CashLeg/Ccy"),
+            ("SttlmAmt", "SttlmCcy"),
+            ("Substitution/OriginalAmt", "Substitution/OriginalCcy"),
+            ("Substitution/SubstituteAmt", "Substitution/SubstituteCcy"),
+        ] {
+            let Some(amount) = parsed.field_text(amount_field) else {
+                continue;
+            };
+            let currency = parsed
+                .field_text(currency_field)
+                .ok_or(MsgError::MissingField(currency_field))?;
+            if amount_fraction_digits(amount) > usize::from(profile.minor_units_for(currency)) {
+                return Err(MsgError::InvalidValue {
+                    field: amount_field.to_owned(),
+                    kind: InvalidValueKind::Amount,
+                });
+            }
         }
         Ok(())
     }
@@ -7353,23 +7369,81 @@ fn return_original_binding_matches(
         && lifecycle_update_matches_original("pacs.004", original.metadata.message_type())
 }
 
-// `None` means the original builder has not yet persisted its exact resolved terms.
-fn return_original_terms_match(
-    report: &IsoReportedReturn,
-    original: &IsoMessageRecordV2,
-) -> Option<bool> {
-    let amount = original.context.settlement_amount.as_deref()?;
-    let currency = original.context.settlement_currency.as_deref()?;
-    Some(
-        currency == report.currency
-            && Quantity::from_str(amount)
-                .ok()
-                .zip(Quantity::from_str(&report.amount).ok())
-                .is_some_and(|(original, returned)| !returned.is_zero() && returned <= original),
-    )
+fn reported_return_amount(parsed: &ParsedMessage) -> Result<(&str, String), MsgError> {
+    let amount = parsed
+        .field_text("TxInf[0]/RtrdInstdAmt")
+        .ok_or(MsgError::MissingField("RtrdInstdAmt"))?;
+    let currency = require_identifier(
+        "RtrdInstdAmtCcy",
+        IdentifierKind::Currency,
+        parsed
+            .field_text("TxInf[0]/RtrdInstdAmtCcy")
+            .ok_or(MsgError::MissingField("RtrdInstdAmtCcy"))?,
+    )?;
+    Ok((amount, currency))
+}
+
+fn validate_return_precision(
+    profile: &TradfiRailProfile,
+    original_type: Option<&str>,
+    currency: &str,
+    amount: &str,
+) -> Result<(), MsgError> {
+    let returns = profile
+        .message_profile("pacs.004", MessageDirection::Inbound)
+        .ok_or(MsgError::UnknownMessageType)?;
+    // Standalone profile checks may lack an original. Allow any supported payment
+    // family there, then enforce the exact binding under the lifecycle lock.
+    let payment_limit = ["pacs.008", "pacs.009"]
+        .into_iter()
+        .filter(|family| original_type.is_none_or(|kind| is_iso_family(kind, family)))
+        .filter_map(|family| profile.message_profile(family, MessageDirection::Inbound))
+        .map(|payment| payment.minor_units_for(currency))
+        .max()
+        .ok_or(MsgError::UnknownMessageType)?;
+    let limit = returns
+        .amount_minor_units
+        .get(currency)
+        .map_or(payment_limit, |cap| payment_limit.min(*cap));
+    if amount_fraction_digits(amount) > usize::from(limit) {
+        return Err(MsgError::InvalidValue {
+            field: "TxInf[0]/RtrdInstdAmt".to_owned(),
+            kind: InvalidValueKind::Amount,
+        });
+    }
+    Ok(())
 }
 
 impl Iso20022BridgeRuntime {
+    // Check precision even when the original builder has not persisted its terms
+    // yet. Only a comparison awaiting those terms may return `None`.
+    fn return_original_terms_match(
+        &self,
+        original: &IsoMessageRecordV2,
+        currency: &str,
+        amount: &str,
+    ) -> Option<bool> {
+        let Some(profile) = self.profiles.get(&original.parties.pinned_profile_id) else {
+            return Some(false);
+        };
+        if validate_return_precision(profile, original.metadata.message_type(), currency, amount)
+            .is_err()
+        {
+            return Some(false);
+        }
+        let original_amount = original.context.settlement_amount.as_deref()?;
+        let original_currency = original.context.settlement_currency.as_deref()?;
+        Some(
+            currency == original_currency
+                && Quantity::from_str(original_amount)
+                    .ok()
+                    .zip(Quantity::from_str(amount).ok())
+                    .is_some_and(|(original, returned)| {
+                        !returned.is_zero() && returned <= original
+                    }),
+        )
+    }
+
     fn record_retention_protected(&self, message_id: &str, record: &IsoMessageRecordV2) -> bool {
         record.retention_protected() || self.pending_return_originals.contains_key(message_id)
     }
@@ -7477,7 +7551,12 @@ impl Iso20022BridgeRuntime {
                     IsoReturnReportDisposition::InvalidTerms
                 } else if !applied {
                     IsoReturnReportDisposition::OriginalRejected
-                } else if return_original_terms_match(report, &original) == Some(true) {
+                } else if self.return_original_terms_match(
+                    &original,
+                    &report.currency,
+                    &report.amount,
+                ) == Some(true)
+                {
                     IsoReturnReportDisposition::ExternalReport
                 } else {
                     IsoReturnReportDisposition::InvalidTerms
@@ -7572,7 +7651,8 @@ impl Iso20022BridgeRuntime {
             }
             let disposition =
                 if !return_original_binding_matches(report, &previous.parties, &original)
-                    || return_original_terms_match(report, &original) == Some(false)
+                    || self.return_original_terms_match(&original, &report.currency, &report.amount)
+                        == Some(false)
                 {
                     IsoReturnReportDisposition::InvalidTerms
                 } else {
@@ -7699,6 +7779,7 @@ fn reported_return_from_object(obj: &norito::json::Map) -> Option<IsoReportedRet
     })
 }
 fn reported_return_context(
+    runtime: &Iso20022BridgeRuntime,
     binding: &IsoLifecycleOriginalBinding,
     parties: &IsoRecordParties,
     original: &IsoMessageRecordV2,
@@ -7717,19 +7798,10 @@ fn reported_return_context(
     if let Some(hash) = original.transaction_hash.as_deref() {
         crate::parse_signed_transaction_hash(hash).map_err(|_| MsgError::ValidationFailed)?;
     }
-    let amount = Quantity::from_str(
-        parsed
-            .field_text("TxInf[0]/RtrdInstdAmt")
-            .ok_or(MsgError::MissingField("RtrdInstdAmt"))?,
-    )
-    .map_err(|_| MsgError::ValidationFailed)?;
-    let currency = require_identifier(
-        "RtrdInstdAmtCcy",
-        IdentifierKind::Currency,
-        parsed
-            .field_text("TxInf[0]/RtrdInstdAmtCcy")
-            .ok_or(MsgError::MissingField("RtrdInstdAmtCcy"))?,
-    )?;
+    let (raw_amount, currency) = reported_return_amount(parsed)?;
+    // Quantity's canonical representation discards trailing fractional zeroes.
+    let terms_match = runtime.return_original_terms_match(original, &currency, raw_amount);
+    let amount = Quantity::from_str(raw_amount).map_err(|_| MsgError::ValidationFailed)?;
     let reason_code =
         unique_field_text_by_suffix(parsed, &["RtrdRsn/Cd", "RtrdRsn/Prtry"], "RtrdRsn")?
             .map(|reason| clean_persisted_string(reason).ok_or(MsgError::ValidationFailed))
@@ -7753,9 +7825,9 @@ fn reported_return_context(
             .as_deref()
             .is_some_and(|hash| !is_canonical_sha256_hex(hash))
         || !return_original_binding_matches(&report, parties, original)
-        || return_original_terms_match(&report, original) == Some(false)
+        || terms_match == Some(false)
         || report.disposition == IsoReturnReportDisposition::ExternalReport
-            && return_original_terms_match(&report, original) != Some(true)
+            && terms_match != Some(true)
     {
         return Err(MsgError::ValidationFailed);
     }

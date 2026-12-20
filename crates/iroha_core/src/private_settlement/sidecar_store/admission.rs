@@ -494,8 +494,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
 /// other paths.
 ///
 /// The padding class of the upload's audit policy must be one the network
-/// mask in force at this view permits. Pool governance commits only the
-/// policy digest, so the class is judged after `validate_against_policy_at`
+/// mask in force at this view permits. Check any selected public class
+/// alongside the policy digest after `validate_against_policy_at`
 /// has matched the material's policy body to the committed digest, which
 /// covers the class. The material's own check, run first, makes the capsule's
 /// class equal to the policy's. Governance may install a revision whose class
@@ -530,6 +530,11 @@ fn committed_state_entitles_upload_v1(
         || governance
             .validate_against_policy_at(&material.audit_policy, manifest.authority_context_height)
             .is_err()
+        || !world.private_settlement_padding_matches(
+            pool_key,
+            governance.current_public_revision(),
+            material.audit_policy.body.capsule_padding,
+        )
         || !PrivateSettlementPolicyV1::from_parameters(world.parameters.get()).is_ok_and(|policy| {
             policy
                 .current_limits
@@ -1670,9 +1675,16 @@ mod tests {
             .precheck_provisional_admission_v1(&upload.material, 11)
             .expect("exact durable retry");
         assert!(durable.already_durable());
-        // The record reaches its signed retention and is removed; a new
-        // admission for the same digest then reserves it.
+        let concurrent_retry = store
+            .precheck_provisional_admission_v1(&upload.material, 11)
+            .expect("second durable retry");
+        // A retry had no growth or sponsor reservation. It cannot resurrect
+        // the record after retention, even if the store has room.
         assert_eq!(store.prune(retention + 1).expect("prune past retention"), 1);
+        assert_eq!(
+            publish_assumed_verified(concurrent_retry, &upload.material),
+            Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+        );
         let reserved = store
             .precheck_provisional_admission_v1(&upload.material, 11)
             .expect("new admission after removal");
@@ -2238,18 +2250,15 @@ mod tests {
         );
         let committed_policy = &committed.material.audit_policy;
         let committed_statement = &committed.material.statement;
-        for (label, fixture) in [
-            (
-                "another class",
-                sidecar_fixture_with_padding(other_capsule_padding(
-                    committed_policy.body.capsule_padding,
-                )),
-            ),
-            ("the same class", sidecar_fixture()),
-        ] {
+        let class = committed_policy.body.capsule_padding;
+        let other = other_capsule_padding(class);
+        assert_ne!(other, class);
+        for (label, padding) in [("another class", other), ("the same class", class)] {
+            let fixture = sidecar_fixture_with_padding(padding);
             let substitute = aligned_upload_extending(fixture, &committed);
             let material = &substitute.material;
             let policy = &material.audit_policy;
+            assert_eq!(policy.body.capsule_padding, padding, "{label}");
             material.validate().expect("a self-consistent substitute");
             assert_ne!(
                 policy.policy_digest, committed_policy.policy_digest,

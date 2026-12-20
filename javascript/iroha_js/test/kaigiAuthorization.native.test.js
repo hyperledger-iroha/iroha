@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { buildKaigiAuthorizationProofV1, buildKaigiUsageProofV1 } from "@iroha/iroha-js/crypto";
+import { buildKaigiAuthorizationProofV1, buildKaigiUsageProofV1, KAIGI_EMPTY_ROSTER_ROOT_HEX_V1 } from "@iroha/iroha-js/crypto";
 import { NetworkId } from "@iroha/iroha-js";
 import { makeNativeTest, nativeBinding } from "./helpers/native.js";
 
@@ -14,7 +14,7 @@ const fixture = JSON.parse(readFileSync(new URL(
 ), "utf8"));
 const host = fixture[0].instruction.Kaigi.CreateKaigi.call.host;
 const network = NetworkId.fromBytes(Buffer.alloc(32, 0x13));
-const preRosterRoot = Buffer.alloc(32, 0x35);
+const preRosterRoot = Buffer.from(KAIGI_EMPTY_ROSTER_ROOT_HEX_V1, "hex");
 
 function nativeArguments(blinding) {
   return [network.toBytes(), "wonderland.sora", "native-authorization", host,
@@ -104,6 +104,22 @@ nativeTest("packaged Kaigi authorization and usage construct Core-verified final
     assert.ok(result[field].some((byte) => byte !== 0));
   }
   assert.equal("buildKaigiRosterJoinProof" in nativeBinding, false);
+
+  const membership = {
+    networkId: network, callId: {domainId: "wonderland.sora", callName: "native-authorization"},
+    hostId: host, subjectId: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
+    participationSequence: 1n,
+  };
+  const join = buildKaigiAuthorizationProofV1({...membership, action: "join", blinding: Buffer.alloc(32, 0x11)});
+  const leave = buildKaigiAuthorizationProofV1({
+    ...membership, action: "leave", activeCommitment: join.commitment, blinding: Buffer.alloc(32, 0x11),
+  });
+  assert.deepEqual(leave.commitment, join.commitment);
+  assert.notDeepEqual(join.preRosterRoot, preRosterRoot);
+  assert.notDeepEqual(leave.preRosterRoot, join.preRosterRoot);
+  assert.throws(() => buildKaigiAuthorizationProofV1({
+    ...membership, action: "leave", activeCommitment: join.commitment, blinding: Buffer.alloc(32, 0x12),
+  }), /does not open the stored activeCommitment/u);
 
   const usageOptions = {
     networkId: network, callId: {domainId: "wonderland.sora", callName: "native-authorization"},

@@ -29,21 +29,71 @@ fn expect_colon_message() {
 }
 #[test]
 fn expect_colon_resync_message() {
-    // Missing colon; resync path should still report ExpectedColon
-    let s = "{\"a\" 1}";
-    let mut w = TapeWalker::new(s);
+    let mut w = TapeWalker::new(r#"{"a" 1}"#);
     w.expect_object_start().unwrap();
-    // read_key_hash walks quotes and sets last_key
-    let _ = w.read_key_hash().unwrap_err(); // this will fail before colon; we need a direct colon check
-    // Rebuild TapeWalker to position after '{' and run colon resync
-    let mut w2 = TapeWalker::new(s);
-    w2.expect_object_start().unwrap();
-    // Manually set last_key using an alternate path: skip to after key string
-    // Use read_key_hash to move past key then ignore its error and test colon
-    let _ = w2.read_key_hash().unwrap_or(0);
-    let err = w2.expect_colon_resync().unwrap_err();
+    w.read_key_hash().unwrap_err();
+    let err = w.expect_colon_resync().unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("expected ':'"), "{msg}");
+}
+#[test]
+fn displaced_tape_cannot_skip_a_value_or_select_a_later_colon() {
+    let mut w = TapeWalker::new(r#"{"a" :1,"b":2}"#);
+    w.expect_object_start().unwrap();
+    w.read_key_hash().unwrap();
+    w.idx += 4; // now pointing at the second colon
+    assert_eq!(w.peek_struct(), Some((11, b':')));
+    w.expect_colon_resync().unwrap();
+    assert_eq!(w.parse_u64_inline().unwrap(), 1);
+    w.finish_object_field().unwrap();
+    assert_eq!(w.read_field_hash().unwrap(), json::key_hash_const("b"));
+    assert_eq!(w.parse_u64_inline().unwrap(), 2);
+    w.expect_object_end().unwrap();
+}
+#[test]
+fn nullable_strings_keep_the_cursor_and_decoded_text() {
+    let mut arena = json::Arena::new();
+    let mut w = TapeWalker::new(r#"[ null, "é", "\u00e9" ]"#);
+    w.expect_array_start().unwrap();
+    assert!(w.try_consume_null().unwrap());
+    w.finish_array_item().unwrap();
+    for _ in 0..2 {
+        assert!(!w.try_consume_null().unwrap());
+        let text = w.parse_string_ref_inline(&mut arena).unwrap();
+        assert_eq!(text.as_ref(), "é");
+        assert_eq!(text.to_string(), "é");
+        w.finish_array_item().unwrap();
+    }
+    w.expect_array_end().unwrap();
+    assert_eq!(w.raw_pos(), w.input().len());
+}
+#[test]
+fn malformed_raw_positions_fail_without_slicing_inside_a_character() {
+    for pos in [1, usize::MAX] {
+        let mut w = TapeWalker::new("é");
+        w.sync_to_raw(pos);
+        assert!(w.parse_bool_inline().is_err());
+        assert!(w.parse_u64_inline().is_err());
+        assert!(w.deserialize_value::<String>().is_err());
+        assert!(w.skip_value().is_err());
+    }
+}
+#[test]
+fn separator_errors_point_at_the_comma_or_the_unexpected_byte() {
+    let mut w = TapeWalker::new(" ,  \n]");
+    assert!(matches!(
+        w.finish_array_item(),
+        Err(json::Error::UnexpectedComma {
+            byte: 1,
+            line: 1,
+            col: 2
+        })
+    ));
+    let mut w = TapeWalker::new(" junk}");
+    assert!(matches!(
+        w.finish_object_field(),
+        Err(json::Error::ExpectedCommaOrObjectEnd { byte: 1, .. })
+    ));
 }
 #[test]
 fn expect_array_start_message() {

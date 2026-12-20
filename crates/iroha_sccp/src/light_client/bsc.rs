@@ -38,8 +38,8 @@
 //!
 //! **Proof:** at most 256 parent-linked headers from the event block `B` to an anchor block that
 //! an attestation finalizes or that is a stored checkpoint, then the receipt MPT under `B`'s
-//! receipts root and the selected `SccpTransferToTaira` log or run of `SccpVoided` logs (the
-//! Solidity contracts and events are the Ethereum ones).
+//! receipts root and the selected transfer, finalized mint, void range or adjacent checkpoint
+//! and rotation logs. The Solidity contracts and events are the Ethereum ones.
 //!
 //! **Fork bound:** every header lies in the compiled `[supported_from, supported_until]` window
 //! and at most a minute ahead of the Taira block time.
@@ -285,7 +285,7 @@ pub enum BscProofAnchorV1 {
     StoredCheckpoint(BscStoredCheckpointRefV1),
 }
 
-/// BSC inbound or void proof.
+/// BSC inbound, finalized-mint, rotation or void proof.
 #[derive(
     Clone,
     Debug,
@@ -1629,7 +1629,7 @@ where
 // Proof
 // ---------------------------------------------------------------------------------------------
 
-/// Verify a BSC inbound or void proof.
+/// Verify a BSC inbound, finalized-mint, rotation or void proof.
 pub(super) fn verify_proof<V: SccpLcStateView + ?Sized>(
     profile: &BscChainProfileV1,
     view: &V,
@@ -1638,7 +1638,7 @@ pub(super) fn verify_proof<V: SccpLcStateView + ?Sized>(
     taira_now_ms: u64,
 ) -> Result<SccpVerifiedProofV1, SccpLcError> {
     let mut out = SccpLcDeltaV1::default();
-    let event = verify_proof_native(
+    let (event, _) = verify_proof_native(
         profile,
         view,
         light_client,
@@ -1663,7 +1663,7 @@ pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized, D: DeltaWriter>(
     taira_now_ms: u64,
     memory: &LcMemory<'_>,
     out: &mut D,
-) -> Result<SccpNativeEventV1, SccpLcAttemptErrorV1>
+) -> Result<(SccpNativeEventV1, SccpLcPointV1), SccpLcAttemptErrorV1>
 where
     D::Error: Into<SccpLcAttemptErrorV1>,
 {
@@ -1719,11 +1719,16 @@ where
         block_hash: event.hash,
         index_in_block: proof.transaction_index,
     };
-    let event = ethereum::select_event(&receipt, proof.event, locator).map_err(receipt_error)?;
+    // Solidity's block.timestamp is the integer seconds field. Parlia's extra
+    // milliseconds in mixHash belong to source finality, outside the EVM clock.
+    let finality = event.point();
+    let block_time_ms = event.time_ms - event.time_ms % 1_000;
+    let event = ethereum::select_event(&receipt, proof.event, locator, block_time_ms)
+        .map_err(receipt_error)?;
     for checkpoint in recorder.into_records() {
         out.checkpoint(checkpoint).map_err(Into::into)?;
     }
-    Ok(event)
+    Ok((event, finality))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2354,6 +2359,39 @@ mod tests {
     }
 
     #[test]
+    fn bsc_rotation_proof_uses_the_solidity_clock_and_installing_checkpoint() {
+        let height = 5_390;
+        let now = SyntheticParliaChainV1::time_ms(5_400) + 2_000;
+        let pin = iroha_data_model::sccp::deployment::SccpCommitteePinV1 {
+            generation: 9,
+            committee_root: [0x19; 32],
+            until_ms: now + 10_000,
+            start_height: 101,
+        };
+        let logs = crate::test_support::ethereum::rotation_logs(EMITTER, &pin, [0x42; 32]);
+        let (root, receipt_proof) = receipt_root_and_proof(&[successful_receipt(logs)], 0);
+        let chain = SyntheticParliaChainV1::new([6; 32], 21, 16).with_receipts_root(height, root);
+        let (memory, _) = installed(&chain, 5);
+        let step = chain.step(height, 5_400, 5_000, None);
+        let frame = SccpSourceProofV1::Bsc(BscSourceProofV1 {
+            anchor: BscProofAnchorV1::Finality(step.finality),
+            headers: step.headers,
+            transaction_index: 0,
+            receipt_proof,
+            event: EthereumEventSelectorV1::Rotation(EthereumLogRefV1 { log_index: 1 }),
+        })
+        .to_bytes()
+        .unwrap();
+        let verified =
+            verify_proof_with_profiles(&profiles(&chain), &memory, NETWORK, &frame, now).unwrap();
+        let timestamp = SyntheticParliaChainV1::time_ms(height);
+        assert_ne!(timestamp % 1_000, 0);
+        assert!(matches!(verified.event, SccpNormalizedEventV1::Rotation {
+            generation: 9, start_height: 101, checkpoint_id, source_time_ms, ..
+        } if checkpoint_id == [0x42; 32] && source_time_ms == timestamp / 1_000 * 1_000));
+    }
+
+    #[test]
     fn proofs_open_the_receipt_of_a_finalized_block() {
         let (chain, receipt_proof) = burn_chain(6, 5_390);
         let (memory, _) = installed(&chain, 5);
@@ -2654,8 +2692,14 @@ mod tests {
         assert_eq!(input.headers[0].as_ptr(), original);
         drop(partial);
         assert_eq!(pool.reserved_bytes(), owned);
-        let event = verify_proof_native(chain.profile(), &view, &lc, input, now, &memory, &mut out)
-            .unwrap();
+        let (event, finality) =
+            verify_proof_native(chain.profile(), &view, &lc, input, now, &memory, &mut out)
+                .unwrap();
+        assert_eq!(
+            finality.source_height,
+            expected.event.locator().source_height
+        );
+        assert_eq!(finality.block_hash, expected.event.locator().block_hash);
         assert_eq!(event.into_detached(), expected.event);
         assert_eq!(out.checkpoints(), expected.checkpoints);
         assert_eq!(input.headers[0].as_ptr(), original);

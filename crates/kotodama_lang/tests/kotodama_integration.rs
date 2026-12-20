@@ -1,4 +1,6 @@
 //! Consolidated integration-test harness for Kotodama language coverage.
+#[path = "../../iroha_data_model/tests/fixtures/abi_v1_hash.rs"]
+mod abi_v1_fixture;
 #[path = "baseline_v1_corpus.rs"]
 mod baseline_v1_corpus;
 #[path = "branded_declarations.rs"]

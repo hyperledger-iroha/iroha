@@ -654,6 +654,35 @@ class AnalyzeTests(unittest.TestCase):
                 expected = "invalid-requested-fault-kinds" if requested is None else "missing-requested-fault-kinds"
                 self.assertEqual([entry["kind"] for entry in verdict["harness"]], [expected])
 
+    def test_timed_lane_soak_needs_successful_retirement_recreation_and_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.write_run(root, conflicting=False)
+            record = json.loads((root / "run.json").read_text())
+            record.update(source=logs.LANE_SOAK_SOURCE, faults=["restart"])
+            (root / "run.json").write_text(json.dumps(record))
+            timeline = json.loads((root / "timeline.json").read_text())
+            timeline["windows"][0]["kind"] = "restart"
+            timeline["boots"][0]["ended"] = "stopped"
+            (root / "timeline.json").write_text(json.dumps(timeline))
+            lifecycle = {
+                "closing": 60, "anchor_freshness": 64, "retired_at": 125, "created_at": 129,
+                "active_from": 131, "merged_at": 132, "original": "12" * 32, "replacement": "34" * 32,
+            }
+            for change in (None, {"retired_at": 124}, {"created_at": 125}, {"active_from": 130},
+                           {"merged_at": 131}, {"replacement": "12" * 32}, {"original": ""}):
+                with self.subTest(change=change):
+                    if change:
+                        (root / "lifecycle.json").write_text(json.dumps({**lifecycle, **change}))
+                    self.assertEqual(soak.main(["--analyze", str(root)]), soak.EXIT_VIOLATION)
+                    verdict = json.loads((root / "verdict.json").read_text())
+                    self.assertEqual([row["kind"] for row in verdict["harness"]], ["lane-lifecycle-incomplete"])
+            (root / "lifecycle.json").write_text(json.dumps(lifecycle))
+            self.assertEqual(soak.main(["--analyze", str(root)]), soak.EXIT_OK)
+            verdict = json.loads((root / "verdict.json").read_text())
+            self.assertEqual(verdict["run"]["lane_lifecycle"], lifecycle)
+            self.assertEqual(verdict["timeline"]["kills"], 0)
+
     def test_a_clean_run_passes_and_a_conflicting_commit_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

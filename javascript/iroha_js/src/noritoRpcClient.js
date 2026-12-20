@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import { decodeTypedToriiErrorEnvelope } from "./toriiErrorEnvelope.js";
+import { awaitWithSignal, emitTransportTelemetry, scheduleTransportTimeout } from "./transportGuards.js";
 
 function isSecureProtocol(protocol) {
   const normalized = typeof protocol === "string" ? protocol.toLowerCase() : "";
@@ -314,7 +315,7 @@ export class NoritoRpcClient {
       );
     }
     if (hasCredentials && this.#allowInsecure && !isSecureProtocol(protocol)) {
-      this.#emitInsecureTransportTelemetry({
+      emitTransportTelemetry(this.#insecureTelemetryHook, {
         client: "norito-rpc",
         method,
         hasCredentials: true,
@@ -332,45 +333,41 @@ export class NoritoRpcClient {
       options.timeoutMs === undefined || options.timeoutMs === null
         ? this.#timeoutMs
         : normalizeTimeout(options.timeoutMs, "options.timeoutMs");
-    const response = await this.#fetchWithTimeout(
-      urlObj.toString(),
-      { method, headers, body, redirect: "error" },
-      timeout,
-      options.signal,
-    );
-    if (response.status < 200 || response.status >= 300) {
-      const { text, envelope } = await readErrorBody(response);
-      throw new NoritoRpcError(response.status, text, envelope);
-    }
-    const buffer = await response.arrayBuffer();
-    return new Uint8Array(buffer);
-  }
-
-  async #fetchWithTimeout(url, init, timeoutMs, externalSignal) {
-    if (timeoutMs == null) {
-      const finalInit =
-        externalSignal == null ? init : { ...init, signal: externalSignal };
-      return Reflect.apply(this.#fetch, undefined, [url, finalInit]);
-    }
-    const abortController = new AbortController();
-    const signal = combineAbortSignals(externalSignal, abortController.signal);
-    const finalInit = { ...init, signal };
-    const timer = setTimeout(() => abortController.abort(), timeoutMs);
+    const caller = options.signal;
+    caller?.throwIfAborted();
+    const controller = timeout === null ? null : new AbortController();
+    const signal = controller && caller
+      ? AbortSignal.any([caller, controller.signal])
+      : controller?.signal ?? caller;
+    // A single deadline covers headers and consumption of either body. Never
+    // resend a binary request when its outcome is unknown.
+    // A zero delay still allows completion in the current event-loop turn.
+    const deadline = timeout > 0 ? performance.now() + timeout : null;
+    const checkDeadline = () => {
+      if (deadline !== null && performance.now() >= deadline) controller.abort();
+      signal?.throwIfAborted();
+    };
+    const cancelDeadline = controller
+      ? scheduleTransportTimeout(() => controller.abort(), timeout)
+      : undefined;
     try {
-      return await Reflect.apply(this.#fetch, undefined, [url, finalInit]);
+      const init = { method, headers, body, redirect: "error" };
+      if (signal) init.signal = signal;
+      const pending = Reflect.apply(this.#fetch, undefined, [urlObj.toString(), init]);
+      const response = await awaitWithSignal(pending, signal);
+      checkDeadline();
+      if (response.status < 200 || response.status >= 300) {
+        const { text, envelope } = await awaitWithSignal(readErrorBody(response), signal);
+        throw new NoritoRpcError(response.status, text, envelope);
+      }
+      const buffer = await awaitWithSignal(response.arrayBuffer(), signal);
+      checkDeadline();
+      return new Uint8Array(buffer);
+    } catch (error) {
+      checkDeadline();
+      throw error;
     } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  #emitInsecureTransportTelemetry(event) {
-    if (this.#insecureTelemetryHook === null) {
-      return;
-    }
-    try {
-      this.#insecureTelemetryHook({ ...event, timestampMs: Date.now() });
-    } catch {
-      // Telemetry must never interrupt the call path.
+      cancelDeadline?.();
     }
   }
 }
@@ -505,34 +502,4 @@ async function readErrorBody(response) {
         ? null
         : { code: decoded.code, message: decoded.message, details: decoded.details },
   };
-}
-
-function combineAbortSignals(a, b) {
-  if (!a) {
-    return b;
-  }
-  if (!b) {
-    return a;
-  }
-  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function") {
-    return AbortSignal.any([a, b]);
-  }
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  if (a.aborted || b.aborted) {
-    controller.abort();
-  } else {
-    const opts = { once: true };
-    a.addEventListener("abort", abort, opts);
-    b.addEventListener("abort", abort, opts);
-    controller.signal.addEventListener(
-      "abort",
-      () => {
-        a.removeEventListener("abort", abort);
-        b.removeEventListener("abort", abort);
-      },
-      { once: true },
-    );
-  }
-  return controller.signal;
 }

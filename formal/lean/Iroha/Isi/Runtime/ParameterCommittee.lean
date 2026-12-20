@@ -25,9 +25,11 @@ structure Transition where
 structure Validator where
   /-- The row is stored under its own lane and account. -/
   keyed : Bool
+  lane : Nat
   owner : AccountId
   peer : Nat
-  stake : Nat
+  /-- Positive custody includes locked pending principal. A missing row projects to zero. -/
+  held : Nat
 
 structure State where
   height : Nat
@@ -50,7 +52,7 @@ structure Command where
   transition : Nat
 
 def owns (s : State) (a : AccountId) (peer : Nat) : Bool :=
-  s.validators.any fun v => v.keyed && v.owner == a && v.peer == peer && v.stake != 0
+  s.validators.any fun v => v.keyed && v.lane == 0 && v.owner == a && v.peer == peer && v.held != 0
 
 /-- `pending_committee_transition`. -/
 def pending (e : Env) (c : Command) (s : State) : Guards :=
@@ -62,6 +64,7 @@ def pending (e : Env) (c : Command) (s : State) : Guards :=
 def prepareGuards (e : Env) (a : AccountId) (c : Command) (k : Credentials) (s : State) : Guards :=
   pending e c s ++
   [((s.transitions c.target).all (fun t => t.credentials.isNone && t.readiness.isEmpty), .alreadyExists),
+   (s.authorization.any (fun x => decide (s.height + 1 < x.2)), .policy),
    ((s.transitions c.target).all (fun t => t.committee.any (owns s a)), .unauthorized),
    ((s.beacons k.session).isSome, .notFound), (s.beacons k.session == some false, .policy),
    ((s.transitions c.target).all (fun t => e.progress s.beacons { t with credentials := some k }), .verification)]
@@ -113,29 +116,37 @@ theorem pending_found {e c} {s : State} (h : ∀ g ∈ pending e c s, g.1 = true
     exact ⟨t, rfl, h4.2, h4.1⟩
 
 theorem owns_spec {s : State} {a : AccountId} {p : Nat} (h : owns s a p = true) :
-    ∃ v ∈ s.validators, v.owner = a ∧ v.peer = p ∧ v.stake ≠ 0 := by
+    ∃ v ∈ s.validators, v.lane = 0 ∧ v.owner = a ∧ v.peer = p ∧ v.held ≠ 0 := by
   simp only [owns, List.any_eq_true, Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq] at h
-  obtain ⟨v, hv, ⟨⟨⟨_, h1⟩, h2⟩, h3⟩⟩ := h
-  exact ⟨v, hv, h1, h2, h3⟩
+  obtain ⟨v, hv, ⟨⟨⟨⟨_, h0⟩, h1⟩, h2⟩, h3⟩⟩ := h
+  exact ⟨v, hv, h0, h1, h2, h3⟩
 
 /-- The credentials come from a staked owner of some target validator. -/
 theorem prepareCredentials_authority {e a c k} {w w' : World State}
     (h : (prepareCredentials e a c k).run w = .ok ((), w')) :
     ∃ t p, w.fam.transitions c.target = some t ∧ p ∈ t.committee ∧
-      ∃ v ∈ w.fam.validators, v.owner = a ∧ v.peer = p ∧ v.stake ≠ 0 := by
+      ∃ v ∈ w.fam.validators, v.lane = 0 ∧ v.owner = a ∧ v.peer = p ∧ v.held ≠ 0 := by
   obtain ⟨g, _⟩ := (prepareCredentials_ok ..).1 h
   simp only [prepareGuards, List.forall_mem_append, List.forall_mem_cons] at g
   obtain ⟨t, ht, _, _⟩ := pending_found g.1
-  have o := g.2.2.1
+  have o := g.2.2.2.1
   simp only [ht, Option.all_some, List.any_eq_true] at o
   obtain ⟨p, hp, hw⟩ := o
   exact ⟨t, p, ht, hp, owns_spec hw⟩
+
+/-- The final response block is reserved for seats that observed the published credentials. -/
+theorem prepareCredentials_response_block {e a c k} {w w' : World State}
+    (h : (prepareCredentials e a c k).run w = .ok ((), w')) :
+    ∃ heights, w.fam.authorization = some heights ∧ w.fam.height + 1 < heights.2 := by
+  obtain ⟨g, _⟩ := (prepareCredentials_ok ..).1 h
+  simp only [prepareGuards, List.forall_mem_append, List.forall_mem_cons] at g
+  simpa [Option.any_eq_true] using g.2.2.1
 
 /-- A seat is admitted only by the staked owner of exactly that seat's validator. -/
 theorem admitSeat_authority {e a c seat proof} {w w' : World State}
     (h : (admitSeat e a c seat proof).run w = .ok ((), w')) :
     ∃ t p, w.fam.transitions c.target = some t ∧ t.committee[seat]? = some p ∧
-      ∃ v ∈ w.fam.validators, v.owner = a ∧ v.peer = p ∧ v.stake ≠ 0 := by
+      ∃ v ∈ w.fam.validators, v.lane = 0 ∧ v.owner = a ∧ v.peer = p ∧ v.held ≠ 0 := by
   obtain ⟨g, _⟩ := (admitSeat_ok ..).1 h
   simp only [seatGuards, List.forall_mem_append, List.forall_mem_cons] at g
   obtain ⟨t, ht, _, _⟩ := pending_found g.1
@@ -251,13 +262,14 @@ theorem admitSeat_counted {e a c seat proof} {w w' : World State} (u : Counted w
 isi "iroha.set_parameter" / "Custom.ValidatorCommittee.PrepareCredentials" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for SetParameter {",
     "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn apply_validator_committee_operation(",
+    "crates/iroha_core/src/state/validator_committee.rs::fn credential_window_open(",
     "crates/iroha_core/src/state/validator_committee.rs::fn pending_committee_transition(",
     "crates/iroha_core/src/state/validator_committee.rs::fn owns_validator("]
   model := prepareCredentials
   characterization := [prepareCredentials_ok]
   effects := [prepareCredentials_within]
   authority := [prepareCredentials_authority]
-  invariant := [prepareCredentials_once, prepareCredentials_counted]
+  invariant := [prepareCredentials_once, prepareCredentials_counted, prepareCredentials_response_block]
 
 isi "iroha.set_parameter" / "Custom.ValidatorCommittee.AdmitSeat" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for SetParameter {",

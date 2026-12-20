@@ -98,8 +98,7 @@ pub fn validate_final_policy(
     world: &impl WorldReadOnly,
     committed_height: u64,
 ) -> Result<(), ExecutionAttemptError<PolicyCoherenceError>> {
-    let parameters = world.parameters();
-    let after_next_cap = parameters.sumeragi().max_block_bytes();
+    let after_next_cap = world.parameters().sumeragi().max_block_bytes();
     let next_height = committed_height
         .checked_add(1)
         .ok_or(PolicyCoherenceError::HeightOverflow { committed_height })?;
@@ -109,35 +108,7 @@ pub fn validate_final_policy(
     } else {
         scheduled_cap(world, next_height)?
     };
-    let protocol_key = iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new(
-        iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
-    );
-    let private_policy = crate::private_settlement::policy::read(
-        parameters,
-        world.privacy_protocol_policies().get(&protocol_key),
-        committed_height,
-    )
-    .map_err(|error| error.map_rejection(|_| PolicyCoherenceError::PrivateSettlementPolicy))?;
-    validate_successor_resource_limits(
-        committed_height,
-        parameters.transaction().max_tx_bytes(),
-        parameters.transaction().max_signatures(),
-        next_cap,
-        after_next_cap,
-        world.privacy_consensus_policy(),
-        parameters
-            .custom()
-            .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id())
-            .then_some(&private_policy),
-        world
-            .private_settlement_staged_locks()
-            .iter()
-            .next()
-            .is_some(),
-    )
-    .map_err(PolicyCoherenceError::from)?;
-    validate_executed_wire(world, committed_height, [next_cap, after_next_cap])?;
-    Ok(())
+    validate_policy_with_caps(world, committed_height, next_cap, after_next_cap)
 }
 
 #[cfg(test)]
@@ -148,8 +119,7 @@ pub fn validate_restored_policy(
     world: &impl WorldReadOnly,
     committed_height: u64,
 ) -> Result<(), ExecutionAttemptError<PolicyCoherenceError>> {
-    let parameters = world.parameters();
-    let parameter_cap = parameters.sumeragi().max_block_bytes();
+    let parameter_cap = world.parameters().sumeragi().max_block_bytes();
     let (next, after_next) = if committed_height == 0 {
         // A pre-genesis snapshot has no certified schedule. Its own full parameters
         // govern bootstrap; no local runtime settings participate in this check.
@@ -172,6 +142,18 @@ pub fn validate_restored_policy(
         }
         (scheduled_cap(world, next_height)?, after_cap)
     };
+    validate_policy_with_caps(world, committed_height, next, after_next)
+}
+
+/// Publication and restore authenticate the schedule differently. Apply identical
+/// transaction, signer and private-obligation limits from the same World version.
+fn validate_policy_with_caps(
+    world: &impl WorldReadOnly,
+    committed_height: u64,
+    next: NonZeroU32,
+    after_next: NonZeroU32,
+) -> Result<(), ExecutionAttemptError<PolicyCoherenceError>> {
+    let parameters = world.parameters();
     let protocol_key = iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new(
         iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
     );

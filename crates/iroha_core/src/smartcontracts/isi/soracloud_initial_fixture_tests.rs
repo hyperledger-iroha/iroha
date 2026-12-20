@@ -235,6 +235,8 @@ fn initial_soracloud_business_world(
             .header();
         let mut block = seed_state.block(header);
         let mut transaction = block.transaction();
+        // The fixture executes as Alice without submitting her first signed transaction.
+        record_signer(&mut transaction, &ALICE_KEYPAIR);
         seed_domain_name_lease_tx(&mut transaction, &SAMPLE_GENESIS_ACCOUNT_ID, &wonderland);
         insert_active_public_lane_validator(&mut transaction, ALICE_ID.clone(), 1_000);
         assert!(transaction.world.parameters().crypto_policy().is_none());
@@ -249,11 +251,20 @@ fn initial_soracloud_business_world(
 // Start from policy-free business fixture rows. Signed genesis owns both the initial crypto
 // policy and the Soracloud permission; the separate component fixture remains unauthenticated.
 fn state_with_initial_soracloud_permission(kura: &Arc<Kura>) -> Result<Arc<State>, eyre::Report> {
+    state_with_initial_soracloud_permission_on_chain(
+        kura,
+        iroha_model_base::chain::ChainId::from("00000000-0000-0000-0000-000000000000"),
+    )
+}
+
+fn state_with_initial_soracloud_permission_on_chain(
+    kura: &Arc<Kura>,
+    chain_id: iroha_model_base::chain::ChainId,
+) -> Result<Arc<State>, eyre::Report> {
     use crate::sumeragi::{
         startup,
         test_chain::{CertifiedTestChain, TestChainConfig},
     };
-    let chain_id = iroha_model_base::chain::ChainId::from("00000000-0000-0000-0000-000000000000");
     let world = initial_soracloud_business_world(kura, &chain_id)?;
     let mut config = TestChainConfig::new(world, 0);
     config.chain_id = chain_id;
@@ -386,7 +397,7 @@ fn soracloud_permission_rejects_ungranted_taira_testnet_authority() -> Result<()
     let kura = Kura::blank_kura_for_testing();
     let state = state_with_soracloud_permission_on_chain(
         &kura,
-        iroha_model_base::chain::ChainId::from(TAIRA_TESTNET_CHAIN_ID),
+        iroha_model_base::chain::ChainId::from(TAIRA_CHAIN_ID),
     )?;
     let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
         .as_ref()
@@ -543,18 +554,9 @@ fn soracloud_active_validator_authority_rejects_mismatched_public_lane_validator
     );
     Ok(())
 }
-/// The key of a sample validator account. An ID no longer holds its key, so
-/// the fixtures keep the sample key pairs that made `ALICE_ID` and `BOB_ID`.
+/// Resolve the key from the same sample registry that created the validator account.
 fn sample_validator_key(account: &AccountId) -> iroha_crypto::PublicKey {
-    [
-        &*iroha_test_samples::ALICE_KEYPAIR,
-        &*iroha_test_samples::BOB_KEYPAIR,
-    ]
-    .into_iter()
-    .map(iroha_crypto::KeyPair::public_key)
-    .find(|key| AccountId::new((*key).clone()) == *account)
-    .expect("a sample validator account")
-    .clone()
+    iroha_test_samples::sample_account_key(account).expect("a sample validator account")
 }
 fn insert_active_public_lane_validator(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -584,6 +586,7 @@ fn insert_active_public_lane_validator(
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
             staker: validator,
+            lots: [(1, bonded.clone())].into(),
             bonded,
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -652,6 +655,7 @@ fn insert_active_public_lane_validator_on_lane(
             lane_id,
             validator: validator.clone(),
             staker: validator,
+            lots: [(1, bonded.clone())].into(),
             bonded,
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -962,18 +966,35 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
         1,
         BOB_ID.clone(),
     );
-    let bob_other_placement = sample_inrou_service_placement_record_for(
+    let other_lease_start = stx
+        .world
+        .soracloud_service_deployments
+        .get(&other_name)
+        .and_then(|deployment| deployment.service_lease.as_ref())
+        .expect("assigned hosted-service lease")
+        .lease_started_height;
+    let mut bob_other_placement = sample_inrou_service_placement_record_for(
         other_name.clone(),
         other_version,
         &bob_other_runtime,
     );
-    stx.world.soracloud_inrou_service_placements.insert(
-        (
-            bob_other_placement.service_name.as_ref().to_owned(),
-            bob_other_placement.service_version.clone(),
-        ),
-        bob_other_placement,
-    );
+    let bob_placement_key = (other_name.as_ref().to_owned(), other_version.to_owned());
+    bob_other_placement.placements[0].lease_started_height = other_lease_start
+        .checked_sub(1)
+        .expect("deployment follows genesis");
+    stx.world
+        .soracloud_inrou_service_placements
+        .insert(bob_placement_key.clone(), bob_other_placement);
+    let stale_lease_error =
+        require_soracloud_service_runtime_authority(&BOB_ID, &other_name, other_version, &stx)
+            .expect_err("the same host and revision on a prior lease must not grant authority");
+    assert_invariant_contains(&stale_lease_error, "belongs to a different lease");
+    stx.world
+        .soracloud_inrou_service_placements
+        .get_mut(&bob_placement_key)
+        .expect("Bob placement")
+        .placements[0]
+        .lease_started_height = other_lease_start;
     assert_eq!(
         require_soracloud_service_runtime_authority(&ALICE_ID, &victim_name, victim_version, &stx,)?,
         SoracloudServiceRuntimeAuthority::Manager
@@ -982,7 +1003,6 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
         require_soracloud_service_runtime_authority(&BOB_ID, &other_name, other_version, &stx,)?,
         SoracloudServiceRuntimeAuthority::AssignedValidator
     );
-    let bob_placement_key = (other_name.as_ref().to_owned(), other_version.to_owned());
     stx.world
         .soracloud_inrou_service_placements
         .get_mut(&bob_placement_key)

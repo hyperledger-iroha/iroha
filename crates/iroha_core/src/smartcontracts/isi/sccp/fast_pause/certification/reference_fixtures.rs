@@ -442,7 +442,7 @@ fn expected(row: &Value) -> Value {
             let eligibility = parliament_iface::pause_eligibility(&*tx.world, &panel, T0).is_ok();
             drop(tx);
             let draw = parliament_iface::pause_draw(&block.world, [1; 32], 1, [2; 32], 9).is_ok();
-            json!({"draw_available":draw,"eligibility_available":eligibility,"binding_ballot_available":(parliament_iface::parliament_binding_ballot_available())})
+            json!({"draw_available":draw,"eligibility_available":eligibility,"binding_ballot_available":(parliament_iface::parliament_binding_ballot_available(&block.world).unwrap())})
         }
         other => panic!("unknown category {other}"),
     }

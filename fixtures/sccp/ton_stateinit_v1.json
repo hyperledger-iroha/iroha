@@ -7,10 +7,10 @@
       "hash": "70545573680bacd06963ff18333a2fa5ace688320d2693faceada230f98df62d"
     },
     "minter": {
-      "bits": 105552,
+      "bits": 105568,
       "cells": 176,
       "depth": 15,
-      "hash": "f0184d73e7da6e89b3fd0cc25adfcf229d847f2190022ab09ddd7b76ed2116de"
+      "hash": "6276dc401b84288ca437cd1da82ac3e2ffe1d643a432107840f69775a59bccca"
     },
     "wallet": {
       "bits": 11659,
@@ -29,14 +29,14 @@
   "vectors": [
     {
       "address": {
-        "account_id": "3b288a6cd8bfdb899233f0e21d2f4fbb2d2bb36b0d80a70611bee5ca97786614",
-        "raw": "0:3b288a6cd8bfdb899233f0e21d2f4fbb2d2bb36b0d80a70611bee5ca97786614",
+        "account_id": "647655a33053137fca47febf32e4b9ef9d84db55fa50a9415ba8cd271a755737",
+        "raw": "0:647655a33053137fca47febf32e4b9ef9d84db55fa50a9415ba8cd271a755737",
         "workchain": 0
       },
       "children": {
-        "bucket_0_account_id": "89223b05c00a9f8bcfb2b8a91d3fb76f0fdc0f5b552c4f4f82f47b164c6c40d8",
-        "bucket_1_account_id": "4d8e604ba7b3b2a4a7e795cef1f54988a3ee01cc2feee0a635b5076e45d0aad5",
-        "wallet_account_id": "7cf44f153cc977e62e5426d666cc9f8b4c5eeea84ece5e3a2f503db8b2b6cf3b",
+        "bucket_0_account_id": "dd297d03e40e624069b8016e8bd2a3c8ca078d9f8f353c6ee80b5d15bdf7afd1",
+        "bucket_1_account_id": "e4793604d05c61c75a625ad46ea9f0c8a85aa1409805741f29cf69835697e483",
+        "wallet_account_id": "17062bdea271d196b76e0ecf05c3c763169d2c973332dc8598632757e8bd4b9b",
         "wallet_owner": "0:abababababababababababababababababababababababababababababababab"
       },
       "committee": "n4",
@@ -136,19 +136,19 @@
       },
       "q": 3,
       "route_revision": 1,
-      "state_init_hash": "3b288a6cd8bfdb899233f0e21d2f4fbb2d2bb36b0d80a70611bee5ca97786614",
+      "state_init_hash": "647655a33053137fca47febf32e4b9ef9d84db55fa50a9415ba8cd271a755737",
       "taira_network_id": "1111111111111111111111111111111111111111111111111111111111111111"
     },
     {
       "address": {
-        "account_id": "c033c1a1d39a7ea9226cc107780e649ba1bee511ddadfbcc58296c50655a7f71",
-        "raw": "0:c033c1a1d39a7ea9226cc107780e649ba1bee511ddadfbcc58296c50655a7f71",
+        "account_id": "354f0e7991b76697ea55f5b5016f4143deb843a86ca9c851b445b8e2df54d226",
+        "raw": "0:354f0e7991b76697ea55f5b5016f4143deb843a86ca9c851b445b8e2df54d226",
         "workchain": 0
       },
       "children": {
-        "bucket_0_account_id": "a638c8cebec7d89c2ae2db2c209d2b96d7464db88427280654b3ef4d09c44665",
-        "bucket_1_account_id": "00cdacdcd90813c1dd3deff9f2ca2bcb0e7b1a12cde0b18efbaf9d6bbf0e1b6f",
-        "wallet_account_id": "95f66d6452b568b2edad15e999f141cfeeaf3f512a27dc95fd1917e27e2c5100",
+        "bucket_0_account_id": "b47e1e6b2d638be24699b4c4c6e7da2b51c5d8ef6cf02ca6c37d3e27b815e1b2",
+        "bucket_1_account_id": "f3ad0dc49c49b94559adc835de587a9019c9ae294b95e7e4673d368802e7f767",
+        "wallet_account_id": "bbc8ebf9723a4e7cc441a64fcf8348c2ac4ea82a6dde503dea2ba99ca6a75973",
         "wallet_owner": "0:abababababababababababababababababababababababababababababababab"
       },
       "committee": "n31",
@@ -401,19 +401,19 @@
       },
       "q": 21,
       "route_revision": 2,
-      "state_init_hash": "c033c1a1d39a7ea9226cc107780e649ba1bee511ddadfbcc58296c50655a7f71",
+      "state_init_hash": "354f0e7991b76697ea55f5b5016f4143deb843a86ca9c851b445b8e2df54d226",
       "taira_network_id": "1111111111111111111111111111111111111111111111111111111111111111"
     },
     {
       "address": {
-        "account_id": "8b6aa35461bc3c76dfe8d0dcae09820858bf7ba0591dec7e5706f7a942e8841f",
-        "raw": "0:8b6aa35461bc3c76dfe8d0dcae09820858bf7ba0591dec7e5706f7a942e8841f",
+        "account_id": "687bd9fac1d7759bd6324acd41290f39d632579361caa717b2c3b5eb9c842e50",
+        "raw": "0:687bd9fac1d7759bd6324acd41290f39d632579361caa717b2c3b5eb9c842e50",
         "workchain": 0
       },
       "children": {
-        "bucket_0_account_id": "0af6dc4aeaef45a0e7ed87d40702946b8d079a0990f9532cb319afe1d681315d",
-        "bucket_1_account_id": "c927536f86ac8c57d635f857afd5a850f60d26ad223a3155ba040a618569ce2b",
-        "wallet_account_id": "410d1c73039582f9bcf4d0a3b4870be32c2e3c64e950612d61e6cc3757dc5af8",
+        "bucket_0_account_id": "1ae418805f112c8e1bf37f794daa321467b247206a0494f1c7f1fb2da60956c1",
+        "bucket_1_account_id": "a3e63efa0d5047848ecd760d8bf40134da9a408f20d52f5ad81e95890f634003",
+        "wallet_account_id": "a0481b5e0f590afbbc29f896363dc7b168ff8f373d72c116f0325ddc6581c46c",
         "wallet_owner": "0:abababababababababababababababababababababababababababababababab"
       },
       "committee": "n4",
@@ -513,7 +513,7 @@
       },
       "q": 3,
       "route_revision": 1,
-      "state_init_hash": "8b6aa35461bc3c76dfe8d0dcae09820858bf7ba0591dec7e5706f7a942e8841f",
+      "state_init_hash": "687bd9fac1d7759bd6324acd41290f39d632579361caa717b2c3b5eb9c842e50",
       "taira_network_id": "1111111111111111111111111111111111111111111111111111111111111111"
     }
   ]

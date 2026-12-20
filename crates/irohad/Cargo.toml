@@ -125,7 +125,6 @@ iroha_musubi_service = { workspace = true }
 iroha_operation_journal = { workspace = true }
 iroha_storage_client = { workspace = true }
 iroha_core = { workspace = true, default-features = false }
-iroha_core_zk = { workspace = true, default-features = false }
 iroha_logger = { workspace = true }
 iroha_futures = { workspace = true }
 iroha_panic_hook = { workspace = true }
@@ -177,6 +176,7 @@ tempfile = { workspace = true }
 iroha_executor_data_model = { workspace = true }
 
 [dev-dependencies]
+iroha_core_zk = { workspace = true, default-features = false }
 iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
 iroha_service_model = { workspace = true }
 iroha_deploy = { workspace = true }

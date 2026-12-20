@@ -1199,7 +1199,7 @@ fn accept_existing(
     context: bool,
 ) -> io::Result<()> {
     packed::verify_original(directory, &mut file, original, context)?;
-    directory.sync_all()?;
+    iroha_fs::sync_file(directory)?;
     remove_matching_stage(directory, staged, original, context)
 }
 /// Publish `stored`, the stored form of `original`, under `target`.
@@ -1240,7 +1240,8 @@ fn publish_stored(
     if file.metadata()?.len() != stored.len() as u64 {
         return Err(io::Error::other("native context stored length differs"));
     }
-    file.sync_all()?;
+    // The directory sync after the rename makes the contents and the name durable together.
+    iroha_fs::sync_file_before_rename(&file)?;
     #[cfg(test)]
     process_crash::observe(target, process_crash::Boundary::StageSynced);
     // The path must still name the original open descriptor before publication.
@@ -1287,7 +1288,7 @@ fn publish_stored(
         }
         Err(error) => return Err(error.into()),
     };
-    directory.sync_all()?;
+    iroha_fs::sync_file(directory)?;
     #[cfg(test)]
     process_crash::observe(target, process_crash::Boundary::CanonicalSynced);
     if !stage_retired {
@@ -1339,7 +1340,7 @@ fn remove_matching_stage(
     packed::verify_original(directory, &mut file, original, context)?;
     verify_named_file(directory, name, &file)?;
     rustix::fs::unlinkat(directory, name, AtFlags::empty())?;
-    directory.sync_all()
+    iroha_fs::sync_file(directory)
 }
 #[cfg(not(any(unix, windows)))]
 fn open_directory(_store_root: &Path, _create: bool) -> io::Result<(File, File)> {

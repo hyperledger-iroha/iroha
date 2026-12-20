@@ -1,4 +1,4 @@
-//! Real transaction binding admission must fund graph bytes after both controls.
+//! Transaction binding admission must fund both decoder controls before returning the UID.
 use super::*;
 use crate::smartcontracts::isi::sccp::test_support::{authority, blank_state, header};
 use iroha_data_model::asset::uid::AssetUidDailyWindowV1;
@@ -98,10 +98,34 @@ fn sccp_binding_graph_capacity_preserves_original_refusal_before_uid_escape() {
     drop(tx);
     let tx = block.transaction();
     let retry_baseline = budget.reserved_bytes();
-    assert_eq!(
-        member_policy_with_owner(&*tx.world, &definition, &account, Some(&tx.world)).unwrap(),
-        Some(policy)
-    );
+    {
+        let decoded = member_policy_with_owner(&*tx.world, &definition, &account, &tx.world)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.asset_definition_id, policy.asset_definition_id);
+        assert_eq!(decoded.uid, policy.uid);
+        assert_eq!(decoded.revision, policy.revision);
+        assert_eq!(decoded.daily_window, policy.daily_window);
+        assert_eq!(
+            decoded.holding_limit.as_ref().map(|q| q.get()),
+            policy.holding_limit.as_ref()
+        );
+        assert_eq!(
+            decoded.daily_spend_limit.as_ref().map(|q| q.get()),
+            policy.daily_spend_limit.as_ref()
+        );
+        assert_eq!(
+            decoded.daily_outgoing_limit.as_ref().map(|q| q.get()),
+            policy.daily_outgoing_limit.as_ref()
+        );
+        assert!(
+            decoded
+                .members()
+                .map(AssetId::account)
+                .eq(policy.accounts.iter())
+        );
+        assert!(budget.reserved_bytes() > retry_baseline);
+    }
     assert!(!tx.is_execution_deferred());
     assert_eq!(budget.reserved_bytes(), retry_baseline);
     assert_eq!(

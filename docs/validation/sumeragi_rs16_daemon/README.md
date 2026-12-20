@@ -24,12 +24,14 @@ result. In a separate network the observer recovered eight successive 17,925-byt
 payloads. Nearest-rank p95 was 406.404 ms. Peak sampled daemon RSS was
 3,946,676,224 bytes and the longest sampling gap was 259 ms.
 
-The retained transcripts contain the certified expectations, held-prefix byte
-cutoffs and corresponding lines from the original observer logs. Replay either
-trace from the repository root with `python3 -B scripts/formal/sumeragi_daemon_replay.py
---transcript <path>`. Lean checked all nine acquisitions from both the full and
-retained transcripts. [Last-row transcript](frozen_last_row.txt) ·
-[Eight-repair transcript](frozen_eight_repairs.txt)
+The [last-row excerpt](frozen_last_row.txt) and [eight-repair excerpt](frozen_eight_repairs.txt)
+retain the certified expectations, held-prefix byte cutoffs and observer log
+lines. Lean checked all nine acquisitions on the frozen snapshot. The excerpts
+omit the libtest terminals required for a fresh replay. For a new daemon run,
+pass the complete single-test `--show-output` log to
+`python3 -B scripts/formal/sumeragi_daemon_replay.py --transcript <path>`.
+Running the script without arguments replays the separate
+[release-profile measurements](optimized_measurement.json).
 
 The first frozen cold-voter sweep passed at 4, 7, 10, 13 and 16 validators.
 At 19, 22 and 25, surviving peers logged verified height-2 payloads. Their

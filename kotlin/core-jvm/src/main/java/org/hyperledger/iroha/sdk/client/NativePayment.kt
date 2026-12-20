@@ -5,6 +5,7 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 
 /**
@@ -182,13 +183,29 @@ class NativePaymentOperation private constructor(private val owner: NativePaymen
 
 /** Standard Future cancellation ends managed observation; accepted native workers retain all custody until teardown. */
 private class PaymentFuture(private val call: NativePaymentOwner) : CompletableFuture<NativePaymentOutcome>() {
+    // CompletableFuture runs dependent callbacks inline, including callbacks that
+    // drain the wait executor. Claim completion and notify Rust before publishing
+    // cancellation. No lock is held while running application callbacks.
+    private val claimed = AtomicBoolean()
+
     override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
-        val accepted = super.cancel(false)
-        if (accepted) call.cancel()
-        return accepted
+        if (!claimed.compareAndSet(false, true)) return isCancelled
+        try {
+            call.cancel()
+        } finally {
+            super.cancel(false)
+        }
+        return isCancelled
     }
-    fun deliver(outcome: NativePaymentOutcome) { if (!super.complete(outcome)) outcome.close() }
-    fun fail(failure: Throwable) { super.completeExceptionally(failure) }
+
+    fun deliver(outcome: NativePaymentOutcome) {
+        if (!claimed.compareAndSet(false, true) || !super.complete(outcome)) outcome.close()
+    }
+
+    fun fail(failure: Throwable) {
+        if (claimed.compareAndSet(false, true)) super.completeExceptionally(failure)
+    }
+
     override fun complete(value: NativePaymentOutcome): Boolean = false
     override fun completeExceptionally(ex: Throwable): Boolean = false
     override fun obtrudeValue(value: NativePaymentOutcome) { throw UnsupportedOperationException("Native payment completion is owned by Rust") }

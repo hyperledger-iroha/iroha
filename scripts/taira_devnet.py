@@ -11,7 +11,7 @@ signed ``iroha tx ping`` submission followed by the typed transaction-status
 waiter.
 The generated profile enables the sole first-release Inrou backend, one
 PortableVM per validator, with four canonical same-host identities. ``up`` is
-therefore intentionally available only on a qualified Linux AArch64/KVM host;
+therefore intentionally available only on a qualified Linux x86_64/KVM host;
 the daemon remains authoritative for the complete identity, immutable runtime
 closure, namespace, cgroup, QMP, and firewall preflight.
 The required ``--inrou-canary-dir`` stages operator-supplied guest assets with
@@ -176,7 +176,8 @@ TAIRA_INROU_EGRESS_MAX_BYTES_PER_MINUTE = 100 * 1024 * 1024
 INROU_CANARY_CONTAINER_FILE = "container_manifest.json"
 INROU_CANARY_SERVICE_FILE = "service_manifest.json"
 INROU_CANARY_BUNDLE_FILE = "bundle.tgz"
-INROU_CANARY_GUEST_DIRECTORY = Path("inrou") / "aarch64"
+INROU_CANARY_GUEST_ISA = "x86_64"
+INROU_CANARY_GUEST_DIRECTORY = Path("inrou") / INROU_CANARY_GUEST_ISA
 INROU_CANARY_GUEST_FILES = ("vmlinux", "rootfs.ext4", "initrd.img")
 INROU_CANARY_INPUT_SNAPSHOT_DIRECTORY = Path("taira-inrou-input")
 INROU_GUEST_QUALIFICATION_FILE = "inrou_guest_qualification.json"
@@ -200,7 +201,7 @@ INROU_STAGE_GUEST_PAYLOAD = Path("payloads") / "guest"
 INROU_STAGE_DISCOVERY_PAYLOAD = Path("payloads") / "discovery"
 INROU_STAGE_DISCOVERY_DOCUMENT = INROU_STAGE_DISCOVERY_PAYLOAD / "index.json"
 INROU_STAGE_BUNDLE_MANIFEST = Path("manifests") / "bundle.to"
-INROU_STAGE_GUEST_MANIFEST = Path("manifests") / "aarch64.to"
+INROU_STAGE_GUEST_MANIFEST = Path("manifests") / f"{INROU_CANARY_GUEST_ISA}.to"
 INROU_STAGE_DISCOVERY_MANIFEST = Path("manifests") / "discovery.to"
 MAX_INROU_STAGE_RECEIPT_BYTES = 64 * 1024
 PREPARED_CANARY_DIRECTORY = Path("runtime") / "taira-prepared-canary-v1"
@@ -450,8 +451,8 @@ SORAFS_CONTENT_CID_V1_RE = re.compile(r"b[a-z2-7]{58}")
 LOWER_32_BYTE_HEX_RE = re.compile(r"[0-9a-f]{64}")
 IROHA_HASH_LITERAL_RE = re.compile(r"hash:[0-9A-F]{64}#[0-9A-F]{4}")
 LOWER_GIT_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
-LINUX_AARCH64_TARGET_RE = re.compile(
-    r"aarch64-[a-z0-9_]+-linux(?:-[a-z0-9_.+]+)?"
+LINUX_X86_64_TARGET_RE = re.compile(
+    r"x86_64-[a-z0-9_]+-linux(?:-[a-z0-9_.+]+)?"
 )
 TAIRA_QUALIFICATION_BRANCH = "optimizations"
 MCP_PROTOCOL_VERSION = "2026-07-28"
@@ -888,8 +889,8 @@ def require_inrou_qualification_host(
     effective_uid = os.geteuid() if effective_uid is None else effective_uid
     if system != "Linux":
         fail("Taira Inrou V1 qualification requires Linux")
-    if machine.lower() != "aarch64":
-        fail("Taira Inrou V1 qualification requires Linux AArch64")
+    if machine.lower() != "x86_64":
+        fail("Taira Inrou V1 qualification requires Linux x86_64")
     if effective_uid != 0:
         fail("Taira Inrou V1 qualification must start as uid 0")
     (require_canonical_inrou_nss_identities if identity_probe is None else identity_probe)()
@@ -2290,7 +2291,7 @@ def cargo_build_env(rustc: Path) -> dict[str, str]:
 
 
 def rustc_host_target(run: Runner) -> tuple[Path, str]:
-    """Select one native Linux/AArch64 compiler and its exact artifact triple."""
+    """Select one native Linux/x86_64 compiler and its exact artifact triple."""
 
     rustc_name = shutil.which("rustc")
     if rustc_name is None:
@@ -2310,9 +2311,9 @@ def rustc_host_target(run: Runner) -> tuple[Path, str]:
     if len(host_lines) != 1:
         fail("rustc did not report one canonical host target")
     target_triple = host_lines[0]
-    if LINUX_AARCH64_TARGET_RE.fullmatch(target_triple) is None:
+    if LINUX_X86_64_TARGET_RE.fullmatch(target_triple) is None:
         fail(
-            "Taira Inrou qualification requires a native Linux/AArch64 Rust target, "
+            "Taira Inrou qualification requires a native Linux/x86_64 Rust target, "
             f"found `{target_triple}`"
         )
     return rustc, target_triple
@@ -3423,7 +3424,7 @@ def require_cluster_build_identity(
     expected_target_triple: str,
     request: Request,
 ) -> None:
-    """Require every running validator to expose the current Linux/AArch64 build."""
+    """Require every running validator to expose the current Linux/x86_64 build."""
 
     def check(root: str) -> None:
         status, payload = request(root + "status", None)
@@ -3856,13 +3857,13 @@ def require_inrou_canary_workspace(path: Path) -> InrouCanaryWorkspaceEvidence:
     )
     _require_exact_directory_entries(
         inrou,
-        {"aarch64"},
+        {INROU_CANARY_GUEST_ISA},
         label="Inrou canary guest root",
     )
     _require_exact_directory_entries(
         guest_directory,
         set(INROU_CANARY_GUEST_FILES),
-        label="Inrou canary AArch64 guest directory",
+        label="Inrou canary x86_64 guest directory",
     )
     specifications = (
         (INROU_CANARY_CONTAINER_FILE, MAX_INROU_CANARY_MANIFEST_BYTES),
@@ -3928,11 +3929,11 @@ def require_inrou_canary_workspace(path: Path) -> InrouCanaryWorkspaceEvidence:
         },
         label="Inrou canary workspace",
     )
-    _require_exact_directory_entries(inrou, {"aarch64"}, label="Inrou canary guest root")
+    _require_exact_directory_entries(inrou, {INROU_CANARY_GUEST_ISA}, label="Inrou canary guest root")
     _require_exact_directory_entries(
         guest_directory,
         set(INROU_CANARY_GUEST_FILES),
-        label="Inrou canary AArch64 guest directory",
+        label="Inrou canary x86_64 guest directory",
     )
     return InrouCanaryWorkspaceEvidence(
         root=workspace,
@@ -4672,7 +4673,18 @@ def require_inrou_stage(stage_dir: Path) -> None:
         {INROU_STAGE_DISCOVERY_DOCUMENT.name},
         label="native Taira Inrou discovery payload stage",
     )
+    _require_exact_directory_entries(
+        guest, {INROU_CANARY_GUEST_ISA}, label="native Taira Inrou guest stage"
+    )
+    guest_images = guest / INROU_CANARY_GUEST_ISA
+    _require_owner_only_entry(
+        guest_images, directory=True, label="native Taira Inrou guest directory"
+    )
+    _require_exact_directory_entries(
+        guest_images, set(INROU_CANARY_GUEST_FILES), label="native Taira Inrou guest images"
+    )
     required_files = (
+        *(guest_images / name for name in INROU_CANARY_GUEST_FILES),
         stage_dir / INROU_STAGE_RECEIPT_FILE,
         stage_dir / INROU_STAGE_CONTAINER_FILE,
         stage_dir / INROU_STAGE_SERVICE_FILE,
@@ -4691,39 +4703,6 @@ def require_inrou_stage(stage_dir: Path) -> None:
         if metadata.st_size == 0:
             fail(f"native Taira Inrou staged file is empty: {path}")
 
-    guest_files = 0
-    pending = [guest]
-    while pending:
-        directory = pending.pop()
-        try:
-            entries = list(directory.iterdir())
-        except OSError as error:
-            fail(f"cannot inspect native Taira Inrou guest stage {directory}: {error}")
-        for entry in entries:
-            try:
-                metadata = entry.lstat()
-            except OSError as error:
-                fail(f"cannot inspect native Taira Inrou guest entry {entry}: {error}")
-            if stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode):
-                _require_owner_only_entry(
-                    entry,
-                    directory=True,
-                    label="native Taira Inrou guest directory",
-                )
-                pending.append(entry)
-            elif stat.S_ISREG(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode):
-                metadata = _require_owner_only_entry(
-                    entry,
-                    directory=False,
-                    label="native Taira Inrou guest file",
-                )
-                if metadata.st_size == 0:
-                    fail(f"native Taira Inrou guest file is empty: {entry}")
-                guest_files += 1
-            else:
-                fail(f"native Taira Inrou guest stage contains a non-file entry: {entry}")
-    if guest_files == 0:
-        fail(f"native Taira Inrou guest payload stage is empty: {guest}")
 
 
 def _read_inrou_stage_receipt(stage_dir: Path) -> dict[str, Any]:
@@ -4752,7 +4731,7 @@ def _read_inrou_stage_receipt(stage_dir: Path) -> dict[str, Any]:
         "service_file": str(INROU_STAGE_SERVICE_FILE),
         "bundle_payload_file": str(INROU_STAGE_BUNDLE_PAYLOAD),
         "bundle_manifest_file": str(INROU_STAGE_BUNDLE_MANIFEST),
-        "guest_isa": "aarch64",
+        "guest_isa": INROU_CANARY_GUEST_ISA,
         "guest_payload_dir": str(INROU_STAGE_GUEST_PAYLOAD),
         "guest_manifest_file": str(INROU_STAGE_GUEST_MANIFEST),
         "discovery_payload_dir": str(INROU_STAGE_DISCOVERY_PAYLOAD),
@@ -6256,7 +6235,7 @@ def require_inrou_guest_qualification(
     target_triple = record.get("target_triple")
     if (
         not isinstance(target_triple, str)
-        or LINUX_AARCH64_TARGET_RE.fullmatch(target_triple) is None
+        or LINUX_X86_64_TARGET_RE.fullmatch(target_triple) is None
     ):
         fail("Inrou guest qualification record has a malformed target identity")
     source_observation = require_source_observation_evidence(

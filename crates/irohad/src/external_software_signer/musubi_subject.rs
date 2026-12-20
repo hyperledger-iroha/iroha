@@ -186,12 +186,14 @@ mod tests {
             provider_owner_account_id: norito::encode_canonical(
                 &owner.account_id().expect("fixture controller commits"),
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
             provider_owner_controller: norito::encode_canonical(owner).unwrap(),
             completion_signer_account_id: norito::encode_canonical(
                 &signer.account_id().expect("fixture controller commits"),
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
             completion_signer_controller: norito::encode_canonical(signer).unwrap(),
             policy_id: [3; 32],
             policy_revision: 1,
@@ -261,9 +263,15 @@ mod tests {
                 unreachable!()
             };
             match which {
-                0 => provider_owner_account_id.push(0),
+                0 => {
+                    *provider_owner_account_id =
+                        [&provider_owner_account_id[..], &[0]].concat().into()
+                }
                 1 => provider_owner_controller.push(0),
-                2 => completion_signer_account_id.push(0),
+                2 => {
+                    *completion_signer_account_id =
+                        [&completion_signer_account_id[..], &[0]].concat().into()
+                }
                 _ => completion_signer_controller.push(0),
             }
             assert!(subject(&changed).is_err());

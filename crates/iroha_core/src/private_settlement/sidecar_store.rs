@@ -2,7 +2,7 @@
 //!
 //! The store persists encrypted sidecars as canonical Norito records addressed
 //! by their committed payload digest. An independent inventory binds every
-//! nonterminal certified digest across restart. The store exposes separate views
+//! nonterminal certified digest and priced leg across restart. The store exposes separate views
 //! to the exact four-validator committee and to governed auditors. No plaintext
 //! audit material is accepted or persisted by this module.
 
@@ -18,7 +18,7 @@ pub use admission::{
 #[cfg(test)]
 mod fault_tests;
 #[cfg(test)]
-use fault_tests::PrivateDirectory;
+use fault_tests::{PrivateDirectory, durable_commit};
 #[cfg(test)]
 use inventory::SidecarInventorySlotV1;
 use inventory::{INVENTORY_DIRECTORY, INVENTORY_SIZE, InventoryIndex};
@@ -76,9 +76,9 @@ use iroha_data_model::{
     },
     privacy::{PrivacyCommitmentV1, PrivacyNullifierV1, PrivacyPoolIdV1},
 };
-#[cfg(not(test))]
-use iroha_fs::PrivateDirectory;
 use iroha_fs::{FileIdentity, FileSnapshot, PublishMode};
+#[cfg(not(test))]
+use iroha_fs::{PrivateDirectory, durable_commit};
 use iroha_model_base::peer::PeerId;
 use norito::codec::{Decode, Encode};
 use std::{
@@ -120,15 +120,10 @@ pub const PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1: u64 =
         * PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_RECORDS_V1 as u64;
 /// Canonical bytes reserved at admission for the later growth of one live record.
 ///
-/// Promotion adds the aggregate availability certificate; the certified
-/// lifecycle adds at most one approval per governed auditor (at most 32), one
-/// verified leg, two phase certificates and two evidence digests. The reserve
-/// is sized for ordinary auditor identities; an approval set with very large
-/// auditor identities (for example multisig controllers) is not proven to fit
-/// it. Growth beyond the reserve is still accepted against the configured
-/// byte total, but never past the hard per-record bound.
-// TODO: bound the worst-case legal growth of a specific record at admission
-// (auditor roster encoding included) and test it with a maximal fixture.
+/// Before taking a reservation or verifying the proof, admission bounds
+/// promotion, all approvals under this policy, verified-leg staging, phase
+/// certificates and terminal evidence. The record keeps its original roster
+/// and delta through every transition.
 pub const PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1: u64 = 1024 * 1024;
 /// Maximum canonical bytes of one newly admitted record.
 ///
@@ -1488,7 +1483,7 @@ impl PrivateSettlementProvisionalAdmissionV1<'_> {
     ///
     /// Such an upload holds no reservation. A durable record is evidence of
     /// bytes only, never of a verified proof, so admission still runs the
-    /// native verifier on it.
+    /// native verifier on it. A retry cannot recreate a pruned record.
     #[must_use]
     pub fn already_durable(&self) -> bool {
         self.reservation.is_none()
@@ -1536,7 +1531,7 @@ impl<'store> PrivateSettlementVerifiedProvisionalUploadV1<'store> {
     /// # Errors
     ///
     /// As the store's `store_provisional_v1`: a redacted validation,
-    /// conflict, pending, capacity, corruption, or persistence error.
+    /// conflict, pending, unavailable, capacity, corruption, or persistence error.
     pub(super) fn publish(
         self,
     ) -> Result<PrivateSettlementSidecarStoreOutcomeV1, PrivateSettlementSidecarStoreErrorV1> {
@@ -1792,6 +1787,25 @@ struct SidecarStoreStateV1 {
     poisoned: bool,
 }
 
+impl SidecarStoreStateV1 {
+    /// Both identities must be free before a request without a ticket can proceed.
+    fn ensure_no_pending_upload_v1(
+        &self,
+        candidate: &DurablePrivateSettlementProvisionalSidecarV1,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        let leg_key = candidate.leg_key();
+        if self.pending.contains_key(&candidate.payload_digest())
+            || self
+                .pending
+                .values()
+                .any(|pending| pending.leg_key == leg_key)
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct SidecarStoreDirectoryLeaseV1 {
     canonical_root: PathBuf,
@@ -1923,21 +1937,49 @@ impl PrivateSettlementFileSidecarStoreV1 {
         Ok(PrivateSettlementStagedLockEvidenceV1 { commitment, counts })
     }
 
+    /// Resolve an exact retry under the same lock at precheck and publication.
+    /// Promotion can change the stored representation between those two points.
+    /// Only a vacant digest and bundle leg return `Ok(false)`.
+    fn has_durable_material_v1(
+        &self,
+        state: &SidecarStoreStateV1,
+        candidate: &DurablePrivateSettlementProvisionalSidecarV1,
+    ) -> Result<bool, PrivateSettlementSidecarStoreErrorV1> {
+        let digest = candidate.payload_digest();
+        let leg_key = candidate.leg_key();
+        let matches = if state.provisional_index.contains_key(&digest) {
+            self.read_provisional_record_v1(digest)?.material == candidate.material
+        } else if state.index.contains_key(&digest) {
+            let durable = self.read_record_v1(digest)?;
+            final_matches_provisional_v1(&durable.sidecar, candidate)
+        } else if state.provisional_by_leg.contains_key(&leg_key)
+            || state.by_leg.contains_key(&leg_key)
+        {
+            false
+        } else {
+            return Ok(false);
+        };
+        if !matches {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
+        }
+        Ok(true)
+    }
+
     /// Durably persist exact pre-certification material before issuing a share.
     ///
     /// Reached only through [`PrivateSettlementVerifiedProvisionalUploadV1::publish`],
     /// so the material passed native proof verification. Exact retries are
     /// idempotent. A new record must hold `admission`'s own reservation, by
-    /// digest and ticket, and the write takes that reservation over; a write
-    /// without one is refused while another admission holds the digest or leg.
+    /// digest and ticket. A retry without a reservation can only reuse a
+    /// matching durable record.
     /// The durable record is fsynced and its directory entry committed before
     /// this method returns success; callers must not sign the availability
     /// body before that point.
     ///
     /// # Errors
     ///
-    /// Returns a redacted validation, conflict, pending, capacity, corruption,
-    /// or persistence error.
+    /// Returns a redacted validation, conflict, pending, unavailable, capacity,
+    /// corruption, or persistence error.
     fn store_provisional_v1(
         &self,
         admission: &PrivateSettlementProvisionalAdmissionV1<'_>,
@@ -1959,7 +2001,6 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .validate()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
         let digest = candidate.payload_digest();
-        let leg_key = candidate.leg_key();
         let encoded = norito::encode_canonical(&candidate)
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
         let encoded_len = u64::try_from(encoded.len())
@@ -1976,54 +2017,26 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .lock()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
-        if state.provisional_index.contains_key(&digest) {
-            let durable = self.read_provisional_record_v1(digest)?;
-            return if durable.material == candidate.material {
-                Ok(PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored)
-            } else {
-                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
-            };
+        if self.has_durable_material_v1(&state, &candidate)? {
+            return Ok(PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored);
         }
-        if state.index.contains_key(&digest) {
-            let durable = self.read_record_v1(digest)?;
-            return if final_matches_provisional_v1(&durable.sidecar, &candidate) {
-                Ok(PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored)
-            } else {
-                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
-            };
-        }
-        if state.provisional_by_leg.contains_key(&leg_key) || state.by_leg.contains_key(&leg_key) {
-            return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
+        let Some((reserved_digest, ticket)) = admission.reservation else {
+            // A retry can reuse durable bytes above today's admission bounds.
+            // If pruning won the race, only a fresh admission may recreate them.
+            state.ensure_no_pending_upload_v1(&candidate)?;
+            return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
+        };
+        if reserved_digest != digest
+            || !state
+                .pending
+                .get(&digest)
+                .is_some_and(|pending| pending.ticket == ticket)
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
         }
         state.inventory.ensure_slot_available()?;
-        match admission.reservation {
-            // This write takes over the reservation its own admission holds,
-            // by digest and ticket, so the bounds below count the record once
-            // and the admission guard finds no entry of its own to release.
-            Some((reserved_digest, ticket)) => {
-                if reserved_digest != digest
-                    || !state
-                        .pending
-                        .get(&digest)
-                        .is_some_and(|pending| pending.ticket == ticket)
-                {
-                    return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
-                }
-                state.pending.remove(&digest);
-            }
-            // The upload was durable at the precheck and has since been
-            // removed; it never takes another admission's reservation.
-            None => {
-                if state.pending.contains_key(&digest)
-                    || state
-                        .pending
-                        .values()
-                        .any(|pending| pending.leg_key == leg_key)
-                {
-                    return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
-                }
-            }
-        }
+        // Take over only this ticket so the bounds count the record once.
+        state.pending.remove(&digest);
         admit_new_record_v1(
             &state,
             self.config,
@@ -2220,43 +2233,23 @@ impl PrivateSettlementFileSidecarStoreV1 {
                 u64::try_from(len)
                     .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)
             })?;
+        // Account for the actual governed material outside the store lock.
+        // Only a new admission spends capacity. An exact retry keeps its slot.
+        let growth = lifecycle_growth_bound_v1(material)?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
-        if state.provisional_index.contains_key(&digest) {
-            let durable = self.read_provisional_record_v1(digest)?;
-            return if durable.material == candidate.material {
-                Ok(PrivateSettlementProvisionalAdmissionV1 {
-                    store: self,
-                    reservation: None,
-                })
-            } else {
-                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
-            };
+        if self.has_durable_material_v1(&state, &candidate)? {
+            return Ok(PrivateSettlementProvisionalAdmissionV1 {
+                store: self,
+                reservation: None,
+            });
         }
-        if state.index.contains_key(&digest) {
-            let durable = self.read_record_v1(digest)?;
-            return if final_matches_provisional_v1(&durable.sidecar, &candidate) {
-                Ok(PrivateSettlementProvisionalAdmissionV1 {
-                    store: self,
-                    reservation: None,
-                })
-            } else {
-                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
-            };
-        }
-        if state.provisional_by_leg.contains_key(&leg_key) || state.by_leg.contains_key(&leg_key) {
-            return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
-        }
-        if state.pending.contains_key(&digest)
-            || state
-                .pending
-                .values()
-                .any(|pending| pending.leg_key == leg_key)
-        {
-            return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
+        state.ensure_no_pending_upload_v1(&candidate)?;
+        if growth > PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1 {
+            return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
         }
         admit_new_record_v1(
             &state,
@@ -4045,7 +4038,44 @@ impl PrivateSettlementFileSidecarStoreV1 {
         Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
     }
 
+    /// Run one transition of the locked store as a single durable commit.
+    ///
+    /// A transition writes its inventory intent, its record and its acknowledgement in that
+    /// order, so a power failure leaves a prefix of them, which reopening recovers. Nothing is
+    /// signed or acknowledged before this returns, so only its end has to wait for the disk.
+    /// If that last flush fails the durability of the whole transition is unknown and the
+    /// store stays poisoned until it is reopened.
+    fn commit_transition_v1<T>(
+        state: &mut SidecarStoreStateV1,
+        transition: impl FnOnce(
+            &mut SidecarStoreStateV1,
+        ) -> Result<T, PrivateSettlementSidecarStoreErrorV1>,
+    ) -> Result<T, PrivateSettlementSidecarStoreErrorV1> {
+        let mut flushed = true;
+        let result = durable_commit(
+            || transition(state),
+            |_| {
+                flushed = false;
+                PrivateSettlementSidecarStoreErrorV1::Backend
+            },
+        );
+        state.poisoned |= !flushed;
+        result
+    }
+
     fn persist_lifecycle_record_v1(
+        &self,
+        state: &mut SidecarStoreStateV1,
+        digest: Hash,
+        metadata: &IndexedPrivateSettlementSidecarV1,
+        durable: &DurablePrivateSettlementSidecarV1,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        Self::commit_transition_v1(state, |state| {
+            self.write_lifecycle_record_v1(state, digest, metadata, durable)
+        })
+    }
+
+    fn write_lifecycle_record_v1(
         &self,
         state: &mut SidecarStoreStateV1,
         digest: Hash,
@@ -4117,6 +4147,16 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .lock()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
+        Self::commit_transition_v1(&mut state, |state| {
+            self.prune_locked_v1(state, authoritative_height)
+        })
+    }
+
+    fn prune_locked_v1(
+        &self,
+        state: &mut SidecarStoreStateV1,
+        authoritative_height: u64,
+    ) -> Result<usize, PrivateSettlementSidecarStoreErrorV1> {
         let candidates = state
             .index
             .iter()
@@ -4136,13 +4176,13 @@ impl PrivateSettlementFileSidecarStoreV1 {
             match self.remove_record_v1(digest) {
                 Ok(()) => {}
                 Err(failure) if failure.may_have_committed => {
-                    remove_index_v1(&mut state, digest, &metadata)?;
+                    remove_index_v1(state, digest, &metadata)?;
                     state.poisoned = true;
                     return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
                 }
                 Err(_) => return Err(PrivateSettlementSidecarStoreErrorV1::Backend),
             }
-            remove_index_v1(&mut state, digest, &metadata)?;
+            remove_index_v1(state, digest, &metadata)?;
             removed = removed
                 .checked_add(1)
                 .ok_or(PrivateSettlementSidecarStoreErrorV1::Backend)?;
@@ -4163,19 +4203,19 @@ impl PrivateSettlementFileSidecarStoreV1 {
             match self.remove_provisional_record_v1(digest) {
                 Ok(()) => {}
                 Err(failure) if failure.may_have_committed => {
-                    remove_provisional_index_v1(&mut state, digest, &metadata)?;
+                    remove_provisional_index_v1(state, digest, &metadata)?;
                     state.poisoned = true;
                     return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
                 }
                 Err(_) => return Err(PrivateSettlementSidecarStoreErrorV1::Backend),
             }
-            remove_provisional_index_v1(&mut state, digest, &metadata)?;
+            remove_provisional_index_v1(state, digest, &metadata)?;
             removed = removed
                 .checked_add(1)
                 .ok_or(PrivateSettlementSidecarStoreErrorV1::Backend)?;
         }
         removed
-            .checked_add(self.prune_priced_v1(&mut state, authoritative_height)?)
+            .checked_add(self.prune_priced_v1(state, authoritative_height)?)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Backend)
     }
 
@@ -4268,24 +4308,26 @@ impl PrivateSettlementFileSidecarStoreV1 {
         digest: Hash,
         bytes: &[u8],
     ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
-        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
-        state.inventory.ensure_slot_available()?;
-        // Any error after beginning an intent requires a fresh inventory scan.
-        state.poisoned = true;
-        let slot = state.inventory.begin_create(
-            &self.root,
-            &self.inventory_directory,
-            &self.staging,
-            digest,
-        )?;
-        self.persist_record_v1(digest, bytes, false)
-            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
-        state
-            .inventory
-            .acknowledge(&self.inventory_directory, &self.staging, slot, digest)?;
-        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
-        state.poisoned = false;
-        Ok(())
+        Self::commit_transition_v1(state, |state| {
+            validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+            state.inventory.ensure_slot_available()?;
+            // Any error after beginning an intent requires a fresh inventory scan.
+            state.poisoned = true;
+            let slot = state.inventory.begin_create(
+                &self.root,
+                &self.inventory_directory,
+                &self.staging,
+                digest,
+            )?;
+            self.persist_record_v1(digest, bytes, false)
+                .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+            state
+                .inventory
+                .acknowledge(&self.inventory_directory, &self.staging, slot, digest)?;
+            validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+            state.poisoned = false;
+            Ok(())
+        })
     }
 
     fn persist_record_v1(
@@ -4481,6 +4523,48 @@ pub fn private_settlement_empty_store_admission_bytes_for_tests_v1(
     u64::try_from(norito::canonical_frame_len(&candidate).expect("canonical provisional frame"))
         .expect("frame length fits u64")
         + PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1
+}
+
+/// Upper bound on the canonical bytes added to a provisional record.
+///
+/// Promotion preserves the whole manifest, policy, committee, statement,
+/// proof, delta and capsule. Certificate digests replace fixed-size digests.
+/// The verified leg adds one copy of the delta. Every approval repeats a
+/// fixed-width account commitment and one algorithm-specific signature.
+/// Count the full framed sizes of those fields, even though the
+/// nested encodings omit their headers. Each auditor can contribute once.
+///
+/// The remaining fixed geometry uses at most 2 KiB per approval (fewer
+/// than 32 fixed fields including the route, each at most a digest plus
+/// length framing). The other 64 KiB covers three compressed BLS signatures,
+/// the phase bodies, evidence, outer framing and the verified leg including
+/// its frontier (at most one 32-byte sibling per bit of a u64 tree size).
+fn lifecycle_growth_bound_v1(
+    material: &PrivateSettlementProvisionalLegMaterialV1,
+) -> Result<u64, PrivateSettlementSidecarStoreErrorV1> {
+    use PrivateSettlementSidecarStoreErrorV1::{CapacityExceeded, InvalidSidecar};
+
+    let delta = norito::canonical_frame_len(&material.delta).map_err(|_| InvalidSidecar)?;
+    let mut growth = delta.checked_add(64 * 1024).ok_or(CapacityExceeded)?;
+    for auditor in &material.audit_policy.body.auditors {
+        let identity =
+            norito::canonical_frame_len(&auditor.auditor_id).map_err(|_| InvalidSidecar)?;
+        let algorithm = auditor
+            .signing_key
+            .try_algorithm()
+            .map_err(|_| InvalidSidecar)?;
+        // Measure the actual signature encoding. No approval is constructed
+        // and no signature bytes from this calculation leave the store.
+        let signature =
+            iroha_crypto::Signature::from_bytes(&vec![0; algorithm.signature_payload_len()]);
+        let signature = norito::canonical_frame_len(&signature).map_err(|_| InvalidSidecar)?;
+        growth = growth
+            .checked_add(2 * 1024)
+            .and_then(|size| size.checked_add(identity))
+            .and_then(|size| size.checked_add(signature))
+            .ok_or(CapacityExceeded)?;
+    }
+    u64::try_from(growth).map_err(|_| CapacityExceeded)
 }
 
 /// Decide whether one new record of `encoded_len` bytes may enter the store.
@@ -8959,6 +9043,119 @@ pub(crate) mod tests {
         let successor_policy =
             PrivateSettlementAuditPolicyV1::new(body).expect("successor policy of another class");
         let successor_governance = successor_governance_projection(&fixture, &successor_policy);
+        // Both auditor routes require the historical and current classes at
+        // their respective revisions when the governed addition is active.
+        {
+            use crate::{
+                kura::Kura,
+                private_settlement::{
+                    fetch_private_settlement_auditor_view_v1,
+                    fetch_private_settlement_retained_auditor_view_v1,
+                },
+                query::store::LiveQueryStore,
+                state::{State, World},
+            };
+            use iroha_data_model::nexus::{
+                PrivateSettlementPaddingKeyV1 as Key, PrivateSettlementPaddingRevisionV1 as Row,
+                PrivateSettlementPoolKeyV1,
+            };
+            let state = State::new_with_chain_and_network_id_for_testing(
+                World::default(),
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+                iroha_model_base::chain::ChainId::from("padding-history"),
+                fixture.sidecar.manifest.network_id,
+            );
+            crate::runtime::activate_additions_for_testing(
+                &state.world,
+                "iroha.private_settlement.padding.v1",
+            )
+            .unwrap();
+            let mut hashes = state.block_hashes.block();
+            for height in 1_u64..=500 {
+                hashes.push_for_tests(iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(
+                    height.to_le_bytes(),
+                )));
+            }
+            hashes.commit_for_tests();
+            let pool = PrivateSettlementPoolKeyV1 {
+                route: successor_governance.route,
+                pool_id: successor_governance.pool_id,
+            };
+            let archived = successor_governance.prior_revisions[0];
+            let current = successor_governance.current_public_revision();
+            let mut block = state.world.block();
+            block
+                .private_settlement_governance
+                .insert(pool, successor_governance.clone());
+            block.commit();
+            let recover = || {
+                fetch_private_settlement_auditor_view_v1(
+                    &state.view(),
+                    &store,
+                    digest,
+                    &successor_policy,
+                    successor_signing.public_key(),
+                )
+            };
+            let retained = || {
+                fetch_private_settlement_retained_auditor_view_v1(
+                    &state.view(),
+                    &store,
+                    digest,
+                    &fixture.sidecar.authority.validators[0],
+                    &fixture.sidecar.manifest,
+                    &fixture.sidecar.payload.availability,
+                    &successor_policy,
+                    successor_signing.public_key(),
+                )
+            };
+            for (historical, access, allowed) in [
+                (None, Some(successor_class), false),
+                (Some(successor_class), Some(successor_class), false),
+                (Some(original_class), None, false),
+                (Some(original_class), Some(original_class), false),
+                (Some(original_class), Some(successor_class), true),
+            ] {
+                let mut block = state.world.private_settlement_padding.block();
+                for (governance, class) in [(archived, historical), (current, access)] {
+                    let key = Key {
+                        pool,
+                        revision: governance.lifecycle.governance_revision,
+                    };
+                    if let Some(capsule_padding) = class {
+                        block.insert(
+                            key,
+                            Row {
+                                governance,
+                                capsule_padding,
+                            },
+                        );
+                    } else {
+                        block.remove(key);
+                    }
+                }
+                block.commit();
+                if allowed {
+                    let read = recover().expect("original class and current authority");
+                    assert_eq!(read.view.audit_capsule.padding, original_class);
+                    assert!(read.access_policy == successor_policy);
+                    let retained = retained().expect("share signer serves the original class");
+                    assert_eq!(retained.material.audit_capsule.padding, original_class);
+                    assert!(retained.access_policy == successor_policy);
+                    assert_eq!(read.auditor_id, retained.auditor_id);
+                } else {
+                    assert!(matches!(
+                        recover(),
+                        Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+                    ));
+                    assert!(matches!(
+                        retained(),
+                        Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+                    ));
+                }
+            }
+        }
         let historical_view = store
             .auditor_material_v1(digest, 500)
             .expect("retained historical capsule");

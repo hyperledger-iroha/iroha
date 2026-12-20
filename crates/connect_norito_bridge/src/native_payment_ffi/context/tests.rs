@@ -127,6 +127,16 @@ fn original_session_reopens_exact_identity_and_never_dispatches_on_construction(
         ))
     ));
     drop(call);
+    let recovered = super::super::runtime::Recovery::from(iroha::client::NativePaymentRecovery {
+        receipt: None,
+        carrier: None,
+    });
+    let outcome = super::super::outcomes::wait_recovered(operation.clone(), recovered);
+    assert!(outcome.failure.is_none());
+    assert!(outcome.receipt.is_none());
+    assert!(outcome.linked_return.is_none());
+    assert!(outcome.carrier.is_none());
+    assert!(session.storage.load(&identity).unwrap().is_none());
     drop(operation);
     drop(session);
     let reopened = open(&config, &genesis, &pins, &key, b"", &[21; 32]).unwrap();

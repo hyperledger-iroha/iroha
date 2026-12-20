@@ -216,11 +216,11 @@ fn append_block_batch_sidecars_block_when_inline_budget_exceeded() {
     let block1_len = u64::try_from(block1_frame.len()).expect("block1 length");
     let block2_len = u64::try_from(block2_frame.len()).expect("block2 length");
     block_store
-        .append_block_batch_at(0, std::slice::from_ref(&block1), 0)
+        .append_block_batch_at(0, std::slice::from_ref(&block1), 0, None)
         .expect("append first block");
     let inline_budget = block1_len.saturating_add(2 * (BlockIndex::SIZE + SIZE_OF_BLOCK_HASH));
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&block2), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&block2), inline_budget, None)
         .expect("append sidecar block");
     assert_eq!(block_store.read_index_count().unwrap(), 2);
     assert_eq!(block_store.read_hashes_count().unwrap(), 2);
@@ -277,10 +277,10 @@ fn restart_resolves_staged_evicted_rewrite_by_durable_marker() {
         .expect("block one length")
         .saturating_add(2 * (BlockIndex::SIZE + SIZE_OF_BLOCK_HASH));
     block_store
-        .append_block_batch_at(0, std::slice::from_ref(&block1), 0)
+        .append_block_batch_at(0, std::slice::from_ref(&block1), 0, None)
         .expect("append first block");
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&block2), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&block2), inline_budget, None)
         .expect("append original evicted block");
     let sidecar_path = block_store.da_block_path(2);
     let original_sidecar = std::fs::read(&sidecar_path).expect("read original sidecar");
@@ -294,7 +294,7 @@ fn restart_resolves_staged_evicted_rewrite_by_durable_marker() {
         .fail_next_da_rewrite_before_marker
         .store(true, Ordering::Release);
     let error = block_store
-        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget, None)
         .expect_err("injected pre-marker failure must roll back before returning");
     assert!(matches!(error, Error::IO(_, _)));
     assert_eq!(
@@ -334,7 +334,7 @@ fn restart_resolves_staged_evicted_rewrite_by_durable_marker() {
         .fail_next_da_rewrite_after_marker
         .store(true, Ordering::Release);
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget, None)
         .expect("a durable replacement marker is a committed success");
     assert!(
         !block_store.da_block_rewrite_stage_path().exists(),
@@ -385,10 +385,10 @@ fn startup_recovers_both_abrupt_da_rewrite_boundaries() {
         .expect("block one length")
         .saturating_add(2 * (BlockIndex::SIZE + SIZE_OF_BLOCK_HASH));
     block_store
-        .append_block_batch_at(0, std::slice::from_ref(&block1), 0)
+        .append_block_batch_at(0, std::slice::from_ref(&block1), 0, None)
         .expect("append first block");
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&block2), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&block2), inline_budget, None)
         .expect("append original evicted block");
     let sidecar_path = block_store.da_block_path(2);
     let original_sidecar = std::fs::read(&sidecar_path).expect("read original sidecar");
@@ -396,7 +396,7 @@ fn startup_recovers_both_abrupt_da_rewrite_boundaries() {
         .crash_next_da_rewrite_before_marker
         .store(true, Ordering::Release);
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget, None)
         .expect_err("simulate abrupt stop before marker publication");
     assert!(block_store.da_block_rewrite_stage_path().is_file());
     assert_eq!(
@@ -430,7 +430,7 @@ fn startup_recovers_both_abrupt_da_rewrite_boundaries() {
         .crash_next_da_rewrite_after_marker
         .store(true, Ordering::Release);
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget, None)
         .expect_err("simulate abrupt stop after marker publication");
     assert!(block_store.da_block_rewrite_stage_path().is_file());
     assert_eq!(
@@ -496,7 +496,7 @@ fn append_block_batch_at_rewrites_tail() {
     );
     assert_ne!(replacement.hash(), block2.hash(), "replacement must differ");
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&replacement), 0)
+        .append_block_batch_at(1, std::slice::from_ref(&replacement), 0, None)
         .unwrap();
     assert_eq!(block_store.read_index_count().unwrap(), 2);
     assert_eq!(block_store.read_hashes_count().unwrap(), 2);

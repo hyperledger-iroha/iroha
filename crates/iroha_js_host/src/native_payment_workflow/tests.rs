@@ -121,6 +121,9 @@ fn session_requires_original_trust_and_reopens_the_same_unsubmitted_identity() {
     let fee = json::to_json(&FeePaymentIntent::authority(Vec::new(), None)).unwrap();
     let first = session.payment(intent.clone(), fee.clone()).unwrap();
     let identity = first.workflow_id();
+    let exported = crate::native_payment_create_v1(&session, intent.clone(), fee.clone()).unwrap();
+    assert_eq!(crate::native_payment_workflow_id_v1(&exported), identity);
+    drop(exported);
     assert!(
         session
             .storage

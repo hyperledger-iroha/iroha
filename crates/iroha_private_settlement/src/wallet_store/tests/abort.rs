@@ -55,17 +55,11 @@ fn expired_abort_reverified_after_interrupted_release_excludes_settlement() {
         .unwrap();
     let released = std::fs::read(&path).unwrap();
     assert_ne!(released, reserved);
-    assert!(
-        wallet
-            .load()
-            .unwrap()
-            .0
-            .reservations
-            .iter()
-            .all(|row| row.input_ids.is_empty()
-                && row.pending.is_none()
-                && matches!(row.completion, Some(Completion::Aborted(_))))
-    );
+    assert!(wallet.load().unwrap().0.inputs.reservations.iter().all(
+        |row| row.input_ids.is_empty()
+            && row.pending.is_none()
+            && matches!(row.completion, Some(Completion::Aborted(_)))
+    ));
     PrivateSettlementWallet::reconcile_verified(&wallet, round, &fixture.prepared, &outcome)
         .unwrap();
     assert!(matches!(
@@ -128,9 +122,15 @@ fn verified_abort_releases_all_original_legs_atomically_and_keeps_a_restart_tomb
     drop(wallet);
     let wallet = open_wallet(&root);
     let terminal = wallet.load().unwrap().0;
-    assert!(terminal.reservations.iter().all(|row| row.pending.is_none()
-        && row.input_ids.is_empty()
-        && matches!(row.completion, Some(Completion::Aborted(_)))));
+    assert!(
+        terminal
+            .inputs
+            .reservations
+            .iter()
+            .all(|row| row.pending.is_none()
+                && row.input_ids.is_empty()
+                && matches!(row.completion, Some(Completion::Aborted(_))))
+    );
     let before = std::fs::read(wallet.directory.path().join(STATE_NAME)).unwrap();
     wallet
         .release_verified_abort(round, &fixture.prepared, &abort)

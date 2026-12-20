@@ -298,8 +298,8 @@ cover the complete Java publication, resource or JNI inventory.
   `PrivacyExact12FixtureJavaConsumerTest`. JVM CI runs that consumer alongside
   the six Kotlin fixture tests; all 13 pass with the unchanged Rust-derived
   archive. This is codec/fixture execution evidence, not JNI or native packaging
-  qualification. The privacy source guard takes its exact six C exports from
-  the manifest parity auditor's single approved inventory.
+  qualification. The privacy source guard requires exactly the seven C exports
+  in the manifest parity auditor's approved inventory.
 
 
 The standalone Java privacy bridge assertions now belong to the Kotlin test

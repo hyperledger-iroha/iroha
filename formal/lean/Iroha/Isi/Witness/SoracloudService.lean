@@ -35,6 +35,29 @@ witness "soracloud::DeploySoracloudService" := deploy_succeeds
 theorem upgradeService_succeeds : (Upgrade.exec alice upgradeArgs).succeeds world = true := by decide +kernel
 witness "soracloud::UpgradeSoracloudService" := upgradeService_succeeds
 
+/-- A release-only maintainer can upgrade its service without a platform grant. -/
+def maintainer : AccountId := ⟨2⟩
+
+def releaseWorld : W :=
+  { world with authz := { world.authz with direct := fun a =>
+      if a = maintainer then [ServiceOperation.release.token 7] else world.authz.direct a } }
+
+theorem scoped_release_succeeds :
+    (Upgrade.exec maintainer upgradeArgs).succeeds releaseWorld = true := by decide +kernel
+
+theorem scoped_release_limits :
+    (Deploy.exec maintainer deployArgs).succeeds releaseWorld = false ∧
+    (Upgrade.exec maintainer { upgradeArgs with configs := [(4, 5)] }).succeeds releaseWorld = false ∧
+    (Upgrade.exec maintainer { upgradeArgs with bundle := { bundle 2 with resourcesId := 2 } }).succeeds
+      releaseWorld = false ∧
+    serviceOp releaseWorld maintainer 7 .secret = false ∧ serviceOp releaseWorld maintainer 7 .state = false ∧
+    serviceOp releaseWorld maintainer 8 .release = false := by decide +kernel
+
+theorem restricted_release_denied :
+    (Upgrade.exec maintainer upgradeArgs).succeeds
+      { releaseWorld with fam := { state with env := { env with servicePermissionActive := false } } } =
+        false := by decide +kernel
+
 def upgraded : W := after (Upgrade.exec alice upgradeArgs) world
 
 /-- Roll service 7 back from revision 2 to revision 1. -/
@@ -79,25 +102,114 @@ witness "iroha.instruction.v1::soracloud::DeleteSoracloudServiceSecret" := delet
 
 def rich : Bundle :=
   { bundle 1 with
-    bindings := [⟨1, .client, .readWrite, 5, 100, 1000⟩, ⟨2, .plaintext, .readWrite, 6, 100, 1000⟩]
+    bindings := [⟨1, .client, .readWrite, 5, 100, 1000⟩, ⟨2, .plaintext, .readWrite, 6, 100, 1000⟩,
+      ⟨3, .fhe, .readWrite, 7, 100, 1000⟩]
     handlers := [⟨10, .query, 3⟩] }
 
-/-- FHE policy 4 has one active version, admitted at digest 55. -/
-def richDeployment : Deployment := { deployment with fhe := [⟨4, some 1, [⟨1, 55, 1, 0, none⟩]⟩] }
-
-def richWorld : W :=
+/-- Services receive the Taira flag from chain identity and the public key from the fixture. -/
+def chainWorld (taira : Bool) : W :=
   { world with
     authz := ⟨fun a => if a = alice then [manage, governFhe 7 4] else [], fun _ => [], fun _ => none⟩
     fam := { state with svc := { state.svc with
-      revisions := fun s v => if s = 7 ∧ v = 1 then some rich else none
-      deployments := [richDeployment] } } }
+      taira := taira
+      revisions := fun s v => if s = 7 ∧ v = 1 then some rich else none } } }
+
+def ref1 : Fhe.Revoke.Args := ⟨7, 4, 1, 55, true, fun _ => true⟩
+def ref2 : Fhe.Revoke.Args := { ref1 with version := 2, digest := 56 }
+def fixture : FheMaterial := ⟨41, true, true, true, true, true, 100⟩
+def register : Fhe.Change.Args := ⟨ref1, true, 1, 55, fixture⟩
+def rotate : Fhe.Change.Args := { register with version := 2, digest := 56 }
+
+theorem register_succeeds :
+    (Fhe.Register.exec alice register).succeeds (chainWorld true) = true := by decide +kernel
+witness "soracloud::RegisterSoracloudFhePolicy" := register_succeeds
+
+def richWorld : W := after (Fhe.Register.exec alice register) (chainWorld true)
+def forRotation : W :=
+  { richWorld with fam := { richWorld.fam with env := { env with txHash := some 10 } } }
+
+theorem rotate_succeeds :
+    (Fhe.Rotate.exec alice rotate).succeeds forRotation = true := by decide +kernel
+witness "soracloud::RotateSoracloudFhePolicy" := rotate_succeeds
+
+def rotated : W := after (Fhe.Rotate.exec alice rotate) forRotation
+
+def cipher : StateMutation.Args :=
+  { service := 7, binding := 3, key := 9, payload := some (10, 77), declaredSize := some 10
+    encryption := .fhe, governance := 8, fheBound := some ⟨41, true, 2⟩
+    ciphertextOk := true, openingsOk := true, backendOk := true
+    signed := fun _ => true, fmtOk := true, prefixOk := fun _ => true }
+
+theorem ciphertext_admitted :
+    (StateMutation.exec alice cipher).succeeds rotated = true := by decide +kernel
+
+def admitted : W := after (StateMutation.exec alice cipher) rotated
+
+def runArgs : Fhe.Run.Args :=
+  { ref := ref2, binding := 3, inputs := [⟨9, 10, 77⟩], key := 10, prefixOk := fun _ => true
+    specOk := fun _ => true, keysOk := fun _ => true, evaluate := fun _ _ => some ⟨12, 99, 3⟩ }
+
+theorem run_succeeds : (Fhe.Run.exec alice runArgs).succeeds admitted = true := by decide +kernel
+witness "soracloud::RunSoracloudFheJob" := run_succeeds
+
+theorem output_linked_to_rotation :
+    (StateMutation.lookup (after (Fhe.Run.exec alice runArgs) admitted).fam.svc.entries (7, 3, 10)).map
+      (fun e => (e.linkage, e.commitment, e.fheBound)) = some (10, 99, some ⟨41, true, 3⟩) := by
+  decide +kernel
+
+theorem production_closed :
+    (Fhe.Register.exec alice register).succeeds (chainWorld false) = false ∧
+    (StateMutation.exec alice cipher).succeeds (chainWorld false) = false ∧
+    (Fhe.Run.exec alice runArgs).succeeds (chainWorld false) = false ∧
+    (Fhe.Rotate.exec alice rotate).succeeds (chainWorld false) = false := by decide +kernel
+
+theorem material_rejections :
+    (Fhe.Register.exec alice { register with material := { fixture with publicKey := 42 } }).succeeds
+      (chainWorld true) = false ∧
+    (Fhe.Register.exec alice register).succeeds richWorld = false ∧
+    (Fhe.Rotate.exec alice { rotate with version := 3 }).succeeds forRotation = false ∧
+    (Fhe.Rotate.exec alice rotate).succeeds rotated = false := by decide +kernel
+
+theorem proof_rejections :
+    (StateMutation.exec alice { cipher with openingsOk := false }).succeeds rotated = false ∧
+    (StateMutation.exec alice { cipher with backendOk := false }).succeeds rotated = false ∧
+    (StateMutation.exec alice { cipher with fheBound := some ⟨41, false, 2⟩ }).succeeds rotated = false := by
+  decide +kernel
+
+theorem unproved_not_consumed :
+    (StateMutation.exec alice { cipher with fheBound := none }).succeeds rotated = true ∧
+    (Fhe.Run.exec alice runArgs).succeeds
+      (after (StateMutation.exec alice { cipher with fheBound := none }) rotated) = false := by
+  decide +kernel
+
+theorem job_rejections :
+    (Fhe.Run.exec alice { runArgs with ref := ref1 }).succeeds admitted = false ∧
+    (Fhe.Run.exec alice { runArgs with ref := { ref2 with digest := 55 } }).succeeds admitted = false ∧
+    (Fhe.Run.exec alice { runArgs with inputs := [⟨9, 10, 76⟩] }).succeeds admitted = false ∧
+    (Fhe.Run.exec alice { runArgs with evaluate := fun _ _ => some ⟨101, 99, 3⟩ }).succeeds admitted =
+      false ∧
+    (Fhe.Run.exec alice runArgs).succeeds (after (Fhe.Revoke.exec alice ref2) admitted) = false := by
+  decide +kernel
 
 theorem mutate_succeeds : (StateMutation.exec alice ⟨7, 2, 9, some (10, 77), some 10, .plaintext, 0,
-    false, fun _ => true, true, fun _ => true⟩).succeeds richWorld = true := by decide +kernel
+    none, false, false, false, fun _ => true, true, fun _ => true⟩).succeeds richWorld = true := by decide +kernel
 witness "soracloud::MutateSoracloudState" := mutate_succeeds
 
 def request : Decryption.Request := ⟨1, 1, 1, 50, 2, true, false, false, true, 4⟩
 def policy : Decryption.Policy := ⟨1, 100, 2, true, false, true, 3⟩
+
+def fheRequest : Decryption.Args :=
+  ⟨7, policy, { request with binding := 3 }, fun _ => true, fun _ => true⟩
+
+theorem chain_qualification :
+    rich.supported false = false ∧ rich.supported true = true ∧
+    (Materials.SetSecret.exec alice { mat with encryption := .fhe } 5).succeeds
+      (chainWorld false) = false ∧
+    (Materials.SetSecret.exec alice { mat with encryption := .fhe } 5).succeeds
+      (chainWorld true) = true ∧
+    (Decryption.exec alice fheRequest).succeeds (chainWorld false) = false ∧
+    (Decryption.exec alice fheRequest).succeeds (chainWorld true) = true := by
+  decide +kernel
 
 theorem decryption_succeeds : (Decryption.exec alice ⟨7, policy, request, fun _ => true, fun _ => true⟩).succeeds
     richWorld = true := by decide +kernel

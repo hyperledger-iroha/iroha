@@ -17,6 +17,7 @@ import { AccountAddress } from "./address.js";
 import { NetworkId } from "./networkId.js";
 import { normalizeAccountId } from "./normalizers.js";
 import { defaultNativeRuntime, resolveNativeRuntimeBinding } from "./nativeRuntime.js";
+import { ToriiClient } from "./toriiClient.js";
 import { ToriiHttpError } from "./toriiErrors.js";
 
 const POW_ALGORITHM = "scrypt-leading-zero-bits-v1";
@@ -257,7 +258,7 @@ async function readJson(torii, response, context, signal) {
  * @returns {Promise<{ hash: string, blockHeight: number }>}
  */
 export async function claimFaucet(torii, request, options = {}) {
-  if (!torii || typeof torii._request !== "function" || typeof torii.waitForTransactionStatus !== "function") {
+  if (!torii || typeof torii._request !== "function") {
     throw new TypeError("torii must be a ToriiClient");
   }
   const accountId = normalizeAccountId(request?.accountId, "claimFaucet.accountId");
@@ -267,7 +268,17 @@ export async function claimFaucet(torii, request, options = {}) {
   const networkId = request.networkId instanceof NetworkId
     ? request.networkId
     : NetworkId.parse(request.networkId);
-  const signal = options.signal;
+  const { signal, timeoutMs, policy: supplied, concurrency } = options;
+  const pollOptions = ToriiClient._normalizeTransactionStatusPollOptions(
+    { signal, timeoutMs }, "claimFaucet options",
+  );
+  const trustedPolicy = supplied == null ? null : {
+    authority: supplied.authority,
+    authorityPublicKey: supplied.authorityPublicKey,
+    assetDefinitionId: supplied.assetDefinitionId,
+    amount: supplied.amount,
+  };
+  const wait = ToriiClient._captureTransactionWaiter(torii);
   const requestId = options.requestId ?? randomBytes(32).toString("hex");
   if (!/^[0-9a-f]{64}$/u.test(requestId)) {
     throw new TypeError("claimFaucet options.requestId must be 64 lowercase hexadecimal characters");
@@ -286,7 +297,7 @@ export async function claimFaucet(torii, request, options = {}) {
   if (advertised.network_id !== networkId.toString()) {
     throw new Error("faucet policy network_id differs from the selected network");
   }
-  const policy = options.policy ?? {
+  const policy = trustedPolicy ?? {
     authority: advertised.authority,
     authorityPublicKey: advertised.authority_public_key,
     assetDefinitionId: advertised.asset_definition_id,
@@ -313,7 +324,7 @@ export async function claimFaucet(torii, request, options = {}) {
       account_id: accountId,
       pow_anchor_height: puzzle.anchorHeight,
       pow_nonce_hex: await solveFaucetPuzzle(puzzle.challenge, puzzle, {
-        concurrency: options.concurrency,
+        concurrency,
         signal,
       }),
     };
@@ -366,10 +377,7 @@ export async function claimFaucet(torii, request, options = {}) {
     if (submitted.outcome === "Rejected") {
       throw new Error(`faucet transaction ${hash} was rejected`);
     }
-    const status = await torii.waitForTransactionStatus(hash, {
-      signal,
-      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-    });
+    const status = await wait(hash, pollOptions);
     return { hash, blockHeight: status.status.block_height };
   }
 }

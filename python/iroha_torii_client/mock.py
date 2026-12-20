@@ -175,7 +175,7 @@ class _MockState:
             attachment_id = path.split("/")[-1]
             return self._attachment_delete(attachment_id)
         if method == "POST" and path == "/v1/pipeline/transactions":
-            return self._pipeline_submit(body)
+            return self._pipeline_submit(headers)
         if method == "GET" and path == "/v1/pipeline/transactions/status":
             return self._pipeline_status(params)
         if method == "GET" and path == "/v1/pipeline/preflight":
@@ -304,6 +304,27 @@ class _MockState:
                 "abi_version": 1,
                 "data_model_version": _CURRENT_DATA_MODEL_VERSION,
                 "signed_transaction_schema_hash_hex": "7ab5ff9c572efb316deac478f19209c5",
+                # Mirror Torii's scalar-only advert with the fixture's Ed25519 key.
+                "crypto": {
+                    "sm": {
+                        "enabled": False,
+                        "default_hash": "blake2b-256",
+                        "allowed_signing": ["ed25519"],
+                        "sm2_distid_default": "1234567812345678",
+                        "openssl_preview": False,
+                        "acceleration": {
+                            "scalar": True,
+                            "neon_sm3": False,
+                            "neon_sm4": False,
+                            "policy": "scalar-only",
+                        },
+                    },
+                    "curves": {
+                        "registry_version": 1,
+                        "allowed_curve_ids": [1],
+                        "allowed_curve_bitmap": [2],
+                    },
+                },
             }
             self._seed_sumeragi()
 
@@ -805,7 +826,7 @@ class _MockState:
     # ------------------------------------------------------------------
     # Pipeline endpoints
     # ------------------------------------------------------------------
-    def _pipeline_submit(self, body: bytes) -> _Response:  # noqa: ARG002 - future body inspection
+    def _pipeline_submit(self, headers: Mapping[str, str]) -> _Response:
         plan = self._make_pipeline_plan()
         statuses = [dict(entry) for entry in plan["statuses"]]
         with self._lock:
@@ -816,17 +837,33 @@ class _MockState:
                 "last": None,
             }
             self.pipeline_sequences[hash_value] = sequence
+        identities = {
+            "x-iroha-entrypoint-hash": hash_value,
+            "x-iroha-signed-transaction-hash": hash_value,
+        }
+        if any(
+            part.strip().lower() == "return=minimal"
+            for name, value in headers.items() if name.lower() == "prefer"
+            for part in value.split(",")
+        ):
+            return _Response(plan["submit_status"], headers={
+                **identities, "Preference-Applied": "return=minimal",
+            })
+        literal = _hash_literal(hash_value)
+        # A synthetic transport fixture does not authenticate the receipt signer.
         response_body = {
             "payload": {
-                "entrypoint_hash": _hash_literal(hash_value),
-                "signed_transaction_hash": None,
+                "entrypoint_hash": literal,
+                "signed_transaction_hash": literal,
                 "submitted_at_ms": 0,
                 "submitted_at_height": 0,
-                "signer": "mock-signer",
+                "signer": "ed0120D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A",
             },
-            "signature": "mock-signature",
+            "signature": "11" * 64,
         }
-        return _json_response(plan["submit_status"], response_body)
+        response = _json_response(plan["submit_status"], response_body)
+        response.headers.update(identities)
+        return response
 
     def _pipeline_status(self, params: Mapping[str, List[str]]) -> _Response:
         hashes = params.get("hash")
@@ -859,7 +896,7 @@ class _MockState:
                 sequence["last"] = current
                 if not sequence["repeat_last"]:
                     self.pipeline_sequences.pop(hash_value, None)
-        payload = self._make_status_payload(hash_value, current)
+        payload = self._make_status_payload(hash_value, current, scope)
         return _json_response(HTTPStatus.OK, payload)
 
     def _pipeline_config(self, body: bytes) -> _Response:
@@ -999,6 +1036,7 @@ class _MockState:
                 {"kind": "Queued"},
                 {"kind": "Approved"},
                 {"kind": "Committed"},
+                {"kind": "Applied"},
             ]
         return {
             "hash": None,
@@ -1046,7 +1084,9 @@ class _MockState:
         raise ValueError("invalid status entry")
 
     @staticmethod
-    def _make_status_payload(hash_value: str, entry: Mapping[str, Any]) -> Dict[str, Any]:
+    def _make_status_payload(
+        hash_value: str, entry: Mapping[str, Any], requested_scope: str
+    ) -> Dict[str, Any]:
         kind = str(entry.get("kind", "Queued"))
         block_height = entry.get("block_height")
         if block_height is None and kind == "Applied":
@@ -1054,9 +1094,8 @@ class _MockState:
         status: Dict[str, Any] = {"kind": kind}
         if block_height is not None:
             status["block_height"] = block_height
-        scope = entry.get("scope")
-        if scope is None:
-            scope = "global"
+        # An explicit scenario override can still exercise a scope mismatch.
+        scope = entry.get("scope", requested_scope)
         resolved_from = entry.get("resolved_from")
         if resolved_from is None:
             resolved_from = (

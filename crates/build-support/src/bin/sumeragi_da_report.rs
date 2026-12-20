@@ -4,7 +4,11 @@
 //! (either passed as the first CLI argument or via `SUMERAGI_DA_ARTIFACT_DIR`),
 //! groups runs per scenario, and renders a Markdown report containing aggregated
 //! latency and throughput measurements alongside per-run details.
-use norito::json::{self, Map, Value};
+use build_support::report::{
+    ReportError, Result, read_summary, require_f64, require_object, require_string, require_u64,
+    summary_paths, value_type,
+};
+use norito::json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     convert::TryFrom,
@@ -13,10 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-type Result<T> = std::result::Result<T, ReportError>;
-#[path = "common/json_require.rs"]
-mod json_require;
-use json_require::{require_f64, require_object, require_string, require_u64, value_type};
+
 const SIGNED_RS16_DA_SCHEMA: &str = "signed_rs16_da_v1";
 fn main() -> ExitCode {
     match emit_report(io::stdout().lock()) {
@@ -57,42 +58,9 @@ fn run_with_args(writer: &mut impl Write, args: &[String]) -> Result<()> {
     Ok(())
 }
 fn generate_report(root: &Path) -> Result<String> {
-    if !root.exists() {
-        return Err(ReportError::Input(format!(
-            "artifact directory {} does not exist",
-            root.display()
-        )));
-    }
-    if !root.is_dir() {
-        return Err(ReportError::Input(format!(
-            "artifact path {} is not a directory",
-            root.display()
-        )));
-    }
-    let mut summary_paths = Vec::new();
-    for entry in root.read_dir()? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            let path = entry.path();
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(".summary.json"))
-            {
-                summary_paths.push(path);
-            }
-        }
-    }
-    summary_paths.sort();
-    if summary_paths.is_empty() {
-        return Err(ReportError::EmptyDataset(root.to_path_buf()));
-    }
-    let mut samples = Vec::with_capacity(summary_paths.len());
-    for path in summary_paths {
-        samples.push(ScenarioSample::from_path(path)?);
-    }
     let mut grouped: BTreeMap<String, Vec<ScenarioSample>> = BTreeMap::new();
-    for sample in samples {
+    for path in summary_paths(root)? {
+        let sample = ScenarioSample::from_path(path)?;
         grouped
             .entry(sample.scenario.clone())
             .or_default()
@@ -115,8 +83,9 @@ fn generate_report(root: &Path) -> Result<String> {
         output,
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     )?;
-    for (scenario, runs) in &grouped {
-        let summary = ScenarioSummary::from_runs(scenario, runs)?;
+    let mut summaries = Vec::with_capacity(grouped.len());
+    for (scenario, runs) in grouped {
+        let summary = ScenarioSummary::from_runs(&scenario, runs)?;
         writeln!(
             output,
             "| {scenario} | {runs} | {peers} | {payload_mib:.2} | {da_median:.0} | {da_max:.0} | {commit_median:.0} | {commit_max:.0} | {throughput_median:.2} | {throughput_min:.2} | {availability_guard} | {queue_bg_max} | {queue_p2p_max} |",
@@ -143,9 +112,9 @@ fn generate_report(root: &Path) -> Result<String> {
                 .as_ref()
                 .map_or_else(|| "n/a".to_owned(), |stats| format!("{:.0}", stats.max)),
         )?;
+        summaries.push(summary);
     }
-    for (scenario, runs) in grouped {
-        let summary = ScenarioSummary::from_runs(&scenario, &runs)?;
+    for summary in summaries {
         summary.render_detail(&mut output)?;
     }
     Ok(output)
@@ -170,22 +139,13 @@ struct ScenarioSample {
 }
 impl ScenarioSample {
     fn from_path(path: PathBuf) -> Result<Self> {
-        let contents = std::fs::read_to_string(&path)?;
-        let value: Value = json::from_str(&contents).map_err(|err| ReportError::Json {
-            path: path.clone(),
-            message: err.to_string(),
-        })?;
-        let root = value.as_object().ok_or_else(|| ReportError::InvalidType {
-            path: path.clone(),
-            field: "<root>".into(),
-            expected: "object",
-            actual: value_type(&value),
-        })?;
+        let root = &read_summary(&path)?;
         let schema = require_string(root, "schema", &path)?;
         if schema != SIGNED_RS16_DA_SCHEMA {
             return Err(ReportError::UnsupportedSchema {
                 path,
                 actual: schema,
+                expected: SIGNED_RS16_DA_SCHEMA,
             });
         }
         let scenario = require_string(root, "scenario", &path)?;
@@ -324,19 +284,18 @@ struct ScenarioSummary {
     scenario: String,
 }
 impl ScenarioSummary {
-    fn from_runs(scenario: &str, runs: &[ScenarioSample]) -> Result<Self> {
-        if runs.is_empty() {
+    fn from_runs(scenario: &str, mut runs_detail: Vec<ScenarioSample>) -> Result<Self> {
+        if runs_detail.is_empty() {
             return Err(ReportError::Input(format!(
                 "no runs recorded for scenario {scenario}"
             )));
         }
-        let mut runs_detail = runs.to_vec();
         runs_detail.sort_by(|a, b| a.source.cmp(&b.source));
         let peers = runs_detail[0].peers;
         let payload_bytes = runs_detail[0].payload_bytes;
-        let mut da_available_times = Vec::with_capacity(runs.len());
-        let mut commit_times = Vec::with_capacity(runs.len());
-        let mut throughputs = Vec::with_capacity(runs.len());
+        let mut da_available_times = Vec::with_capacity(runs_detail.len());
+        let mut commit_times = Vec::with_capacity(runs_detail.len());
+        let mut throughputs = Vec::with_capacity(runs_detail.len());
         let mut all_available_within_commit = true;
         let mut total_chunks = BTreeSet::new();
         let mut availability_vote_counts = BTreeSet::new();
@@ -604,84 +563,6 @@ impl Stats {
         }
     }
 }
-#[derive(Debug)]
-enum ReportError {
-    Io(io::Error),
-    Input(String),
-    Fmt(std::fmt::Error),
-    Json {
-        path: PathBuf,
-        message: String,
-    },
-    MissingField {
-        path: PathBuf,
-        field: String,
-    },
-    InvalidType {
-        path: PathBuf,
-        field: String,
-        expected: &'static str,
-        actual: &'static str,
-    },
-    UnsupportedSchema {
-        path: PathBuf,
-        actual: String,
-    },
-    EmptyDataset(PathBuf),
-    Inconsistent {
-        scenario: String,
-        detail: String,
-    },
-}
-impl std::fmt::Display for ReportError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(err) => write!(f, "io error: {err}"),
-            Self::Input(msg) => write!(f, "{msg}"),
-            Self::Fmt(err) => write!(f, "formatting error: {err}"),
-            Self::Json { path, message } => {
-                write!(f, "failed to parse JSON {}: {message}", path.display())
-            }
-            Self::MissingField { path, field } => {
-                write!(f, "missing field `{field}` in {}", path.display())
-            }
-            Self::InvalidType {
-                path,
-                field,
-                expected,
-                actual,
-            } => {
-                write!(
-                    f,
-                    "field `{field}` in {} expected {expected} but found {actual}",
-                    path.display()
-                )
-            }
-            Self::UnsupportedSchema { path, actual } => write!(
-                f,
-                "summary {} declares unsupported schema `{actual}`; expected `{SIGNED_RS16_DA_SCHEMA}`",
-                path.display()
-            ),
-            Self::EmptyDataset(root) => {
-                write!(f, "no *.summary.json files found in {}", root.display())
-            }
-            Self::Inconsistent { scenario, detail } => {
-                write!(f, "scenario `{scenario}` has inconsistent data: {detail}")
-            }
-        }
-    }
-}
-impl std::error::Error for ReportError {}
-impl From<io::Error> for ReportError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-impl From<std::fmt::Error> for ReportError {
-    fn from(err: std::fmt::Error) -> Self {
-        Self::Fmt(err)
-    }
-}
 const USAGE: &str = "Usage: sumeragi_da_report [ARTIFACT_DIR]\n\n\
 Generate a Markdown report from Sumeragi DA integration test summaries.\n\
 Pass the directory containing *.summary.json artifacts as the first argument,\n\
@@ -799,7 +680,7 @@ mod tests {
         second.da_available_ms = 900.0;
         second.commit_ms = 1_100.0;
         second.source = PathBuf::from("sample2");
-        let summary = ScenarioSummary::from_runs("test", &[base, second]).unwrap();
+        let summary = ScenarioSummary::from_runs("test", vec![base, second]).unwrap();
         let queue_bg = summary.queue_bg_depth.expect("queue bg stats");
         assert_close(queue_bg.max, 5.0);
         assert_close(queue_bg.min, 3.0);

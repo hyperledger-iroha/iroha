@@ -141,8 +141,9 @@ impl SumeragiLaneRecord {
         self.active_from <= anchor && self.closing.is_none_or(|closing| anchor < closing)
     }
 
-    /// Global height at which a closing lane retires (`c + A + 1`), or `None` while the lane is
-    /// not closing.
+    /// Earliest Global removal height and last eligible merge carrier (`c + A + 1`),
+    /// or `None` while the lane is open. A registered settlement can delay removal
+    /// without extending the merge window. Custody clocks start at actual removal.
     #[must_use]
     pub fn retirement_height(&self) -> Option<u64> {
         self.closing.map(|closing| {

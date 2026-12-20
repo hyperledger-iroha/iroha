@@ -281,8 +281,9 @@ impl PrivateSettlementPhaseSignerV1 {
     /// The committed registration supplies the barrier and pinned authorities.
     /// No caller-supplied certificate or fresh admission policy can replace them.
     /// Both Prepare certificates and all locks must still match. State is read-only.
-    /// The first successful registration check records the certified Prepare
-    /// body in the restricted journal and releases the sponsor's unbound quota.
+    /// Before signing, the signer marks the certified Prepare body as registered
+    /// in the restricted journal and its inventory. This releases the sponsor's
+    /// unbound quota for the leg once, without shortening retention.
     ///
     /// # Errors
     ///

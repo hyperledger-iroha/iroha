@@ -418,6 +418,30 @@ async fn dispatch_prepared_batch_entry_separately(
     }
 }
 
+/// Record one popped batch entry, continuing the admission only on a local response.
+///
+/// A deferred entry returns `None` after restoring it to the queue or transferring
+/// it to the proxy. Keep its hash outside the recovery boundary until then. A
+/// panic anywhere from the replay check through reservation settlement must
+/// report this entry exactly once and end the current shared admission.
+fn record_local_batch_entry(
+    complete: &mut Vec<(HashOf<SignedTransaction>, Response)>,
+    hash: HashOf<SignedTransaction>,
+    dispatch: impl FnOnce() -> Option<Response>,
+) -> bool {
+    match iroha_panic_hook::catch_unwind_suppressed(dispatch) {
+        Ok(Some(response)) => {
+            complete.push((hash, response));
+            true
+        }
+        Ok(None) => false,
+        Err(_) => {
+            complete.push((hash, ordinary_transaction_admission_worker_failure()));
+            false
+        }
+    }
+}
+
 /// Dispatch entries in order through one shared admission until one needs another path.
 ///
 /// Before each entry the batch deadline stops further dispatch. An entry whose physical
@@ -431,79 +455,70 @@ fn dispatch_local_transaction_run(
     mut run: PendingTransactionBatch,
     #[cfg(feature = "connect")] deadline: tokio::time::Instant,
 ) -> SharedBatchDispatch {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
     let mut complete = Vec::with_capacity(run.len());
     #[cfg(feature = "connect")]
     let mut remote = None;
     let mut separate = false;
     // Each entry performs at most one routing or push operation.
     let operations = run.len();
-    let shared = catch_unwind(AssertUnwindSafe(|| {
+    let shared = iroha_panic_hook::catch_unwind_suppressed(|| {
         app.queue
             .with_ingress_admission(app.state.as_ref(), operations, |admission| {
                 while let Some((hash, prepared)) = run.pop_front() {
-                    #[cfg(feature = "connect")]
-                    if tokio::time::Instant::now() >= deadline {
-                        complete.push((hash, transaction_batch_not_dispatched_response()));
-                        continue;
-                    }
-                    if ordinary_transaction_ingress::may_replay_committed_input(
-                        app,
-                        &prepared.transaction,
-                    ) {
-                        run.push_front((hash, prepared));
-                        separate = true;
-                        return;
-                    }
-                    #[cfg(feature = "connect")]
-                    let entrypoint_hash = prepared.transaction.entrypoint().hash();
-                    let dispatched = catch_unwind(AssertUnwindSafe(|| {
-                        submit_prepared_transaction_in_admission(
+                    let keep_going = record_local_batch_entry(&mut complete, hash, || {
+                        #[cfg(feature = "connect")]
+                        if tokio::time::Instant::now() >= deadline {
+                            return Some(transaction_batch_not_dispatched_response());
+                        }
+                        if ordinary_transaction_ingress::may_replay_committed_input(
+                            app,
+                            &prepared.transaction,
+                        ) {
+                            run.push_front((hash, prepared));
+                            separate = true;
+                            return None;
+                        }
+                        #[cfg(feature = "connect")]
+                        let entrypoint_hash = prepared.transaction.entrypoint().hash();
+                        match submit_prepared_transaction_in_admission(
                             app,
                             admission,
                             prepared,
                             true,
                             ResponseFormat::Json,
-                        )
-                    }));
-                    let Ok(dispatched) = dispatched else {
-                        complete.push((hash, ordinary_transaction_admission_worker_failure()));
-                        return;
-                    };
-                    match dispatched {
-                        SharedTransactionDispatch::Complete(response, reservation) => {
-                            // Only the physical push holds a reservation; it is the only step
-                            // that the separate dispatch awaits and can time out.
-                            if let Some(reservation) = reservation {
-                                #[cfg(feature = "connect")]
-                                if tokio::time::Instant::now() >= deadline {
-                                    drop(reservation);
-                                    complete.push((
-                                        hash,
-                                        transaction_dispatch_outcome_unknown_response(
+                        ) {
+                            SharedTransactionDispatch::Complete(response, reservation) => {
+                                // Only the physical push holds a reservation. A late
+                                // response refunds it just as separate dispatch does.
+                                if let Some(reservation) = reservation {
+                                    #[cfg(feature = "connect")]
+                                    if tokio::time::Instant::now() >= deadline {
+                                        drop(reservation);
+                                        return Some(transaction_dispatch_outcome_unknown_response(
                                             entrypoint_hash,
                                             Some(hash),
                                             "batch deadline elapsed after this entry was dispatched",
-                                        ),
-                                    ));
-                                    continue;
+                                        ));
+                                    }
+                                    if response.status() == StatusCode::ACCEPTED {
+                                        reservation.commit();
+                                    }
                                 }
-                                if response.status() == StatusCode::ACCEPTED {
-                                    reservation.commit();
-                                }
+                                Some(response)
                             }
-                            complete.push((hash, response));
+                            #[cfg(feature = "connect")]
+                            SharedTransactionDispatch::Remote(prepared, reservation) => {
+                                remote = Some((hash, prepared, reservation));
+                                None
+                            }
                         }
-                        #[cfg(feature = "connect")]
-                        SharedTransactionDispatch::Remote(prepared, reservation) => {
-                            remote = Some((hash, prepared, reservation));
-                            return;
-                        }
+                    });
+                    if !keep_going {
+                        break;
                     }
                 }
             })
-    }));
+    });
     SharedBatchDispatch {
         complete,
         #[cfg(feature = "connect")]

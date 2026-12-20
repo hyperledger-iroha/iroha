@@ -55,7 +55,8 @@ TOOLS = ("build_sorafs_python_consumer_artifact.py", "sorafs_python_consumer_art
          "sorafs_python_report_origins.py",
          "sorafs_evidence_json.py",
          "sorafs_evidence_paths.py", "sorafs_evidence_sensitivity.py", "sorafs_path_identity.py",
-         "sorafs_sdk_artifact_index.py", "check_native_sdk_artifact.py",
+         "sorafs_sdk_artifact_index.py", "check_sorafs_release_version_map.py",
+         "check_native_sdk_artifact.py",
          "compute_workspace_source_manifest.py", "release_manifest_signing.py")
 
 

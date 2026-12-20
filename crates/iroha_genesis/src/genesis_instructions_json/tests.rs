@@ -437,6 +437,36 @@ fn structured_genesis_rejects_negative_asset_mint_quantity() {
     assert!(error.to_string().contains("invalid asset mint quantity"));
 }
 #[test]
+fn structured_genesis_preserves_exact_mint_quantities() {
+    let asset_id = AssetId::new(
+        AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").expect("domain"),
+            "coin".parse().expect("asset name"),
+        ),
+        ALICE_ID.clone(),
+    );
+    let decode = |amount: &str| {
+        let source =
+            format!(r#"{{"Mint":{{"Asset":{{"object":{amount},"destination":"{asset_id}"}}}}}}"#);
+        let mint = norito::json::from_str(&source).expect("parse structured mint");
+        from_value(&Value::Array(vec![mint]))
+    };
+    for amount in ["9007199254740992.01", "1e-400"] {
+        let error = decode(amount).expect_err("floating-point amounts can lose precision");
+        assert!(error.to_string().contains("decimal string"));
+    }
+    for (amount, expected) in [
+        (r#""9007199254740992.01""#, "9007199254740992.01"),
+        ("9007199254740993", "9007199254740993"),
+    ] {
+        let instructions = decode(amount).expect("exact quantity");
+        let Some(MintBox::Asset(mint)) = instructions[0].as_any().downcast_ref::<MintBox>() else {
+            panic!("expected an asset mint");
+        };
+        assert_eq!(mint.object().to_string(), expected);
+    }
+}
+#[test]
 fn deserialize_structured_instructions_roundtrip() {
     let account_id = ALICE_ID.clone();
     let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
@@ -657,6 +687,24 @@ fn deserialize_register_account_reads_the_revealed_controller() {
     };
     assert_eq!(account.object().id(), &account_id);
     assert_eq!(account.object().controller(), Some(&controller));
+}
+#[test]
+fn structured_account_alias_roundtrips_full_width_data_space_id() {
+    let label = iroha_data_model::account::rekey::AccountAlias::domainless(
+        "merchant".parse().expect("alias label"),
+        DataSpaceId::new(u64::MAX),
+    );
+    let account = NewAccount::new(ALICE_ID.clone()).with_label(Some(label));
+    let instruction = InstructionBox::from(Register::account(account.clone()));
+    let value = instruction_value(&instruction);
+    assert!(value.is_object());
+    let decoded = value_to_instruction(value).expect("full-width data space ID");
+    let Some(RegisterBox::Account(register)) = decoded.as_any().downcast_ref::<RegisterBox>()
+    else {
+        panic!("expected account registration");
+    };
+    assert_eq!(register.object().id(), account.id());
+    assert_eq!(register.object().label(), account.label());
 }
 #[test]
 fn deserialize_grant_without_payload_defaults_to_null() {

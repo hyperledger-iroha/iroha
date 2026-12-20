@@ -423,7 +423,7 @@ pub enum AccountAddressErrorCode {
     UnexpectedExtensionFlag,
     /// The curve byte is zero in a single-key ID, or non-zero in another class.
     InvalidCurveByte,
-    /// An active decode allocation budget was exhausted.
+    /// A decoder bound, scoped quota or allocation request failed.
     DecodeResourceLimit,
     /// i105 form missing the expected chain-discriminant sentinel.
     MissingI105Sentinel,
@@ -512,7 +512,7 @@ pub enum AccountAddressError {
     /// The curve byte is zero in a single-key ID, or non-zero in another class.
     #[error("invalid account ID curve byte: {0:#04x}")]
     InvalidCurveByte(u8),
-    /// The input exceeds the decoder's bound or an allocation failed.
+    /// A deterministic bound was exceeded without an allocation refusal.
     #[error("account address decode resource limit exceeded")]
     DecodeResourceLimit,
     /// i105 form is missing the expected chain-discriminant sentinel.
@@ -549,6 +549,9 @@ impl From<AccountIdBytesError> for AccountAddressError {
             AccountIdBytesError::UnsupportedAddressFormat => Self::UnsupportedAddressFormat,
             AccountIdBytesError::InvalidHexAddress => Self::InvalidHexAddress,
             AccountIdBytesError::DecodeResourceLimit => Self::DecodeResourceLimit,
+            AccountIdBytesError::AllocationFailed { bytes } => {
+                Self::DecodeResource(ncore::DecodeResourceError::AllocationFailed { bytes })
+            }
         }
     }
 }
@@ -988,6 +991,10 @@ mod tests {
             ),
             (
                 AccountIdBytesError::DecodeResourceLimit,
+                "ERR_DECODE_RESOURCE_LIMIT",
+            ),
+            (
+                AccountIdBytesError::AllocationFailed { bytes: 60 },
                 "ERR_DECODE_RESOURCE_LIMIT",
             ),
         ] {

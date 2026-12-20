@@ -42,10 +42,45 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-on-failure: "true"
+      - name: Discover the release simulator and signer tests
+        run: cargo test --locked -p iroha_sumeragi --release --features sim --lib -- --list --format terse > sumeragi-inventory.txt
       - name: Run every fault scenario at 10 000 seeds
+        shell: bash
         env:
           SUMERAGI_SIM_SEEDS: "10000"
-        run: "env -u SUMERAGI_SIM_SEED -u SUMERAGI_SIM_SEED_BASE cargo test --locked -p iroha_sumeragi --release --features sim --lib -- sim::"
+          CARGO_TERM_COLOR: never
+        run: "env -u SUMERAGI_SIM_SEED -u SUMERAGI_SIM_SEED_BASE -u RUST_TEST_NOCAPTURE cargo test --locked -p iroha_sumeragi --release --features sim --lib -- sim:: --show-output 2>&1 | tee sumeragi-simulator.log"
+      - name: Reconcile scenario and seed counts
+        if: ${{ !cancelled() }}
+        run: python3 scripts/sumeragi_simulator_receipt.py sumeragi-simulator.log --inventory sumeragi-inventory.txt
+      - name: Check durable signing and signed RS16 refusal
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          env -u RUST_TEST_NOCAPTURE cargo test --locked -p iroha_sumeragi --release --features sim --lib -- \
+            machine::tests::signing:: availability::artifact::tests::det_signing_refusal_ --show-output \
+            | tee sumeragi-signing.log
+          python3 scripts/sumeragi_simulator_receipt.py sumeragi-signing.log --inventory sumeragi-inventory.txt --signing
+      - name: Check the full idle interval
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          env -u RUST_TEST_NOCAPTURE cargo test --locked -p iroha_sumeragi --release --features sim --lib -- \
+            --ignored --exact sim::tests::f22_idle_chain_100k_intervals --show-output \
+            | tee sumeragi-idle.log
+          python3 scripts/sumeragi_simulator_receipt.py sumeragi-idle.log --inventory sumeragi-inventory.txt --idle
+      - name: Retain the simulator transcript
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sumeragi-simulator-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            sumeragi-inventory.txt
+            sumeragi-simulator.log
+            sumeragi-signing.log
+            sumeragi-idle.log
+          if-no-files-found: error
+          retention-days: 14
 
   mutation_gate:
     needs: ci_image

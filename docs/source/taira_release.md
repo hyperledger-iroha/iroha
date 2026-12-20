@@ -1,12 +1,12 @@
 # Local Taira release preparation
 
 Build the four Linux executables and capture read-only copies through one
-maintained command. `prepare --target` accepts exactly
-`aarch64-unknown-linux-gnu` (the default) or `x86_64-unknown-linux-gnu`. The
-selected target binds the build, cache, immutable request and capture; every
-executable must have the matching ELF64 little-endian machine and executable
-header. Target selection grants no host or deployment authority. The current
-signed MacStadium host-pair corridor remains AArch64-only. `prepare` always records build-only evidence and runs no
+maintained command. `prepare` defaults to `x86_64-unknown-linux-gnu` for OVH.
+`--target aarch64-unknown-linux-gnu` can produce ARM artifacts for independent
+build checks. OVH transfer and admission require x86_64. The selected target
+binds the build, cache, immutable request and capture. Every executable must
+have the matching ELF64 little-endian machine and executable header.
+`prepare` records build-only evidence and runs no
 regression checks. Optional Basic, Full and focused diagnostics use `check`; none
 is a deployment prerequisite for Taira or production. This replaces per-release
 local build and capture scripts. Python 3.11+, Git, the repository Rust toolchain,
@@ -62,8 +62,8 @@ until its read-only `bin/` directory is published. Identical replacement bytes
 cannot replace either admitted inode. Outputs cannot enter either fixed native
 Cargo lane.
 
-For the native Mac runtime used by host custody and deployment tools, build the
-standard `iroha`, `kagami` and `iroha3d` together from the reviewed signed revision:
+For local macOS diagnostics, build the
+standard `iroha`, `kagami` and `iroha3d` together from the reviewed signed revision. Keep these binaries on the Mac.
 
     python3 scripts/taira_release.py prepare-native-runtime \
       --expected-commit FULL_SIGNED_COMMIT \
@@ -403,9 +403,8 @@ garbage-collects, activates a network or moves runtime secrets.
 Before compilation, it groups requirements by filesystem and checks an 8 GiB
 Cargo working-space floor plus 256 MiB capture headroom. Before capture,
 it checks the exact binary-copy bytes plus that headroom. The build floor is an
-operational minimum, not a prediction of Cargo's peak use. This local check cannot
-observe a remote guest's sparse backing disk. Run the deployment capacity check
-below on the guest and its backing host. No cache or output is deleted
+operational minimum, not a prediction of Cargo's peak use. Run the separate deployment
+capacity check on the OVH validator host. No cache or output is deleted
 automatically, and the warm Cargo target is never replaced with a new lane.
 
 The output directory contains read-only `request.json`, `checks.json` with
@@ -437,8 +436,8 @@ Optional standalone selections and diagnostics are documented in
 
 Use [the maintained transfer command](taira_release_transfer.md) to import a
 completed preparation's four binaries and exact signed source into the approved
-MacStadium guest. It validates the preparation and checks both physical backing
-and guest capacity before payload writes. Completed transfers are revalidated on
+OVH host. It validates the preparation and checks capacity on the destination
+filesystem before payload writes. Completed transfers are revalidated on
 retry; an SSH or storage failure does not require rebuilding unchanged artifacts.
 The command publishes verified binary/source receipts and leaves activation to
 the native deployment workflow below.
@@ -458,8 +457,7 @@ descriptor:
       --network-id REVIEWED_CHECKED_NETWORK_ID \
       --genesis-file /srv/taira/taira-validator-1/releases/COMMIT/genesis/genesis.json \
       --operator-public-key REVIEWED_CANONICAL_OPERATOR_PUBLIC_KEY \
-      --torii-bind-address 0.0.0.0:8080 \
-      --trusted-proxy-ip 192.168.64.1 \
+      --torii-bind-address 127.0.0.1:8080 \
       --output /absolute/private/taira-validator-1.toml
 
 Descriptor 198 must already identify the corresponding generated peer config;
@@ -469,15 +467,11 @@ reset-managed state directories, sets explicit snapshot storage, and binds the
 installed signed genesis and operator-authentication key. It rejects inherited
 configuration, changed source paths and preexisting output. It emits no private
 configuration to stdout. The required `--torii-bind-address` selects a canonical
-IP and nonzero port; the port must equal the generated Torii port. For the
-MacStadium deployment, generate with `--bind-host 127.0.0.1` and project Torii to
-`0.0.0.0:8080` through `0.0.0.0:8083` for the four corresponding validators.
-Pass the approved Mac-to-guest proxy address explicitly with
-`--trusted-proxy-ip 192.168.64.1` for this deployment: MCP and per-validator
-routes connect directly from that hop, while the shared guest edge uses
-loopback. Other deployments must supply their own observed proxy host address.
-The repeatable option accepts individual canonical unicast IPs, installs exact
-`/32` or `/128` trust entries alongside loopback, and grants no rate-limit bypass.
+IP and nonzero port; the port must equal the generated Torii port. On the OVH
+host, use `--bind-host 127.0.0.1` and keep all four Torii listeners on distinct
+loopback ports. Match each port in its signed `probe_origin` and the nginx
+roster's `edge_torii_upstream`. The local nginx proxy already has loopback
+trust. There is no forwarding service or extra proxy IP to configure.
 The proxy must supply the socket-observed client address in `X-Forwarded-For`.
 P2P listeners and advertised peer addresses remain unchanged. The generated
 onboarding key, faucet key, public rANS
@@ -634,7 +628,7 @@ for the exact descriptor and public-input contracts.
 The explicit OS-operator bootstrap command is
 `iroha taira public-reset initialize-native-edge-custody
 --expected-executable-sha256 SHA256 --trusted-public-key PUBLIC_TRUSTED_KEY_JSON
---expected-trusted-public-key-sha256 SHA256`. It uses the actual named Mac
+--expected-trusted-public-key-sha256 SHA256`. It uses the actual named Linux edge
 account's home and currently invoked native image, requires release source
 identity, and publishes the fixed dispatcher, guard and exact public authority
 record under `.local/share/iroha/taira/public-reset-v1` as one fresh private
@@ -650,8 +644,10 @@ signed source and release admission remain required. The implementation is
 ## Updating an initialized testnet
 
 `scripts/taira_update.py` updates an existing four-validator deployment from a
-completed maintained artifact preparation. Its deployment record binds the
-approved SSH routes and host-key pins, network, retained directories and
+completed `x86_64-unknown-linux-gnu` preparation. Its [OVH deployment
+record](taira_disk_capacity.md#routine-updater-binding-and-admission) binds
+the [OVH login and sudo roles](taira_retry.md#ovh-ssh-routes) on a single host,
+the network, retained directories and
 completed predecessor receipts. Keep that record outside Git and use one
 explicit fresh `update-<32hex>` operation for artifact preparation and apply.
 The update preserves validator signing custody. Scheduling epochs retain the
@@ -679,8 +675,8 @@ operation and a fresh output path:
 `--plan-only` writes the concrete plan locally without contacting the host.
 Artifact preparation creates the exact same-release daemon, CLI and Kagami
 without overwriting existing files. Apply requires all three prepared binaries
-and rechecks their native digests, sizes, source and root-owned mode0755
-custody. It never creates missing binaries or invokes Cargo. Configuration,
+and rechecks their x86_64 ELF headers, digests, sizes, source and root-owned
+mode 0755 custody. It never creates missing binaries or invokes Cargo. Configuration,
 validator credentials and ledger state remain under their native owners. The
 updater submits no transactions and accepts no retired worker plan fields.
 During guest apply, it reports the phase, elapsed time and owner-private attempt
@@ -816,8 +812,9 @@ both available bytes and inodes. It reads no configuration or credentials and
 performs no cleanup. Failure returns exit code 2 with required and available
 quantities. Success is an observation, not a disk reservation.
 
-For the current four-validator deployment on one physical guest, a fresh attempt
-requires `3*A + 2*S + 4*P + 4*R`, plus operating headroom:
+For the four-validator OVH host, core deployment requires `3*A` and the full
+Inrou scope requires `3*A + 2*S + 4*P + 4*R`. Both include additional operating
+headroom of 2 GiB.
 
 - `A` includes the complete artifact sets for all four validators and the edge.
   The coordinator snapshot, host uploads, and installed releases coexist.
@@ -831,10 +828,9 @@ requires `3*A + 2*S + 4*P + 4*R`, plus operating headroom:
 
 The helper's `allocation_bound` and `cohost_peak_plan` functions construct these
 byte and inode bounds. See [the allocation contract](taira_disk_capacity.md) for
-the persisted metadata limits and backing-volume requirements. Logical SoraFS quotas are not free-space checks. Existing
+the persisted metadata limits and filesystem requirements. Logical SoraFS quotas are not free-space checks. Existing
 files are already charged against available space; do not subtract proposed
-cleanup until it has actually completed. Check a sparse VM's physical backing
-filesystem separately, including its possible additional allocation.
+cleanup until it has actually completed.
 
 When reclaiming failed attempts, remove only identified obsolete generated
 payloads that have no live references and are outside current deployment or

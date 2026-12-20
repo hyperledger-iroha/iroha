@@ -13,7 +13,7 @@ const options: KaigiAuthorizationProofOptionsV1 = {
   subjectId: "canonical-original-participant",
   participationSequence: 18446744073709551615n,
   action: "leave",
-  preRosterRoot: new Uint8Array(32),
+  activeCommitment: new Uint8Array(32),
   blinding: new Uint8Array(32),
 };
 const proof: KaigiAuthorizationProofV1 = buildKaigiAuthorizationProofV1(options);
@@ -21,6 +21,13 @@ const subpathProof: KaigiAuthorizationProofV1 = cryptoBuilder(options);
 const outputs: Uint8Array[] = [proof.commitment, proof.nullifier, proof.authorization,
   proof.preRosterRoot, proof.proof, subpathProof.proof];
 void outputs;
+const {activeCommitment: stored, ...common} = options;
+buildKaigiAuthorizationProofV1({...common, action: "join"});
+buildKaigiAuthorizationProofV1({...common, action: "hostEnd", preRosterRoot: stored});
+// @ts-expect-error Join never takes a global roster root.
+buildKaigiAuthorizationProofV1({...common, action: "join", preRosterRoot: stored});
+// @ts-expect-error Leave needs the exact stored commitment.
+buildKaigiAuthorizationProofV1({...common, action: "leave"});
 
 buildKaigiAuthorizationProofV1({ ...options,
   // @ts-expect-error JavaScript numbers do not preserve an exact u64.
@@ -69,7 +76,7 @@ void [retiredHint, retiredTimestamp];
 
 const usageOptions: import("../../../index.js").KaigiUsageProofOptionsV1 = {
   networkId: options.networkId, callId: options.callId, hostId: options.hostId,
-  preRosterRoot: options.preRosterRoot, segmentIndex: 0xffffffff,
+  preRosterRoot: new Uint8Array(32), segmentIndex: 0xffffffff,
   durationMs: 18446744073709551615n, billedGas: 18446744073709551615n,
   hostCommitment: proof.commitment, blinding: new Uint8Array(32),
 };
@@ -96,4 +103,15 @@ buildKaigiUsageProofV1({...usageOptions,
 });
 // @ts-expect-error Stored host C is mandatory.
 buildKaigiUsageProofV1({networkId: options.networkId, callId: options.callId, hostId: options.hostId,
-  preRosterRoot: options.preRosterRoot, segmentIndex: 1, durationMs: 1n, billedGas: 0n, blinding: options.blinding});
+  preRosterRoot: new Uint8Array(32), segmentIndex: 1, durationMs: 1n, billedGas: 0n, blinding: options.blinding});
+
+import type { KaigiCallParticipation, KaigiCallView, KaigiRelaySummary, ToriiU64 } from "../../../index.js";
+declare const standing: KaigiCallParticipation;
+declare const summary: KaigiCallView;
+declare const relay: KaigiRelaySummary;
+const mayAttemptJoin: boolean = standing.admission_granted;
+const cutoffs: ToriiU64[] = [standing.expires_at_ms, summary.expires_at_ms, relay.lease_expires_at_ms];
+const expired: KaigiCallView["status"] & KaigiCallParticipation["status"] = "expired";
+// @ts-expect-error Admission applies only to the authenticated caller.
+void summary.admission_granted;
+void [mayAttemptJoin, cutoffs, expired];

@@ -1031,6 +1031,7 @@ Finished in 00s at (2026-09-07 11:35:01)
         for name, outcome, model in MODULE.CONFIGURATIONS:
             config = (formal_dir / name).read_text(encoding="utf-8")
             with self.subTest(config=name):
+                self.assertTrue(name.startswith(f"{Path(model).stem}_"))
                 gating = "FALSE" if name in barrier else "TRUE"
                 self.assertIn(f"PerLegAuditGating = {gating}\n", config)
                 if outcome == "pass":

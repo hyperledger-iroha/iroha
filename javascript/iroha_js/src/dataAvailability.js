@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { blake3 } from "@noble/hashes/blake3.js";
 import { AccountAddress } from "./address.js";
+import { canonicalHashLiteral } from "./instructionBuilderPrimitives.js";
 import { canonicalPublicKeyMultihashHex } from "./normalizers.js";
 import { publicKeyFromPrivate, publicKeyMultihash, signEd25519 } from "./crypto.js";
 import {
@@ -41,6 +42,26 @@ const DA_INGEST_REQUEST_CONTENT_DOMAIN_V1 = Buffer.from(
 const DA_PART_BYTES = 1024 * 1024;
 const DA_MAX_WIRE_BYTES = 64 * DA_PART_BYTES;
 
+// The signed metadata contains raw lowercase hex. The multipart descriptor
+// carries the checked transaction literal for admission before the first part.
+function taikaiUploadTransaction(request) {
+  if (request.blob_class?.class !== "TaikaiSegment") return null;
+  const entries = request.metadata?.items?.filter((item) => item.key === "taikai.stream_transaction") ?? [];
+  const [entry] = entries;
+  if (entries.length !== 1 || entry.visibility?.visibility !== "Public" ||
+      entry.encryption?.cipher !== "None" || typeof entry.value !== "string" || entry.value.length !== 88) {
+    throw new TypeError("expected one public Taikai stream transaction");
+  }
+  const raw = Buffer.from(entry.value, "base64").toString("utf8");
+  if (!/^[0-9a-f]{63}[13579bdf]$/u.test(raw) || Buffer.from(raw, "utf8").toString("base64") !== entry.value) {
+    throw new TypeError("invalid Taikai stream transaction hash");
+  }
+  const hash = Buffer.from(raw, "hex");
+  const epoch = (hash.readBigUInt64LE(0) & 0x00ff_ffff_ffff_ffffn) | 0xfa00_0000_0000_0000n;
+  if (request.epoch !== epoch) throw new RangeError("Taikai stream transaction differs from upload epoch");
+  return canonicalHashLiteral(hash);
+}
+
 // Send the same signed request through either Torii representation. A new caller
 // resumes from the acknowledged prefix, including when a prior Finish was interrupted.
 export async function postDaIngestPhase(request, wireBytes, post) {
@@ -52,6 +73,7 @@ export async function postDaIngestPhase(request, wireBytes, post) {
     network_id: request.network_id,
     lane_id: request.lane_id,
     epoch: request.epoch,
+    stream_transaction: taikaiUploadTransaction(request),
     wire_bytes: wireBytes.length,
     wire_hash: [Array.from(blake3(wireBytes))],
   };

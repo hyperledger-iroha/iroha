@@ -1327,6 +1327,7 @@ impl StateTelemetry {
         match status {
             PublicLaneValidatorStatus::PendingActivation(_) => "pending",
             PublicLaneValidatorStatus::Active => "active",
+            PublicLaneValidatorStatus::AwaitingReadiness(_) => "awaiting_readiness",
             PublicLaneValidatorStatus::Exiting(_) => "exiting",
             PublicLaneValidatorStatus::Exited => "exited",
             PublicLaneValidatorStatus::Slashed(_) => "slashed",
@@ -10575,6 +10576,12 @@ mod tests {
     #[test]
     #[cfg(feature = "telemetry")]
     fn public_lane_metrics_track_validator_and_amounts() {
+        assert_eq!(
+            StateTelemetry::validator_status_label(&PublicLaneValidatorStatus::AwaitingReadiness(
+                7
+            )),
+            "awaiting_readiness"
+        );
         let metrics = Arc::new(Metrics::default());
         let telemetry = StateTelemetry::new(metrics.clone(), true);
         let lane = LaneId::new(5);

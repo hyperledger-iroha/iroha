@@ -29,7 +29,13 @@ pub fn sign_payout_fixture_work(
         }) => Some(dataspace_id),
         _ => None,
     };
-    let fees = &view.nexus().fees;
+    // Even the zero-rate shortcut must use the signed predecessor. A local
+    // projection can otherwise suppress consent for an actually paid deployment.
+    let fees = view
+        .world()
+        .parameters()
+        .root_fees()
+        .expect("signed payout fixture has a committed root fee policy");
     if route_dataspace.is_none()
         && [
             &fees.base_fee,

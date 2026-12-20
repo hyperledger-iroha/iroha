@@ -216,13 +216,13 @@ async fn verify_all(network: &Network) -> Result<()> {
 //   with `iroha.runtime.native_game_capture.v1`, which rebinds `ExportGameUnitV1` and
 //   `ImportGameUnitV1` to refuse the unreserved transfer this scenario and the daemon's delivery
 //   worker (`crates/irohad/src/game_partition.rs`) still use;
-// - Parliament cannot enact a runtime change set on this release: the governed-activation
-//   harness (`support/governed_activation.rs`, exercised by `governed_activation` in this
-//   harness) stops at `ParliamentApprovalUnavailable`.
+// - These two baseline roots lack authority to bootstrap the anonymous Parliament family.
+//   The governed-activation harness (`support/governed_activation.rs`) stops at
+//   `ParliamentApprovalUnavailable`. Another deployment's certificate cannot authorize either root.
 // Restore this test on that harness once Parliament can enact the capture activation and the
 // scenario and delivery worker use the certified reservation-based transfer.
 #[test]
-#[ignore = "needs governed activation of iroha.runtime.native_game_capture.v1 on both roots, which Parliament cannot enact on this release, and a reservation-based transfer scenario"]
+#[ignore = "needs governed activation of iroha.runtime.native_game_capture.v1 on both fixture roots and a reservation-based transfer scenario"]
 fn tides_independent_roots_native_restart() -> Result<()> {
     let permits = std::env::var("IROHA_TEST_NETWORK_PARALLELISM")
         .ok()

@@ -1,6 +1,6 @@
 {
   "command": "python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md",
-  "total_refs": 1391,
+  "total_refs": 1390,
   "unique_vars": 393,
   "variables": {
     "ACCOUNT_QR_PROOF_CLASSES": {
@@ -5441,19 +5441,13 @@
     },
     "IROHA_INROU_PORTABLE_INITRD_IMAGE": {
       "counts": {
-        "test": 1,
-        "tool": 1
+        "test": 1
       },
       "paths": [
         {
           "context": "let initrd_image = std::env::var(\"IROHA_INROU_PORTABLE_INITRD_IMAGE\")",
           "path": "crates/irohad/src/soracloud_runtime/tests/part_06.rs",
           "scope": "test"
-        },
-        {
-          "context": "if let Ok(value) = env::var(\"IROHA_INROU_PORTABLE_INITRD_IMAGE\")",
-          "path": "xtask/src/soracloud_inrou.rs",
-          "scope": "tool"
         }
       ]
     },

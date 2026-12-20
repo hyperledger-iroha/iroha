@@ -70,6 +70,12 @@ fn source(record: bool) -> (Domain, Name, Json) {
     };
     let mut domain = Domain::new(domain_id).build(&ALICE_ID);
     domain.metadata_mut().insert(key.clone(), json.clone());
+    if !record {
+        domain.metadata_mut().insert(
+            iroha_data_model::kaigi::kaigi_relay_lease_key(&ALICE_ID).unwrap(),
+            iroha_data_model::kaigi::KAIGI_RELAY_LEASE_MS_V1,
+        );
+    }
     (domain, key, json)
 }
 

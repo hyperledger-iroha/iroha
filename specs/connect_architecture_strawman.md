@@ -94,6 +94,10 @@ Swift uses the Norito bridge and fails closed when the XCFramework is missing:
   extension.
 - WebSocket is the only Connect V1 client transport; WebRTC is unsupported.
 - Fresh-session retry strategy: exponential back-off with full jitter (base 5 s, max 60 s); shared constants across Swift, Android, and JS so retries remain predictable.
+  Attempt zero starts at the base. Each later attempt doubles the cap up to
+  the maximum. The SDKs reduce the unsigned 64-bit `SplitMix64` sample modulo
+  `cap + 1` to include both endpoints. At a cap of `2^64 - 1`, the sample
+  itself is the delay in milliseconds.
 - Ping/pong cadence: 30 s heartbeat with tolerance for three missed pongs before the client abandons the SID and provisions a fresh session; JS clamps minimum interval to 15 s to satisfy browser throttling rules.
 - Push hooks: Android wallet SDK exposes optional FCM integration for wake-ups, while JS stays polling-based (documented limitations for browser push permissions).
 - SDK responsibilities:
@@ -232,30 +236,26 @@ SDK-specific parity evidence is recorded in
 
 ### Journaling contract
 
-Every SDK maintains an append-only journal per session so the dApp and wallet
-can queue frames while offline, resume without data loss, and provide evidence
-for telemetry. The contract mirrors the Norito bridge types so the same byte
-representation survives across the mobile/JS stacks.
+Swift, Kotlin and JavaScript store one queue per session and direction.
+The session key is the lowercase hex encoding of SHA-256 over the raw session
+ID bytes. Swift and Kotlin use `app_to_wallet.queue`
+and `wallet_to_app.queue` under the session directory. JavaScript uses
+IndexedDB by default.
 
-- Journals live under a hashed session identifier (`sha256(sid)`), producing two
-  files per session: `app_to_wallet.queue` and `wallet_to_app.queue`. Swift uses
-  a sandboxed file wrapper, Android stores the files via `Room`/`FileChannel`,
-  and JS writes to IndexedDB; all formats are binary and endian-stable.
-- Each record serialises as `ConnectJournalRecordV1`:
-  - `direction: u8` (`0 = app→wallet`, `1 = wallet→app`)
-  - `sequence: u64`
-  - `payload_hash: [u8; 32]` (Blake3 of ciphertext + headers)
-  - `ciphertext_len: u32`
-  - `received_at_ms: u64`
-  - `expires_at_ms: u64`
-  - `ciphertext: [u8; ciphertext_len]` (exact Norito frame already AEAD-wrapped)
-- Journals store ciphertext verbatim. We never re-encrypt the payload; AEAD
-  headers already authenticate direction keys, so persistence reduces to
-  fsyncing the appended record.
+- All three writers use the fixed-width
+  [`ConnectJournalRecordV1` layout](../norito.md#connect-journal-records).
+  Direction 0 means app to wallet and 1 means wallet to app.
+  `payload_hash` is BLAKE3 of the exact ciphertext bytes supplied to the
+  journal. The Norito header and queue metadata are outside the hash input.
+- Standalone journals prune expired entries before evicting the oldest live
+  entries to meet the count and byte limits. A live entry too large to fit
+  by itself fails before eviction. File-backed handles coordinate within one
+  process. IndexedDB serializes writes in read-write transactions. A failed
+  append or pop rolls back earlier changes made during that operation.
 - A `ConnectQueueState` struct in memory mirrors the file metadata (depth,
   bytes used, oldest/newest seq). It feeds the telemetry exporters and the
   SDK-local queue limiter. This is not a Connect wire control.
-- Journals cap at 32 frames / 1 MiB by default. Hitting the cap quarantines and
+- Journals cap at 32 frames / 1 MiB by default. Session overflow quarantines and
   discards the interrupted SID (`reason=overflow`) rather than retaining a
   sequence suffix with an unrecoverable gap. `ConnectFeatureConfig.max_queue_len`
   overrides these defaults per deployment.
@@ -321,35 +321,29 @@ common across Swift (`ConnectSessionDiagnostics`), Android
   `disk_watermark_drop`, `max_disk_bytes`, `offline_timeout_ms`). When a host
   omits a value, SDKs fall back to their defaults and log a warning so configs
   can be audited from telemetry.
-- SDKs expose `ConnectQueueObserver` plus diagnostics helpers:
-  - Swift: `ConnectSessionDiagnostics.snapshot()` yields `{state, depth, bytes,
-    reason}` and `exportJournalBundle(url:)` persists both queues for support.
-  - Android: `ConnectDiagnostics.snapshot()` + `exportJournalBundle(path)`.
-  - JS: `ConnectQueueInspector.read()` returns the same struct and a blob handle
-    that UI code can upload to Torii support tools.
+- Swift's `ConnectSessionDiagnostics.snapshot()` and Node.js's
+  `readConnectQueueSnapshot()` read `<queue_root>/<session_key>/state.json`.
+  The snapshot stores the unpadded base64url session ID, state, reason,
+  watermarks and per-direction statistics. Missing optional statistics and
+  reasons are represented by explicit JSON nulls.
 - When an app toggles `deferred_queue_enabled=false`, SDKs immediately drain and
   purge both journals, mark the state as `Disabled`, and emit a terminal
   telemetry event. This preference is local and is not added to Open or Approve.
-- Operators run `connect queue inspect --sid <sid>` (CLI wrapper around the SDK
-  diagnostics) during chaos tests; this command prints the state transitions,
-  watermark history, and reconnect/termination evidence so governance reviews do not depend on
-  platform-specific tooling.
+- `iroha connect queue inspect --sid <sid>` checks the snapshot's session ID
+  and reports the current state. With `--metrics` it also summarizes sample
+  counts by state and the last sample time from the adjacent `metrics.ndjson`.
+  The shared fixture in `fixtures/sdk/connect_queue_v1` uses SID `-_8`
+  (bytes `fb ff`) and the maximum unsigned 64-bit sequence number.
 
 ### Evidence bundle workflow
 
-Support and compliance teams rely on deterministic evidence when auditing
-offline behaviour. Each SDK therefore implements the same three-step export:
-
-1. `exportJournalBundle(..)` writes `{app_to_wallet,wallet_to_app}.queue` plus a
-   manifest describing the build hash, feature flags, and disk watermarks.
-2. `exportQueueMetrics(..)` emits the last 1 000 telemetry samples so dashboards
-   can be reconstructed offline. Samples include the hashed session id when the
-   user opted in.
-3. The CLI helper zips both exports and attaches a signed Norito metadata file
-   (`ConnectQueueEvidenceV1`) so Torii ingest can archive the bundle in SoraFS.
-
-Bundles that fail validation are rejected with `connect.evidence_invalid`
-telemetry so the SDK team can reproduce and patch the exporter.
+Swift's `exportJournalBundle(to:)` and Node.js's `exportConnectQueueEvidence()`
+copy available `app_to_wallet.queue`, `wallet_to_app.queue` and `metrics.ndjson`
+files from the session directory. They publish `manifest.json` last with the
+session ID, creation time, snapshot and names of the copied files. A repeated
+export requires the existing bundle to belong to the session and its members
+to remain available. Swift's separate metrics export keeps the latest 1,000
+samples.
 
 ## Telemetry & Diagnostics
 

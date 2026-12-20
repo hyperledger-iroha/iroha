@@ -21,7 +21,7 @@
 //! A state is `<height> <view> <lock> <tc> <stage> <abstaining> <awaiting>`; a value is
 //! `<view>:<block hash>:<result>` and a TC `<view>/<value or ->`. Hashes are full hex.
 //!
-//! Usage: `makoto_round_core_traces <out-dir> [seeds] [first-seed]`.
+//! Run with `cargo run -p iroha_sumeragi --features sim --example makoto_round_core_traces -- <out-dir> [seeds] [first-seed]`.
 
 use std::{cell::RefCell, collections::BTreeMap, fmt::Write as _, fs, path::PathBuf, sync::Arc};
 

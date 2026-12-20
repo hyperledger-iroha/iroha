@@ -47,6 +47,24 @@ structure State where
   /-- Finite key universe for the primary balance map, in its canonical iteration order.
   Values and presence are always re-read from the shared ledger. -/
   assetKeys : List AssetKey
+  staking : References.PublicLane
+
+/-- An operator cannot move a retained signer identity. A participant-lane hold
+also pins the account owning its escrow. Nominator references still migrate. -/
+def stakingClear (s : References.PublicLane) (old : AccountId) : Bool :=
+  s.validators.all fun (key,v) =>
+    let operator := key.2 == old
+    let escrow := (s.custody.lookup key).any (fun (asset,_) => asset.account == old)
+    !((operator || escrow) && v.laneHeld || operator && v.sccpHeld)
+
+theorem retained_staking_blocks_rekey (s : References.PublicLane) (key v)
+    (row : (key,v) ∈ s.validators) (active : v.laneHeld || v.sccpHeld) :
+    stakingClear s key.2 = false := by
+  simp only [stakingClear, Bool.eq_false_iff]
+  intro h
+  have hv := List.all_eq_true.mp h _ row
+  simp only [beq_self_eq_true, Bool.true_or, Bool.true_and, active, Bool.not_true] at hv
+  contradiction
 
 def held (s : State) (l : Ledger) (old : AccountId) : List Partition :=
   s.assetKeys.filterMap fun k =>
@@ -80,6 +98,7 @@ def scan (c : Codec) (w : World State) (old new : AccountId) (home : Option Nat)
     ⟨s.sorafs,s.retail,s.custody,s.bonds,predecessors c s.bindings s.historyKeys⟩
   Retention.beforeParliament first w.ledger w.authz old new (ps.map Partition.definition)
   check (Parliament.clear s.parliament old)
+  check (stakingClear s.staking old)
   check (Retention.receiptsClear s.receipts old)
   Retention.privacy s.privacy old
   if (Leases.labels s.bindings old).isEmpty then

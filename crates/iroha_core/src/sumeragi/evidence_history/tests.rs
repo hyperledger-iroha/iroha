@@ -97,6 +97,75 @@ fn old_subject_uses_original_history_after_schedule_window_advances() {
 }
 
 #[test]
+fn root_demotion_headers_retain_original_slots_before_history_and_retry() {
+    use std::{alloc::Layout, borrow::Borrow};
+
+    use crate::test_allocations::{allocations_during, refuse_one_layout_during};
+
+    let mut chain = chain();
+    for _ in 0..3 {
+        chain.commit(Vec::new());
+    }
+    let evidence = conflict(&chain, 5);
+    let second = chain.committed(2);
+    let third = chain.committed(3);
+    let mut parts = None;
+    assert_eq!(
+        allocations_during(|| parts = Some(third.into_demotion_parts())),
+        0
+    );
+    let (header, result) = parts.unwrap();
+    let owners = [second.into_demotion_parts().0.unwrap(), header.unwrap()];
+    let moved: &iroha_sumeragi::message::BlockHeader = owners[1].borrow();
+    assert_eq!(moved, chain.committed(3).header().unwrap());
+    assert_eq!(result.commitment(), chain.committed(3).commitment());
+    let layout = Layout::for_value(&owners);
+    drop(owners);
+    let view = chain.state().view();
+    let pool = view.execution_budget();
+    let base = pool.reserved_bytes();
+    let blocker = pool
+        .try_reserve_bytes(pool.limit_bytes() - base - (layout.size() - 1))
+        .unwrap();
+    let expected = pool.try_reserve(layout).unwrap_err();
+    let mut reads = 0;
+    let refused = verify_from_state(&view, &evidence, |count, _| {
+        reads += count;
+        Ok(())
+    });
+    assert!(
+        matches!(refused, Err(NativeEvidenceError::Preparation(
+            EvidencePreparationError::Admission(actual))) if actual == expected),
+        "HC923 demotion slots must refuse on the original execution pool before history reads"
+    );
+    assert_eq!(reads, 0);
+    drop(blocker);
+    assert_eq!(pool.reserved_bytes(), base);
+    let (result, refused) = refuse_one_layout_during(layout, || {
+        verify_from_state(&view, &evidence, |_, _| {
+            panic!("read before header backing")
+        })
+    });
+    assert!(refused);
+    assert!(matches!(result, Err(NativeEvidenceError::Preparation(
+        EvidencePreparationError::Allocator { requested_bytes })) if requested_bytes == layout.size()));
+    assert_eq!(pool.reserved_bytes(), base);
+    let verified = verify_from_state(&view, &evidence, |count, _| {
+        reads += count;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        reads, 3,
+        "parent and two demotion headers read exactly once"
+    );
+    assert_eq!(verified.height(), 5);
+    assert_eq!(verified.offenders().len(), 2);
+    drop(verified);
+    assert_eq!(pool.reserved_bytes(), base);
+}
+
+#[test]
 fn interval_traversal_charges_each_source_once_and_preserves_descending_order() {
     let mut chain = chain();
     for _ in 0..3 {

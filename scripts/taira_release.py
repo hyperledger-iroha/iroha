@@ -7,7 +7,7 @@ development diagnostics in the existing sibling .taira-testnet-build-targets/rou
 lane (override with --target-dir or TAIRA_TESTNET_CARGO_TARGET_DIR; both must agree).
 `prepare` keeps repo target/ by default, ignoring the development-only environment
 selector, and builds the four Linux release binaries for --target
-(aarch64-unknown-linux-gnu by default, or explicit x86_64-unknown-linux-gnu)
+(x86_64-unknown-linux-gnu for OVH by default, or an explicit artifact target)
 from one fixed Git-object source capture with six jobs and captures read-only
 copies. Explicit --source-mode canonical-checkout instead compiles the selected
 checkout; its HEAD, index and tracked bytes must match the signed selection before
@@ -109,7 +109,7 @@ from taira_cargo_artifact import cargo_hash_path, cargo_open_relative
 
 
 # The existing explicit CLI default; helpers always receive the selected target.
-TARGET = "aarch64-unknown-linux-gnu"
+TARGET = "x86_64-unknown-linux-gnu"
 BINARIES = (("iroha3d_taira", "irohad"), ("iroha", "iroha_cli"),
             ("sorafs-node", "sorafs_node"), ("kagami", "iroha_kagami"))
 NATIVE_RUNTIME_BINARIES = (

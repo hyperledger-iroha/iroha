@@ -136,7 +136,10 @@ test("transaction submission surfaces a Norito error envelope once", async () =>
     const client = new ToriiClient("https://torii.invalid", {
       maxRetries: 3,
       retryMethods: ["POST"],
-      [TORII_TEST_NATIVE_BINDING]: { encodeSignedTransactionVersioned: (payload) => Buffer.from(payload) },
+      [TORII_TEST_NATIVE_BINDING]: {
+        encodeSignedTransactionVersioned: (payload) => Buffer.from(payload),
+        hashSignedTransaction: () => Buffer.alloc(32, 0xab),
+      },
       fetchImpl: async (url, init) => {
         calls += 1;
         assert.equal(url, "https://torii.invalid/v1/pipeline/transactions");
@@ -166,7 +169,10 @@ function toriiHeadersFor(entry, { rejectCodeHeader = true } = {}) {
 function submissionClient(reply) {
   const state = { calls: 0 };
   state.client = new ToriiClient("https://torii.invalid", {
-    [TORII_TEST_NATIVE_BINDING]: { encodeSignedTransactionVersioned: (payload) => Buffer.from(payload) },
+    [TORII_TEST_NATIVE_BINDING]: {
+      encodeSignedTransactionVersioned: (payload) => Buffer.from(payload),
+      hashSignedTransaction: () => Buffer.alloc(32, 0xab),
+    },
     fetchImpl: async (url, init) => {
       state.calls += 1;
       assert.equal(url, "https://torii.invalid/v1/pipeline/transactions");

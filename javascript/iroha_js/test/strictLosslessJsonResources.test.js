@@ -1,6 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseStrictLosslessIntegerJson, parseStrictLosslessJson } from "../src/strictLosslessJson.js";
+import {
+  parseStrictIntegerJsonWithBoundedString,
+  parseStrictLosslessIntegerJson,
+  parseStrictLosslessJson,
+} from "../src/strictLosslessJson.js";
+
+test("long JSON string spans preserve escape, scalar and depth checks", () => {
+  const span = "x".repeat(16_384);
+  const decoded = span + '"\\/\b\f\n\r\t日本語😀😀' + span;
+  const encoded = span + '\\"\\\\\\/\\b\\f\\n\\r\\t日本語😀\\ud83d\\ude00' + span;
+  const source = '{"text":"' + encoded + '"}';
+  const bounded = (text, limit) => parseStrictIntegerJsonWithBoundedString(text, "reply", "text", limit);
+  assert.equal(bounded(source, decoded.length).text, decoded);
+  assert.equal(parseStrictLosslessIntegerJson(source, "reply").text, decoded);
+  assert.throws(() => bounded(source, decoded.length - 1), RangeError);
+  for (const bad of ["\n", "\ud800", "\udfff", "\\ud800", "\\udfff", "\\q", "\\u123x"]) {
+    const malformed = '{"text":"' + span + bad + span + '"}';
+    assert.throws(() => bounded(malformed, decoded.length), TypeError);
+    assert.throws(() => parseStrictLosslessIntegerJson(malformed, "reply"), TypeError);
+  }
+  const nested = '{"text":"a","other":' + "[".repeat(128) + "1" + "]".repeat(128) + "}";
+  assert.throws(() => bounded(nested, 1), /128-level nesting limit/u);
+});
 
 test("strict integer parsing avoids per-node traversal-path copies", () => {
   const source = `[${"1,".repeat(20_000)}1]`;

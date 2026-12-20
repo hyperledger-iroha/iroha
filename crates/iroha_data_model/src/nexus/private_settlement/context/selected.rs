@@ -580,6 +580,8 @@ impl<'a> VerifiedPrivateSettlementContextV1<'a> {
         governance
             .validate_against_policy_at(policy, expiry_height)
             .map_err(|_| invalid())?;
+        self.pool
+            .check_policy_padding(policy.body.capsule_padding)?;
         let body = &governance.body;
         if public.version != body.version
             || public.route != body.route

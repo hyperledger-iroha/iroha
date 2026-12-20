@@ -112,7 +112,9 @@ class HttpClientTransportLocalDevelopmentIngressTest {
                 else -> 202 to ""
             }
             return CompletableFuture.completedFuture(
-                TransportResponse.builder().setStatusCode(status).setBody(body.toByteArray()).build(),
+                TransportResponse.builder().setStatusCode(status).setBody(body.toByteArray())
+                    .apply { if (status == 200) addHeader("Content-Type", "application/json") }
+                    .build(),
             )
         }
     }

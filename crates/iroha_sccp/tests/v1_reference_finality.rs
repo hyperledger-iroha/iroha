@@ -3121,13 +3121,23 @@ mod recorder {
         let installed = &steps[3];
         assert_eq!(
             installed["expected"]["events"],
-            list([obj([
-                ("event", text("SccpCommitteeRotated")),
-                ("generation", num(PIN_GENERATION + 1)),
-                ("root", hx(&k1.root())),
-                ("untilMs", num(T0 + HOUR + VALIDITY)),
-                ("startHeight", num(1101)),
-            ])])
+            list([
+                obj([
+                    ("event", text("SccpCheckpointed")),
+                    ("height", num(1100)),
+                    (
+                        "header",
+                        hx(&checkpoint_id(valid(&handoff.header).as_bytes()))
+                    ),
+                ]),
+                obj([
+                    ("event", text("SccpCommitteeRotated")),
+                    ("generation", num(PIN_GENERATION + 1)),
+                    ("root", hx(&k1.root())),
+                    ("untilMs", num(T0 + HOUR + VALIDITY)),
+                    ("startHeight", num(1101)),
+                ]),
+            ])
         );
         assert_eq!(
             installed["state_after"]["committee"]["keys"],

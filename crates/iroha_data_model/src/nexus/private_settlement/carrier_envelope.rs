@@ -9,7 +9,7 @@ use crate::{
             RegisterAtomicPrivateSettlementPrepareV1,
         },
     },
-    parameter::system::resource_coherence::MAX_TRANSACTION_SIGNER_BYTES,
+    parameter::system::resource_coherence::transaction_bytes_with_signers,
     privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1,
     transaction::{SignedTransaction, TransactionBuilder},
 };
@@ -91,9 +91,6 @@ pub fn private_settlement_required_continuation_bytes_v1(
             iroha_primitives::json::Json::new(u64::MAX),
         );
     }
-    let signer_reserve = MAX_TRANSACTION_SIGNER_BYTES
-        .checked_mul(PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1 as u64)
-        .ok_or_else(invalid)?;
     instructions
         .into_iter()
         .try_fold(0_u64, |maximum, instruction| {
@@ -109,7 +106,7 @@ pub fn private_settlement_required_continuation_bytes_v1(
             builder.set_ttl(Duration::from_millis(1));
             // This value is a private sizing projection, not a signed continuation. The original
             // signature and witness are reused only to retain their canonical framing (the sponsor
-            // is the same authority, so its witness is the same). The full signer reserve above
+            // is the same authority, so its witness is the same). The full signer reserve below
             // covers the future authorization bundle, independently of this original proof.
             let projection =
                 builder.build_with_witness_of(original.signature().payload().clone(), original);
@@ -120,6 +117,11 @@ pub fn private_settlement_required_continuation_bytes_v1(
                 .ok_or_else(invalid)?,
             )
             .map_err(|_| invalid())?;
-            Ok(maximum.max(bytes.checked_add(signer_reserve).ok_or_else(invalid)?))
+            let required = transaction_bytes_with_signers(
+                bytes,
+                PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1 as u64,
+            )
+            .ok_or_else(invalid)?;
+            Ok(maximum.max(required))
         })
 }

@@ -500,14 +500,22 @@ final class ToriiDaIngestTests: XCTestCase {
     func testMultipartResumesAtAcknowledgedPartAndPreservesSignedMetadata() async throws {
         let key = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 0x12, count: 32))
         let bytes = Data(repeating: 0xff, count: ToriiDaUpload.partBytes + 3)
+        let raw = "324dcf027dd4a30a932c441f365a25e86b173defa4b8e58948253471b81b72cf"
+        let entry = ToriiDaMetadataEntry(key: "taikai.stream_transaction", value: Data(raw.utf8))
         let submission = ToriiDaBlobSubmission(networkId: TestNetworkIds.canonical,
                                                owner: try makeDaOwner(privateKey: key), payload: bytes,
+                                               epoch: 0xfaa3_d47d_02cf_4d32, blobClass: .taikaiSegment,
+                                               metadata: [entry],
                                                privateKey: key.rawRepresentation)
         let metadata = try ToriiDaIngestRequestBuilder(submission: submission).makeRequestBody(includePayload: false).body
         var calls: [String] = []
         let (_, result) = try await ToriiDaUpload.transfer(submission, metadata: metadata) { path, data, status in
             XCTAssertEqual(path, "/v1/da/ingest/parts")
             let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let upload = try XCTUnwrap(body["upload"] as? [String: Any])
+            XCTAssertEqual(upload["stream_transaction"] as? String,
+                           "hash:324DCF027DD4A30A932C441F365A25E86B173DEFA4B8E58948253471B81B72CF#A3C5")
+            XCTAssertEqual((upload["epoch"] as? NSNumber)?.uint64Value, submission.epoch)
             let action = try XCTUnwrap(body["action"] as? [String: Any])
             let kind = try XCTUnwrap(action["kind"] as? String)
             calls.append(kind)
@@ -515,6 +523,10 @@ final class ToriiDaIngestTests: XCTestCase {
                 XCTAssertEqual(status, 202)
                 let request = try XCTUnwrap(action["value"] as? [String: Any])
                 XCTAssertEqual(request["payload"] as? String, "")
+                XCTAssertEqual((request["epoch"] as? NSNumber)?.uint64Value, submission.epoch)
+                let signedMetadata = try XCTUnwrap(request["metadata"] as? [String: Any])
+                let items = try XCTUnwrap(signedMetadata["items"] as? [[String: Any]])
+                XCTAssertEqual(items.first?["value"] as? String, entry.value.base64EncodedString())
                 XCTAssertNotNil(request["signatures"])
                 return (Data(), "submitted")
             }
@@ -530,6 +542,28 @@ final class ToriiDaIngestTests: XCTestCase {
         }
         XCTAssertEqual(calls, ["Begin", "Put", "Finish"])
         XCTAssertEqual(result, "submitted")
+    }
+
+    func testTaikaiMultipartRequiresOnePublicOpeningTransactionForItsEpoch() throws {
+        let raw = "324dcf027dd4a30a932c441f365a25e86b173defa4b8e58948253471b81b72cf"
+        let entry = ToriiDaMetadataEntry(key: "taikai.stream_transaction", value: Data(raw.utf8))
+        var submission = ToriiDaBlobSubmission(networkId: TestNetworkIds.canonical,
+                                               owner: "publisher", payload: Data([1]),
+                                               blobClass: .nexusLaneSidecar)
+        XCTAssertNil(try ToriiDaUpload.streamTransaction(for: submission))
+        submission.blobClass = .taikaiSegment
+        submission.metadata = [entry]
+        XCTAssertThrowsError(try ToriiDaUpload.streamTransaction(for: submission))
+        submission.epoch = 0xfaa3_d47d_02cf_4d32
+        XCTAssertNotNil(try ToriiDaUpload.streamTransaction(for: submission))
+        for items in [[], [entry, entry],
+                      [ToriiDaMetadataEntry(key: entry.key, value: entry.value, visibility: .governanceOnly)],
+                      [ToriiDaMetadataEntry(key: entry.key, value: entry.value, encryption: .chacha20Poly1305(keyLabel: nil))],
+                      [ToriiDaMetadataEntry(key: entry.key, value: Data(raw.uppercased().utf8))],
+                      [ToriiDaMetadataEntry(key: entry.key, value: Data((raw.dropLast() + "e").utf8))]] {
+            submission.metadata = items
+            XCTAssertThrowsError(try ToriiDaUpload.streamTransaction(for: submission))
+        }
     }
 
     func testPinScopeDecoderRequiresTheCompleteDigestTuple() throws {

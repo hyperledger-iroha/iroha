@@ -640,7 +640,7 @@ pub(super) fn admit(plan: &Plan) -> Result<Held> {
                     .native_edge_capture
                     .claims
                     .helper_source_closure_sha256,
-        "native candidate guard differs from the independently captured prepared Mac custodian",
+        "native candidate guard differs from the independently captured prepared edge custodian",
     )?;
     let native_cli = &candidate.native_edge_candidate.claims.iroha_cli;
     let native_cli_pin = Pin {

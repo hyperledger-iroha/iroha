@@ -10,7 +10,7 @@ pub(super) mod dispatcher_transition;
 mod first_boot;
 #[path = "taira_public_reset_native_edge.rs"]
 mod native_edge;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) use native_edge::inspect_native_owner_inputs;
 pub(super) use native_edge::{
     AdoptNativeEdgeOwner, AuthorizeNativeEdgeOwner, CaptureNativePython,
@@ -43,7 +43,7 @@ use crate::taira_inrou_validation::{
 use super::executor_model::{ExecutionStep, RecoveryProgress, ResetTransport};
 use super::{
     AccountOnboardingPlanRequestV1, AdmittedReset, ArtifactV1, AuthorizationEnvelopeV1,
-    BUILD_TARGET, EdgeV1, EndpointV1, InventoryV1, PUBLIC_ROOT, PinnedArtifact,
+    BUILD_TARGET, EdgeV1, EndpointV1, InventoryV1, OVH_LOGIN, PUBLIC_ROOT, PinnedArtifact,
     PriorValidatorServiceStateV1, RecoveryIntentV1, RecoveryMutationStateV1, RecoveryMutationV1,
     RecoveryOutcome, TrustedKeyV1, ValidatorV1, artifact, authorization_semantic_sha256,
     ensure_authorization_current, ensure_pinned_unchanged, host_pair, now_unix_ms,
@@ -168,7 +168,7 @@ const INROU_STAGE_SERVICE_FILE_V1: &str = "service.json";
 const INROU_STAGE_BUNDLE_PAYLOAD_FILE_V1: &str = "payloads/bundle.bin";
 const INROU_STAGE_GUEST_PAYLOAD_DIR_V1: &str = "payloads/guest";
 const INROU_STAGE_BUNDLE_MANIFEST_FILE_V1: &str = "manifests/bundle.to";
-const INROU_STAGE_GUEST_MANIFEST_FILE_V1: &str = "manifests/aarch64.to";
+const INROU_STAGE_GUEST_MANIFEST_FILE_V1: &str = "manifests/x86_64.to";
 const INROU_STAGE_DISCOVERY_PAYLOAD_DIR_V1: &str = "payloads/discovery";
 const INROU_STAGE_DISCOVERY_DOCUMENT_FILE_V1: &str = "payloads/discovery/index.json";
 const INROU_STAGE_DISCOVERY_MANIFEST_FILE_V1: &str = "manifests/discovery.to";
@@ -781,6 +781,14 @@ enum HostTarget {
 }
 
 impl HostTarget {
+    // Co-located accounts share a host key, but never share journals, guards or
+    // authority over a different account's rollback and terminal operations.
+    fn shares_custodian(&self, endpoint: &EndpointV1) -> bool {
+        let current = self.endpoint();
+        current.host_identity_sha256 == endpoint.host_identity_sha256
+            && current.user == endpoint.user
+    }
+
     fn slug(&self) -> &str {
         match self {
             Self::Validator(value) => &value.slug,
@@ -3336,7 +3344,7 @@ fn host_boot_id() -> Result<String> {
     Ok(value)
 }
 
-fn validate_boot_id(value: &str) -> Result<()> {
+pub(super) fn validate_boot_id(value: &str) -> Result<()> {
     if value.len() != 36
         || value.bytes().enumerate().any(|(index, byte)| {
             if matches!(index, 8 | 13 | 18 | 23) {
@@ -3779,7 +3787,7 @@ fn require_empty_root_directory(path: &Path, label: &str) -> Result<()> {
 
 fn refuse_guest_edge_execution<T>() -> Result<T> {
     Err(eyre!(
-        "native Mac edge actions require the independently admitted native dispatcher"
+        "native Linux edge actions require the independently admitted native dispatcher"
     ))
 }
 
@@ -4402,8 +4410,8 @@ fn host_preflight(admitted: &HostAdmission) -> Result<()> {
     )?;
     let uname_system = run_host_command("/usr/bin/uname", &["-s"], admitted.action_deadline)?;
     let uname_machine = run_host_command("/usr/bin/uname", &["-m"], admitted.action_deadline)?;
-    if uname_system != b"Linux\n" || uname_machine != b"aarch64\n" {
-        return Err(eyre!("host platform is not exact Linux/AArch64"));
+    if uname_system != b"Linux\n" || uname_machine != b"x86_64\n" {
+        return Err(eyre!("host platform is not exact Linux/x86_64"));
     }
     if admitted.inventory.qualification_scope.includes_inrou()
         && matches!(&admitted.target, HostTarget::Validator(_))
@@ -5068,14 +5076,15 @@ fn host_action_key(admitted: &HostAdmission, action: HostAction) -> HostActionKe
 }
 
 fn host_forward_plan(admitted: &HostAdmission) -> Vec<HostActionKeyV1> {
-    let identity = admitted.target.endpoint().host_identity_sha256.as_str();
     let validators = admitted
         .inventory
         .validators
         .iter()
-        .filter(|validator| validator.endpoint.host_identity_sha256 == identity)
+        .filter(|validator| admitted.target.shares_custodian(&validator.endpoint))
         .collect::<Vec<_>>();
-    let edge = (admitted.inventory.edge.endpoint.host_identity_sha256 == identity)
+    let edge = admitted
+        .target
+        .shares_custodian(&admitted.inventory.edge.endpoint)
         .then_some(&admitted.inventory.edge);
     let mut plan = Vec::new();
     for validator in &validators {
@@ -6682,7 +6691,7 @@ fn validate_host_inrou_stage(admitted: &HostAdmission, root: &Path) -> Result<()
                 .inventory
                 .inrou_canary()?
                 .bundle_manifest_digest_hex
-        || receipt.guest_isa != SoraInrouGuestIsaV1::Aarch64.as_str()
+        || receipt.guest_isa != SoraInrouGuestIsaV1::X8664.as_str()
         || receipt.guest_payload_dir != INROU_STAGE_GUEST_PAYLOAD_DIR_V1
         || receipt.guest_manifest_file != INROU_STAGE_GUEST_MANIFEST_FILE_V1
         || receipt.guest_content_cid != admitted.inventory.inrou_canary()?.guest_content_cid
@@ -6772,8 +6781,8 @@ fn validate_host_inrou_stage(admitted: &HostAdmission, root: &Path) -> Result<()
         .container
         .inrou
         .as_ref()
-        .and_then(|inrou| inrou.guest_images.get(&SoraInrouGuestIsaV1::Aarch64))
-        .ok_or_else(|| eyre!("host Inrou stage lacks its AArch64 guest image"))?;
+        .and_then(|inrou| inrou.guest_images.get(&SoraInrouGuestIsaV1::X8664))
+        .ok_or_else(|| eyre!("host Inrou stage lacks its x86_64 guest image"))?;
     if bundle.container.runtime != SoraContainerRuntimeV1::Inrou
         || bundle.service.execution_plane != SoraServiceExecutionPlaneV1::HttpService
         || bundle.service.placement_targets != expected_placement_targets
@@ -12578,7 +12587,7 @@ impl RuntimeCustody {
                 ("service.json", &canary.service_sha256),
                 ("payloads/bundle.bin", &canary.bundle_payload_sha256),
                 ("manifests/bundle.to", &canary.bundle_manifest_sha256),
-                ("manifests/aarch64.to", &canary.guest_manifest_sha256),
+                ("manifests/x86_64.to", &canary.guest_manifest_sha256),
                 (
                     INROU_STAGE_DISCOVERY_DOCUMENT_FILE_V1,
                     &canary.discovery_document_sha256,
@@ -12824,7 +12833,7 @@ impl RuntimeCustody {
                 ("service.json", &canary.service_sha256),
                 ("payloads/bundle.bin", &canary.bundle_payload_sha256),
                 ("manifests/bundle.to", &canary.bundle_manifest_sha256),
-                ("manifests/aarch64.to", &canary.guest_manifest_sha256),
+                ("manifests/x86_64.to", &canary.guest_manifest_sha256),
                 (
                     INROU_STAGE_DISCOVERY_DOCUMENT_FILE_V1,
                     &canary.discovery_document_sha256,
@@ -13879,7 +13888,7 @@ fn dispatch_custodied_host_action<R: ProcessRunner>(
     args.push(OsString::from("--"));
     args.push(OsString::from(format!(
         "{}@{}",
-        endpoint.user, endpoint.hostname
+        OVH_LOGIN, endpoint.hostname
     )));
     args.push(OsString::from(remote_command));
     let output = require_success(
@@ -14367,7 +14376,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
         args.push(OsString::from("--"));
         args.push(OsString::from(format!(
             "{}@{}",
-            endpoint.user, endpoint.hostname
+            OVH_LOGIN, endpoint.hostname
         )));
         args.push(OsString::from(remote_command));
         let spec = ProcessSpec {
@@ -17148,7 +17157,7 @@ fn validate_shared_cli(admitted: &AdmittedReset) -> Result<()> {
         || native.sha256 != admitted.inventory.hosts.native_edge.dispatcher_sha256
     {
         return Err(eyre!(
-            "native edge CLI does not match its independently admitted Darwin source and dispatcher"
+            "native edge CLI does not match its independently admitted Linux source and dispatcher"
         ));
     }
     Ok(())
@@ -17186,7 +17195,6 @@ fn validate_fee_args(args: &[OsString]) -> Result<()> {
 }
 
 fn common_open_ssh_options(
-    endpoint: &EndpointV1,
     identity: &Path,
     known_hosts: &Path,
     timeout_secs: u64,
@@ -17219,7 +17227,7 @@ fn common_open_ssh_options(
         OsString::from("-o"),
         OsString::from("CanonicalizeHostname=no"),
         OsString::from("-o"),
-        OsString::from(format!("HostKeyAlias={}", endpoint.hostname)),
+        OsString::from("HostKeyAlgorithms=ssh-ed25519"),
         OsString::from("-o"),
         OsString::from("ClearAllForwardings=yes"),
         OsString::from("-o"),
@@ -17251,7 +17259,7 @@ fn ssh_common_args(
     known_hosts: &Path,
     timeout_secs: u64,
 ) -> Vec<OsString> {
-    let mut args = common_open_ssh_options(endpoint, identity, known_hosts, timeout_secs);
+    let mut args = common_open_ssh_options(identity, known_hosts, timeout_secs);
     args.extend([
         OsString::from("-T"),
         OsString::from("-x"),
@@ -17316,7 +17324,12 @@ fn remote_dispatcher_command(
     }
     let command = format!("{} {HOST_DISPATCH_SUFFIX}", host.dispatcher_path);
     validate_remote_command(&command)?;
-    Ok(command)
+    // The only interpolated components are the signed, validated service
+    // account and exact dispatcher path. The login and sudo flags are fixed.
+    Ok(format!(
+        "/usr/bin/sudo -n -H -u {} -- {command}",
+        host.endpoint.user
+    ))
 }
 
 fn verify_remote_receipt(request: &HostRequestV1, receipt: &HostReceiptV1) -> Result<()> {
@@ -21369,9 +21382,16 @@ time.sleep(30)
             .hosts
             .validator_guest
             .endpoint
-            .host_identity_sha256 = identity;
+            .host_identity_sha256 = identity.clone();
+        admitted
+            .inventory
+            .hosts
+            .native_edge
+            .endpoint
+            .host_identity_sha256 = identity.clone();
+        admitted.inventory.edge.endpoint.host_identity_sha256 = identity;
         validate_candidate_probe_host_key(&admitted.inventory, key)
-            .expect("exact admitted guest identity; Mac remains independent");
+            .expect("exact admitted OVH host identity");
         assert!(
             validate_candidate_probe_host_key(&admitted.inventory, "ssh-ed25519 other-public-key")
                 .is_err()
@@ -22316,13 +22336,13 @@ time.sleep(30)
         );
         assert!(validate_remote_command(&native).is_ok());
         assert!(safe_remote_path(
-            "/Users/taira/.local/share/iroha/taira/public-reset-v1/dispatcher/iroha"
+            "/home/taira/.local/share/iroha/taira/public-reset-v1/dispatcher/iroha"
         ));
         for invalid in [
-            "/Users/taira/../iroha",
-            "/Users/taira//iroha",
-            "/Users/taira/iroha;id",
-            "/Users/taira/iroha$(id)",
+            "/home/taira/../iroha",
+            "/home/taira//iroha",
+            "/home/taira/iroha;id",
+            "/home/taira/iroha$(id)",
         ] {
             assert!(!safe_remote_path(invalid));
         }
@@ -22335,7 +22355,7 @@ time.sleep(30)
         assert_eq!(
             remote_dispatcher_command(&inventory, &guest.slug, &guest.endpoint).unwrap(),
             format!(
-                "{} {HOST_DISPATCH_SUFFIX}",
+                "/usr/bin/sudo -n -H -u root -- {} {HOST_DISPATCH_SUFFIX}",
                 inventory.hosts.validator_guest.dispatcher_path
             )
         );
@@ -22343,7 +22363,7 @@ time.sleep(30)
             remote_dispatcher_command(&inventory, &inventory.edge.slug, &inventory.edge.endpoint)
                 .unwrap(),
             format!(
-                "{} {HOST_DISPATCH_SUFFIX}",
+                "/usr/bin/sudo -n -H -u taira -- {} {HOST_DISPATCH_SUFFIX}",
                 inventory.hosts.native_edge.dispatcher_path
             )
         );
@@ -22357,7 +22377,7 @@ time.sleep(30)
     }
 
     #[test]
-    fn shared_cli_keeps_linux_cohort_bytes_and_admits_independent_darwin_artifact() {
+    fn shared_cli_keeps_linux_cohort_bytes_and_admits_independent_edge_artifact() {
         let mut admitted = admitted_reset_fixture();
         validate_shared_cli(&admitted).unwrap();
         let native = admitted
@@ -22367,7 +22387,7 @@ time.sleep(30)
             .iter_mut()
             .find(|value| value.role == "iroha_cli")
             .unwrap();
-        native.target = BUILD_TARGET.into();
+        native.target = "aarch64-unknown-linux-gnu".into();
         assert!(validate_shared_cli(&admitted).is_err());
         let mut admitted = admitted_reset_fixture();
         let guest = admitted.inventory.validators[3]
@@ -23733,7 +23753,7 @@ time.sleep(30)
 
         let admitted = progress_admission();
         super::super::validate_inventory_structure(&admitted.inventory)
-            .expect("complete independently admitted Mac and Linux guest fixture");
+            .expect("OVH fixture with independent edge and validator owners");
         let trusted = TrustedKeyV1 {
             schema: super::super::TRUSTED_KEY_SCHEMA_V1.to_owned(),
             algorithm: "ed25519".to_owned(),
@@ -23839,7 +23859,7 @@ time.sleep(30)
             );
             assert!(
                 host_coordination_path(&admitted).is_err(),
-                "the independent native Mac cannot borrow the Linux guest coordination root"
+                "the independent native Linux cannot borrow the Linux guest coordination root"
             );
             let coordinator = admitted.inventory.validators[0].slug.clone();
             select_target(&mut admitted, &coordinator);
@@ -24877,7 +24897,7 @@ time.sleep(30)
             .canonicalize()
             .expect("canonical fixture root");
         let route = root.join("taira.conf");
-        let bytes = b"# independently owned nonsecret native Mac publication\n";
+        let bytes = b"# independently owned nonsecret native Linux publication\n";
         fs::write(&route, bytes).expect("native publication fixture");
         fs::set_permissions(&route, fs::Permissions::from_mode(0o600)).unwrap();
         let original = fs::symlink_metadata(&route).expect("retained native publication identity");
@@ -24956,6 +24976,17 @@ time.sleep(30)
                         .contains(&OsString::from("StrictHostKeyChecking=yes"))
                 );
                 assert!(spec.args.contains(&OsString::from("IdentityAgent=none")));
+                assert!(spec.args.contains(&OsString::from("2222")));
+                assert!(
+                    spec.args
+                        .contains(&OsString::from("HostKeyAlgorithms=ssh-ed25519"))
+                );
+                assert!(
+                    !spec
+                        .args
+                        .iter()
+                        .any(|arg| arg.to_string_lossy().starts_with("HostKeyAlias="))
+                );
                 assert!(spec.args.contains(&OsString::from(format!(
                     "ConnectTimeout={}",
                     self.timeout_secs
@@ -25035,15 +25066,15 @@ time.sleep(30)
                 assert_eq!(
                     spec.args.last(),
                     Some(&OsString::from(format!(
-                        "{} {HOST_DISPATCH_SUFFIX}",
-                        host.dispatcher_path
+                        "/usr/bin/sudo -n -H -u {} -- {} {HOST_DISPATCH_SUFFIX}",
+                        host.endpoint.user, host.dispatcher_path
                     )))
                 );
                 assert_eq!(
                     spec.args.get(spec.args.len() - 2),
                     Some(&OsString::from(format!(
                         "{}@{}",
-                        host.endpoint.user, host.endpoint.hostname
+                        OVH_LOGIN, host.endpoint.hostname
                     )))
                 );
                 self.seen.push(request.host_slug.clone());

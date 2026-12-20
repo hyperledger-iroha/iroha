@@ -444,6 +444,8 @@ pub mod soracloud_runtime {
     pub const MODEL_WEIGHT_CACHE_BUDGET_BYTES: NonZeroU64 = nonzero!(4_096_u64 * 1024 * 1024);
     /// Whether this node advertises local Inrou hosting by default.
     pub const INROU_ENABLED: bool = false;
+    /// A qualified host must opt in before accepting local live preseed sessions.
+    pub const INROU_LIVE_PRESEED: bool = false;
     /// First uid/gid in the canonical four-slot `PortableVM` identity reservation.
     pub const INROU_PORTABLE_VM_ID_BASE: u32 = 70_000;
     /// Number of canonical `PortableVM` identities that may coexist on one host.
@@ -1773,9 +1775,9 @@ pub mod sorafs {
                 /// Maximum provider projections admitted at one anchor.
                 pub const MAX_PROVIDERS_PER_ANCHOR: usize = 1_024;
                 /// Maximum assigned orders admitted for one provider at one anchor.
-                pub const MAX_ORDERS_PER_PROVIDER: usize = 256;
+                pub const MAX_ORDERS_PER_PROVIDER: usize = 4_096;
                 /// Maximum aggregate provider/order rows admitted at one anchor.
-                pub const MAX_TOTAL_ORDERS_PER_ANCHOR: usize = 256;
+                pub const MAX_TOTAL_ORDERS_PER_ANCHOR: usize = 4_096;
                 /// Maximum rows returned by one provider-indexed archive page.
                 pub const MAX_PAGE_ROWS: usize = 64;
                 /// Maximum authenticated lag between the Kura and archive tips.
@@ -2222,6 +2224,10 @@ pub mod sorafs {
     }
     /// Defaults for native `SoraFS` repair workers and transaction forwarding.
     pub mod repair {
+        /// Polling cadence for the optional supplemental replication issuer.
+        pub const RECOVERY_INTERVAL_SECS: u64 = 30;
+        /// Maximum pairs of manifest and original provider in a recovery policy.
+        pub const RECOVERY_COPY_LIMIT: usize = 128;
         /// Maximum total authenticated remote repair duration in milliseconds.
         pub const SOURCE_TIMEOUT_MS: u64 = 60_000;
         /// Enable native repair processing (disabled by default).
@@ -3679,12 +3685,11 @@ pub mod nexus {
         pub const CONSENSUS_EVIDENCE_PREPARATION_BYTES: usize = CONSENSUS_EVIDENCE_ONE_PLAN_BYTES
             * CONSENSUS_EVIDENCE_PREPARATION_CONCURRENT_PLANS
             + 9 * 1024 * 1024;
-        /// Minimum original-owner backing for one public-lane stake-share key,
-        /// one validator group, three cloned Ed25519 account identifiers, and
-        /// four aggregate charge descriptors with three nonzero magnitudes.
-        /// The Core group is a transparent wrapper around this exact tuple
-        /// layout. Larger keys, multisig controllers and exact final quantity
-        /// magnitudes are measured against the configured finite pool.
+        /// Capacity floor for one public-lane stake-share key, one validator
+        /// group, four aggregate charge descriptors, three nonzero magnitudes
+        /// and fixed headroom of three 33-byte slots with descriptors.
+        /// Account identifiers are inline in the key and group. Core charges
+        /// those tuples and the actual magnitude layouts against the pool.
         pub const CONSENSUS_STAKE_INDEX_MIN_BYTES: usize = core::mem::size_of::<(
             iroha_model_base::topology::LaneId,
             iroha_data_model::account::AccountId,
@@ -4305,6 +4310,9 @@ pub mod zk {
         pub const PRODUCER_MAX_SOURCE_ENTRIES: std::num::NonZeroU32 = nonzero!(65_536_u32);
         /// Finite admitted canonical nonempty statement count.
         pub const PRODUCER_MAX_SOURCE_STATEMENTS: std::num::NonZeroU32 = nonzero!(16_384_u32);
+        /// Threads that prove and recheck artifacts at background priority (None = as many as
+        /// the process-wide Rayon pool).
+        pub const PRODUCER_WORKER_THREADS: Option<NonZeroUsize> = None;
         /// Default execution mode for the FASTPQ prover (`cpu` or `gpu`).
         pub const EXECUTION_MODE: &str = "cpu";
         /// Default Poseidon pipeline mode (`cpu` or `gpu`).

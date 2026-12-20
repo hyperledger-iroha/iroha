@@ -91,13 +91,20 @@ structure Rebind where
   peer : Nat
   signature : Nat
 
-def consent (s : State) (x : Rebind) (v : Validator) :=
-  s.verifyRebind s.network x.key.1 x.key.2 x.peer v.activation v.peer x.signature
+def consent (s : State) (x : Rebind) (v : Validator) : Bool :=
+  match v.status with
+  | .awaitingReadiness epoch =>
+    x.key.1 == 0 && x.peer == v.peer && v.electionExit.isNone && v.deactivation.isNone &&
+      (s.cancellations epoch).any fun (first,cutoff,missed) =>
+        first > 1 && first <= s.height && v.activation <= first && missed.contains v.peer &&
+        s.verifyRenewal s.network x.key.2 v.peer v.activation cutoff x.signature
+  | _ => s.verifyRebind s.network x.key.1 x.key.2 x.peer v.activation v.peer x.signature
 
 def rebindAfter (s : State) (x : Rebind) (v : Validator) : Except Err State := do
   if v.peer == x.peer then
     check (consent s x v) .verification
-    return s
+    return if v.status matches .awaitingReadiness _ then
+      setValidator s x.key {v with status := .active} else s
   check (s.genesis || sat64 (s.height + 1) < v.activation)
   check (v.status matches .pending _)
   peerRegistered s x.key.1 x.peer v.activation
@@ -139,6 +146,9 @@ isi "iroha.staking.rebind_public_lane_validator_peer" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn finalize_released_exits(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn prune_zero_custody_exited_validators(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn verify_rebind_peer_consent(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn readiness_cutoff_height(",
+    "crates/iroha_core/src/sumeragi/epoch_election.rs::pub(crate) fn missed_readiness(",
+    "crates/iroha_data_model/src/isi/staking.rs::pub fn renew_readiness(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_validator_peer_registered(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved("]
   model := rebind

@@ -80,8 +80,37 @@ Prepared materials feed
 `PrivateSettlementRunOptions` and typed settlement results.
 
 `FilePrivateSettlementWallet::open(path, key, maximum_total_bytes)` provides
-software custody for caller-supplied original authorizations. Explicit
-`stage_authorized` stores only authenticated encryption of the native witness
+bounded encrypted custody for funded and received notes. To reuse a pool,
+call `scan_pool` with a verified pool cut, an independently selected certified
+Global tip, the ordered receipt suffix and the one-time view and spending
+credentials for expected local outputs. Supply the sorted activation commitments
+on the first call only. `pool_cursor` reports the last durable position.
+`IncompleteHistory` preserves it. After restoring a backup, obtain a fresh tip
+and replay the missing suffix before spending. Keep the finality trust source,
+wallet key and any outstanding workflow records independently recoverable.
+
+`stage_received` selects one positive note by its public output commitment.
+Before invoking the signing callback it checks the policy opening against the
+selected pool's governance and any public padding revision, the original
+reservation, the amount including reimbursement and both nullifiers. A class
+mismatch leaves the received input available and the checkpoint unchanged.
+The callback receives derived audit openings and nullifiers and returns the
+signed terms and outputs. An exact retry reopens the original authorization
+without asking the controller to sign again. Membership paths and input
+secrets stay in native custody. To retain payer change, initialize the pool
+checkpoint and bind the change keys with `watch_outputs` after staging and
+before reservation by the prover. Verified settlement consumes the original
+reservations and binds the watched keys to the exact receipt. Retry pending
+cleanup on the same wallet before scanning beyond that payment. Call
+`scan_pool` with the receipt suffix and omit keys already supplied to
+`watch_outputs`. The scan verifies the actual append order and publishes
+the new checkpoint, removing spent notes and retaining positive change. See the [pool replay rules](../../specs/private_settlement.md#private-note-proof-profile).
+
+For initial funding, authenticate the opening with the selected context's
+`verify_openings` before signing. The local `stage_authorized` call receives
+the intent and opening without a certified cut. It rejects a substituted pool or policy
+opening before creating the wallet lock or reconciling any interrupted write.
+It stores only authenticated encryption of the native witness
 codec and restricted openings, reserves active inputs across rounds, and never
 generates keys or chooses replacement notes. The same wallet supplies every
 original leg. Its `preflight_authorized` reads the staged authorization under

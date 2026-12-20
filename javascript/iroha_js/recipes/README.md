@@ -251,11 +251,22 @@ the latter four are nested inside `nexusSettlement`. Generic supplementary JSON
 remains metadata and cannot replace these terms. `ISO_DRY_RUN=1` only prints XML,
 including when `ISO_SUBMIT=1`; actual submission requires the runtime signer.
 
-Environment variables (in addition to the common `ISO_*` knobs above):
+Use `ISO_KIND` to select `pacs.008` (default) or `pacs.009`. In addition to
+the network, retained intent and signer settings above, supply these fields
+in the config or environment.
 
-- `ISO_DEBTOR_AGENT_BIC` / `ISO_DEBTOR_AGENT_LEI` — optional debtor agent BIC + LEI injected as
-  `DbtrAgt`. Omit to rely on the instigating agent.
-- `ISO_CREDITOR_AGENT_BIC` / `ISO_CREDITOR_AGENT_LEI` — optional creditor agent records (`CdtrAgt`).
+- `ISO_CURRENCY` and `ISO_AMOUNT` specify one payment amount. A JSON
+  `amount` replaces both together and requires a decimal string, for example
+  `{"currency":"USD","value":"1.50"}`. There is no sample amount.
+- `ISO_INSTG_BIC` and `ISO_INSTD_BIC` specify the transfer agents. The
+  application header uses these BICs unless `ISO_FROM_BIC` or `ISO_TO_BIC`
+  specifies a different participant.
+- `ISO_BUSINESS_MESSAGE_ID` sets the application header ID. Use
+  `ISO_BUSINESS_SERVICE` for the rail's `BizSvc` and `ISO_PROFILE` for the
+  signed Torii profile query.
+- Torii submissions require `ISO_SETTLEMENT_DATE`, `ISO_DEBTOR_IBAN` and
+  `ISO_CREDITOR_IBAN`. For `pacs.008`, also supply `ISO_DEBTOR_AGENT_BIC`
+  and `ISO_CREDITOR_AGENT_BIC`. Agent LEIs are optional.
 - `ISO_DEBTOR_NAME`, `ISO_DEBTOR_LEI`, `ISO_DEBTOR_ID`, `ISO_DEBTOR_ID_SCHEME` — emit a debtor
   party (`Dbtr`) with a legal name, optional LEI, and proprietary identifier. Leave unset to skip.
 - `ISO_CREDITOR_*` — mirrors the debtor fields for the creditor party (`Cdtr`).
@@ -263,9 +274,8 @@ Environment variables (in addition to the common `ISO_*` knobs above):
 
 Structured overrides supplied via `ISO_BUILDER_CONFIG` can include the same
 `BuildPacs008Options` / `BuildPacs009Options` fields (agents, parties, accounts,
-purpose codes, supplementary data). The script deep-merges nested objects so
-JSON files can override just a subset of identifiers without rewriting every
-field.
+purpose codes, supplementary data). Agent, party and native settlement fields
+can be supplied individually. Provide each account and amount in full.
 
 ## streaming.mjs
 

@@ -947,13 +947,13 @@ fn duplicate_da_ingest_reuses_durable_artifacts_after_timestamp_retry() {
         &request,
         &chunk_store,
         canonical.as_slice(),
-        &manifest.manifest,
-        manifest.manifest_hash.as_bytes(),
+        (&manifest.manifest, manifest.manifest_hash.as_bytes()),
         (
             1_701_000_999,
             0,
             iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
         ),
+        || Ok(()),
     )
     .expect("retain duplicate fixture source");
     persistence::persist_manifest_for_sorafs(
@@ -1120,12 +1120,69 @@ fn bound_manifest(
     super::replay_manifest_and_metrics::manifest_for_signed_request(request)
 }
 
+fn prepare_duplicate_media(
+    spool_dir: &Path,
+    request: &mut DaIngestRequest,
+    manifest: &ManifestArtifacts,
+) {
+    let signer = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
+    let mut envelope = taikai_envelope_fixture().envelope;
+    envelope.ingest.manifest_hash = manifest.manifest_hash;
+    envelope.ingest.storage_ticket = manifest.storage_ticket;
+    let encoded = to_bytes(&envelope).unwrap();
+    let body = TaikaiSegmentSigningBodyV1::new(
+        BlobDigest::from_hash(blake3_hash(&encoded)),
+        manifest.manifest_hash,
+        envelope.ingest.car.car_digest,
+        envelope.segment_sequence,
+        request.owner.clone(),
+        signer.public_key().clone(),
+        1,
+        iroha_data_model::taikai::TaikaiStreamBindingV1::new(
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"stream")),
+        ),
+    );
+    let signature = checked_taikai_segment_signature(signer.private_key(), &body);
+    let ssm = to_bytes(&TaikaiSegmentSigningManifestV1::new(body, signature)).unwrap();
+    taikai_ingest::persist_envelope(
+        spool_dir,
+        request.lane_id,
+        request.epoch,
+        request.sequence,
+        &manifest.storage_ticket,
+        &manifest.fingerprint,
+        &encoded,
+    )
+    .unwrap()
+    .unwrap();
+    taikai_ingest::persist_ssm(
+        spool_dir,
+        request.lane_id,
+        request.epoch,
+        request.sequence,
+        &manifest.storage_ticket,
+        &manifest.fingerprint,
+        &ssm,
+    )
+    .unwrap()
+    .unwrap();
+    request.metadata = taikai_metadata();
+    request.metadata.items.push(MetadataEntry::new(
+        taikai::META_TAIKAI_SSM,
+        ssm,
+        MetadataVisibility::Public,
+    ));
+    request.norito_manifest = Some(manifest.encoded.clone());
+    resign_sample_request(request);
+}
+
 #[test]
 fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
     let temp_dir = tempdir().expect("temp dir");
     let context = bound_manifest(BlobClass::TaikaiSegment, 0);
     let mut request = context.request;
     let manifest = context.artifacts;
+    prepare_duplicate_media(temp_dir.path(), &mut request, &manifest);
     let operator = checked_fixture_ed25519_keypair(0x69);
     let receipt = build_receipt(
         &operator,
@@ -1148,18 +1205,6 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
         .expect("build exact pin scope");
 
     let lane_epoch = LaneEpoch::new(request.lane_id, request.epoch);
-    // Readiness requires the envelope to have been staged by the earlier ingest phase.
-    taikai_ingest::persist_envelope(
-        temp_dir.path(),
-        request.lane_id,
-        request.epoch,
-        request.sequence,
-        &manifest.storage_ticket,
-        &manifest.fingerprint,
-        b"envelope",
-    )
-    .expect("stage envelope fixture")
-    .expect("envelope path");
     let canonical = normalize_payload(&request).unwrap();
     let store = build_chunk_store(&request, canonical.as_slice());
     crate::da::source::retain(
@@ -1167,13 +1212,13 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
         &request,
         &store,
         canonical.as_slice(),
-        &manifest.manifest,
-        manifest.manifest_hash.as_bytes(),
+        (&manifest.manifest, manifest.manifest_hash.as_bytes()),
         (
             receipt.queued_at_unix,
             0,
             iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
         ),
+        || Ok(()),
     )
     .unwrap();
     let sequence = request.sequence;
@@ -1259,34 +1304,47 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
     .expect("exact producer scope finalizes");
     assert!(finalized);
     assert!(!pin_intent_fails_owner_rule(
-        finalized_artifacts.pin_intent.as_ref().unwrap(),
+        finalized_artifacts.pin_intent.as_ref().unwrap().intent(),
         |_| true,
         |_| None
     ));
-    let intent = finalized_artifacts
-        .pin_intent
-        .expect("the finalized intent is returned");
-    // Readiness waits for Core to accept the candidate: a finalized pin whose offer fails is
-    // never published to the anchor worker, and an accepted one is (second review of B3,
-    // Taikai readiness).
+    // Paid publication must re-check the closed window under the stream
+    // lock before making even a fully signed intent durable.
+    assert_eq!(
+        persistence::load_da_pin_intent(
+            temp_dir.path(),
+            request.lane_id,
+            request.epoch,
+            sequence,
+            &manifest.storage_ticket,
+            &manifest.fingerprint,
+            &commitment_digest,
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::NotFound
+    );
     let ready = taikai_ready_path(temp_dir.path(), &request, &manifest);
     assert!(!ready.exists(), "finalization alone publishes no readiness");
-    let (status, _) = offer_da_candidate(temp_dir.path(), &request, &intent, || {
-        Err(std::io::Error::new(
-            ErrorKind::WouldBlock,
-            "DA proposal queue is full",
-        ))
-    })
-    .expect_err("a retryable offer failure is reported");
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(
-        !ready.exists(),
-        "a candidate Core did not accept is not ready"
+    let stream = iroha_data_model::taikai::TaikaiStreamBindingV1::new(
+        iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"stream")),
     );
-    offer_da_candidate(temp_dir.path(), &request, &intent, || Ok(()))
-        .expect("an accepted candidate publishes its readiness");
+    let publish = || {
+        taikai_ingest::publish_segment(
+            temp_dir.path(),
+            stream,
+            finalized_artifacts.pin_intent.as_ref().unwrap(),
+            &request.metadata,
+            (&crate::routing::MaybeTelemetry::disabled(), "test"),
+        )
+    };
+    publish().unwrap();
     assert!(ready.exists());
-    persistence::load_da_pin_intent(
+    // A retry after anchor cleanup must not create a second delivery.
+    fs::remove_file(&ready).unwrap();
+    publish().unwrap();
+    assert!(!ready.exists());
+    let stored = persistence::load_da_pin_intent(
         temp_dir.path(),
         request.lane_id,
         request.epoch,
@@ -1296,6 +1354,10 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
         &commitment_digest,
     )
     .expect("producer-authorized pin intent must be durable");
+    assert_eq!(
+        &stored,
+        finalized_artifacts.pin_intent.as_ref().unwrap().intent()
+    );
 }
 
 /// Finalization verifies the submitted pin scope once and never verifies the request's
@@ -1340,13 +1402,13 @@ fn finalization_never_verifies_the_authenticated_witnesses_again() {
         &request,
         &store,
         canonical.as_slice(),
-        &manifest.manifest,
-        manifest.manifest_hash.as_bytes(),
+        (&manifest.manifest, manifest.manifest_hash.as_bytes()),
         (
             receipt.queued_at_unix,
             0,
             iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
         ),
+        || Ok(()),
     )
     .unwrap();
     let artifacts = DuplicateDaArtifacts {
@@ -1395,7 +1457,7 @@ fn finalization_never_verifies_the_authenticated_witnesses_again() {
     .expect("finalization verifies only the submitted pin scope");
     assert!(finalized);
     assert!(!pin_intent_fails_owner_rule(
-        finalized_artifacts.pin_intent.as_ref().unwrap(),
+        finalized_artifacts.pin_intent.as_ref().unwrap().intent(),
         |_| true,
         |_| None
     ));
@@ -1406,7 +1468,8 @@ fn finalization_never_verifies_the_authenticated_witnesses_again() {
     );
     let stored = finalized_artifacts
         .pin_intent
-        .expect("the stored intent is returned by persistence");
+        .expect("the stored intent is returned by persistence")
+        .into_intent();
     assert_eq!(
         stored.authorization.signatures, authenticated_signatures,
         "the stored intent carries the verified witnesses, not bytes changed after authentication"
@@ -1502,13 +1565,13 @@ fn a_stored_pin_its_owner_rule_refuses_is_released_so_a_corrected_retry_finalize
         &request,
         &store,
         canonical.as_slice(),
-        &manifest.manifest,
-        manifest.manifest_hash.as_bytes(),
+        (&manifest.manifest, manifest.manifest_hash.as_bytes()),
         (
             receipt.queued_at_unix,
             0,
             iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
         ),
+        || Ok(()),
     )
     .unwrap();
     let proposal = DaPinScopeProposalV1::new(scope.clone(), commitment_digest);
@@ -1567,7 +1630,10 @@ fn a_stored_pin_its_owner_rule_refuses_is_released_so_a_corrected_retry_finalize
         &request,
         lane_epoch,
         manifest.fingerprint,
-        artifacts(Some(refused_by_owner.clone())),
+        artifacts(Some(verified_pin_intent(
+            &refused_by_owner,
+            &commitment_digest,
+        ))),
         &witnesses,
         |_| false,
     )
@@ -1611,7 +1677,7 @@ fn a_stored_pin_its_owner_rule_refuses_is_released_so_a_corrected_retry_finalize
     .expect("the refused stored intent is released and the corrected retry finalizes");
     assert!(finalized);
     persistence::MISSING_STORED_VERIFIER.set(None);
-    assert_eq!(finalized_artifacts.pin_intent, Some(corrected.clone()));
+    assert_eq!(finalized_artifacts.pin_intent.unwrap().intent(), &corrected);
     assert_eq!(
         persistence::load_da_pin_intent(
             temp_dir.path(),
@@ -1686,19 +1752,6 @@ fn persist_completed_duplicate_fixture(
     request: &DaIngestRequest,
     manifest: &ManifestArtifacts,
 ) -> DaReceiptLog {
-    if matches!(request.blob_class, BlobClass::TaikaiSegment) {
-        taikai_ingest::persist_envelope(
-            spool_dir,
-            request.lane_id,
-            request.epoch,
-            request.sequence,
-            &manifest.storage_ticket,
-            &manifest.fingerprint,
-            b"envelope",
-        )
-        .unwrap()
-        .expect("readiness requires an envelope");
-    }
     let canonical = normalize_payload(request).expect("normalize duplicate fixture payload");
     let chunk_store = build_chunk_store(request, canonical.as_slice());
     crate::da::source::retain(
@@ -1706,13 +1759,13 @@ fn persist_completed_duplicate_fixture(
         request,
         &chunk_store,
         canonical.as_slice(),
-        &manifest.manifest,
-        manifest.manifest_hash.as_bytes(),
+        (&manifest.manifest, manifest.manifest_hash.as_bytes()),
         (
             manifest.manifest.issued_at_unix.max(1),
             0,
             iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
         ),
+        || Ok(()),
     )
     .expect("retain duplicate fixture source");
     persistence::persist_manifest_for_sorafs(
@@ -1804,6 +1857,308 @@ fn persist_completed_duplicate_fixture(
     log
 }
 
+#[test]
+fn taikai_pin_recovery_requires_the_exact_signed_intent_and_spooled_media() {
+    check_taikai_pin_recovery(false);
+}
+
+#[test]
+fn taikai_checkpoint_pin_recovery_preserves_the_committed_predecessor() {
+    check_taikai_pin_recovery(true);
+}
+
+fn check_taikai_pin_recovery(checkpoint: bool) {
+    use iroha_data_model::taikai::TaikaiStreamBindingV1;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let stream = TaikaiStreamBindingV1::new(iroha_crypto::HashOf::from_untyped_unchecked(
+        Hash::new(b"paid opening"),
+    ));
+    let publisher = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
+    let operator = checked_fixture_ed25519_keypair(0x6a);
+    let mut request = sample_request();
+    request.owner = AccountId::new(publisher.public_key().clone());
+    request.epoch = stream.epoch();
+    request.sequence = 0;
+    request.metadata = taikai_metadata();
+    request
+        .metadata
+        .items
+        .iter_mut()
+        .find(|entry| entry.key == taikai::META_TAIKAI_SEGMENT_SEQUENCE)
+        .unwrap()
+        .value = b"0".to_vec();
+    request.metadata.items.push(MetadataEntry::new(
+        "taikai.stream_transaction",
+        stream.transaction_hash.to_string().into_bytes(),
+        MetadataVisibility::Public,
+    ));
+    let mut metadata = request.metadata.clone();
+    taikai::apply_taikai_ingest_tags(
+        &mut metadata,
+        None,
+        &request.retention_policy,
+        request.total_size,
+    );
+    let store = build_chunk_store(&request, &request.payload);
+    let queued = 1_701_000_999;
+    let manifest = resolve_manifest(
+        &request,
+        &store,
+        &request.payload,
+        &metadata,
+        &request.retention_policy,
+        queued,
+        &DaRentPolicyV1::default(),
+    )
+    .unwrap();
+    let media = taikai_ingest::build_envelope(&manifest, &store, &request.payload, None).unwrap();
+    let body = TaikaiSegmentSigningBodyV1::new(
+        BlobDigest::from_hash(blake3_hash(&media.envelope_bytes)),
+        manifest.manifest_hash,
+        media.car_digest,
+        media.envelope.segment_sequence,
+        request.owner.clone(),
+        publisher.public_key().clone(),
+        queued * 1000,
+        stream,
+    );
+    let signature = checked_taikai_segment_signature(publisher.private_key(), &body);
+    let ssm = to_bytes(&TaikaiSegmentSigningManifestV1::new(body, signature)).unwrap();
+    request.norito_manifest = Some(manifest.encoded.clone());
+    request.metadata.items.push(MetadataEntry::new(
+        taikai::META_TAIKAI_SSM,
+        ssm.clone(),
+        MetadataVisibility::Public,
+    ));
+    if checkpoint {
+        let envelope = &media.envelope;
+        let window = TaikaiSegmentWindow::new(0, 0);
+        let trm = TaikaiRoutingManifestV1 {
+            version: TaikaiRoutingManifestV1::VERSION,
+            event_id: envelope.event_id.clone(),
+            stream_id: envelope.stream_id.clone(),
+            segment_window: window,
+            renditions: vec![TaikaiRenditionRouteV1 {
+                rendition_id: envelope.rendition_id.clone(),
+                latest_manifest_hash: manifest.manifest_hash,
+                latest_car: envelope.ingest.car.clone(),
+                availability_class: TaikaiAvailabilityClass::Hot,
+                ssm_range: window,
+            }],
+            alias_binding: stream.alias_binding(),
+        };
+        trm.validate().unwrap();
+        request.metadata.items.push(MetadataEntry::new(
+            taikai::META_TAIKAI_TRM,
+            to_bytes(&trm).unwrap(),
+            MetadataVisibility::Public,
+        ));
+    }
+    resign_sample_request(&mut request);
+    let assignment = persistence::DaIngestServerAssignmentV1::try_new(
+        &request,
+        queued,
+        request.metadata.clone(),
+        DaProofScheme::SorafsPorBlake3,
+        (request.retention_policy.clone(), false),
+        manifest.encoded.clone(),
+        &operator,
+    )
+    .unwrap();
+    persistence::load_or_create_da_ingest_server_assignment(
+        root,
+        &request,
+        operator.public_key(),
+        &assignment,
+    )
+    .unwrap();
+    let log = persist_completed_duplicate_fixture(root, &request, &manifest);
+    taikai_ingest::persist_envelope(
+        root,
+        request.lane_id,
+        request.epoch,
+        0,
+        &manifest.storage_ticket,
+        &manifest.fingerprint,
+        &media.envelope_bytes,
+    )
+    .unwrap();
+    let ssm_path = taikai_ingest::persist_ssm(
+        root,
+        request.lane_id,
+        request.epoch,
+        0,
+        &manifest.storage_ticket,
+        &manifest.fingerprint,
+        &ssm,
+    )
+    .unwrap()
+    .unwrap();
+    let spool = root.join(TAIKAI_SPOOL_SUBDIR);
+    let expected_ready: &[u8] = if checkpoint {
+        let trm = request
+            .metadata
+            .items
+            .iter()
+            .find(|entry| entry.key == taikai::META_TAIKAI_TRM)
+            .unwrap();
+        taikai_ingest::persist_trm(
+            root,
+            request.lane_id,
+            request.epoch,
+            0,
+            &manifest.storage_ticket,
+            &manifest.fingerprint,
+            &trm.value,
+        )
+        .unwrap();
+        b"window-v1\n"
+    } else {
+        b"fragment-v1\n"
+    };
+    let ticket = hex::encode(manifest.storage_ticket.as_bytes());
+    let base = format!(
+        "{:08x}-{:016x}-{:016x}-{ticket}-{ticket}",
+        request.lane_id.as_u32(),
+        request.epoch,
+        0
+    );
+    let intent = root.join(format!("da-pin-intent-{base}.norito"));
+    let witness = fs::read(&intent).unwrap();
+    let pending = iroha_fs::PrivateDirectory::open_or_create(spool.join("pending-pins")).unwrap();
+    let name = stream.alias_binding().name;
+    let stage = || {
+        pending
+            .write_atomic(&name, base.as_bytes(), iroha_fs::PublishMode::CreateNew)
+            .unwrap()
+    };
+    let ready = taikai_ready_path(root, &request, &manifest);
+    let marker = root.join("taikai-published").join(ticket);
+    let recover = || taikai_ingest::recover_pending_lineages(root, &log);
+
+    // The replay epoch only identifies a prefix of the paid transaction.
+    let mut other_hash = *stream.transaction_hash.as_ref();
+    other_hash[12] ^= 1;
+    let other = TaikaiStreamBindingV1::new(iroha_crypto::HashOf::from_untyped_unchecked(
+        Hash::prehashed(other_hash),
+    ));
+    assert_eq!(other.epoch(), stream.epoch());
+    let other_name = other.alias_binding().name;
+    pending
+        .write_atomic(
+            &other_name,
+            base.as_bytes(),
+            iroha_fs::PublishMode::CreateNew,
+        )
+        .unwrap();
+    let error = taikai_ingest::recover_pin(root, other, &log).unwrap_err();
+    assert!(error.to_string().contains("different Taikai stream"));
+    assert!(!ready.exists() && !marker.exists());
+    pending.remove_private(&other_name).unwrap();
+
+    // A receipt alone, even with the operator-signed assignment and every
+    // proposed media artifact, cannot turn a prepare into an approved pin.
+    fs::remove_file(&intent).unwrap();
+    stage();
+    recover().unwrap();
+    assert!(!ready.exists() && !marker.exists());
+    assert!(pending.entries(1).unwrap().is_empty());
+
+    // Invalid bytes must leave the work recoverable and the anchor gated.
+    stage();
+    fs::write(&intent, b"invalid").unwrap();
+    assert!(recover().is_err());
+    fs::write(&intent, witness).unwrap();
+    fs::write(&ssm_path, b"substituted").unwrap();
+    assert!(recover().is_err());
+    assert!(!ready.exists() && !marker.exists());
+    assert_eq!(
+        pending.read(&name, 256).unwrap().as_slice(),
+        base.as_bytes()
+    );
+    fs::write(&ssm_path, ssm).unwrap();
+    recover().unwrap();
+    assert_eq!(
+        fs::read(spool.join(format!("taikai-indexes-{base}.json"))).unwrap(),
+        media.indexes_json
+    );
+    let confirmed = fs::read(&marker).unwrap();
+    assert_eq!(confirmed.len(), 32);
+    assert_eq!(fs::read(&ready).unwrap(), expected_ready);
+    assert!(pending.entries(1).unwrap().is_empty());
+
+    // Crash after confirmation but before publishing the final ready file.
+    fs::remove_file(&ready).unwrap();
+    stage();
+    if checkpoint {
+        // A committed head cannot stand in for its own predecessor.
+        let path = spool.join(format!("taikai-lineage-{base}.json"));
+        let hint = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(recover().is_err());
+        assert!(!ready.exists() && !path.exists());
+        fs::write(&path, &hint).unwrap();
+        taikai_ingest::recover_pin(root, stream, &log).unwrap();
+        assert_eq!(fs::read(path).unwrap(), hint);
+    } else {
+        taikai_ingest::recover_pin(root, stream, &log).unwrap();
+    }
+    recover().unwrap();
+    assert_eq!(fs::read(&marker).unwrap(), confirmed);
+    assert_eq!(fs::read(&ready).unwrap(), expected_ready);
+    assert!(pending.entries(1).unwrap().is_empty());
+
+    // Finality can retire a source while the delivery marker is outstanding.
+    // Recovery must keep the historical slot without reinstating custody.
+    fs::remove_file(&ready).unwrap();
+    stage();
+    let next = zero_sequence_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let canonical = normalize_payload(&next.request).unwrap();
+    let chunks = build_chunk_store(&next.request, canonical.as_slice());
+    let finalized = queued + request.retention_policy.cold_retention_secs;
+    crate::da::source::retain(
+        root,
+        &next.request,
+        &chunks,
+        canonical.as_slice(),
+        (
+            &next.artifacts.manifest,
+            next.artifacts.manifest_hash.as_bytes(),
+        ),
+        (
+            finalized,
+            finalized,
+            iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
+        ),
+        || Ok(()),
+    )
+    .unwrap();
+    let source = persistence::ticket_artifact_dir(root, &manifest.storage_ticket).join("source");
+    assert!(!source.exists() && !marker.exists());
+    let envelope = spool.join(format!("taikai-envelope-{base}.norito"));
+    fs::remove_file(&envelope).unwrap();
+    assert!(recover().is_err(), "retirement only releases the source");
+    assert!(!ready.exists() && !marker.exists());
+    assert_eq!(
+        pending.read(&name, 256).unwrap().as_slice(),
+        base.as_bytes()
+    );
+    fs::write(&envelope, &media.envelope_bytes).unwrap();
+    recover().unwrap();
+    assert_eq!(fs::read(&ready).unwrap(), expected_ready);
+    assert!(!source.exists() && !marker.exists());
+    let error = crate::da::source::verify_completion(
+        root,
+        &manifest.manifest,
+        manifest.manifest_hash.as_bytes(),
+        queued,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(pending.entries(1).unwrap().is_empty());
+}
+
 fn load_duplicate_da_artifacts_and_publish_taikai_ready(
     receipt_log: &DaReceiptLog,
     spool_dir: &Path,
@@ -1835,8 +2190,16 @@ fn load_duplicate_da_artifacts_and_publish_taikai_ready(
             .pin_intent
             .as_ref()
             .expect("finalized durable pin");
-        offer_da_candidate(spool_dir, request, intent, || Ok(()))
-            .expect("a successful offer publishes readiness");
+        taikai_ingest::publish_segment(
+            spool_dir,
+            iroha_data_model::taikai::TaikaiStreamBindingV1::new(
+                iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"stream")),
+            ),
+            intent,
+            &request.metadata,
+            (&crate::routing::MaybeTelemetry::disabled(), "test"),
+        )
+        .map_err(|err| DuplicateDaArtifactsError::Internal(err.into()))?;
     }
     Ok(artifacts)
 }
@@ -2000,8 +2363,9 @@ fn duplicate_taikai_ingest_does_not_publish_readiness_before_receipt_validation(
     let temp_dir = tempdir().expect("temp dir");
     let spool_dir = temp_dir.path();
     let context = bound_manifest(BlobClass::TaikaiSegment, 0);
-    let request = context.request;
+    let mut request = context.request;
     let manifest = context.artifacts;
+    prepare_duplicate_media(spool_dir, &mut request, &manifest);
     let receipt_log = persist_completed_duplicate_fixture(spool_dir, &request, &manifest);
     let lane_epoch = LaneEpoch::new(request.lane_id, request.epoch);
     let (receipt_path, _) = receipt_log

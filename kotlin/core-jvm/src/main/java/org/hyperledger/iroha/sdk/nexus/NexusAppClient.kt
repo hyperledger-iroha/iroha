@@ -4,7 +4,11 @@ import org.hyperledger.iroha.sdk.address.SingleKeyPayload
 import org.hyperledger.iroha.sdk.address.algorithmForCurveId
 import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressErrorCode
 import org.hyperledger.iroha.sdk.address.AccountAddressException
@@ -12,7 +16,9 @@ import org.hyperledger.iroha.sdk.address.AccountIdCodec
 import org.hyperledger.iroha.sdk.address.AccountIdCommitment
 import org.hyperledger.iroha.sdk.client.ClientResponse
 import org.hyperledger.iroha.sdk.client.IrohaClient
+import org.hyperledger.iroha.sdk.client.PipelineStatusOptions
 import org.hyperledger.iroha.sdk.client.TransactionFinality
+import org.hyperledger.iroha.sdk.core.model.DEFAULT_TRANSACTION_TTL_MS
 import org.hyperledger.iroha.sdk.core.model.Executable
 import org.hyperledger.iroha.sdk.core.model.JsonValue
 import org.hyperledger.iroha.sdk.core.model.TransactionPayload
@@ -27,11 +33,15 @@ import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
 
 const val NEXUS_SIGNATURE_ALGORITHM_ED25519: String = "ed25519"
 
-/** Typed error raised by [NexusAppClient]. */
-class NexusAppError(
+/**
+ * Typed error raised by [NexusAppClient]. Once submission is attempted,
+ * [transactionHashHex] identifies the local transaction to reconcile.
+ */
+class NexusAppError @JvmOverloads constructor(
     @JvmField val code: String,
     message: String,
     cause: Throwable? = null,
+    @JvmField val transactionHashHex: String? = null,
 ) : RuntimeException(message, cause)
 
 /** App-role Connect dependency used by [NexusAppClient]. */
@@ -141,13 +151,15 @@ class NexusAppClient @JvmOverloads constructor(
             "transfer input signingPublicKey" to input.signingPublicKey,
             "config.signingPublicKey" to config.signingPublicKey,
         )
+        // Keep the draft reproducible when the caller omitted either signed time field.
+        val creationTimeMs = input.creationTimeMs ?: System.currentTimeMillis()
         val normalized = NexusTransferInput(
             sourceAssetId = input.sourceAssetId,
             quantity = input.quantity,
             destinationAccountId = input.destinationAccountId,
             feePayment = input.feePayment,
-            creationTimeMs = input.creationTimeMs,
-            ttlMs = input.ttlMs,
+            creationTimeMs = creationTimeMs,
+            ttlMs = input.ttlMs ?: DEFAULT_TRANSACTION_TTL_MS,
             nonce = input.nonce,
             metadata = input.metadata,
             authority = authority,
@@ -161,12 +173,11 @@ class NexusAppClient @JvmOverloads constructor(
         val payload = TransactionPayload(
             networkId = config.networkId,
             authority = authority,
-            creationTimeMs = normalized.creationTimeMs ?: System.currentTimeMillis(),
+            creationTimeMs = creationTimeMs,
             executable = Executable.instructions(listOf(instruction)),
             timeToLiveMs = normalized.ttlMs,
             nonce = normalized.nonce,
             feePayment = normalized.feePayment,
-
             metadata = normalized.metadata.mapValues { JsonValue.string(it.value) },
         )
         val payloadBytes = codecAdapter.encodeTransaction(payload)
@@ -244,34 +255,12 @@ class NexusAppClient @JvmOverloads constructor(
             "torii_client_unavailable",
             "Torii client is required to submit a signed Nexus transfer",
         )
-        val submission = joinClientFuture("submit_failed", "failed to submit signed transfer to Torii") {
-            client.submitTransaction(signed).join()
-        }
-        val submittedHash = submission.hashHex()
-        if (submittedHash != null && submittedHash != transactionHashHex) {
-            throw NexusAppError(
-                "transaction_hash_mismatch",
-                "Torii returned transaction hash $submittedHash but local hash is $transactionHashHex",
-            )
-        }
-        val finalStatus = if (options.waitForFinalStatus) {
-            joinClientFuture("status_wait_failed", "failed while waiting for Torii pipeline status") {
-                client.waitForTransactionStatus(transactionHashHex, options.pipelineStatusOptions).join()
-            }
-        } else {
-            null
-        }
-        if (finalStatus != null) {
-            try {
-                TransactionFinality.requireApplied(finalStatus, transactionHashHex)
-            } catch (error: IllegalStateException) {
-                throw NexusAppError(
-                    "status_wait_non_applied",
-                    "Torii status waiter returned without authoritative Applied execution finality",
-                    error,
-                )
-            }
-        }
+        val (submission, finalStatus) = submitNexusTransaction(
+            transactionHashHex,
+            options,
+            submit = { client.submitTransaction(signed) },
+            waitForStatus = { client.waitForTransactionStatus(transactionHashHex, options.pipelineStatusOptions) },
+        )
         return NexusTransferReceipt(transactionHashHex, signed, submission, finalStatus)
     }
 
@@ -457,14 +446,101 @@ private fun verifyWalletSignature(algorithm: SigningAlgorithm, signable: NexusSi
     }
 }
 
-private fun <T> joinClientFuture(code: String, message: String, block: () -> T): T {
+/** Submit once and reconcile that exact local identity before returning a final status. */
+internal fun submitNexusTransaction(
+    transactionHashHex: String,
+    options: NexusFinalizeOptions,
+    submit: () -> CompletableFuture<ClientResponse>,
+    waitForStatus: () -> CompletableFuture<Map<String, Any>>,
+): Pair<ClientResponse, Map<String, Any>?> {
+    val submission = clientOperation(
+        transactionHashHex, "submit_failed", "failed to submit signed transfer to Torii",
+    ) {
+        checkNexusInterruption()
+        val response = checkNotNull(awaitNexusResult(submit())) { "Torii returned no submission response" }
+        check(response.statusCode == 202 && response.rejectCode == null) {
+            "Torii did not acknowledge admission (HTTP ${response.statusCode})"
+        }
+        response
+    }
+    val submittedHash = submission.hashHex()
+    if (submittedHash != null && submittedHash != transactionHashHex) {
+        throw NexusAppError(
+            "transaction_hash_mismatch",
+            "Torii returned transaction hash $submittedHash but local hash is $transactionHashHex",
+            transactionHashHex = transactionHashHex,
+        )
+    }
+    if (!options.waitForFinalStatus) return submission to null
+
+    // Delegated clients may ignore the polling budget or return a completed
+    // future after blocking synchronously. The budget starts after admission.
+    val timeout = PipelineStatusOptions.resolve(options.pipelineStatusOptions).timeoutMillis
+        ?.let(TimeUnit.MILLISECONDS::toNanos)
+    val started = System.nanoTime()
+    fun remainingNanos(): Long? {
+        // A completed future can return immediately despite a pending interrupt.
+        checkNexusInterruption()
+        if (timeout == null) return null
+        val remaining = timeout - (System.nanoTime() - started)
+        if (remaining <= 0) throw TimeoutException("transaction status deadline elapsed")
+        return remaining
+    }
+    val finalStatus = clientOperation(
+        transactionHashHex, "status_wait_failed", "failed while waiting for Torii pipeline status",
+    ) {
+        remainingNanos()
+        val observation = awaitNexusResult(waitForStatus(), ::remainingNanos)
+        remainingNanos()
+        val snapshot = try {
+            TransactionFinality.appliedSnapshot(observation, transactionHashHex)
+        } catch (error: IllegalStateException) {
+            remainingNanos()
+            throw NexusAppError(
+                "status_wait_non_applied",
+                "Torii status waiter returned without authoritative Applied execution finality",
+                error,
+                transactionHashHex,
+            )
+        }
+        remainingNanos()
+        snapshot
+    }
+    return submission to finalStatus
+}
+
+private fun checkNexusInterruption() {
+    if (Thread.currentThread().isInterrupted) throw InterruptedException("Nexus transaction interrupted")
+}
+
+/** Stop this wait only. Cancelling a future cannot undo a dispatched transaction. */
+private fun <T> awaitNexusResult(
+    pending: CompletableFuture<T>,
+    remainingNanos: () -> Long? = { null },
+): T {
+    try {
+        val remaining = remainingNanos()
+        return if (remaining == null) pending.get() else pending.get(remaining, TimeUnit.NANOSECONDS)
+    } catch (failure: Exception) {
+        if (failure is InterruptedException || failure is TimeoutException) {
+            try {
+                pending.cancel(false)
+            } catch (cleanup: Exception) {
+                if (cleanup !== failure) failure.addSuppressed(cleanup)
+            }
+        }
+        throw failure
+    }
+}
+
+private fun <T> clientOperation(hash: String, code: String, message: String, block: () -> T): T {
     try {
         return block()
-    } catch (ex: CompletionException) {
-        val cause = ex.cause ?: ex
-        throw NexusAppError(code, "$message: ${cause.message ?: cause.javaClass.simpleName}", cause)
-    } catch (ex: RuntimeException) {
-        throw NexusAppError(code, "$message: ${ex.message ?: ex.javaClass.simpleName}", ex)
+    } catch (ex: Exception) {
+        if (ex is InterruptedException) Thread.currentThread().interrupt()
+        if (ex is NexusAppError && ex.transactionHashHex == hash) throw ex
+        val cause = if (ex is CompletionException || ex is ExecutionException) ex.cause ?: ex else ex
+        throw NexusAppError(code, "$message: ${cause.message ?: cause.javaClass.simpleName}", cause, hash)
     }
 }
 

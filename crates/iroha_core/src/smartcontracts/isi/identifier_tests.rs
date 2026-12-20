@@ -2,8 +2,8 @@
 use super::*;
 use crate::{kura::Kura, prelude::World, query::store::LiveQueryStore, state::State};
 use iroha_crypto::{
-    Algorithm, KeyPair, PolicyCommitment, PrivateKey, Signature, SignatureOf,
-    derive_phone_retail_nullifier_v1, ram_lfe_output_hash,
+    Algorithm, KeyPair, PolicyCommitment, PrivateKey, Signature, derive_phone_retail_nullifier_v1,
+    ram_lfe_output_hash,
 };
 use iroha_data_model::{
     IntoKeyValue, NetworkId,
@@ -19,7 +19,7 @@ use iroha_data_model::{
     isi::ram_lfe::{ActivateRamLfeProgramPolicy, RegisterRamLfeProgramPolicy},
     nexus::UniversalAccountId,
     prelude::Domain,
-    ram_lfe::{RamLfeOutputOpeningPayload, RamLfeProgramId},
+    ram_lfe::{RamLfeAttestationPayload, RamLfeOutputOpeningPayload, RamLfeProgramId},
 };
 use iroha_model_base::{domain::DomainId, metadata::Metadata};
 use iroha_primitives::nonzero;
@@ -45,11 +45,16 @@ fn checked_keypair_helper_uses_an_admitted_algorithm() {
         iroha_crypto::Algorithm::Ed25519
     );
 }
-fn checked_signature_of<T: norito::codec::Encode>(
+fn checked_attestation_keypair() -> KeyPair {
+    KeyPair::try_random_with_algorithm(Algorithm::MlDsa87).expect("ML-DSA-87 fixture authority")
+}
+fn checked_signature_of<T: RamLfeAttestationPayload>(
     private_key: &PrivateKey,
     payload: &T,
-) -> SignatureOf<T> {
-    SignatureOf::try_new(private_key, payload).expect("test fixture signing should succeed")
+) -> Signature {
+    payload
+        .sign_attestation(private_key)
+        .expect("test fixture signing should succeed")
 }
 fn seed_domain(state: &mut State, domain_id: &DomainId, owner: &AccountId) {
     let domain = Domain {
@@ -111,7 +116,7 @@ fn claim_receipt(
         expires_at_ms,
     };
     let opening = RamLfeOutputOpening {
-        signature: checked_signature_of(resolver.private_key(), &opening_payload).into(),
+        signature: checked_signature_of(resolver.private_key(), &opening_payload),
         payload: opening_payload,
     };
     let payload = IdentifierResolutionReceiptPayload {
@@ -124,7 +129,7 @@ fn claim_receipt(
         uaid,
         account_id: account_id.clone(),
     };
-    let signature: Signature = checked_signature_of(resolver.private_key(), &payload).into();
+    let signature: Signature = checked_signature_of(resolver.private_key(), &payload);
     IdentifierResolutionReceipt {
         payload,
         attestation: RamLfeReceiptAttestation::Signed(signature),
@@ -151,7 +156,7 @@ fn attach_phone_retail_canonicality(
     receipt.payload.opening.payload.output_ciphertext_hash = nullifier;
     receipt.payload.opening.payload.opened_output_hash = nullifier;
     receipt.payload.opening.signature =
-        checked_signature_of(opener.private_key(), &receipt.payload.opening.payload).into();
+        checked_signature_of(opener.private_key(), &receipt.payload.opening.payload);
     let opening = &receipt.payload.opening.payload;
     let payload = PhoneRetailCanonicalityPayloadV1 {
         network_id: *network_id,
@@ -169,7 +174,7 @@ fn attach_phone_retail_canonicality(
             .expect("phone fixture needs an attestation expiry"),
     };
     receipt.phone_retail_canonicality = Some(PhoneRetailCanonicalityAttestationV1 {
-        signature: checked_signature_of(attestor.private_key(), &payload).into(),
+        signature: checked_signature_of(attestor.private_key(), &payload),
         payload,
     });
     nullifier
@@ -205,9 +210,10 @@ fn phone_retail_claim_receipt(
         identifier_hashes_from_output_hash(&program_id_bytes, &nullifier);
     receipt.payload.opaque_id = OpaqueAccountId::from(opaque_id);
     receipt.payload.receipt_hash = receipt_hash;
-    receipt.attestation = RamLfeReceiptAttestation::Signed(
-        checked_signature_of(resolver.private_key(), &receipt.payload).into(),
-    );
+    receipt.attestation = RamLfeReceiptAttestation::Signed(checked_signature_of(
+        resolver.private_key(),
+        &receipt.payload,
+    ));
     receipt
 }
 fn phone_claim_receipt(
@@ -232,7 +238,7 @@ fn phone_claim_receipt(
     receipt.payload.execution.input_ciphertext_hash = input_hash;
     receipt.payload.opening.payload.input_ciphertext_hash = input_hash;
     receipt.payload.opening.signature =
-        checked_signature_of(resolver.private_key(), &receipt.payload.opening.payload).into();
+        checked_signature_of(resolver.private_key(), &receipt.payload.opening.payload);
     let nullifier = attach_phone_retail_canonicality(
         &mut receipt,
         attestor,
@@ -245,9 +251,10 @@ fn phone_claim_receipt(
     let (opaque, receipt_hash) = identifier_hashes_from_output_hash(&program_bytes, &nullifier);
     receipt.payload.opaque_id = OpaqueAccountId::from(opaque);
     receipt.payload.receipt_hash = receipt_hash;
-    receipt.attestation = RamLfeReceiptAttestation::Signed(
-        checked_signature_of(resolver.private_key(), &receipt.payload).into(),
-    );
+    receipt.attestation = RamLfeReceiptAttestation::Signed(checked_signature_of(
+        resolver.private_key(),
+        &receipt.payload,
+    ));
     receipt
 }
 
@@ -292,7 +299,7 @@ fn encrypted_registration_activation_and_claims_refuse_without_state_changes() {
     let owner = checked_account_id();
     let uaid = UniversalAccountId::from_hash(Hash::new(b"refused-owner"));
     let state = seeded_state(&owner, uaid);
-    let resolver = checked_keypair();
+    let resolver = checked_attestation_keypair();
     let mut policy = email_policy(&owner);
     policy.active = true;
     let program = sample_program_policy(&owner, &resolver, &policy.program_id);
@@ -383,7 +390,7 @@ fn encrypted_registration_activation_and_claims_refuse_without_state_changes() {
 #[test]
 fn identifier_receipt_checks_policy_and_commitment_backends_before_decode() {
     let owner = checked_account_id();
-    let resolver = checked_keypair();
+    let resolver = checked_attestation_keypair();
     let policy = email_policy(&owner);
     let mut program = sample_program_policy(&owner, &resolver, &policy.program_id);
     let state = test_state();
@@ -432,7 +439,7 @@ fn identifier_receipt_checks_policy_and_commitment_backends_before_decode() {
 #[test]
 fn phone_policy_registration_preserves_exact_shape_and_attestor_requirements() {
     let owner = checked_account_id();
-    let resolver = checked_keypair();
+    let resolver = checked_attestation_keypair();
     let state = test_state();
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 1, 0));
     let mut tx = block.transaction();
@@ -510,8 +517,8 @@ fn phone_policy_registration_preserves_exact_shape_and_attestor_requirements() {
 #[test]
 fn opening_and_receipt_signatures_bind_the_independent_authorities() {
     let owner = checked_account_id();
-    let resolver = checked_keypair();
-    let wrong = checked_keypair();
+    let resolver = checked_attestation_keypair();
+    let wrong = checked_attestation_keypair();
     let policy = email_policy(&owner);
     let program = sample_program_policy(&owner, &resolver, &policy.program_id);
     let mut receipt = claim_receipt(
@@ -534,12 +541,13 @@ fn opening_and_receipt_signatures_bind_the_independent_authorities() {
         &program,
     )
     .unwrap();
-    receipt.attestation = RamLfeReceiptAttestation::Signed(
-        checked_signature_of(wrong.private_key(), &receipt.payload).into(),
-    );
+    receipt.attestation = RamLfeReceiptAttestation::Signed(checked_signature_of(
+        wrong.private_key(),
+        &receipt.payload,
+    ));
     assert!(receipt.verify(resolver.public_key()).is_err());
     receipt.payload.opening.signature =
-        checked_signature_of(wrong.private_key(), &receipt.payload.opening.payload).into();
+        checked_signature_of(wrong.private_key(), &receipt.payload.opening.payload);
     let error = validate_output_opening(
         &receipt.payload.opening,
         &receipt.payload.execution,
@@ -557,7 +565,7 @@ fn opening_and_receipt_signatures_bind_the_independent_authorities() {
 #[test]
 fn validly_signed_opening_rejects_each_execution_context_mismatch() {
     let owner = checked_account_id();
-    let resolver = checked_keypair();
+    let resolver = checked_attestation_keypair();
     let policy = email_policy(&owner);
     let program = sample_program_policy(&owner, &resolver, &policy.program_id);
     let receipt = claim_receipt(
@@ -601,7 +609,7 @@ fn validly_signed_opening_rejects_each_execution_context_mismatch() {
                 "opening expiry must be greater"
             }
         };
-        opening.signature = checked_signature_of(resolver.private_key(), &opening.payload).into();
+        opening.signature = checked_signature_of(resolver.private_key(), &opening.payload);
         opening
             .verify_signature(resolver.public_key())
             .expect("mutation is validly signed");
@@ -617,8 +625,8 @@ fn validly_signed_opening_rejects_each_execution_context_mismatch() {
 #[test]
 fn canonical_phone_attestation_rejects_missing_context_and_untrusted_signer() {
     let owner = checked_account_id();
-    let resolver = checked_keypair();
-    let attestor = checked_keypair();
+    let resolver = checked_attestation_keypair();
+    let attestor = checked_attestation_keypair();
     let state = test_state();
     let network_id = *state.network_id_ref();
     let policy = IdentifierPolicy::new(
@@ -689,7 +697,7 @@ fn canonical_phone_attestation_rejects_missing_context_and_untrusted_signer() {
             _ => {
                 let evidence = changed.phone_retail_canonicality.as_mut().unwrap();
                 evidence.signature =
-                    checked_signature_of(resolver.private_key(), &evidence.payload).into();
+                    checked_signature_of(resolver.private_key(), &evidence.payload);
                 "canonicality signature is invalid"
             }
         };
@@ -706,7 +714,7 @@ fn canonical_phone_attestation_rejects_missing_context_and_untrusted_signer() {
 #[test]
 fn identifier_metadata_rejects_zero_receipt_hash_and_invalid_expiry() {
     let owner = checked_account_id();
-    let resolver = checked_keypair();
+    let resolver = checked_attestation_keypair();
     let policy = email_policy(&owner);
     let program = sample_program_policy(&owner, &resolver, &policy.program_id);
     let receipt = claim_receipt(
@@ -740,8 +748,8 @@ fn identifier_metadata_rejects_zero_receipt_hash_and_invalid_expiry() {
 #[test]
 fn output_binding_rejects_resigned_opaque_id_and_receipt_hash_changes() {
     let owner = checked_account_id();
-    let resolver = checked_keypair();
-    let attestor = checked_keypair();
+    let resolver = checked_attestation_keypair();
+    let attestor = checked_attestation_keypair();
     let uaid = UniversalAccountId::from_hash(Hash::new(b"output-binding"));
     let state = test_state();
     let network = *state.network_id_ref();
@@ -791,9 +799,10 @@ fn output_binding_rejects_resigned_opaque_id_and_receipt_hash_changes() {
                 changed.payload.receipt_hash = Hash::new(b"different-receipt");
                 "receipt hash does not match"
             };
-            changed.attestation = RamLfeReceiptAttestation::Signed(
-                checked_signature_of(resolver.private_key(), &changed.payload).into(),
-            );
+            changed.attestation = RamLfeReceiptAttestation::Signed(checked_signature_of(
+                resolver.private_key(),
+                &changed.payload,
+            ));
             changed
                 .verify(resolver.public_key())
                 .expect("changed identifier is correctly signed");
@@ -810,7 +819,7 @@ fn output_binding_rejects_resigned_opaque_id_and_receipt_hash_changes() {
 #[test]
 fn verified_binding_checks_account_identity_and_lifetime() {
     let owner = checked_account_id();
-    let resolver = checked_keypair();
+    let resolver = checked_attestation_keypair();
     let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid"));
     let policy = email_policy(&owner);
     let program = sample_program_policy(&owner, &resolver, &policy.program_id);
@@ -882,7 +891,7 @@ fn verified_binding_checks_account_identity_and_lifetime() {
 #[test]
 fn verified_binding_and_revoke_update_all_indexes_and_enforce_authority() {
     let owner = checked_account_id();
-    let resolver = checked_keypair();
+    let resolver = checked_attestation_keypair();
     let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid"));
     let state = seeded_state(&owner, uaid);
     let policy = email_policy(&owner);
@@ -985,7 +994,7 @@ fn verified_binding_and_revoke_update_all_indexes_and_enforce_authority() {
 fn expired_binding_replaces_all_indexes_for_the_new_uaid() {
     let owner = checked_account_id();
     let replacement = checked_account_id();
-    let resolver = checked_keypair();
+    let resolver = checked_attestation_keypair();
     let owner_uaid = UniversalAccountId::from_hash(Hash::new(b"owner"));
     let replacement_uaid = UniversalAccountId::from_hash(Hash::new(b"replacement"));
     let mut state = seeded_state(&owner, owner_uaid);
@@ -1074,8 +1083,8 @@ fn expired_binding_replaces_all_indexes_for_the_new_uaid() {
 fn phone_nullifier_identity_is_independent_of_ciphertext_and_globally_unique() {
     let owner = checked_account_id();
     let other = checked_account_id();
-    let resolver = checked_keypair();
-    let attestor = checked_keypair();
+    let resolver = checked_attestation_keypair();
+    let attestor = checked_attestation_keypair();
     let owner_uaid = UniversalAccountId::from_hash(Hash::new(b"owner"));
     let other_uaid = UniversalAccountId::from_hash(Hash::new(b"other"));
     let mut state = seeded_state(&owner, owner_uaid);
@@ -1183,7 +1192,7 @@ fn current_owner_prf_receipt_fixture_for(
     NetworkId,
     KeyPair,
 ) {
-    let signer = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).unwrap();
+    let signer = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::MlDsa87).unwrap();
     let owner = AccountId::new(
         KeyPair::try_from_seed(vec![0x62; 32], Algorithm::Ed25519)
             .unwrap()
@@ -1266,7 +1275,7 @@ fn current_owner_prf_receipt_fixture_for(
         expires_at_ms: execution.expires_at_ms,
     };
     let opening = RamLfeOutputOpening {
-        signature: checked_signature_of(signer.private_key(), &original).into(),
+        signature: checked_signature_of(signer.private_key(), &original),
         payload: original,
     };
     let (opaque, receipt_hash) =
@@ -1282,9 +1291,10 @@ fn current_owner_prf_receipt_fixture_for(
         account_id: beneficiary,
     };
     let receipt = IdentifierResolutionReceipt {
-        attestation: RamLfeReceiptAttestation::Signed(
-            checked_signature_of(signer.private_key(), &payload).into(),
-        ),
+        attestation: RamLfeReceiptAttestation::Signed(checked_signature_of(
+            signer.private_key(),
+            &payload,
+        )),
         payload,
         phone_retail_canonicality: None,
     };
@@ -1401,10 +1411,11 @@ fn current_hkdf_identifier_receipt_rejects_resigned_policy_metadata_and_original
             _ => changed.payload.opaque_id = OpaqueAccountId::from_hash(Hash::new(b"other-opaque")),
         }
         changed.payload.opening.signature =
-            checked_signature_of(signer.private_key(), &changed.payload.opening.payload).into();
-        changed.attestation = RamLfeReceiptAttestation::Signed(
-            checked_signature_of(signer.private_key(), &changed.payload).into(),
-        );
+            checked_signature_of(signer.private_key(), &changed.payload.opening.payload);
+        changed.attestation = RamLfeReceiptAttestation::Signed(checked_signature_of(
+            signer.private_key(),
+            &changed.payload,
+        ));
         assert!(
             validate_program_receipt(
                 &changed,
@@ -1440,10 +1451,11 @@ fn current_hkdf_identifier_receipt_uses_deterministic_block_time_and_original_bo
         changed.payload.opening.payload.expires_at_ms = expiry;
         changed.payload.execution.expires_at_ms = expiry;
         changed.payload.opening.signature =
-            checked_signature_of(signer.private_key(), &changed.payload.opening.payload).into();
-        changed.attestation = RamLfeReceiptAttestation::Signed(
-            checked_signature_of(signer.private_key(), &changed.payload).into(),
-        );
+            checked_signature_of(signer.private_key(), &changed.payload.opening.payload);
+        changed.attestation = RamLfeReceiptAttestation::Signed(checked_signature_of(
+            signer.private_key(),
+            &changed.payload,
+        ));
         assert!(
             validate_program_receipt(
                 &changed,
@@ -1460,7 +1472,7 @@ fn current_hkdf_identifier_receipt_uses_deterministic_block_time_and_original_bo
 #[test]
 fn current_hkdf_identifier_receipt_keeps_resolver_and_opener_signature_pins() {
     let (policy, mut program, receipt, network, _) = current_owner_prf_receipt_fixture();
-    let wrong = checked_keypair();
+    let wrong = checked_attestation_keypair();
     program.resolver_public_key = wrong.public_key().clone();
     assert!(
         validate_program_receipt(
@@ -1497,7 +1509,7 @@ fn current_hkdf_phone_identifier_requires_independent_canonicality_and_original_
             "phone_retail",
             "+15551234567",
         );
-    let attestor = KeyPair::try_from_seed(vec![0x66; 32], Algorithm::Ed25519).unwrap();
+    let attestor = KeyPair::try_from_seed(vec![0x66; 32], Algorithm::MlDsa87).unwrap();
     policy.phone_retail_attestor_public_key = Some(attestor.public_key().clone());
     let original = &receipt.payload.opening.payload;
     let statement = PhoneRetailCanonicalityPayloadV1 {
@@ -1514,7 +1526,7 @@ fn current_hkdf_phone_identifier_requires_independent_canonicality_and_original_
         expires_at_ms: original.expires_at_ms.unwrap(),
     };
     receipt.phone_retail_canonicality = Some(PhoneRetailCanonicalityAttestationV1 {
-        signature: checked_signature_of(attestor.private_key(), &statement).into(),
+        signature: checked_signature_of(attestor.private_key(), &statement),
         payload: statement,
     });
     validate_program_receipt(
@@ -1540,7 +1552,7 @@ fn current_hkdf_phone_identifier_requires_independent_canonicality_and_original_
                 )
             }
         }
-        evidence.signature = checked_signature_of(attestor.private_key(), &evidence.payload).into();
+        evidence.signature = checked_signature_of(attestor.private_key(), &evidence.payload);
         assert!(
             validate_program_receipt(
                 &changed,
@@ -1569,6 +1581,85 @@ fn current_hkdf_phone_identifier_requires_independent_canonicality_and_original_
 }
 
 #[test]
+fn policy_registration_and_activation_reject_other_signing_suites_atomically() {
+    let (mut policy, mut program, _, _, _) = current_owner_prf_receipt_fixture_for(
+        "phone#retail",
+        IdentifierNormalization::PhoneE164,
+        "phone_retail",
+        "+15551234567",
+    );
+    let state = test_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 1_001, 0));
+    let mut tx = block.transaction();
+    let owner = &policy.owner;
+    let other = KeyPair::try_random_with_algorithm(Algorithm::MlDsa).unwrap();
+    let opener = program.output_opening_public_key.clone();
+    program.output_opening_public_key = other.public_key().clone();
+    let error = RegisterRamLfeProgramPolicy {
+        policy: program.clone(),
+    }
+    .execute(owner, &mut tx)
+    .unwrap_err();
+    assert!(error.to_string().contains("ML-DSA-87"), "{error}");
+    assert!(
+        tx.world
+            .ram_lfe_program_policies
+            .get(&program.program_id)
+            .is_none()
+    );
+    tx.world
+        .ram_lfe_program_policies
+        .insert(program.program_id.clone(), program.clone());
+    let error = ActivateRamLfeProgramPolicy {
+        program_id: program.program_id.clone(),
+    }
+    .execute(owner, &mut tx)
+    .unwrap_err();
+    assert!(error.to_string().contains("ML-DSA-87"), "{error}");
+    assert!(
+        !tx.world
+            .ram_lfe_program_policies
+            .get(&program.program_id)
+            .unwrap()
+            .active
+    );
+
+    program.output_opening_public_key = opener;
+    tx.world
+        .ram_lfe_program_policies
+        .insert(program.program_id.clone(), program);
+    policy.phone_retail_attestor_public_key = Some(other.public_key().clone());
+    let error = RegisterIdentifierPolicy {
+        policy: policy.clone(),
+    }
+    .execute(owner, &mut tx)
+    .unwrap_err();
+    assert!(error.to_string().contains("ML-DSA-87"), "{error}");
+    assert!(tx.world.identifier_policies.get(&policy.id).is_none());
+    tx.world
+        .identifier_policies
+        .insert(policy.id.clone(), policy.clone());
+    let error = ActivateIdentifierPolicy {
+        policy_id: policy.id.clone(),
+    }
+    .execute(owner, &mut tx)
+    .unwrap_err();
+    assert!(error.to_string().contains("ML-DSA-87"), "{error}");
+    assert!(!tx.world.identifier_policies.get(&policy.id).unwrap().active);
+    policy.phone_retail_attestor_public_key =
+        Some(checked_attestation_keypair().public_key().clone());
+    tx.world
+        .identifier_policies
+        .insert(policy.id.clone(), policy.clone());
+    ActivateIdentifierPolicy {
+        policy_id: policy.id.clone(),
+    }
+    .execute(owner, &mut tx)
+    .unwrap();
+    assert!(tx.world.identifier_policies.get(&policy.id).unwrap().active);
+}
+
+#[test]
 fn current_phone_policy_registration_keeps_exact_owner_and_independent_attestor() {
     let (mut policy, program, _, _, resolver) = current_owner_prf_receipt_fixture_for(
         "phone#retail",
@@ -1576,7 +1667,7 @@ fn current_phone_policy_registration_keeps_exact_owner_and_independent_attestor(
         "phone_retail",
         "+15551234567",
     );
-    let attestor = KeyPair::try_from_seed(vec![0x67; 32], Algorithm::Ed25519).unwrap();
+    let attestor = KeyPair::try_from_seed(vec![0x67; 32], Algorithm::MlDsa87).unwrap();
     let state = test_state();
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 1_001, 0));
     let mut tx = block.transaction();

@@ -604,12 +604,21 @@ fn retired_dataspace_has_no_route_and_global_execution_refuses_its_scoped_work()
     assert!(error.contains("retired from parent execution"), "{error}");
     // The full Global instruction gate applies the same refusal.
     assert!(
-        crate::executor::root_scope::ensure_instruction_scope(&scoped, &mut transaction).is_err()
+        crate::executor::root_scope::ensure_instruction_scope(
+            &scoped,
+            &authority(1),
+            &mut transaction
+        )
+        .is_err()
     );
     for instruction in [&universal, &control] {
         ensure_instruction_outside_retired_dataspaces(instruction, &mut transaction).unwrap();
-        crate::executor::root_scope::ensure_instruction_scope(instruction, &mut transaction)
-            .unwrap();
+        crate::executor::root_scope::ensure_instruction_scope(
+            instruction,
+            &authority(1),
+            &mut transaction,
+        )
+        .unwrap();
     }
 }
 

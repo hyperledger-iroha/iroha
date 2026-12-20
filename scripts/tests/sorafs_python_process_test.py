@@ -182,16 +182,29 @@ def test_output_parent_substitution_is_rejected(runtime):
 
 
 
-def test_inherited_pipe_timeout_reaps_direct_child_and_stops_own_session(runtime,monkeypatch):
-    runtime["timeout_seconds"]=0.2
-    original=owner.subprocess.Popen; children=[]
-    def capture(*args,**kwargs):
-        process=original(*args,**kwargs); children.append(process); return process
-    monkeypatch.setattr(owner.subprocess,"Popen",capture)
-    code=("import subprocess,sys; subprocess.Popen([sys.executable,'-I','-B','-c',"
-          "\"import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(10)\"])")
-    with pytest.raises(owner.ProcessError,match="wall-clock"): run(code,runtime)
-    assert children[0].poll()==0
+def test_inherited_pipe_timeout_reaps_direct_child_and_stops_own_session(runtime, monkeypatch):
+    # Give both interpreters the ordinary startup budget. The descendant must
+    # hold the pipe open after the direct child has exited successfully.
+    original = owner.subprocess.Popen
+    children = []
+
+    def capture(*args, **kwargs):
+        process = original(*args, **kwargs)
+        children.append(process)
+        return process
+
+    monkeypatch.setattr(owner.subprocess, "Popen", capture)
+    descendant = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print('pipe inherited', flush=True); time.sleep(10)"
+    )
+    code = f"import subprocess, sys; subprocess.Popen([sys.executable, '-I', '-B', '-c', {descendant!r}])"
+    with pytest.raises(owner.ProcessError, match="wall-clock"):
+        run(code, runtime)
+    assert runtime["stdout_path"].read_bytes() == b"pipe inherited\n"
+    assert children[0].returncode == 0
+    with pytest.raises(ChildProcessError):
+        os.waitpid(children[0].pid, os.WNOHANG)
 
 
 @pytest.mark.parametrize('sig', (owner.signal.SIGTERM, owner.signal.SIGKILL))

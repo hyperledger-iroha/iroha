@@ -1623,6 +1623,7 @@ impl Read for GatewayPayloadReaderV1 {
             let fetched = self
                 .runtime
                 .block_on(self.session.fetcher.fetch(FetchRequest {
+                    car_range: None,
                     provider: Arc::clone(&self.session.provider),
                     spec: spec.clone(),
                     attempt: 1,
@@ -1658,6 +1659,9 @@ fn classify_gateway_fetch_error(error: &GatewayFetchError) -> MusubiArchiveRunti
         }
         GatewayFetchError::ResponseTooLarge { status, .. } => {
             integrity("MUSUBI_ARCHIVE_CHUNK_RESPONSE_INVALID").with_http_status(*status)
+        }
+        GatewayFetchError::InvalidCarRange { .. } => {
+            integrity("MUSUBI_ARCHIVE_CHUNK_INTEGRITY_FAILED")
         }
         GatewayFetchError::CacheVersionMismatch { .. } => {
             integrity("MUSUBI_ARCHIVE_CHUNK_RESPONSE_INVALID")
@@ -3112,7 +3116,6 @@ operator_private_key_file = "provider.key"
         let retryable_error = classify_gateway_fetch_error(&GatewayFetchError::UnexpectedStatus {
             provider: "redacted-provider".to_owned(),
             status: StatusCode::TOO_MANY_REQUESTS,
-            body: None,
         });
         assert_eq!(
             retryable_error.class(),
@@ -3323,7 +3326,6 @@ operator_private_key_file = "provider.key"
             let error = classify_gateway_fetch_error(&GatewayFetchError::UnexpectedStatus {
                 provider: "private-provider".into(),
                 status,
-                body: Some("private response".into()),
             });
             assert_eq!(error.code(), code);
             assert_eq!(error.request_timed_out(), timed_out);

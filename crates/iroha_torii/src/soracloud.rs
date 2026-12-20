@@ -37,7 +37,8 @@ use iroha_data_model::{
         SoraAppInfraMutationPreconditionV1, SoraAppInfraStateV1, SoraCertifiedResponsePolicyV1,
         SoraConfigExportV1, SoraContainerRuntimeV1, SoraDeploymentBundleV1,
         SoraHfSharedLeaseAuditEventV1, SoraHfSharedLeaseMemberV1, SoraHfSharedLeasePoolV1,
-        SoraHfSourceRecordV1, SoraInrouHostCapabilityRecordV1, SoraLeaseVolumeBindingV1,
+        SoraHfSourceRecordV1, SoraInrouHostCapabilityRecordV1, SoraInrouManifestV1,
+        SoraInrouPlacementTargetV1, SoraInrouServicePlacementRecordV1, SoraLeaseVolumeBindingV1,
         SoraModelArtifactRecordV1, SoraModelProvenanceKindV1, SoraModelRegistryV1,
         SoraModelWeightVersionRecordV1, SoraNetworkPolicyV1, SoraRolloutStageV1,
         SoraRuntimeDeterministicValidatorHostV1, SoraRuntimeReceiptV1, SoraServiceAuditEventV1,
@@ -1125,6 +1126,8 @@ pub struct LocalReadRouteMatch {
 pub struct HostedHttpRouteMatch {
     pub service_name: String,
     pub service_version: String,
+    /// Generation that owned the public path when the request was matched.
+    pub process_generation: u64,
     pub request_path: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1134,15 +1137,12 @@ pub struct OrderedMailboxRouteMatch {
     pub handler_name: String,
     pub handler_class: SoraServiceHandlerClassV1,
     pub handler_path: String,
-    pub deployment: SoraServiceDeploymentStateV1,
-    pub bundle: SoraDeploymentBundleV1,
-    pub handler: iroha_data_model::soracloud::SoraServiceHandlerV1,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublicRouteMatch {
     LocalRead(LocalReadRouteMatch),
     HostedHttp(HostedHttpRouteMatch),
-    OrderedMailbox(Box<OrderedMailboxRouteMatch>),
+    OrderedMailbox(OrderedMailboxRouteMatch),
 }
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
@@ -1275,7 +1275,34 @@ pub struct ControlPlaneServiceLeaseSnapshot {
 }
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
+pub struct InrouReadiness {
+    pub service_version: String,
+    pub service_manifest_hash: Hash,
+    pub container_manifest_hash: Hash,
+    pub process_generation: u64,
+    pub desired_replicas: u16,
+    pub healthy_replicas: u16,
+    pub ready: bool,
+}
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+pub struct InrouRequirements {
+    pub placement_targets: BTreeSet<SoraInrouPlacementTargetV1>,
+    pub guest_platform: SoraInrouManifestV1,
+    pub block_height: u64,
+    pub accounted_storage_bytes: u64,
+}
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct ControlPlaneServiceSnapshot {
+    /// Immutable scheduling constraints and lease inputs from this same committed view.
+    #[norito(default, skip_serializing_if = "Option::is_none")]
+    pub inrou_requirements: Option<InrouRequirements>,
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub inrou_readiness: Option<InrouReadiness>,
+    /// Current lease reservations, including unavailable slots. This is not a health attestation.
+    #[norito(default, skip_serializing_if = "Option::is_none")]
+    pub inrou_placement: Option<SoraInrouServicePlacementRecordV1>,
     pub service_name: String,
     pub current_version: String,
     pub revision_count: u32,
@@ -5676,6 +5703,7 @@ pub fn resolve_public_route(
             let route_match = PublicRouteMatch::HostedHttp(HostedHttpRouteMatch {
                 service_name: service_name.clone(),
                 service_version: deployment.current_service_version.clone(),
+                process_generation: deployment.process_generation,
                 request_path,
             });
             let sort_key = (
@@ -5752,17 +5780,13 @@ pub fn resolve_public_route(
                         continue;
                     };
                     let route_len = full_route.len();
-                    let route_match =
-                        PublicRouteMatch::OrderedMailbox(Box::new(OrderedMailboxRouteMatch {
-                            service_name: service_name.clone(),
-                            service_version: deployment.current_service_version.clone(),
-                            handler_name: handler.handler_name.to_string(),
-                            handler_class: handler.class,
-                            handler_path,
-                            deployment: deployment.clone(),
-                            bundle: bundle.clone(),
-                            handler: handler.clone(),
-                        }));
+                    let route_match = PublicRouteMatch::OrderedMailbox(OrderedMailboxRouteMatch {
+                        service_name: service_name.clone(),
+                        service_version: deployment.current_service_version.clone(),
+                        handler_name: handler.handler_name.to_string(),
+                        handler_class: handler.class,
+                        handler_path,
+                    });
                     (route_len, route_match)
                 }
             };
@@ -5821,6 +5845,43 @@ fn split_public_handler_path(request_path: &str, full_route: &str) -> Option<Str
         return Some(request_path[full_route.len()..].to_owned());
     }
     None
+}
+/// Project committed host health using the same assignment and lease checks as
+/// public ingress. An atomic revision selection can precede every healthy report.
+pub(super) fn inrou_readiness(
+    app: &SharedAppState,
+    view: &iroha_core::state::StateView<'_>,
+    deployment: &SoraServiceDeploymentStateV1,
+    bundle: &SoraDeploymentBundleV1,
+    now_ms: u64,
+) -> Result<Option<InrouReadiness>, SoracloudError> {
+    if bundle.container.runtime != SoraContainerRuntimeV1::Inrou {
+        return Ok(None);
+    }
+    let service = deployment.service_name.as_ref();
+    let version = deployment.current_service_version.as_str();
+    let placements = app
+        .inrou_routes
+        .resolve(view, service, version, now_ms)
+        .map_err(SoracloudError::internal)?;
+    let healthy = super::healthy_authoritative_hosted_http_replicas(
+        view,
+        (service, version),
+        &bundle.container.bundle_hash,
+        &placements,
+    );
+    let healthy_replicas = u16::try_from(healthy.len())
+        .map_err(|_| SoracloudError::internal("Inrou replica count exceeds u16"))?;
+    let desired_replicas = bundle.service.replicas.get();
+    Ok(Some(InrouReadiness {
+        service_version: version.to_owned(),
+        service_manifest_hash: deployment.current_service_manifest_hash,
+        container_manifest_hash: deployment.current_container_manifest_hash,
+        process_generation: deployment.process_generation,
+        desired_replicas,
+        healthy_replicas,
+        ready: healthy_replicas == desired_replicas,
+    }))
 }
 pub fn control_plane_snapshot(
     app: &SharedAppState,
@@ -5938,6 +5999,35 @@ pub fn control_plane_snapshot(
             .transpose()?;
 
         services.push(ControlPlaneServiceSnapshot {
+            inrou_requirements: current_bundle
+                .container
+                .inrou
+                .as_ref()
+                .map(|guest_platform| InrouRequirements {
+                    placement_targets: current_bundle.service.placement_targets.clone(),
+                    guest_platform: guest_platform.clone(),
+                    block_height: current_height,
+                    accounted_storage_bytes,
+                }),
+            inrou_placement: if current_bundle.container.runtime == SoraContainerRuntimeV1::Inrou {
+                iroha_core::soracloud_runtime::resolve_reserved_inrou_placement_record(
+                    world,
+                    &service_label,
+                    &deployment.current_service_version,
+                    current_height,
+                )
+                .map_err(SoracloudError::internal)?
+                .filter(|record| !record.placements.is_empty())
+            } else {
+                None
+            },
+            inrou_readiness: inrou_readiness(
+                app,
+                &state_view,
+                deployment,
+                &current_bundle,
+                now_ms,
+            )?,
             service_name: service_label.clone(),
             current_version: deployment.current_service_version.clone(),
             revision_count: deployment.revision_count,
@@ -8014,6 +8104,8 @@ pub async fn handle_health_compliance_report(
     }
 }
 #[cfg(test)]
+pub(super) use tests::fixture_service_deploy_audit_event;
+#[cfg(test)]
 mod tests {
     use super::*;
     const TEST_HF_COMMIT_OID: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -8393,6 +8485,8 @@ mod tests {
             iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService;
         bundle.service.placement_targets =
             fixture_inrou_placement_targets(bundle.service.replicas.get());
+        bundle.service.economics.lease_duration_blocks =
+            NonZeroU64::new(99).expect("hosted fixture term");
         bundle.service.state_bindings.clear();
         bundle.service.handlers.clear();
         bundle.service.artifacts.clear();
@@ -8477,7 +8571,7 @@ mod tests {
             )
             .collect()
     }
-    fn fixture_service_deploy_audit_event(
+    pub(crate) fn fixture_service_deploy_audit_event(
         bundle: &SoraDeploymentBundleV1,
     ) -> SoraServiceAuditEventV1 {
         SoraServiceAuditEventV1 {
@@ -9713,6 +9807,9 @@ mod tests {
         );
 
         let service = ControlPlaneServiceSnapshot {
+            inrou_readiness: None,
+            inrou_requirements: None,
+            inrou_placement: None,
             service_name: "web_portal".to_owned(),
             current_version: "1.0.0".to_owned(),
             revision_count: 1,
@@ -12978,6 +13075,9 @@ mod tests {
                 .parse()
                 .expect("wide exact prepaid quantity");
         let snapshot = ControlPlaneServiceSnapshot {
+            inrou_readiness: None,
+            inrou_requirements: None,
+            inrou_placement: None,
             service_name: "web_portal".to_owned(),
             current_version: "1.0.0".to_owned(),
             revision_count: 1,

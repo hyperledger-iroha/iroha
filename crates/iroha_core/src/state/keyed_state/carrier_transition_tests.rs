@@ -91,7 +91,11 @@ fn original_native_keyed_parent_drives_complete_carrier_cut_and_refuses_unfunded
         },
         encode_carrier_v1(&schema, &CarrierValueV1::U16(9)).unwrap(),
     );
-    let unfunded = schema_for_world(&block.world, &iroha_allocation::AllocationBudget::new(0));
+    let unfunded = schema_for_world(
+        &block.world,
+        &iroha_allocation::AllocationBudget::new(0),
+        Some(&predecessor.schema),
+    );
     assert!(matches!(unfunded, Err(CutError::Deferred(_))));
     let fields = block.fields.as_ref().unwrap();
     let execution = fields.keyed_execution().unwrap();

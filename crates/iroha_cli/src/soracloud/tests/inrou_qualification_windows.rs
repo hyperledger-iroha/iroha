@@ -15,6 +15,7 @@ fn qualify_test_inrou_service(
     };
     validate_inrou_preseed_artifact_count([&bundle]).expect("modelled artifact count");
     let required_count = required_inrou_preseed_store_count([&bundle])
+        .expect("modelled qualification fits one roster")
         .expect("modelled qualification requires Inrou");
     let (helper, helper_digest) = test_inrou_preseed_helper(root);
     let config = validate_inrou_operator_preseed(

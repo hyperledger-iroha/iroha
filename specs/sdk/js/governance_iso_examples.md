@@ -62,11 +62,11 @@ can gate on success.
 
 ### ISO bridge helper
 
-The ISO bridge recipe submits either a pacs.008 (DvP) or pacs.009 (PvP funding)
-message and polls Torii until the bridge reports a terminal status. Sample
-payloads are generated with the SDK’s schema-compliant builders so the agents,
-purpose code, and settlement dates match the ISO 20022 envelope expected by the
-bridge. Configure the helper with the following environment variables:
+The sample recipe submits one `pacs.008` or `pacs.009` payment. Set
+`ISO_NETWORK_ID` and `ISO_OPERATOR_SIGNER_MODULE` for every request. For a new
+payment supply the retained UETR and all five native terms as described in
+the [recipe reference](../../../javascript/iroha_js/recipes/README.md#iso_bridgemjs).
+The sample BICs and IBANs must match the target bridge bindings.
 
 - `TORII_URL` — Torii endpoint that exposes the ISO bridge routes.
 - `ISO_MESSAGE_KIND` — `pacs.008` (default) or `pacs.009`.
@@ -120,12 +120,7 @@ polling:
 
 ```js
 await torii.submitIsoMessage(
-  {
-    instructionId: "pvpfund-1",
-    amount: { currency: "USD", value: "1250.50" },
-    instigatingAgent: { bic: "BOFAUS3N" },
-    instructedAgent: { bic: "DEUTDEFF" },
-  },
+  retainedBankPayment, // Complete pacs.009 terms, linked IBANs and settlement date.
   { kind: "pacs.009", wait: { maxAttempts: 5, pollIntervalMs: 1500 } },
 );
 ```
@@ -271,30 +266,22 @@ lifecycle transitions and observe the resulting attempt state.
 ```javascript
 import { buildPacs008Message } from "@iroha/iroha-js";
 
-const settlement = buildPacs008Message({
-  messageId: "iso-demo-1",
-  instructionId: "instr-1",
-  settlementDate: "2026-02-10",
-  amount: { currency: "EUR", value: "25.00" },
-  instigatingAgent: { bic: "DEUTDEFF", lei: "529900ODI3047E2LIV03" },
-  instructedAgent: { bic: "COBADEFF" },
-  debtorAccount: { iban: "DE89370400440532013000" },
-  creditorAccount: { otherId: "<i105-account-id>" },
-  purposeCode: "SECU",
-  supplementaryData: { account_id: "<i105-account-id>", leg: "delivery" },
-});
+// retainedCustomerPayment contains the approved terms, including a typed
+// networkId, uetr, settlementDate, linked IBANs and both customer agents.
+const settlement = buildPacs008Message(retainedCustomerPayment);
 ```
 
-All identifiers (BIC, LEI, IBAN, ISO amount) are validated before XML is
-generated. Swap `buildPacs008Message` for `buildPacs009Message` to emit PvP
-funding payloads.
+The builders emit `DataPDU` with a business application header and a payment
+document. Use `fromBic` and `toBic` when the authenticated participants differ
+from the transfer agents. See the [SDK payment fields](../../../javascript/iroha_js/README.md#iso-20022-message-builders)
+for the exact required terms.
 
 ### Submit and poll ISO messages
 
 ```javascript
 import { ToriiClient } from "@iroha/iroha-js";
 
-const torii = new ToriiClient(process.env.TORII_URL ?? "https://torii.nexus.example");
+const torii = new ToriiClient(process.env.TORII_URL, { operatorSigningContext });
 
 const status = await torii.submitIsoPacs008AndWait(settlement, {
   wait: {
@@ -315,9 +302,10 @@ await torii.waitForIsoMessageStatus(process.env.ISO_MESSAGE_ID, {
 });
 ```
 
-Both `resolveOnAccepted` and `resolveOnAcceptedWithoutTransaction` are accepted; use whichever
-fits your coding style when you want the helper to treat `Accepted` statuses (without a transaction
-hash) as terminal.
+`resolveOnAccepted` requests early return on any `Accepted` observation.
+The default waits for rejection or `Accepted` with `ACSC`. Once Torii provides
+a `payload_hash`, later status records must carry the same hash. The helper
+checks this before forwarding a copy to `onPoll`.
 
 Both helpers throw `IsoMessageTimeoutError` if the bridge never reports a
 terminal state. The lower-level `submitIsoPacs008` / `submitIsoPacs009` methods
@@ -335,20 +323,15 @@ return immediately when you need to orchestrate custom polling logic, and
 
 ### Troubleshooting ISO waits & capturing evidence
 
-`waitForIsoMessageStatus` exposes the same status vocabulary returned by
-Torii (`pending`, `accepted`, `committed`, `rejected`). Use the table below to
-decide whether to keep polling or surface an error:
+| Torii observation | How the default wait handles it |
+|---|---|
+| `Pending` or `Accepted` without `ACSC` | Continue polling even if a transaction hash is present. |
+| `Accepted` with `ACSC` | Return the reported settlement. Independently verify the native effect before customer credit. |
+| `Rejected` | Return the rejection. Inspect the reason and retained intent before retrying. |
+| HTTP 403 for an unknown or inaccessible ID | Surface the error. Check the message ID and operator identity. |
 
-| Status | Meaning | Typical next step |
-|--------|---------|-------------------|
-| `Pending` / `Accepted` | Bridge accepted the payload but has not attached a Torii transaction hash yet. | Continue polling, or set `resolveOnAccepted`/`resolveOnAcceptedWithoutTransaction` to treat this as terminal when mediation happens off-ledger. |
-| `Committed` | Torii recorded the mint/burn leg and exposes `transaction_hash`. | Store the status JSON alongside the settlement record for auditors. |
-| `Rejected` | Bridge validation failed; payload includes `reason` and `error_code`. | Escalate with the payload + reason fields and do not retry until the defect is fixed. |
-| `null` | Bridge has no knowledge of the message id. | Double-check the ID (e.g., typo vs. environment mix-up) before retrying. |
-
-When the helper exhausts `maxAttempts` or `timeoutMs` it raises
-`IsoMessageTimeoutError` (exported from `@iroha/iroha-js`). Catch it to record
-diagnostics or to fall back to manual status lookups:
+When the helper exhausts `maxAttempts` it raises `IsoMessageTimeoutError`.
+Keep the last status for diagnostics.
 
 ```javascript
 import { ToriiClient, IsoMessageTimeoutError } from "@iroha/iroha-js";
@@ -392,5 +375,5 @@ evidence:
 Automation tip: wire `onPoll` to your telemetry sink (OpenTelemetry, CloudWatch,
 etc.) so failed attempts include the `message_id`, elapsed time, and current
 status. This makes it easy to diff `ISO_RESOLVE_ON_ACCEPTED=1` runs against the
-default “wait for committed” behaviour and provides the audit trail referenced
+default wait for a bridge outcome and provides the audit trail referenced
 in `specs/finance/settlement_iso_mapping.md`.

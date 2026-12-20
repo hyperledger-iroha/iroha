@@ -6,12 +6,33 @@ World and this invocation's addition to receipt custody on both success and refu
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::pub(super) fn apply(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn produce(
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn policy_opening(
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn authenticate<
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn enact(
 
 namespace ParliamentUpgrade.G3Rust
 
 open ParliamentUpgrade.Enactment
 open Iroha.Isi.Runtime (u64Max satAdd)
 open Iroha.Isi.Runtime.ChangeSets (Record)
+
+/-- Only the recorded release qualification and the original, still-open proposal
+can pass the SCCP production branch. Board replay is the native opening observation. -/
+theorem sccp_authority {c p s} (ok : rustSccpAuthenticate c p s) :
+    (∃ digest, p = .qualified digest ∧ c.qualification = some digest) ∧
+    s.originalProposal ∧ s.stillProposed ∧ s.sameCertificate ∧ s.originalOpening := by
+  cases p <;> simp_all [rustSccpAuthenticate, rustSccpProposal, rustProduction, rustValidate]
+
+/-- Neither an original storage refusal nor deferred execution can turn into a
+terminal verdict. Both guards hold even when the authority check refused. -/
+theorem sccp_verdict {authority effect storage execution verdict}
+    (ok : rustSccpEnact authority effect storage execution = some verdict) :
+    storage ∧ execution ∧ (verdict = .enacted ↔ authority ∧ effect) := by
+  unfold rustSccpEnact at ok
+  split at ok
+  · simp_all [Bool.and_eq_true]
+    split at ok <;> grind
+  · contradiction
 
 private theorem guard_seq {p : Prop} [Decidable p] (x : Option α) (y : α) :
     ((guard p : Option Unit).bind fun _ => x) = some y ↔ p ∧ x = some y := by
@@ -124,7 +145,7 @@ def Refines (c : Context) (cert : Certificate) (before : Rows) (result : Publica
     ∃ after receipt, result = ⟨true, after, some receipt⟩ ∧
       execute c cert before = some after ∧ after.receipt = some receipt
 
-/-- Every projected execution of the G3 block-start entry point forward-simulates the model,
+/-- Every projected runtime upgrade at the G3 block-start entry point forward-simulates the model,
 including all local refusal choices and all private rows left by a failed native effect. -/
 theorem apply_refines (h : Host) (c : Context) (cert : Certificate) (before : Rows) :
     Refines c cert before (rustApply h c cert before) := by

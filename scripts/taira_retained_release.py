@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Archive, then retire explicitly selected inactive Taira public executables.
 
-Python 3.11+, Git/GPG locally; Python and root on the approved AArch64 Linux
-guest. Only the four named executables of at most twelve pinned, rolled-back
+Python 3.11+, Git/GPG locally; Python and root on the approved OVH x86_64 Linux
+host. Only the four named executables of at most twelve pinned, rolled-back
 releases are eligible. Source trees, transport packs, receipts, ledger, runtime
 configuration and credentials are never archive/removal inputs. SSH uses the
-existing strict pinned MacStadium routes. No service or deployment operation is
+strict paired OVH validator and edge routes. No service or deployment operation is
 provided. HOME is preserved. See docs/source/taira_retained_release.md.
 """
 from __future__ import annotations
@@ -23,7 +23,6 @@ from pathlib import Path
 import platform
 import re
 import select
-import shlex
 import shutil
 import stat
 import struct
@@ -43,7 +42,6 @@ MAX_FILES = 48
 CHUNK = 1024**2
 RESERVE = 256 * 1024**2
 RETIRE_GUEST_RESERVE = 32 * 1024**2
-RETIRE_BACKING_RESERVE = 32 * 1024**2
 TIMEOUT = 3600
 DEPLOYMENT_STATE_ROOT = Path("/var/lib/taira-deployment")
 
@@ -257,12 +255,11 @@ def validate_controller(controller):
 
 def validate_plan(plan):
     need(isinstance(plan, dict) and set(plan) == {"schema", "provider", "controller", "guest_ssh",
-         "backing_ssh", "backing_path", "deployment", "current_inventory", "units", "releases"}
-         and plan["schema"] == SCHEMA and plan["provider"] == "macstadium-dublin", "closed approved plan required")
+         "edge_ssh", "deployment", "current_inventory", "units", "releases"}
+         and plan["schema"] == SCHEMA and plan["provider"] == "ovh", "closed approved plan required")
     validate_controller(plan["controller"])
     reference(plan["deployment"])
     reference(plan["current_inventory"])
-    direct(plan["backing_path"])
     need(isinstance(plan["units"], list) and len(plan["units"]) == 4, "four current unit pins required")
     for index, unit in enumerate(plan["units"], 1):
         reference(unit)
@@ -290,8 +287,10 @@ def overlaps(path, roots):
 
 def deployment_projection(plan):
     value = pin_json(plan["deployment"])
-    need(value["guest_ssh"] == plan["guest_ssh"] and value["backing_ssh"] == plan["backing_ssh"]
-         and value["backing_path"] == plan["backing_path"], "deployment route binding differs")
+    need(value.get("provider") == plan["provider"] == "ovh"
+         and not {"backing_ssh", "backing_path"}.intersection(value)
+         and value["guest_ssh"] == plan["guest_ssh"] and value["edge_ssh"] == plan["edge_ssh"],
+         "deployment route binding differs")
     return {key: value[key] for key in ("runtime_root", "state_root", "config_root", "current", "roles")}
 
 
@@ -851,28 +850,8 @@ sys.modules["taira_retained_release"].remote(e)
 
 def remote(envelope):
     operation = envelope["operation"]
-    if operation == "backing-observe":
-        need(sys.platform == "darwin", "approved Mac backing host required")
-        import taira_disk_capacity as capacity
-        send_frame(1, capacity.inspect_filesystem(direct(envelope["path"])))
-        return
-    if operation in ("backing-capacity", "binary-retirement-backing-capacity"):
-        need(sys.platform == "darwin", "approved Mac backing host required")
-        import taira_disk_capacity as capacity
-        need(type(envelope["bytes"]) is int and 0 <= envelope["bytes"] <= MAX_TOTAL,
-             "bounded guest physical demand required")
-        path = str(direct(envelope["path"]))
-        result = capacity.evaluate({"schema": capacity.PLAN_SCHEMA, "allocations": [
-            {"path": path, "label": "rounded guest retirement metadata and reserve",
-             "bytes": envelope["bytes"], "inodes": 1},
-            {"path": path, "label": "retained public physical backing reserve",
-             "bytes": RETIRE_BACKING_RESERVE if operation == "binary-retirement-backing-capacity" else RESERVE,
-             "inodes": 256}]})
-        need(result["passed"], "insufficient physical backing capacity for retirement")
-        send_frame(1, result)
-        return
-    need(sys.platform == "linux" and platform.machine() in ("aarch64", "arm64") and os.geteuid() == 0,
-         "approved root AArch64 Linux guest required")
+    need(sys.platform == "linux" and platform.machine() == "x86_64" and os.geteuid() == 0,
+         "approved OVH root x86_64 Linux host required")
     plan, deployment = envelope["plan"], envelope["deployment"]
     validate_plan(plan)
     if operation == "inspect":
@@ -883,7 +862,7 @@ def remote(envelope):
     elif operation == "archive-resume":
         archive_stream(plan, deployment, envelope["admission"], 1, resume=envelope["resume"])
     elif operation == "retire-capacity":
-        send_frame(1, retirement_capacity(envelope["admission"], envelope["archive_sha256"])[0])
+        send_frame(1, retirement_capacity(envelope["admission"], envelope["archive_sha256"])[1])
     elif operation == "retire":
         result = retire(plan, deployment, envelope["admission"], envelope["archive_sha256"])
         result["storage_after"] = trim_and_observe(deployment["runtime_root"])
@@ -895,15 +874,15 @@ def remote(envelope):
 @contextlib.contextmanager
 def session(route, envelope, modules, evidence):
     import taira_retry as retry
-    argv = list(retry.validate_ssh(route))
-    argv[-1] = "/usr/bin/python3 -I -c " + shlex.quote(BOOTSTRAP)
+    argv = list(retry.validate_ovh_guest(route))
+    argv[-1] = retry.ovh_validator_command(BOOTSTRAP)
     envelope = {**envelope, "modules": {name: {"source": base64.b64encode(modules[name]).decode(), "sha256": sha(modules[name])} for name in MODULES}}
     raw = canonical(envelope)
     need(len(raw) <= MAX_RECORD, "bootstrap exceeds its bound")
     fd = os.open(evidence, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as diagnostics:
         child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
-            env={key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}, umask=0o077)
+            env={key: os.environ[key] for key in ("PATH", "HOME", "SSH_AUTH_SOCK") if key in os.environ}, umask=0o077)
         try:
             child.stdin.write(struct.pack(">I", len(raw)) + raw)
             child.stdin.close()
@@ -1153,8 +1132,7 @@ def main():
     loaded = load_modules(modules)
     owner = loaded["taira_retained_release"]
     retry = loaded["taira_retry"]
-    retry.validate_ssh(plan["guest_ssh"])
-    retry.validate_ssh(plan["backing_ssh"])
+    retry.validate_ovh_routes(plan["guest_ssh"], plan["edge_ssh"])
     deployment = deployment_projection(plan)
     output = direct(args.output_dir)
     if args.operation == "archive":
@@ -1187,13 +1165,12 @@ def main():
         # retirement dispatch; a separately valid replacement B is never adopted.
         with owner.held_archive(direct(args.archive_dir), expected_archive):
             capacity = owner.call(plan["guest_ssh"], {**envelope, "operation": "retire-capacity"}, modules, output / "capacity.stderr")
-            required = sum(row["bytes"] for row in capacity["allocations"])
-            backing_before = owner.call(plan["backing_ssh"], {"operation": "binary-retirement-backing-capacity",
-                "path": plan["backing_path"], "bytes": required}, modules, output / "backing.stderr")
+            need(capacity.get("schema") == "taira.disk-capacity.result.v1"
+                 and capacity.get("passed") is True and capacity.get("errors") == [],
+                 "retirement capacity observation differs")
             result = owner.call(plan["guest_ssh"], {**envelope, "operation": "retire"}, modules, output / "retire.stderr")
         result["controller_provenance_sha256"] = sha(canonical(provenance))
-        result["backing_before"] = backing_before
-        result["backing_after"] = owner.call(plan["backing_ssh"], {"operation": "backing-observe", "path": plan["backing_path"]}, modules, output / "backing-after.stderr")
+        result["host_capacity_before"] = capacity
         write_new(output / "completed.json", canonical(result))
     print(json.dumps(result, sort_keys=True))
 

@@ -7,6 +7,11 @@ the completed attempt's custody, and runs native assemble, authorize, preflight,
 and apply. It then verifies signer continuity and boot persistence. It does not
 build or transfer unchanged binaries or source.
 
+This command requires the systemd nginx unit digest from the prior rolled-back
+inventory. Fresh installations and any account-ID cutover use the signed native
+`iroha taira public-reset preflight` and `apply` workflow. An inventory that lacks
+the retained unit digest cannot authorize retirement.
+
 For a changed release, freeze the source once and run `scripts/taira_release.py
 prepare` with the existing warm Cargo lane. Preparation builds the signed source
 and captures the release artifacts without running regression tests. It records
@@ -47,7 +52,7 @@ Remote SSH commands also report their phase and private evidence directory when
 submitted. A nonzero SSH exit reports its code and directory without relaying
 the remote stdout or stderr, and never triggers an automatic replay.
 
-The approved guest must provide executable `/usr/bin/curl`; both guest entry
+The OVH x86_64 Linux host must provide executable `/usr/bin/curl` and run the validator worker as root. Both entry
 points check this prerequisite before deployment work or output creation.
 
 ## Operator plan
@@ -62,17 +67,47 @@ passwords, tokens or request headers in the plan.
 | `preparation` | `{ "path": "/absolute/local/result.json", "sha256": "actual raw receipt SHA-256" }` from a successful maintained `taira_release.py prepare` |
 | `binary_transfer` | Same reference shape, pointing at the actual completed binary transfer JSON |
 | `source_transfer` | Same reference shape, pointing at the actual completed signed source transfer JSON |
-| `guest_ssh`, `backing_ssh` | `{ "argv": ["/usr/bin/ssh", "...", "/usr/bin/python3 -I -"], "pins": [{ "path": "/absolute/public/known_hosts", "sha256": "actual SHA-256" }] }` |
-| `backing_path` | The approved backing host's absolute directory containing the VM sparse disk |
+| `guest_ssh`, `edge_ssh` | Each has exactly `argv` (ordered strings) and `pins` (one object with absolute `path` and lowercase file `sha256`) |
+| `provider` | `ovh` |
 | `guest` | The runtime fields below, using absolute paths on the approved guest |
 
-Each SSH invocation must use `-F /dev/null`, an explicit `-i` path, strict host-key
-checking, batch mode, an explicit public `UserKnownHostsFile`, no global host-key
-file, no agent forwarding, no host-key updates and no DNS host-key lookup. The
-outer connection also requires `IdentityAgent=none`. A jump route may contain
-one fixed `/usr/bin/ssh ... -W destination:22` proxy. The pin list must match
-exactly the public host-key files used by those hops. Arbitrary shell proxies,
-ambient SSH configuration, extra pins and duplicate options are rejected.
+### OVH SSH routes
+
+Both routes use one direct SSH login. The operator supplies the identity path,
+public known-hosts file and approved edge service account. Use the same `argv`
+prefix and `pins` for both routes. Each option and value is a separate argument.
+
+```text
+/usr/bin/ssh -T -F /dev/null -p 2222 -i /absolute/identity
+  -o BatchMode=yes -o IdentitiesOnly=yes -o ForwardAgent=no
+  -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes
+  -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no
+  -o VerifyHostKeyDNS=no -o UserKnownHostsFile=/absolute/public/ovh_known_hosts
+  ubuntu@51.161.218.175
+```
+
+Append **one** final argument for the appropriate role.
+
+| Route | Final argument |
+| --- | --- |
+| `guest_ssh` | `/usr/bin/sudo -n -H -u root -- /usr/bin/python3 -I -` |
+| `edge_ssh` | `/usr/bin/sudo -n -H -u <service> -- /usr/bin/python3 -I -` |
+
+Replace `<service>` with the approved unprivileged Linux account distinct from
+`ubuntu` and `root`. The retry coordinator runs through `guest_ssh`. The local
+SSH agent may authenticate the explicit `-i` identity. To disable local agent
+use, supply `-o IdentityAgent=none` on both routes. Agent forwarding stays off.
+
+The file pin must cover exactly the `UserKnownHostsFile`. Use an owner-private
+file with one newline-terminated Ed25519 entry for `[51.161.218.175]:2222`,
+without comments or extra whitespace. The public key must match the trusted
+fingerprint from `soramitsu/png2-deploy` commit
+`f560b66f9c4f4fbea98fa1bac53bd94e17757249`,
+`scripts/sogeri-poc/provision/ovh_known_hosts`. Both the file digest and that
+fingerprint are checked. Extra pins, aliases, proxies, duplicate options and
+ambient SSH configuration are rejected.
+
+### Guest inputs
 
 The `guest` object contains exactly these fields:
 
@@ -192,8 +227,7 @@ Read-only admission measures the complete native artifact closure, including
 same-release Kagami and all four validator unit files. Core computes `3A + 2 GiB guest headroom` and does not open,
 walk or measure an Inrou stage, SF1 manifest, guest image or runtime directory.
 Each config is charged at the native 1 MiB materialization limit. Both scopes
-also charge the full additional guest allocation on the physical backing host,
-plus a separate 2 GiB reserve.
+charge one 2 GiB operating reserve on the shared OVH host.
 
 Full additionally reads the small public container/service manifests and bounded
 bundle archive metadata, never peer config contents. Its three tiny SoraFS
@@ -205,7 +239,7 @@ Unknown layouts or additional service artifacts fail closed. See
 [`taira_disk_capacity.md`](taira_disk_capacity.md) for allocation definitions.
 
 Retirement first admits one dispatcher copy and up to 64 MiB of publication
-and cleanup records, plus the existing guest and backing reserves. After the
+and cleanup records, plus the 2 GiB host reserve. After the
 native rolled-back terminal and retired custody are verified under their locks,
 it prunes the exact disposable executable copies. Only a `full_inrou` attempt
 also prunes guest-image copies, including the three public payloads in the
@@ -228,8 +262,8 @@ release-number patterns never select deletion targets.
 
 After pruning, native `sync -f` flushes the runtime filesystem before `fstrim`
 requests discard of freed blocks. Each command has a 60-second timeout. Both
-operations repeat on resume, and either failure stops the attempt. Fresh guest
-and physical backing observations must admit the full next-deployment peak
+operations repeat on resume, and either failure stops the attempt. A fresh host
+capacity observation must admit the full next-deployment peak
 before assembly or apply. Retirement
 admission cannot authorize deployment. The command checks the guest again before
 assembly, authorization and apply; it neither reserves space nor credits
@@ -286,7 +320,7 @@ the canonical link afterward, and verifies unchanged live processes and fragment
 it does not restart services.
 
 Because the deployment's files already exist, the completed route admits only
-64 MiB for remaining evidence plus guest/backing reserves, instead of charging
+64 MiB for remaining evidence plus the host reserve, instead of charging
 another full rollout. A conflicting or missing native terminal cannot receive
 that capacity exception. Public validation uses the exact released CLI doctor
 and anonymous requests to verify the returned source revision, committed tip,

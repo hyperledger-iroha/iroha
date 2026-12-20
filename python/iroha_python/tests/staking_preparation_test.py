@@ -148,6 +148,16 @@ def test_native_preparation_frames_keep_exact_intent_global_xor_and_additive_res
         assert str(row.stake_reserved) == "1000" and str(row.rewards_reserved) == "22"
 
 
+@pytest.mark.parametrize("name", ["registration", "bond"])
+def test_preparation_deposit_requires_whole_xor_minor_units(name):
+    request, _, _, _ = fixture(name)
+    minor = KotodamaQuantity("0.000000001")
+    valid = replace(request, operation=replace(request.operation, amount=minor))
+    assert decode(StakingPreparationRequestV1, encode(valid)) == valid
+    with pytest.raises(ValueError, match="nine decimal places"):
+        replace(request.operation, amount=KotodamaQuantity("1.0000000001"))
+
+
 def test_preparation_frames_reject_bad_identity_layout_padding_crc_truncation_and_oversize():
     request, _, request_bytes, response_bytes = fixture()
     for end in range(len(response_bytes)):
@@ -219,15 +229,15 @@ def test_preparation_binding_rejects_changed_request_network_xor_effects_and_bal
         )
     )
     scope = StakingAssetScopeV1(7)
-    scoped_plan = replace(
-        prepared.plan,
-        source_asset=replace(prepared.plan.source_asset, scope=scope),
-        destination_asset=replace(prepared.plan.destination_asset, scope=scope),
-    )
+    with pytest.raises(ValueError, match="invalid staking monetary plan"):
+        replace(
+            prepared.plan,
+            source_asset=replace(prepared.plan.source_asset, scope=scope),
+            destination_asset=replace(prepared.plan.destination_asset, scope=scope),
+        )
     reject(
         replace(
             prepared,
-            plan=scoped_plan,
             balances=tuple(
                 replace(row, asset=replace(row.asset, scope=scope)) for row in prepared.balances
             ),
