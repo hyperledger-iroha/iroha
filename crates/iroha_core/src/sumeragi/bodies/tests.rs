@@ -571,6 +571,11 @@ fn original_body_read_can_be_pruned_and_reports_only_actual_missing_source() {
     assert!(store.retirement_authorized(source.height()));
     assert_eq!(store.bytes().unwrap(), 0);
     assert!(store.heights().unwrap().is_empty());
+    // A later idempotent release removes nothing. Applied-height retirement
+    // must still require the original source to be sought in committed storage.
+    store
+        .release(source.height(), &[source.block_hash()])
+        .unwrap();
     budget.set_limit_bytes(1 << 25);
     assert!(
         matches!(read.poll(&budget), Err(BodyReadError::Io(error)) if error.kind()==io::ErrorKind::NotFound)
@@ -1040,6 +1045,67 @@ fn abandoned_pruned_original_does_not_block_a_later_height() {
     assert_eq!(restored(&store, &third_source, &budget), third);
 }
 
+#[test]
+fn pending_acquisition_observes_only_its_original_publication_release() {
+    use crate::sumeragi::driver::acquisition::{StoredAcquisition, StoredProgress};
+
+    let root = test_root();
+    let (body, source, budget) = fixture(1025);
+    let store = open(root.path(), &source, &budget);
+    let crypto = BlsCrypto::new();
+    store.put(&source.block_hash(), &body).unwrap();
+    let mut pending = StoredAcquisition::begin(&store, source.clone()).unwrap();
+    let mut delayed = StoredAcquisition::begin(&store, source.clone()).unwrap();
+    let charged = budget.reserved_bytes();
+    budget.set_limit_bytes(charged);
+    assert!(matches!(
+        pending.poll(&budget, &crypto).unwrap(),
+        StoredProgress::Pending(_)
+    ));
+    // Persistence releases exactly this superseded proposal between worker polls.
+    store
+        .release(source.height(), &[source.block_hash()])
+        .unwrap();
+    assert!(!store.retirement_authorized(source.height()));
+    budget.set_limit_bytes(1 << 25);
+    assert!(matches!(
+        pending.poll(&budget, &crypto).unwrap(),
+        StoredProgress::Absent
+    ));
+    // Unix permits republishing the same name while the old descriptor remains
+    // open. On Windows its deletion can stay pending until the final handle closes.
+    #[cfg(not(windows))]
+    store.put(&source.block_hash(), &body).unwrap();
+    assert!(matches!(
+        delayed.poll(&budget, &crypto).unwrap(),
+        StoredProgress::Absent
+    ));
+    #[cfg(windows)]
+    store.put(&source.block_hash(), &body).unwrap();
+    assert_eq!(restored(&store, &source, &budget), body);
+    assert_eq!(budget.reserved_bytes(), charged);
+}
+
+// A Unix unlink makes the name absent even while the original descriptor is held.
+#[cfg(unix)]
+#[test]
+fn release_of_an_already_absent_leaf_cannot_cancel_a_pending_read() {
+    let root = test_root();
+    let (body, source, budget) = fixture(1025);
+    let store = open(root.path(), &source, &budget);
+    store.put(&source.block_hash(), &body).unwrap();
+    let mut read = store.begin_read(source.clone()).unwrap();
+    let other = open(root.path(), &source, &budget);
+    other
+        .release(source.height(), &[source.block_hash()])
+        .unwrap();
+    store
+        .release(source.height(), &[source.block_hash()])
+        .unwrap();
+    assert!(!store.retirement_authorized(source.height()));
+    assert!(matches!(read.poll(&budget), Err(BodyReadError::Io(_))));
+}
+
 /// The lock-superseded release (§7.4 body durability) drops exactly the named bodies of one
 /// unapplied height: the other bodies stay readable, a released body reads as absent, and a
 /// repeated release or a release of an absent height succeeds.
@@ -1058,6 +1124,7 @@ fn release_drops_only_the_named_bodies() {
     ] {
         store.put(&source.block_hash(), body).unwrap();
     }
+    let mut held = store.begin_read(kept_source.clone()).unwrap();
     let before = store.bytes().unwrap();
     let gone_bytes = fs::metadata(store.body_path(2, &gone_source.block_hash()))
         .unwrap()
@@ -1065,6 +1132,14 @@ fn release_drops_only_the_named_bodies() {
     store.release(2, &[gone_source.block_hash()]).unwrap();
     assert_eq!(store.bytes().unwrap(), before - gone_bytes);
     assert_eq!(store.heights().unwrap(), [2, 3]);
+    let BodyReadPoll::Ready(job) = held.poll(&budget).unwrap() else {
+        panic!("releasing another proposal cannot cancel the held read");
+    };
+    assert_eq!(
+        job.complete(&budget, &BlsCrypto::new())
+            .unwrap_or_else(|(_, error)| panic!("kept signed body: {error:?}")),
+        kept
+    );
     let mut read = store.begin_read(gone_source.clone()).unwrap();
     assert!(
         matches!(read.poll(&budget), Ok(BodyReadPoll::Absent)),

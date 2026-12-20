@@ -1,5 +1,6 @@
 import Sumeragi.DriverBarrier
 import Sumeragi.DriverPersistence
+import Sumeragi.PrepareReplay
 import Sumeragi.SigningRefinement
 
 /-! The ordered actions of one Core instance enter Kernel::route. This projection
@@ -73,6 +74,7 @@ def routeHeldRust := "gated => { if let Some(effect) = self.barrier.admit(gated)
 /-- `release_bodies` pushes the lock-superseded releases (§7.4 body durability) after the barrier
 release: `completeOk` followed by `Reached.release` steps. -/
 def completeOkRust := "Ok(()) => { let durable = self.persist.done(seq);
+  self.acknowledge_dispatched_prepare(seq, durable);
   for effect in self.barrier.release(" ++ releaseThrough.rust ++ ") { self.effect(effect); }
   #[cfg(not(all(test, sumeragi_core_mutation = \"HC826\")))]
   self.release_bodies(durable); }"

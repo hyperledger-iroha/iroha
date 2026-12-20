@@ -812,6 +812,7 @@ mod tests {
     use super::*;
     use crate::smartcontracts::isi::sccp::test_support::{
         blank_state, header, sample_generation_at, sample_pin, sample_proposal,
+        with_genesis_escrows,
     };
     use iroha_data_model::sccp::{
         deployment::{SccpEvmDeploymentV1, SccpTonCodeRefV1, SccpTonDeploymentV1},
@@ -878,7 +879,7 @@ mod tests {
     /// Initialize SCCP with generation 1 current.
     fn setup(stx: &mut StateTransaction<'_, '_>) {
         store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-        escrow::create_route_escrows(stx).expect("escrows");
+        assert!(store::routes::contains(&*stx.world, &NETWORK));
         crate::smartcontracts::isi::sccp::test_support::install_generation(
             stx,
             1,
@@ -912,7 +913,7 @@ mod tests {
 
     #[test]
     fn register_route_refuses_without_authenticated_native_committee_pin() {
-        let state = blank_state();
+        let state = with_genesis_escrows(blank_state());
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -976,7 +977,7 @@ mod tests {
 
     #[test]
     fn heads_are_scoped_per_subject() {
-        let state = blank_state();
+        let state = with_genesis_escrows(blank_state());
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         let id = stx.network_id;
@@ -1007,7 +1008,7 @@ mod tests {
 
     #[test]
     fn stale_base_revisions_and_taken_words_refuse_attempts() {
-        let state = blank_state();
+        let state = with_genesis_escrows(blank_state());
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         let id = stx.network_id;
@@ -1040,7 +1041,7 @@ mod tests {
 
     #[test]
     fn existing_revision_activation_pause_and_subject_counts_follow_their_rules() {
-        let state = blank_state();
+        let state = with_genesis_escrows(blank_state());
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         let id = stx.network_id;
@@ -1123,7 +1124,7 @@ mod tests {
 
     #[test]
     fn retirement_removal_and_switching_follow_their_rules() {
-        let state = blank_state();
+        let state = with_genesis_escrows(blank_state());
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -1225,7 +1226,7 @@ mod tests {
         use iroha_data_model::sccp::{
             native::SccpQuarantineV1, reconciliation::SccpReconciliationStateV1,
         };
-        let state = blank_state();
+        let state = with_genesis_escrows(blank_state());
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -1289,7 +1290,7 @@ mod tests {
 
     #[test]
     fn register_route_never_reuses_a_removed_revision_number() {
-        let state = blank_state();
+        let state = with_genesis_escrows(blank_state());
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -1346,7 +1347,7 @@ mod tests {
     #[test]
     fn profile_activation_is_enacted_under_the_light_client_subject() {
         use iroha_data_model::sccp::governance::SccpActivateLightClientProfileActionV1;
-        let state = blank_state();
+        let state = with_genesis_escrows(blank_state());
         let mut block = state.block(header(5));
         let subject = SccpGovernanceSubjectV1::LightClient(NETWORK);
         let activate = |version: u32| {
@@ -1401,7 +1402,7 @@ mod tests {
 
     #[test]
     fn enactment_checks_the_network_id_and_sccp() {
-        let state = blank_state();
+        let state = with_genesis_escrows(blank_state());
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         let id = stx.network_id;
@@ -1436,7 +1437,7 @@ mod tests {
         consensus.epoch_length_blocks = std::num::NonZeroU64::new(3_600).expect("epoch");
         consensus.block_cadence_ms = std::num::NonZeroU64::new(1_000).expect("cadence");
         state.world.set_sumeragi_for_testing(consensus).unwrap();
-        state
+        with_genesis_escrows(state)
     }
 
     fn stage_staking(stx: &mut StateTransaction<'_, '_>, delay_ms: u64) {
@@ -1501,7 +1502,8 @@ mod tests {
     fn pending_staking_cannot_repair_missing_original_liability_authority() {
         let delay = super::super::test_support::SCCP_UNBONDING_DELAY_MS;
         for original in [None, Some(delay - 1)] {
-            let state = original.map_or_else(blank_state, monetary_state);
+            let state =
+                original.map_or_else(|| with_genesis_escrows(blank_state()), monetary_state);
             let mut block = state.block(header(5));
             let mut stx = block.transaction();
             setup(&mut stx);
@@ -1605,7 +1607,7 @@ mod tests {
 
     #[test]
     fn enactment_rejects_empty_parliament_bindings_before_effects() {
-        let state = blank_state();
+        let state = with_genesis_escrows(blank_state());
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);

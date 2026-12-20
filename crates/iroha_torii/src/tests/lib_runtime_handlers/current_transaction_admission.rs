@@ -141,7 +141,12 @@ pub(crate) mod current_http_admission_work {
         let accounts = [control, oversized]
             .map(|key| AccountId::new(key.public_key().clone()))
             .map(|id| Account::new(id.clone()).build(&id));
-        let mut config = TestChainConfig::new(World::with([], accounts, []), 1_000);
+        let mut world = World::with([], accounts, []);
+        for key in [control, oversized] {
+            let id = AccountId::new(key.public_key().clone());
+            crate::test_utils::record_draft_controller(&mut world, &id, key);
+        }
+        let mut config = TestChainConfig::new(world, 1_000);
         let signatures = NonZeroU64::MIN;
         let context = maximal_action_transaction_bytes(0, signatures).unwrap();
         let action = u32::try_from(u64::from(LIMIT) - context).unwrap();

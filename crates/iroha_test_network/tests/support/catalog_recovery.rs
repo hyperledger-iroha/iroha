@@ -9,6 +9,9 @@ use iroha::client::Client;
 use iroha_genesis::ValidatedGenesisBundle;
 use std::path::PathBuf;
 
+/// A new fixed lane starts after two more global blocks (sumeragi_lanes.md §2.2).
+pub(crate) const CATALOG_ACTIVATION_BLOCKS: u64 = 2;
+
 pub(crate) struct CatalogPeer {
     pub client: Client,
     pub peer_id: PeerId,
@@ -620,8 +623,8 @@ impl CatalogScenario {
         )
         .await?;
         ensure!(
-            changed.height > old.height,
-            "catalog transition must follow existing committed history"
+            changed.height == old.height + 1,
+            "catalog transition must immediately follow the original route write"
         );
         let (after, runtime) = lifecycle_and_runtime(&fixture.peers[0]).await?;
         let runtime =
@@ -658,6 +661,35 @@ impl CatalogScenario {
         );
         runtime.canonical_hash()?;
         assert_resolution_delegation(&fixture).await?;
+        // Creation happens in the expansion block. Its lane cannot certify a
+        // grant until active_from has been applied, and an idle chain never
+        // advances. Prove that the original route still executes at both
+        // intervening heights and retain each proof across both restarts.
+        let created_at = changed.height;
+        let mut history = vec![old, changed];
+        for offset in 1..=CATALOG_ACTIVATION_BLOCKS {
+            let expected = created_at + offset;
+            let activity = submit_on_route(
+                &fixture,
+                &finality,
+                vec![
+                    Log::new(
+                        Level::INFO,
+                        format!("original route during catalog activation at height {expected}"),
+                    )
+                    .into(),
+                ],
+                fixture.old_route.0,
+                fixture.old_route.1,
+                None,
+            )
+            .await?;
+            ensure!(
+                activity.height == expected,
+                "original route missed catalog activation height {expected}"
+            );
+            history.push(activity);
+        }
         let granted = submit_on_route(
             &fixture,
             &finality,
@@ -674,16 +706,17 @@ impl CatalogScenario {
         )
         .await?;
         ensure!(
-            granted.height > changed.height,
-            "new-lane transaction must follow catalog activation"
+            granted.height == created_at + CATALOG_ACTIVATION_BLOCKS + 1,
+            "new-lane grant must execute at the first height after activation"
         );
+        history.push(granted);
         let scenario = Self {
             fixture,
             finality,
             before,
             after,
             runtime,
-            history: vec![old, changed, granted],
+            history,
             committee,
             phase: Phase::FullReplay,
         };

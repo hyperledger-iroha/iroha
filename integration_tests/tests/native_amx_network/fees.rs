@@ -1,13 +1,12 @@
 //! Reconcile every paid carrier with authenticated fee-account balances and burned supply.
 
 use super::*;
-use iroha::client::{
-    canonical_network_request_signature_message, canonical_request_account_header_value,
-    canonical_request_signature_header_value,
-};
+use iroha::query::QueryError;
 use iroha_data_model::{
-    asset::AssetValue, block::consensus::NexusFeeSettlementV1, nexus::FeeDebitSource,
-    query::asset::FindAssetDefinitionById,
+    asset::AssetValue,
+    block::consensus::NexusFeeSettlementV1,
+    nexus::FeeDebitSource,
+    query::{asset::FindAssetDefinitionById, error::QueryExecutionFail},
 };
 use iroha_torii_shared::resource_names_state::{
     NATIVE_RESOURCE_NAMES_STATE_MAX_BYTES_V1, NATIVE_RESOURCE_NAMES_STATE_ROUTE_PREFIX_V1,
@@ -15,6 +14,7 @@ use iroha_torii_shared::resource_names_state::{
 };
 use std::{
     collections::BTreeMap,
+    future::Future,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -26,6 +26,47 @@ pub enum FeeCut {
     Advanced { observed: u64 },
 }
 
+// query_single dispatches a signed nonce exactly once. Its decoded public error
+// carries no Retry-After, so use the harness poll floor only for Torii's exact
+// parallel-query refusal. Never resend the original bytes or restart the audit.
+async fn fee_definition_until<T, F, Fut>(deadline: tokio::time::Instant, mut read: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = iroha::client::QueryResult<T>>,
+{
+    use tokio::time::Instant;
+    let mut last = None;
+    while Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, read()).await {
+            Ok(Ok(value)) if Instant::now() < deadline => return Ok(value),
+            Ok(Err(error))
+                if matches!(&error,
+                    QueryError::Http { status, code, message }
+                        if *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                            && code == "query_validation_failed"
+                            && message == &QueryExecutionFail::CapacityLimit.to_string()
+                ) =>
+            {
+                let wake = Instant::now() + Duration::from_millis(200);
+                // A request cannot begin at the deadline. Preserve the actual
+                // refusal immediately if another full interval will not fit.
+                if wake >= deadline {
+                    return Err(error.into());
+                }
+                last = Some(error);
+                tokio::time::sleep_until(wake).await;
+            }
+            Ok(Err(error)) => return Err(error.into()),
+            Ok(Ok(_)) | Err(_) => break,
+        }
+    }
+    const EXHAUSTED: &str = "fee definition query deadline exhausted";
+    Err(match last {
+        Some(error) => eyre::Report::from(error).wrap_err(EXHAUSTED),
+        None => eyre!(EXHAUSTED),
+    })
+}
+
 pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> Result<FeeCut> {
     ensure!(
         (2..=128).contains(&height),
@@ -34,11 +75,14 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
     Box::pin(tokio::time::timeout_at(deadline, async {
         // The ordinary query supplies only an original value. It becomes evidence only
         // after its exact canonical preimage matches the independently authenticated cut.
-        let definition = root
+        let bounded = root
             .client(&genesis_key(root.index))
-            .account_client()
-            .query_single(FindAssetDefinitionById::new(fee_asset()))
-            .await?;
+            .with_request_deadline(deadline.into_std())?;
+        let account_client = bounded.account_client();
+        let definition = Box::pin(fee_definition_until(deadline, || {
+            account_client.query_single(FindAssetDefinitionById::new(fee_asset()))
+        }))
+        .await?;
         let cut = world_cut(root).await?;
         let observed = cut.attestation.body.finality_proof.block_header.height().get();
         ensure!(
@@ -240,15 +284,15 @@ async fn world_cut_once(
     .parse()?;
     let timestamp = now_ms()?;
     let key = genesis_key(root.index);
-    let message = canonical_network_request_signature_message(
+    let headers = signed_read_headers(
         &root.network.network_id(),
+        &key,
         &reqwest::Method::GET,
         &url,
         &[],
         timestamp,
         &nonce,
     )?;
-    let signature = iroha_crypto::Signature::new(key.private_key(), &message);
     let mut response = root
         .authenticate_http(
             reqwest::Client::builder()
@@ -258,16 +302,7 @@ async fn world_cut_once(
         )
         .header("Accept", "application/x-norito")
         .header("X-Iroha-Finality-Challenge", challenge_hex)
-        .header(
-            "x-iroha-account",
-            canonical_request_account_header_value(&account(&key))?,
-        )
-        .header(
-            "x-iroha-signature",
-            canonical_request_signature_header_value(&signature)?,
-        )
-        .header("x-iroha-timestamp-ms", timestamp.to_string())
-        .header("x-iroha-nonce", nonce)
+        .headers(headers)
         .timeout(Duration::from_secs(30))
         .send()
         .await?;
@@ -315,4 +350,149 @@ async fn world_cut_once(
     );
     cut.attestation.verify(root.scope.into())?;
     Ok(WorldCutReadV1::Cut(Box::new(cut)))
+}
+
+#[cfg(test)]
+mod fee_definition_tests {
+    use super::*;
+    use reqwest::StatusCode;
+    use std::future::ready;
+    use tokio::time::Instant;
+
+    fn capacity() -> QueryError {
+        QueryError::Http {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "query_validation_failed".into(),
+            message: QueryExecutionFail::CapacityLimit.to_string(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_reissues_the_read_and_returns_only_the_original_value() {
+        let start = Instant::now();
+        let mut attempts = 0;
+        let value = fee_definition_until(start + Duration::from_secs(1), || {
+            attempts += 1;
+            ready(if attempts == 1 {
+                Err(capacity())
+            } else {
+                Ok(fee_asset())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(value, fee_asset());
+        assert_eq!(attempts, 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(200));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_rejections_and_malformed_responses_are_terminal_even_after_capacity() {
+        for terminal in [
+            QueryError::Http {
+                status: StatusCode::UNAUTHORIZED,
+                code: "query_validation_failed".into(),
+                message: QueryExecutionFail::CapacityLimit.to_string(),
+            },
+            QueryError::Http {
+                status: StatusCode::FORBIDDEN,
+                code: "query_validation_failed".into(),
+                message: QueryExecutionFail::CapacityLimit.to_string(),
+            },
+            QueryError::Http {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "unrelated".into(),
+                message: QueryExecutionFail::CapacityLimit.to_string(),
+            },
+            QueryError::Http {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "query_validation_failed".into(),
+                message: "different rejection".into(),
+            },
+            QueryError::Other(eyre!("429 query_validation_failed: invalid response")),
+        ] {
+            let expected = terminal.to_string();
+            let mut errors = [capacity(), terminal].into_iter();
+            let start = Instant::now();
+            let error = fee_definition_until(start + Duration::from_secs(1), || {
+                ready(Err::<(), _>(errors.next().expect("no further retries")))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<QueryError>().unwrap().to_string(),
+                expected
+            );
+            assert_eq!(start.elapsed(), Duration::from_millis(200));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_wait_or_redispatch_when_the_next_poll_would_reach_the_deadline() {
+        for (budget_ms, attempts_expected, elapsed_ms) in
+            [(200, 1, 0), (350, 2, 200), (400, 2, 200)]
+        {
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(budget_ms);
+            let mut attempts = 0;
+            let error = tokio::time::timeout_at(
+                deadline,
+                fee_definition_until(deadline, || {
+                    attempts += 1;
+                    ready(Err::<(), _>(capacity()))
+                }),
+            )
+            .await
+            .expect("return the refusal before the outer deadline")
+            .unwrap_err();
+            assert_eq!(attempts, attempts_expected);
+            assert_eq!(start.elapsed(), Duration::from_millis(elapsed_ms));
+            assert_eq!(
+                error.downcast_ref::<QueryError>().unwrap().to_string(),
+                capacity().to_string()
+            );
+        }
+        let mut dispatched = false;
+        let result = fee_definition_until(Instant::now(), || {
+            dispatched = true;
+            ready(Ok(()))
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(!dispatched, "expired deadline must not dispatch");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_or_late_retry_cannot_replace_the_original_refusal() {
+        for stalled in [true, false] {
+            let deadline = Instant::now() + Duration::from_millis(350);
+            let mut attempts = 0;
+            let error = tokio::time::timeout_at(
+                deadline,
+                fee_definition_until(deadline, || {
+                    attempts += 1;
+                    let first = attempts == 1;
+                    async move {
+                        if first {
+                            return Err(capacity());
+                        }
+                        if stalled {
+                            std::future::pending::<()>().await;
+                        }
+                        tokio::time::sleep_until(deadline).await;
+                        Ok(())
+                    }
+                }),
+            )
+            .await
+            .expect("inner read keeps the original refusal")
+            .unwrap_err();
+            assert_eq!(attempts, 2);
+            assert_eq!(Instant::now(), deadline);
+            assert_eq!(
+                error.downcast_ref::<QueryError>().unwrap().to_string(),
+                capacity().to_string()
+            );
+        }
+    }
 }

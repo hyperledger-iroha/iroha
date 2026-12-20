@@ -41,8 +41,9 @@ pub use invocation::{
     Citation, INVOCATION_OBLIGATIONS, InvocationObligation, PRODUCTION_ADMISSION,
 };
 pub use opcodes::{
-    OPCODE_COUNT, OPCODES, OpcodeEntry, OpcodeFamily, PRIVACY_HELPERS, PcTransition,
-    SYSCALL_PRIVACY_FUNCTIONS, StepEffect, TAG_ACCESSORS, opcode_entry,
+    BASELINE_OPCODES, BaselineOpcodeEntry, OPCODE_COUNT, OPCODES, OpcodeEntry, OpcodeFamily,
+    PRIVACY_HELPERS, PcTransition, SYSCALL_PRIVACY_FUNCTIONS, StepEffect, TAG_ACCESSORS,
+    opcode_entry,
 };
 pub use phases::{RUN_PHASES, RunPhase, run_phase};
 pub use render::render_inventory_json;
@@ -116,6 +117,10 @@ pub enum Obligation {
     Gas,
     /// Terminal state and ZK cycle padding.
     Padding,
+    /// Logical vector mode, length, lane arithmetic and bounds.
+    Vector,
+    /// Ordered execution across public parallel markers.
+    Parallel,
     /// Cryptographic precompile relation.
     Precompile,
     /// Proof continuation: segment boundaries bound to one invocation.
@@ -141,7 +146,7 @@ pub enum Obligation {
 
 impl Obligation {
     /// Number of obligation classes.
-    pub const COUNT: usize = 20;
+    pub const COUNT: usize = 22;
 
     /// Every obligation class in stable order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -155,6 +160,8 @@ impl Obligation {
         Self::Faults,
         Self::Gas,
         Self::Padding,
+        Self::Vector,
+        Self::Parallel,
         Self::Precompile,
         Self::Continuation,
         Self::ProofComposition,
@@ -181,6 +188,8 @@ impl Obligation {
             Self::Faults => "faults",
             Self::Gas => "gas",
             Self::Padding => "padding",
+            Self::Vector => "vector",
+            Self::Parallel => "parallel",
             Self::Precompile => "precompile",
             Self::Continuation => "continuation",
             Self::ProofComposition => "proof_composition",
@@ -225,6 +234,12 @@ impl Obligation {
             Self::Gas => "every debit and completed cycle equals the canonical schedule",
             Self::Padding => {
                 "the terminal state and each padded cycle are constrained up to the cycle horizon"
+            }
+            Self::Vector => {
+                "the selected vector mode, logical length, register bounds, lane results and gas are independent of hardware width"
+            }
+            Self::Parallel => {
+                "public parallel markers preserve sequential effects and advance the PC and cycle counter with zero gas debit"
             }
             Self::Precompile => "the primitive's exact output is constrained inside the relation",
             Self::Continuation => {
@@ -337,11 +352,17 @@ pub const OPEN_SEMANTICS: &[OpenSemantic] = &[
     OpenSemantic {
         id: "vrf_epoch_seed_authenticated_reads",
         subject: "syscalls:VRF_EPOCH_SEED",
-        reason: "the host projects epoch seeds from a State pulse scan with conflict removal and latest-epoch fallback; the relation needs authenticated point, range and absence reads for that projection and no read transcript exists (a header field is insufficient)",
-        evidence: &[evidence(
-            CORE_HOST,
-            "pub fn set_vrf_epoch_seeds_from_state(",
-        )],
+        reason: "the host reads the exact epoch from finalized pulses; missing, conflicting or invalid evidence returns absence without falling back to another epoch. The relation lacks authenticated point, complete-range and absence reads for the projection and its dependencies",
+        evidence: &[
+            evidence(CORE_HOST, "pub fn set_vrf_epoch_seeds_from_state("),
+            evidence(CORE_HOST, "state.world().global_beacon_pulses().iter()"),
+            evidence(CORE_HOST, "self.epochs.get(&epoch)?.seed(epoch)"),
+            evidence(CORE_HOST, "if verified.next().is_some()"),
+            evidence(
+                CORE_HOST,
+                "ivm::vrf::publish_epoch_seed(vm, self.vrf_epoch_seed(epoch).as_ref())",
+            ),
+        ],
     },
     OpenSemantic {
         id: "per_syscall_trap_matrix",
@@ -385,13 +406,17 @@ pub const OPEN_SEMANTICS: &[OpenSemantic] = &[
 /// Aggregate counts of the inventory, used by tests and the rendered artifact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InventorySummary {
-    /// Admitted opcodes.
+    /// Admitted baseline opcodes.
+    pub baseline_opcodes: usize,
+    /// Baseline opcodes covered by the complete relation.
+    pub baseline_opcodes_complete: usize,
+    /// Admitted C10 opcodes.
     pub opcodes: usize,
-    /// Admitted opcodes without any component relation.
+    /// Admitted C10 opcodes without any component relation.
     pub opcodes_uncovered: usize,
-    /// Admitted opcodes with component-only relations.
+    /// Admitted C10 opcodes with component-only relations.
     pub opcodes_component_only: usize,
-    /// Admitted opcodes covered by the complete relation.
+    /// Admitted C10 opcodes covered by the complete relation.
     pub opcodes_complete: usize,
     /// ABI V1 syscalls.
     pub syscalls: usize,
@@ -417,7 +442,7 @@ pub struct InventorySummary {
     pub open_semantics: usize,
 }
 
-/// Current coverage status of one admitted opcode, derived from [`COMPONENTS`].
+/// Current coverage status of one admitted C10 opcode, derived from [`COMPONENTS`].
 #[must_use]
 pub fn opcode_coverage(opcode: u8) -> CoverageStatus {
     if opcode_entry(opcode).is_none() {
@@ -462,6 +487,11 @@ pub fn summary() -> InventorySummary {
         }
     };
     InventorySummary {
+        baseline_opcodes: BASELINE_OPCODES.len(),
+        baseline_opcodes_complete: BASELINE_OPCODES
+            .iter()
+            .filter(|entry| entry.coverage == CoverageStatus::Complete)
+            .count(),
         opcodes: OPCODES.len(),
         opcodes_uncovered: count(CoverageStatus::Uncovered),
         opcodes_component_only: count(CoverageStatus::ComponentOnly),
@@ -578,14 +608,15 @@ impl CompletionInputs<'static> {
 /// Each condition is evaluated on its own: a registered relation does not
 /// close coverage while a syscall is excluded, a semantic is open or any
 /// opcode, syscall, trap kind, fault code or invocation obligation is not
-/// complete.
+/// complete. Counts must cover the full typed tables. Invocation requirements
+/// may be reordered but each complete record must match its reviewed definition.
 #[must_use]
 pub fn completion_blockers(inputs: &CompletionInputs<'_>) -> Vec<CompletionBlocker> {
     let counts = &inputs.summary;
     let conditions = [
         (
             CompletionBlocker::NoRegisteredRelation,
-            inputs.relation.is_none(),
+            inputs.relation.is_none_or(|name| name.trim().is_empty()),
         ),
         (
             CompletionBlocker::SyscallExclusions,
@@ -593,31 +624,45 @@ pub fn completion_blockers(inputs: &CompletionInputs<'_>) -> Vec<CompletionBlock
         ),
         (
             CompletionBlocker::OpenSemantics,
-            !inputs.open_semantics.is_empty(),
+            !inputs.open_semantics.is_empty() || counts.open_semantics != 0,
         ),
         (
             CompletionBlocker::OpcodesIncomplete,
-            counts.opcodes_complete != counts.opcodes,
+            counts.opcodes != OPCODES.len()
+                || counts.baseline_opcodes != BASELINE_OPCODES.len()
+                || counts.opcodes_uncovered != 0
+                || counts.opcodes_component_only != 0
+                || counts.opcodes_complete != counts.opcodes
+                || counts.baseline_opcodes_complete != counts.baseline_opcodes,
         ),
         (
             CompletionBlocker::SyscallsIncomplete,
-            counts.syscalls_complete != counts.syscalls,
+            counts.syscalls != SYSCALLS.len() || counts.syscalls_complete != counts.syscalls,
         ),
         (
             CompletionBlocker::TrapKindsIncomplete,
-            counts.trap_kinds_complete != counts.trap_kinds,
+            counts.vm_errors != VM_ERRORS.len()
+                || counts.trap_kinds != TRAP_KINDS.len()
+                || counts.trap_kinds_complete != counts.trap_kinds,
         ),
         (
             CompletionBlocker::FaultCodesIncomplete,
-            counts.numeric_faults_complete != counts.numeric_faults
+            counts.numeric_faults != NUMERIC_FAULTS.len()
+                || counts.pointer_abi_faults != POINTER_ABI_FAULTS.len()
+                || counts.numeric_faults_complete != counts.numeric_faults
                 || counts.pointer_abi_faults_complete != counts.pointer_abi_faults,
         ),
         (
             CompletionBlocker::InvocationObligationsIncomplete,
-            inputs
-                .invocation_obligations
-                .iter()
-                .any(|entry| entry.status != CoverageStatus::Complete),
+            inputs.invocation_obligations.len() != INVOCATION_OBLIGATIONS.len()
+                || INVOCATION_OBLIGATIONS.iter().any(|expected| {
+                    !inputs
+                        .invocation_obligations
+                        .contains(&InvocationObligation {
+                            status: CoverageStatus::Complete,
+                            ..*expected
+                        })
+                }),
         ),
     ];
     conditions

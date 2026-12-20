@@ -31,6 +31,9 @@ mod production_beacon_bootstrap;
 #[path = "support/runtime_catalog_transition.rs"]
 mod runtime_catalog_transition;
 
+// Every reader walks the same finite prefix starting at signed genesis.
+const FIXTURE_FINALITY_BLOCKS: usize = 256;
+
 // The unoptimized four-peer fixture also performs signed-snapshot recovery.
 // This is a functional finality gate, not a production latency SLO; use the
 // same finite budget as startup/restart while preserving exact Applied checks.

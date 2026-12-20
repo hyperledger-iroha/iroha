@@ -46,7 +46,21 @@ impl Supervisor {
     /// Monitor a given [`Child`]
     #[track_caller]
     pub fn monitor(&mut self, child: impl Into<Child>) {
-        self.children.push(child.into());
+        self.monitor_named("unnamed", child);
+    }
+    /// Monitor a child under a short, static service name for failure diagnostics.
+    /// Use only a component label, never request data or configuration values.
+    #[track_caller]
+    pub fn monitor_named(&mut self, name: &'static str, child: impl Into<Child>) {
+        let mut child = child.into();
+        if (1..=48).contains(&name.len())
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        {
+            child.name = name;
+        }
+        self.children.push(child);
     }
     /// Spawns a task that will initiate supervisor shutdown on operating-system signals.
     ///
@@ -60,10 +74,13 @@ impl Supervisor {
     /// [`ShutdownSignal`] is sent.
     pub fn shutdown_on_external_signal(&mut self, external_signal: ShutdownSignal) {
         let self_signal = self.shutdown_signal();
-        self.monitor(tokio::spawn(async move {
-            external_signal.receive().await;
-            self_signal.send();
-        }))
+        self.monitor_named(
+            "external_shutdown",
+            tokio::spawn(async move {
+                external_signal.receive().await;
+                self_signal.send();
+            }),
+        )
     }
     /// Start actual supervision and wait until all children terminate.
     ///
@@ -139,31 +156,37 @@ fn setup_shutdown_on_os_signals(supervisor: &mut Supervisor) -> Result<()> {
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
         .map_err(|err| Report::new(Error::from(err)).expand())?;
     let shutdown_signal = supervisor.shutdown_signal();
-    supervisor.monitor(tokio::spawn(async move {
-        tokio::select! {
-            _ = sigint.recv() => {
-                iroha_logger::info!("SIGINT received, shutting down...");
-            },
-            _ = sigterm.recv() => {
-                iroha_logger::info!("SIGTERM received, shutting down...");
-            },
-        }
-        shutdown_signal.send();
-    }));
+    supervisor.monitor_named(
+        "os_shutdown",
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = sigint.recv() => {
+                    iroha_logger::info!("SIGINT received, shutting down...");
+                },
+                _ = sigterm.recv() => {
+                    iroha_logger::info!("SIGTERM received, shutting down...");
+                },
+            }
+            shutdown_signal.send();
+        }),
+    );
     Ok(())
 }
 #[cfg(windows)]
 fn setup_shutdown_on_os_signals(supervisor: &mut Supervisor) -> Result<()> {
     let shutdown_signal = supervisor.shutdown_signal();
-    supervisor.monitor(tokio::spawn(async move {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => iroha_logger::info!("Ctrl-C received, shutting down..."),
-            Err(err) => {
-                iroha_logger::error!(%err, "Ctrl-C listener failed, shutting down...");
+    supervisor.monitor_named(
+        "os_shutdown",
+        tokio::spawn(async move {
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => iroha_logger::info!("Ctrl-C received, shutting down..."),
+                Err(err) => {
+                    iroha_logger::error!(%err, "Ctrl-C listener failed, shutting down...");
+                }
             }
-        }
-        shutdown_signal.send();
-    }));
+            shutdown_signal.send();
+        }),
+    );
     Ok(())
 }
 #[cfg(not(any(unix, windows)))]
@@ -189,10 +212,7 @@ impl NotifyOnce {
 struct LoopBuilder {
     set: JoinSet<()>,
     shutdown_signal: ShutdownSignal,
-    exit: (
-        mpsc::Sender<ChildExitResult>,
-        mpsc::Receiver<ChildExitResult>,
-    ),
+    exit: (mpsc::Sender<ChildExit>, mpsc::Receiver<ChildExit>),
 }
 impl LoopBuilder {
     fn new(shutdown_signal: ShutdownSignal) -> Self {
@@ -211,6 +231,7 @@ impl LoopBuilder {
     fn monitor_single(
         &mut self,
         Child {
+            name,
             task,
             on_shutdown,
             span,
@@ -240,7 +261,7 @@ impl LoopBuilder {
                     }
                     _ => unreachable!(),
                 };
-                let _ = exit_tx.send(result).await;
+                let _ = exit_tx.send(ChildExit { name, result }).await;
                 exit_signal_task.notify();
             }
             .instrument(span.clone()),
@@ -290,17 +311,17 @@ impl LoopBuilder {
             set,
             shutdown_signal,
             exit: exit_rx,
-            caught_panic: false,
-            caught_unexpected_exit: false,
+            caught_panic: None,
+            caught_unexpected_exit: None,
         }
     }
 }
 struct SupervisorLoop {
     set: JoinSet<()>,
     shutdown_signal: ShutdownSignal,
-    exit: mpsc::Receiver<ChildExitResult>,
-    caught_panic: bool,
-    caught_unexpected_exit: bool,
+    exit: mpsc::Receiver<ChildExit>,
+    caught_panic: Option<ChildExit>,
+    caught_unexpected_exit: Option<ChildExit>,
 }
 impl SupervisorLoop {
     async fn run(mut self) -> Result<()> {
@@ -322,40 +343,62 @@ impl SupervisorLoop {
                 else => break,
             }
         }
-        let mut report: Option<Report<[Error]>> = if self.caught_panic {
-            Some(Report::new(Error::ChildPanicked).expand())
-        } else {
-            None
-        };
-        if self.caught_unexpected_exit {
+        let mut report = self
+            .caught_panic
+            .map(|exit| Report::new(Error::ChildPanicked).attach(exit).expand());
+        if let Some(exit) = self.caught_unexpected_exit {
+            let unexpected = Report::new(Error::UnexpectedExit).attach(exit);
             match &mut report {
-                Some(r) => r.push(Report::new(Error::UnexpectedExit)),
-                None => report = Some(Report::new(Error::UnexpectedExit).expand()),
+                Some(r) => r.push(unexpected),
+                None => report = Some(unexpected.expand()),
             }
         }
         report.map_or(Ok(()), Err)
     }
-    fn handle_child_exit(&mut self, result: ChildExitResult) {
+    fn handle_child_exit(&mut self, exit: ChildExit) {
+        let ChildExit { name, result } = exit;
         let shutdown_sent = self.shutdown_signal.is_sent();
         // Children finishing because shutdown was requested is the normal path out.
         if shutdown_sent && matches!(result, ChildExitResult::Ok | ChildExitResult::Cancel) {
             iroha_logger::debug!(?result, "Supervisor observed child exit during shutdown");
         } else {
-            iroha_logger::warn!(?result, shutdown_sent, "Supervisor observed child exit");
+            iroha_logger::warn!(
+                child = name,
+                ?result,
+                shutdown_sent,
+                "Supervisor observed child exit"
+            );
         }
         match result {
             ChildExitResult::Ok | ChildExitResult::Cancel if !self.shutdown_signal.is_sent() => {
                 iroha_logger::error!("Some task exited unexpectedly, shutting down everything...");
-                self.caught_unexpected_exit = true;
+                self.caught_unexpected_exit = Some(exit);
                 self.shutdown_signal.send();
             }
-            ChildExitResult::Panic if !self.caught_panic => {
+            ChildExitResult::Panic if self.caught_panic.is_none() => {
                 iroha_logger::error!("Some task panicked, shutting down everything...");
-                self.caught_panic = true;
+                self.caught_panic = Some(exit);
                 self.shutdown_signal.send();
             }
             _ => {}
         }
+    }
+}
+// Keep at most one record per failure class. Never include the panic payload,
+// tracing span, caller path or task arguments in the returned report.
+#[derive(Copy, Clone, Debug)]
+struct ChildExit {
+    name: &'static str,
+    result: ChildExitResult,
+}
+impl core::fmt::Display for ChildExit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let reason = match self.result {
+            ChildExitResult::Ok => "returned_before_shutdown",
+            ChildExitResult::Cancel => "cancelled_before_shutdown",
+            ChildExitResult::Panic => "panicked",
+        };
+        write!(f, "[supervisor child={} reason={reason}]", self.name)
     }
 }
 #[derive(Copy, Clone, Debug)]
@@ -482,6 +525,7 @@ where
 /// Supervisor child.
 #[derive(Debug)]
 pub struct Child {
+    name: &'static str,
     span: Span,
     task: JoinHandle<()>,
     on_shutdown: OnShutdown,
@@ -493,6 +537,7 @@ impl Child {
         let caller_location = std::panic::Location::caller().to_string();
         let span = iroha_logger::debug_span!("supervisor_child_monitor", %caller_location);
         Self {
+            name: "unnamed",
             span,
             task,
             on_shutdown,
@@ -799,6 +844,46 @@ mod tests {
             .expect("supervisor should not find any nested panics");
     }
     #[tokio::test]
+    async fn named_child_failure_retains_only_the_service_and_exit_kind() {
+        let cancelled = tokio::spawn(std::future::pending::<()>());
+        cancelled.abort();
+        for (name, child, expected) in [
+            (
+                "network_relay",
+                tokio::spawn(async {}),
+                "[supervisor child=network_relay reason=returned_before_shutdown]",
+            ),
+            (
+                "kura",
+                cancelled,
+                "[supervisor child=kura reason=cancelled_before_shutdown]",
+            ),
+            (
+                "torii",
+                tokio::spawn(async { std::panic::resume_unwind(Box::new("private payload")) }),
+                "[supervisor child=torii reason=panicked]",
+            ),
+            (
+                "private payload\n",
+                tokio::spawn(async {}),
+                "[supervisor child=unnamed reason=returned_before_shutdown]",
+            ),
+            (
+                "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz",
+                tokio::spawn(async {}),
+                "[supervisor child=unnamed reason=returned_before_shutdown]",
+            ),
+        ] {
+            let mut supervisor = Supervisor::new();
+            supervisor.monitor_named(name, child);
+            let error = supervisor.start().await.expect_err("failed child");
+            let rendered = format!("{error:?}");
+            assert!(rendered.contains(expected), "{rendered}");
+            assert!(!rendered.contains("private payload"));
+            assert!(!rendered.contains("abcdefghijklmnopqrstuvwxyz"));
+        }
+    }
+    #[tokio::test]
     async fn supervisor_catches_panic_of_a_monitored_task() {
         let mut sup = Supervisor::new();
         sup.monitor(tokio::spawn(async {
@@ -1078,10 +1163,11 @@ mod tests {
     async fn aggregates_multiple_errors() {
         let mut sup = Supervisor::new();
         // one child panics and another exits unexpectedly
-        sup.monitor(tokio::spawn(async {}));
-        sup.monitor(tokio::spawn(async {
-            std::panic::resume_unwind(Box::new("boom"))
-        }));
+        sup.monitor_named("early_exit", tokio::spawn(async {}));
+        sup.monitor_named(
+            "late_panic",
+            tokio::spawn(async { std::panic::resume_unwind(Box::new("boom")) }),
+        );
         let err = timeout(TICK_TIMEOUT, sup.start())
             .await
             .expect("should terminate quickly")
@@ -1101,5 +1187,8 @@ mod tests {
         }
         assert_eq!(frame_count, 2);
         assert!(seen_panic && seen_exit);
+        let rendered = format!("{err:?}");
+        assert!(rendered.contains("[supervisor child=early_exit reason=returned_before_shutdown]"));
+        assert!(rendered.contains("[supervisor child=late_panic reason=panicked]"));
     }
 }

@@ -106,15 +106,17 @@ mod tests {
 
     /// The roster a private call really reaches, once each participant's commitment,
     /// ledger entry, join nullifier and departure reservation count toward the 1-MiB
-    /// ceiling. It sits well below the 4,096 count limit and falls with longer account
-    /// keys, so `specs/kaigi_privacy_design.md` quotes these figures.
+    /// ceiling. Both algorithms store account commitments, independent of key size.
+    /// See `specs/kaigi_privacy_design.md` for the assumptions behind this estimate.
     #[test]
     fn json_ceiling_sets_the_reachable_private_roster() {
         fn reachable(algorithm: iroha_crypto::Algorithm) -> usize {
             let (mut record, _, _) = new_record(KaigiPrivacyMode::ZkRosterV1);
             record.push_nullifier(sample_nullifier(0));
             for joined in 1_u64.. {
-                let key_pair = iroha_crypto::KeyPair::try_random_with_algorithm(algorithm).unwrap();
+                let mut seed = vec![1; 32];
+                seed[..8].copy_from_slice(&joined.to_le_bytes());
+                let key_pair = iroha_crypto::KeyPair::try_from_seed(seed, algorithm).unwrap();
                 let account =
                     iroha_data_model::prelude::AccountId::new(key_pair.public_key().clone());
                 let mut bytes = [0xFF; 32];
@@ -145,8 +147,9 @@ mod tests {
         let ed25519 = reachable(iroha_crypto::Algorithm::Ed25519);
         let ml_dsa = reachable(iroha_crypto::Algorithm::MlDsa);
         println!("first roster over the ceiling: Ed25519 {ed25519}, ML-DSA {ml_dsa}");
-        assert!((1_344..=1_376).contains(&ed25519), "{ed25519}");
-        assert!((192..=224).contains(&ml_dsa), "{ml_dsa}");
+        // The first failing sample is within 16 participants of the boundary.
+        assert_eq!(ed25519, 1_312);
+        assert_eq!(ml_dsa, ed25519);
     }
 
     #[test]

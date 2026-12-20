@@ -1,4 +1,4 @@
-// Registration lookup borrows exact original-pool locator keys, including multisig descendants.
+// Registration lookup borrows exact original-pool locator keys, including IDs derived from multisig policies.
 // These zero-stake records exercise lookup/custody only; monetary and evidence attribution
 // remain covered by the real signed-genesis penalty controls in the enclosing module.
 

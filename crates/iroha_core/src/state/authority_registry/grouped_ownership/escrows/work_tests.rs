@@ -1,6 +1,7 @@
 //! Literal original escrow geometry, complete physical tails and refusal custody.
 use super::test_support::*;
 use super::*;
+use crate::state::authority_registry::borrowed_controller_work::unassigned_curve_account;
 use iroha_crypto::Hash;
 use iroha_data_model::account::{MultisigMember, MultisigPolicy};
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
@@ -35,9 +36,11 @@ fn multisig() -> AccountId {
     )
 }
 #[test]
-fn independent_escrow_singletons_wide_keys_and_original_fixture_work_are_exact() {
-    assert_eq!(ESCROW_WORK_PER_ROW, 2 * (134 + 134 + 135 + 135 + 68 + 68));
-    for (buyer, exact) in [(false, 812), (true, 1348)] {
+fn independent_escrow_singletons_multisig_and_original_fixture_work_are_exact() {
+    // Per pass, the seller costs two advances, two IDs and two commitments.
+    // The buyer adds one option. Status compares two one-byte values.
+    assert_eq!(ESCROW_WORK_PER_ROW, 2 * (166 + 166 + 167 + 167 + 68 + 68));
+    for (buyer, exact) in [(false, 940), (true, 1_604)] {
         let world = fixture(buyer);
         assert_eq!(world_work(&world), exact);
         assert_eq!(
@@ -47,7 +50,8 @@ fn independent_escrow_singletons_wide_keys_and_original_fixture_work_are_exact()
         assert_eq!(check(&world, exact), Ok(()));
         assert!(world_work(&world) < TEST_WORK_ALLOWANCE);
     }
-    for (buyer, exact) in [(false, 1212), (true, 2148)] {
+    // Multisig participants have the same commitment width.
+    for (buyer, exact) in [(false, 940), (true, 1_604)] {
         let mut world = fixture(buyer);
         let mut record = world.asset_escrows.view().get(&id()).unwrap().clone();
         record.seller = multisig();
@@ -61,8 +65,8 @@ fn independent_escrow_singletons_wide_keys_and_original_fixture_work_are_exact()
         );
         assert_eq!(check(&world, exact), Ok(()));
     }
-    // Independent current/undo arithmetic admits the old migration/restore fixtures.
-    for (initial_buyer, migration_work) in [(false, 2367), (true, 2300)] {
+    // Independent current and undo accounting for migrations and restoration.
+    for (initial_buyer, migration_work) in [(false, 2_719), (true, 2_620)] {
         let mut world = fixture(initial_buyer);
         let mut record = world.asset_escrows.view().get(&id()).unwrap().clone();
         record.seller = BOB_ID.clone();
@@ -78,9 +82,13 @@ fn independent_escrow_singletons_wide_keys_and_original_fixture_work_are_exact()
             block.commit();
         }
         let actual = world_work(&world);
-        // Seller1210 + status682 + optional-buyer475/408 from actual native history.
+        // Seller 1,466 + status 682 + appearing/disappearing buyer 571/472.
         assert_eq!(actual, migration_work);
         assert!(actual < TEST_WORK_ALLOWANCE);
+        assert_eq!(
+            check(&world, actual - 1),
+            Err(GroupedOwnershipError::WorkLimit)
+        );
         assert_eq!(check(&world, actual), Ok(()));
         world.rebuild_escrow_indexes();
         assert_eq!(world_work(&world), migration_work);
@@ -229,16 +237,16 @@ fn matching_current_with_two_absent_undo_rows_prepays_every_mask_and_option() {
     );
 }
 #[test]
-fn complete_escrow_controller_id_status_and_optional_projection_geometry_is_paid() {
-    let wide = multisig();
-    let mut key = ALICE_KEYPAIR.public_key().clone();
-    key.zeroize_for_confidential_discard();
-    let discarded = AccountId::new(key);
-    for (left, right, exact, truth) in [
-        (&*ALICE_ID, &*ALICE_ID, 68, true),
-        (&wide, &wide, 168, true),
-        (&*ALICE_ID, &wide, 118, false),
-        (&discarded, &discarded, 4, true),
+fn complete_escrow_commitment_id_status_and_optional_projection_geometry_is_paid() {
+    let multi = multisig();
+    let unassigned = unassigned_curve_account();
+    let exact = 2 * 50;
+    for (left, right, truth) in [
+        (&*ALICE_ID, &*ALICE_ID, true),
+        (&multi, &multi, true),
+        (&*ALICE_ID, &multi, false),
+        (&unassigned, &unassigned, true),
+        (&unassigned, &*ALICE_ID, false),
     ] {
         assert_eq!(
             equal(left, right, &mut EscrowWork::bounded(exact - 1)),
@@ -286,7 +294,7 @@ fn complete_escrow_controller_id_status_and_optional_projection_geometry_is_paid
 }
 #[test]
 fn original_absent_source_and_membership_visits_have_literal_exact_boundaries() {
-    for (buyer, base, delta) in [(false, 812, 335), (true, 1348, 402)] {
+    for (buyer, base, delta) in [(false, 940, 335), (true, 1_604, 402)] {
         let world = fixture(buyer);
         {
             let mut block = world.asset_escrows.block();
@@ -300,11 +308,13 @@ fn original_absent_source_and_membership_visits_have_literal_exact_boundaries() 
         );
         assert_eq!(check(&world, base + delta), Ok(()));
     }
+    // Each predecessor pass adds a mask and an absent undo tag and row.
+    // A participant pair costs 82 bytes, a status pair 33 bytes.
     for (buyer, source, base, delta) in [
-        (true, 0, 1348, 270),
-        (true, 1, 1348, 270),
-        (true, 2, 1348, 138),
-        (false, 1, 812, 2),
+        (true, 0, 1_604, 334),
+        (true, 1, 1_604, 334),
+        (true, 2, 1_604, 138),
+        (false, 1, 940, 2),
     ] {
         let world = fixture(buyer);
         match source {
@@ -437,12 +447,10 @@ fn first_busy_escrow_source_retains_its_actual_release_before_later_changes() {
     assert_eq!(check(&world, TEST_WORK_ALLOWANCE), Ok(()));
 }
 #[test]
-fn retained_malformed_keys_and_unused_escrow_fields_add_no_new_authority() {
+fn unassigned_curves_and_unused_escrow_fields_add_no_new_authority() {
     let mut world = fixture(false);
     let mut record = world.asset_escrows.view().get(&id()).unwrap().clone();
-    let mut key = ALICE_KEYPAIR.public_key().clone();
-    key.zeroize_for_confidential_discard();
-    record.seller = AccountId::new(key);
+    record.seller = unassigned_curve_account();
     record.id = other_id();
     record.amount = iroha_primitives::numeric::Quantity::zero();
     record.status = AssetEscrowStatus::Accepted;

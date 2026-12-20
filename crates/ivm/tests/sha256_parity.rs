@@ -4,6 +4,9 @@
 //! identical results to a local scalar reference implementation for:
 //! - Random initial states and random 64-byte blocks
 //! - The standard "abc" single-block padded message with known digest
+//!
+//! Guest tests also check the baseline opcode, chained blocks, gas and traps.
+
 use ivm::sha256_compress;
 // Deterministic PRNG reused from other tests (no external deps)
 #[derive(Clone)]
@@ -113,19 +116,15 @@ fn sha256_compress_random_blocks_parity() {
         assert_eq!(st_ref, st_acc);
     }
 }
+
+// Initial chaining state from FIPS 180-4.
+const SHA256_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
 #[test]
 fn sha256_abc_single_block_matches_known_digest() {
-    // Initial IV as per FIPS 180-4
-    let mut state = [
-        0x6a09e667u32,
-        0xbb67ae85,
-        0x3c6ef372,
-        0xa54ff53a,
-        0x510e527f,
-        0x9b05688c,
-        0x1f83d9ab,
-        0x5be0cd19,
-    ];
+    let mut state = SHA256_IV;
     // Padded block for "abc"
     let mut block = [0u8; 64];
     block[0] = b'a';
@@ -146,4 +145,233 @@ fn sha256_abc_single_block_matches_known_digest() {
         0x15, 0xad,
     ];
     assert_eq!(digest, expected);
+}
+
+mod baseline_opcode {
+    use ivm::{AccessRange, IVM, IvmProfileId, Memory, Perm, ProgramMetadata, VMError};
+    use ivm_abi::{baseline as abi, error::VmTrap};
+
+    use super::{Rng, SHA256_IV, sha256_compress_scalar};
+
+    const GAS: u64 = 50;
+    const PTR: usize = 10;
+    const SEED: u64 = 0x5a26_b10c_0000_0001;
+
+    fn machine(mode: u8, width: u8, destination: u8, pointers: &[u8]) -> IVM {
+        let mut code = abi::encode_header(
+            &ProgramMetadata {
+                mode,
+                ..ProgramMetadata::default()
+            },
+            width,
+        );
+        for &pointer in pointers {
+            let word = abi::encoding::wide::encode_rr(
+                abi::instruction::wide::crypto::SHA256BLOCK,
+                destination,
+                pointer,
+                0,
+            );
+            code.extend_from_slice(&word.to_le_bytes());
+        }
+        code.extend_from_slice(&abi::encoding::wide::encode_halt().to_le_bytes());
+        let mut vm = IVM::deterministic_builder(GAS)
+            .suppress_startup_banner()
+            .build();
+        vm.load_program_for_profile(&code, IvmProfileId::BASELINE_ABI_V1)
+            .expect("admitted baseline SHA256BLOCK and HALT");
+        vm.memory.attach_access_logs();
+        vm
+    }
+
+    // The baseline packs each half of an eight-word state into the first four
+    // lanes of one vector. A shorter vector supplies zeros for missing words.
+    // Higher lanes and all registers outside the two vectors must survive.
+    #[test]
+    fn sha256block_seeded_guest_differential() {
+        let mut rng = Rng::new(SEED);
+        let mut checked = 0;
+        for width in [0, 1, 2, 3, 4, 5, 7, 8, 32, 64] {
+            // Header zero selects four lanes. Exercise the last complete pair
+            // of vectors for each explicit width, including register 255.
+            let stride = if width == 0 { 4 } else { usize::from(width) };
+            let destination = if width == 0 {
+                0
+            } else {
+                (256 - 32) / stride - 2
+            };
+            let base = 32 + destination * stride;
+            let mut vm = machine(abi::mode::VECTOR, width, destination as u8, &[PTR as u8]);
+            assert_eq!(vm.vector_length(), stride);
+            for case in 0..10_000 {
+                vm.reset().unwrap();
+                vm.set_gas_limit(GAS);
+                let mut block = [0u8; 64];
+                match case {
+                    0 => (),
+                    1 => block.fill(0xff),
+                    2..=513 => block[(case - 2) / 8] = 1 << ((case - 2) % 8),
+                    _ => rng.fill_bytes(&mut block),
+                }
+                let addr = if case == 0 {
+                    Memory::INPUT_START - 64
+                } else {
+                    Memory::HEAP_START + (case % 64) as u64
+                };
+                vm.memory.store_bytes(addr, &block).unwrap();
+                vm.memory.clear_tracking();
+                vm.set_register(PTR, addr);
+                let mut state = [0; 8];
+                for half in 0..2 {
+                    for lane in 0..stride {
+                        // Distinguish the two edge inputs across widths even
+                        // after packing. Width zero keeps the zero and all-ones
+                        // state fixtures for the default four-lane vectors.
+                        let word = match case {
+                            0 => u32::from(width),
+                            1 => !u32::from(width),
+                            _ => rng.next_u32(),
+                        };
+                        if lane < 4 {
+                            state[half * 4 + lane] = word;
+                        }
+                        // Dirty high bits expose incorrect reads or partial writes.
+                        vm.set_register(
+                            base + half * stride + lane,
+                            0xa5a5_a5a5_0000_0000 | u64::from(word),
+                        );
+                    }
+                }
+                let mut expected: [u64; 256] = std::array::from_fn(|i| vm.register(i));
+                sha256_compress_scalar(&mut state, &block);
+                for (i, &word) in state.iter().enumerate() {
+                    if i % 4 < stride {
+                        expected[base + (i / 4) * stride + i % 4] = u64::from(word);
+                    }
+                }
+                vm.run().unwrap_or_else(|error| {
+                    panic!("seed={SEED:#x} width={width} case={case}: {error:?}")
+                });
+                assert_eq!(
+                    (vm.pc(), vm.remaining_gas()),
+                    (8, 0),
+                    "width={width} case={case}"
+                );
+                for (i, &value) in expected.iter().enumerate() {
+                    assert_eq!(
+                        vm.register(i),
+                        value,
+                        "seed={SEED:#x} width={width} case={case} r{i}"
+                    );
+                }
+                assert_eq!(
+                    &*vm.memory.try_read_log_snapshot().unwrap(),
+                    &[AccessRange { addr, len: 64 }]
+                );
+                assert!(vm.memory.try_write_log_snapshot().unwrap().is_empty());
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 100_000);
+        println!("SHA256BLOCK seed={SEED:#x} checked={checked}");
+    }
+
+    #[test]
+    fn sha256block_chains_at_the_padding_boundary_and_debits_each_block() {
+        // A 56-byte message needs a second block for its big-endian bit count.
+        // The final digest is a fixed known answer, independent of both compression helpers.
+        let message = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let digest: [u32; 8] = [
+            0x248d6a61, 0xd20638b8, 0xe5c02693, 0x0c3e6039, 0xa33ce459, 0x64ff2167, 0xf6ecedd4,
+            0x19db06c1,
+        ];
+        let mut padded = [0_u8; 128];
+        padded[..56].copy_from_slice(message);
+        padded[56] = 0x80;
+        padded[120..].copy_from_slice(&448_u64.to_be_bytes());
+        let mut first = SHA256_IV;
+        sha256_compress_scalar(&mut first, padded[..64].try_into().unwrap());
+
+        // The fifth lane of each vector must survive both instructions.
+        let addr = Memory::INPUT_START - 128;
+        let reads = [
+            AccessRange { addr, len: 64 },
+            AccessRange {
+                addr: addr + 64,
+                len: 64,
+            },
+        ];
+        for gas in [2 * GAS - 1, 2 * GAS] {
+            let mut vm = machine(abi::mode::VECTOR, 5, 0, &[PTR as u8, (PTR + 1) as u8]);
+            vm.set_gas_limit(gas);
+            vm.memory.store_bytes(addr, &padded).unwrap();
+            vm.memory.clear_tracking();
+            vm.set_register(PTR, addr);
+            vm.set_register(PTR + 1, addr + 64);
+            let register = |word: usize| 32 + (word / 4) * 5 + word % 4;
+            for (index, word) in SHA256_IV.into_iter().enumerate() {
+                vm.set_register(register(index), u64::from(word));
+            }
+            vm.set_register(36, u64::MAX);
+            vm.set_register(41, 1 << 63);
+            let mut expected: [u64; 256] = std::array::from_fn(|i| vm.register(i));
+            let (state, count) = if gas == 2 * GAS {
+                vm.run().unwrap();
+                assert_eq!((vm.pc(), vm.remaining_gas()), (12, 0));
+                (digest, 2)
+            } else {
+                // The failed second compression must not read or change the first result.
+                assert!(matches!(vm.run(), Err(VMError::Trap(VmTrap::OutOfGas))));
+                assert_eq!((vm.pc(), vm.remaining_gas()), (4, GAS - 1));
+                (first, 1)
+            };
+            for (index, word) in state.into_iter().enumerate() {
+                expected[register(index)] = u64::from(word);
+            }
+            assert_eq!(std::array::from_fn(|i| vm.register(i)), expected);
+            assert_eq!(
+                &*vm.memory.try_read_log_snapshot().unwrap(),
+                &reads[..count]
+            );
+            assert!(vm.memory.try_write_log_snapshot().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn sha256block_traps_before_state_or_memory_effects() {
+        let enabled = abi::mode::VECTOR;
+        let valid = Memory::HEAP_START;
+        let crossing = Memory::INPUT_START - 63;
+        let refused = |mode, rd, addr, gas, remaining| {
+            let mut vm = machine(mode, 0, rd, &[PTR as u8]);
+            vm.set_gas_limit(gas);
+            vm.set_register(PTR, addr);
+            for i in 32..256 {
+                vm.set_register(i, u64::MAX - i as u64);
+            }
+            let before: [u64; 256] = std::array::from_fn(|i| vm.register(i));
+            let Err(VMError::Trap(trap)) = vm.run() else {
+                panic!("expected a deterministic guest trap");
+            };
+            assert_eq!((vm.pc(), vm.remaining_gas()), (0, remaining));
+            assert_eq!(std::array::from_fn(|i| vm.register(i)), before);
+            assert!(vm.memory.try_read_log_snapshot().unwrap().is_empty());
+            assert!(vm.memory.try_write_log_snapshot().unwrap().is_empty());
+            trap
+        };
+        assert!(matches!(
+            refused(enabled, 0, valid, GAS - 1, GAS - 1),
+            VmTrap::OutOfGas
+        ));
+        assert!(matches!(
+            refused(0, 0, valid, GAS, 0),
+            VmTrap::VectorExtensionDisabled
+        ));
+        assert!(matches!(
+            refused(enabled, 55, valid, GAS, 0),
+            VmTrap::RegisterOutOfBounds
+        ));
+        assert!(matches!(refused(enabled, 0, crossing, GAS, 0),
+            VmTrap::MemoryAccessViolation { addr, perm } if u64::from(addr) == crossing && perm == Perm::READ));
+    }
 }

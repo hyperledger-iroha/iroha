@@ -32,15 +32,14 @@ use sha2::{Digest as _, Sha256};
 
 #[test]
 fn orchard_compatibility_v1_catalog_row_preserves_profile_identity() {
-    let catalog = compiled_privacy_profile_catalog_v1().expect("historical v1 catalog");
+    let catalog = compiled_privacy_profile_catalog_v1().expect("compiled v1 catalog");
     assert_eq!(catalog.version, 1);
     assert_eq!(catalog.protocols.len(), 12);
-    // The catalog carries every profile identity: it moves with the masked IPS1 and
-    // PQS1 profiles and with the signing-algorithm additions that reach the Orchard
-    // and IPS1 bootstrap schemas.
+    // The catalog includes the Orchard and IPS1 verifier and manifest
+    // digests, which both bind their reserve account's commitment schema.
     assert_eq!(
         hex::encode(Sha256::digest(norito::encode_canonical(&catalog).unwrap())),
-        "03ed99847293519a65dc0e19cde57339feb5f85abeb27120a41095b22baa81f1"
+        "a51f41e7628625e0abf3acf1fa5da6f55e9e76b496c02e31381988cae449f35b"
     );
     let row = catalog.protocols[8];
     assert_eq!(
@@ -53,7 +52,7 @@ fn orchard_compatibility_v1_catalog_row_preserves_profile_identity() {
     assert_eq!(
         profile,
         compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::OrchardHalo2ActionsV1)
-            .expect("historical Orchard profile")
+            .expect("compiled Orchard profile")
             .snapshot(),
     );
     assert_eq!(
@@ -65,16 +64,13 @@ fn orchard_compatibility_v1_catalog_row_preserves_profile_identity() {
             hex::encode(profile.engine_manifest_digest.as_bytes()),
         ],
         [
-            // The parameter identifier, parameter digest and statement schema match the
-            // Orchard 0.16.0 / Halo2 0.4.1 identities deployed on Taira a660d601
-            // (2026-10-31). The verifier and engine-manifest digests also bind the
-            // bootstrap schema, whose reserve `AccountId` reaches the signing `Algorithm`
-            // enum; they moved when ML-DSA-87 and Aigis-Sig2-SM3 were added.
+            // The account migration leaves the parameters and statement
+            // unchanged. The verifier and manifest bind the new bootstrap.
             "d53bdf99bb4a112d018efccfd949579d1bd917b5fef086b918594033b29eee43",
             "2c2d3d4f1901a1067a5653b1e3770c9e99b05dd1ebbdddb1e69cc321174ff02a",
-            "8b2c69a74f2f911671ce92529dff003211da726948d9145ac0336e258ce866ee",
+            "ffbd6495ec0241b1a442334a2638d79ad3150789713988bd76747d06f88a9809",
             "2141dd88d579b2460cfb0f79f230bfb2f71663364d8700c8e7e6b3e8f57c5a2a",
-            "1764e2487c483e13f3af7a75dc36e9c3a31e5f39e7713e116273d48620b7eb60",
+            "5c12a884e7c02e6441576b0d08e6560d3b8524f491237eddf8854a12302a4ae1",
         ],
         "existing Orchard profile identities must remain byte-for-byte unchanged",
     );
@@ -89,10 +85,10 @@ fn orchard_compatibility_v1_catalog_row_preserves_profile_identity() {
             max_action_count: 2
         }),
     );
-    let bytes = norito::encode_canonical(&row).expect("historical capability row");
+    let bytes = norito::encode_canonical(&row).expect("compiled capability row");
     assert_eq!(
         norito::decode_canonical::<PrivacyCompiledProfileCatalogRowV1>(&bytes)
-            .expect("restore historical capability row"),
+            .expect("restore compiled capability row"),
         row,
     );
 }

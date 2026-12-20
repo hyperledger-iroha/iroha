@@ -23,9 +23,7 @@ use iroha_data_model::{
     },
     jurisdiction::JdgSignatureScheme,
     permission,
-    prelude::{
-        Account, Domain, ExposedPrivateKey, Grant, InstructionBox, Register, TransactionBuilder,
-    },
+    prelude::{Account, Domain, ExposedPrivateKey, Grant, InstructionBox, TransactionBuilder},
     smart_contract::{CONTRACT_DEPLOY_NONCE_METADATA_KEY, ContractAddress},
     sorafs::pricing::PricingScheduleRecord,
 };
@@ -365,6 +363,21 @@ pub fn random_authority() -> AuthorityCreds {
         private_key,
     }
 }
+/// Record the key that a previous signed transaction leaves for draft quotes.
+#[cfg(test)]
+pub(crate) fn record_draft_controller(
+    world: &mut iroha_core::state::World,
+    id: &AccountId,
+    key: &KeyPair,
+) {
+    world
+        .insert_account_controller_for_testing(
+            id,
+            &iroha_data_model::account::AccountController::single(key.public_key().clone()),
+        )
+        .expect("draft fixture key must match its account commitment");
+}
+
 /// Build a minimal world that contains the given authority account in `wonderland`.
 pub fn world_with_authority(authority: &AccountId) -> iroha_core::state::World {
     let domain_id: iroha_model_base::domain::DomainId =
@@ -511,7 +524,7 @@ pub fn enqueue_locally_signed_contract_deployment_with_permissions(
     let subject_permissions = subject_permissions.into_iter().collect::<Vec<_>>();
     let mut instructions = Vec::with_capacity(
         usize::try_from(chunk_count).expect("chunk count fits usize")
-            + 5
+            + 4
             + subject_permissions.len(),
     );
     for (index, chunk) in artifact.chunks(SMART_CONTRACT_CODE_CHUNK_BYTES).enumerate() {
@@ -546,9 +559,8 @@ pub fn enqueue_locally_signed_contract_deployment_with_permissions(
             manifest: scoped_manifest,
         }
     }));
-    instructions.push(InstructionBox::from(Register::account(Account::new(
-        contract_address.subject_id(),
-    ))));
+    // Deployment creates and binds the protocol subject. Only then can
+    // the subsequent grants name that account.
     instructions.push(InstructionBox::from(CommitContractDeployment {
         expected_deploy_nonce: deploy_nonce,
         contract_address: contract_address.clone(),

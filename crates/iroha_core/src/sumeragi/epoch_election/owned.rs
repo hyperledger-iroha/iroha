@@ -201,6 +201,24 @@ impl Demand {
         }
         Ok(())
     }
+    fn preparation(
+        &mut self,
+        target: &super::SelectedCommittee<'_>,
+        policy: &ValidatorElectionPolicyV1,
+    ) -> Result<(), BoundaryCaptureError> {
+        let future_count = target.seats().len();
+        if future_count > 0 {
+            self.committee(
+                future_count,
+                target
+                    .seats()
+                    .map(|seat| (&seat.record.peer_id, seat.proof)),
+            )?;
+            self.quantity(&policy.min_self_bond)?;
+            self.quantity(&policy.min_nomination_bond)?;
+        }
+        Ok(())
+    }
     fn generation(
         &mut self,
         committee: &[ValidatorCommitteeMemberV1],
@@ -453,6 +471,47 @@ impl<'a> Construction<'a> {
             leader_seed: source.leader_seed,
         })
     }
+    fn preparation(
+        &mut self,
+        inputs: &BoundaryInputs<'_>,
+        target: &super::SelectedCommittee<'_>,
+    ) -> Result<Option<ValidatorCommitteePreparationV1>, BoundaryCaptureError> {
+        let future_count = target.seats().len();
+        if future_count == 0 {
+            return Ok(None);
+        }
+        Ok(Some(ValidatorCommitteePreparationV1 {
+            version: 1,
+            network_id: inputs.current.network_id,
+            selection_epoch: inputs.current.authorization.epoch,
+            selection_height: inputs.current.authorization.last_height,
+            selection_anchor: inputs.selection_anchor,
+            target_epoch: inputs
+                .authorization
+                .epoch
+                .checked_add(1)
+                .ok_or_else(|| BoundaryCaptureError::Invalid("target epoch overflows".into()))?,
+            first_height: inputs.future_first,
+            last_height: inputs.future_last,
+            authority_generation: inputs
+                .authorization
+                .authority_generation
+                .checked_add(1)
+                .ok_or_else(|| BoundaryCaptureError::Invalid("next generation overflows".into()))?,
+            preparing_authorization_id: inputs
+                .authorization
+                .authorization_id()
+                .map_err(|error| BoundaryCaptureError::Invalid(error.to_string()))?,
+            election_seed: inputs.entropy.election_seed,
+            eligibility: self.policy(inputs.policy)?,
+            committee: self.committee(
+                future_count,
+                target
+                    .seats()
+                    .map(|seat| (&seat.record.peer_id, seat.proof)),
+            )?,
+        }))
+    }
     fn policy(
         &mut self,
         source: &ValidatorElectionPolicyV1,
@@ -492,6 +551,30 @@ pub(super) fn generation_id(
         .map_err(|error| BoundaryCaptureError::Invalid(error.to_string()))
 }
 
+/// Validate and hash a proposed preparation without creating a boundary capability.
+/// Both the diagnostic and the native boundary use the same charged constructor.
+/// The native call always supplies its original, unfiltered selection.
+pub(super) fn preview_transition_id(
+    inputs: &BoundaryInputs<'_>,
+    target: &super::SelectedCommittee<'_>,
+    budget: &AllocationBudget,
+) -> Result<[u8; 32], BoundaryCaptureError> {
+    let mut demand = Demand::default();
+    demand.preparation(target, inputs.policy)?;
+    let mut owner = Construction::new(demand, budget)?;
+    let preparation = owner
+        .preparation(inputs, target)?
+        .ok_or("no eligible preparation to rehearse")?;
+    let charges = owner.charges.as_ref().expect("original ledger");
+    if owner.reservation.remaining_bytes() != 0 || charges.as_slice().len() != charges.capacity() {
+        return Err("preparation allocation demand changed".into());
+    }
+    preparation.validate_against_preparing_authorization(&inputs.authorization)?;
+    preparation
+        .transition_id()
+        .map_err(BoundaryCaptureError::Invalid)
+}
+
 /// Materialize one already checked decision with original-pool custody for every retained byte.
 /// This constructor is private to the native election module and admits all demand before
 /// constructing any retained model value. It never consumes a caller-forged raw boundary.
@@ -521,18 +604,7 @@ pub(super) fn materialize(
                 .map(|member| (&member.validator, member.proof_of_possession.as_slice())),
         )?;
     }
-    let future_count = inputs.future.seats().len();
-    if future_count > 0 {
-        demand.committee(
-            future_count,
-            inputs
-                .future
-                .seats()
-                .map(|seat| (&seat.record.peer_id, seat.proof)),
-        )?;
-        demand.quantity(&inputs.policy.min_self_bond)?;
-        demand.quantity(&inputs.policy.min_nomination_bond)?;
-    }
+    demand.preparation(&inputs.future, inputs.policy)?;
     let mut owner = Construction::new(demand, budget)?;
     let current = owner.context(inputs.current)?;
     let next = ValidatorEpochContextV1 {
@@ -550,42 +622,7 @@ pub(super) fn materialize(
         )?,
         leader_seed: inputs.entropy.leader_seed,
     };
-    let preparation = if future_count == 0 {
-        None
-    } else {
-        Some(ValidatorCommitteePreparationV1 {
-            version: 1,
-            network_id: current.network_id,
-            selection_epoch: current.authorization.epoch,
-            selection_height: current.authorization.last_height,
-            selection_anchor: inputs.selection_anchor,
-            target_epoch: next
-                .authorization
-                .epoch
-                .checked_add(1)
-                .ok_or_else(|| BoundaryCaptureError::Invalid("target epoch overflows".into()))?,
-            first_height: inputs.future_first,
-            last_height: inputs.future_last,
-            authority_generation: next
-                .authorization
-                .authority_generation
-                .checked_add(1)
-                .ok_or_else(|| BoundaryCaptureError::Invalid("next generation overflows".into()))?,
-            preparing_authorization_id: next
-                .authorization
-                .authorization_id()
-                .map_err(|error| BoundaryCaptureError::Invalid(error.to_string()))?,
-            election_seed: inputs.entropy.election_seed,
-            eligibility: owner.policy(inputs.policy)?,
-            committee: owner.committee(
-                future_count,
-                inputs
-                    .future
-                    .seats()
-                    .map(|seat| (&seat.record.peer_id, seat.proof)),
-            )?,
-        })
-    };
+    let preparation = owner.preparation(inputs, &inputs.future)?;
     let boundary = ValidatorEpochBoundaryV1 {
         version: 1,
         height: current.authorization.last_height,

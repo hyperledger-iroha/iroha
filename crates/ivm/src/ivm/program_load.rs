@@ -131,8 +131,11 @@ fn prepare_generic_image<'a>(
             )?,
             None => crate::ivm_cache::global_get(instruction_region)?,
         };
-        if parsed.profile == IvmProfileId::C10_GENERIC_CARRIER {
-            validate_carrier_program_syscalls(decoded.as_ref())?;
+        if matches!(
+            parsed.profile,
+            IvmProfileId::C10_GENERIC_CARRIER | IvmProfileId::C10_SUBSCRIPTION_BILLING
+        ) {
+            validate_restricted_program_syscalls(decoded.as_ref(), parsed.syscall_policy)?;
         } else {
             validate_generic_program_syscalls(decoded.as_ref(), engine)?;
         }
@@ -170,17 +173,15 @@ fn prepare_generic_image<'a>(
     Ok(image)
 }
 
-/// The separately named carrier profile has its own closed generic instruction surface.
+/// Carrier and billing programs each have their own closed host surface.
 /// Existing generic profiles retain their original validator and rejection precedence.
-fn validate_carrier_program_syscalls(
+fn validate_restricted_program_syscalls(
     decoded: &[crate::ivm_cache::DecodedOp],
+    policy: SyscallPolicy,
 ) -> Result<(), VMError> {
     for operation in decoded {
         if let Some(number) = IvmEngine::C10.syscall_number(operation.inst)
-            && !crate::syscalls::is_generic_program_syscall_allowed(
-                SyscallPolicy::AbiV1GenericCarrier,
-                number,
-            )
+            && !crate::syscalls::is_generic_program_syscall_allowed(policy, number)
         {
             return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
         }

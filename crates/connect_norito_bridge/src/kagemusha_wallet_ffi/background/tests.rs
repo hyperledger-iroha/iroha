@@ -1327,6 +1327,13 @@ fn setup_inputs_preempt_only_when_they_prove_sign_or_delete_custody() {
             request: true,
             original: vec![1],
         },
+        S::HeldFeeClaimTransport {
+            claim: state::RetainedFeeClaim {
+                payment: vec![1],
+                request: vec![2],
+            },
+            beneficiary: vec![3],
+        },
         S::FeeClaimTransport {
             original: vec![1],
             beneficiary: vec![1],

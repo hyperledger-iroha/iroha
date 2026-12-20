@@ -6,9 +6,10 @@
 //! `nexus.registry.manifest_directory` there. Signed genesis binds the native semantic manifest
 //! digest; retain the generated public manifest receipt for exact byte custody. This command does
 //! not produce a standalone config bundle or relocate those required inputs. The generated HTTP
-//! binding is admitted against `runtime/operator-signer.key` before the explicit deployment key
-//! replaces it; the ledger/faucet and onboarding identities remain unchanged. The required Torii
-//! listener selects its final bind interface at the generated port; P2P bindings stay unchanged.
+//! binding must match the generated ML-DSA identity in `runtime/operator-signer.key` before
+//! the explicit Ed25519 deployment key replaces it. The ledger/faucet and onboarding
+//! identities remain unchanged. The Torii listener uses the specified bind interface at the
+//! generated port. P2P bindings stay unchanged.
 //! The three optional `--staging-*` arguments instead bind every generated listener
 //! and state destination to one separate owner-only private successor root. They
 //! never project a staging validator into the serving state tree.
@@ -396,7 +397,14 @@ fn project_config(
             ));
         }
     }
-    validator_operator_public_key(&source_operator_key.to_string())?;
+    // Kagami generates the local HTTP identity with the account algorithm. The
+    // signed deployment inventory independently pins its replacement to Ed25519.
+    let generated_operator = source_operator_key.to_string();
+    if source_operator_key.try_algorithm().ok() != Some(Algorithm::MlDsa)
+        || generated_operator.parse::<PublicKey>().ok().as_ref() != Some(source_operator_key)
+    {
+        return Err(eyre!("generated HTTP operator must be canonical ML-DSA"));
+    }
     validator_operator_public_key(&operator_key.to_string())?;
     if bytes.is_empty() || bytes.len() as u64 > MAX_CONFIG_BYTES {
         return Err(eyre!(
@@ -535,7 +543,7 @@ fn project_config(
             .get("operator_signatures")
             .and_then(toml::Value::as_table)
             .ok_or_else(|| eyre!("generated validator omits its HTTP operator binding"))?;
-        let expected_source_keys = [toml::Value::String(source_operator_key.to_string())];
+        let expected_source_keys = [toml::Value::String(generated_operator)];
         if generated_signatures.len() != 2
             || generated_signatures
                 .get("enabled")
@@ -595,7 +603,17 @@ mod tests {
     }
 
     fn source_operator() -> PublicKey {
-        iroha_test_samples::BOB_KEYPAIR.public_key().clone()
+        // Mirror iroha_deploy::sora_network::generate_account_key_pair so a
+        // generator default change is visible at this boundary.
+        static GENERATED: std::sync::LazyLock<PublicKey> = std::sync::LazyLock::new(|| {
+            iroha_crypto::KeyPair::from_seed(
+                b"generated HTTP fixture".to_vec(),
+                Algorithm::default(),
+            )
+            .public_key()
+            .clone()
+        });
+        GENERATED.clone()
     }
 
     fn insert(table: &mut toml::Table, fields: &[&str], value: toml::Value) {
@@ -729,6 +747,39 @@ mod tests {
             None,
         )?;
         Ok(toml::from_str(std::str::from_utf8(&output)?)?)
+    }
+
+    #[test]
+    fn materialization_checks_generated_and_deployed_operator_algorithms_separately() {
+        let project_pair = |generated: &PublicKey, installed: &PublicKey| {
+            let mut table = source(0);
+            insert(
+                &mut table,
+                &["torii", "operator_signatures", "allowed_public_keys"],
+                toml::Value::Array(vec![generated.to_string().into()]),
+            );
+            project_config(
+                toml::to_string(&table).unwrap().as_bytes(),
+                Path::new("/generated"),
+                VALIDATOR_SLUGS[0],
+                &identity(),
+                Path::new("/installed/genesis.json"),
+                generated,
+                installed,
+                ([0, 0, 0, 0], 8080).into(),
+                &[],
+                None,
+            )
+        };
+        let generated = source_operator();
+        let deployed = operator();
+        assert_eq!(generated.algorithm(), Algorithm::MlDsa);
+        assert_eq!(deployed.algorithm(), Algorithm::Ed25519);
+        project_pair(&generated, &deployed).expect("Kagami identity and explicit deployment key");
+        // An internally consistent source binding is insufficient if its role is wrong.
+        let other = iroha_test_samples::BOB_KEYPAIR.public_key();
+        assert!(project_pair(other, &deployed).is_err());
+        assert!(project_pair(&generated, &generated).is_err());
     }
 
     #[test]

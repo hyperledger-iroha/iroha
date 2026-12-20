@@ -108,25 +108,35 @@ fn spawn_lite_smoke_renders_frames() {
 fn headless_max_frames_triggers_auto_exit() {
     let _serial = crate::serial_guard();
     let bin = monitor_bin();
-    let status = Command::new(bin)
+    let output = Command::new(bin)
         .args([
             "--spawn-lite",
             "--peers",
             "2",
             "--interval",
             "120",
-            "--no-theme",
             "--no-audio",
             "--headless-max-frames",
             "3",
         ])
         .env("TERM", "dumb")
-        .status()
+        // Inherit a possible terminal on stdin and capture stdout even in a
+        // developer's terminal. Leave the intro enabled to catch any escape codes.
+        .stdin(Stdio::inherit())
+        .output()
         .expect("spawn iroha_monitor --spawn-lite with auto-exit");
     assert!(
-        status.success(),
+        output.status.success(),
         "monitor should exit cleanly with capped frames"
     );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.matches("[headless]").count(), 3);
+    assert!(
+        !stdout.contains('\x1b'),
+        "terminal controls leaked to stdout"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("automatic exit after 3 headless frame(s)"));
 }
 #[test]
 fn attach_mode_with_stubs_runs_cleanly() {

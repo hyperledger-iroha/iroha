@@ -295,6 +295,26 @@ fn final_canary_expired_window_rejects_before_fee_quote_or_dispatch() {
 }
 
 #[test]
+fn prepared_operation_deadline_reports_post_validation_stage() {
+    let error = remaining_prepared_budget(Instant::now()).unwrap_err();
+    assert!(prepared_request_timed_out(&error));
+    let report = crate::command_error_report(&error);
+    assert_eq!(
+        crate::error_kind_for_report(&report),
+        crate::CliErrorKind::Command
+    );
+    let description = crate::describe_cli_error(&report);
+    assert_eq!(
+        description.message,
+        "prepared action exhausted its original deadline"
+    );
+    assert_eq!(
+        description.causes,
+        ["deadline reached after validating the prepared operation"]
+    );
+}
+
+#[test]
 fn faucet_preparation_deadline_stops_http_before_dispatch() {
     let expired = Instant::now();
     let config = crate::fallback_config();
@@ -308,6 +328,15 @@ fn faucet_preparation_deadline_stops_http_before_dispatch() {
     )
     .unwrap_err();
     assert!(prepared_request_timed_out(&error));
+    let description = crate::describe_cli_error(&crate::command_error_report(&error));
+    assert_eq!(
+        description.message,
+        "prepared action exhausted its original deadline"
+    );
+    assert_eq!(
+        description.causes,
+        ["deadline reached before requesting the faucet puzzle"]
+    );
     assert!(finish_mock(server).is_empty());
     assert!(!prepared_request_timed_out(&eyre!(
         "malformed authenticated proof"

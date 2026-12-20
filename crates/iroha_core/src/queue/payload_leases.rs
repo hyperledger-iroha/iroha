@@ -465,6 +465,8 @@ mod tests {
     }
     #[test]
     fn pending_payload_lease_keeps_exact_original_custody_across_unrelated_admissions() {
+        // Only the lease and admission owners may change the measured pool balance.
+        let _fixture_retirement = crossbeam_epoch::pin();
         let config = TestChainConfig::new(World::new(), 1_000);
         let key = config.genesis_key.clone();
         let chain = CertifiedTestChain::start(config).unwrap();
@@ -501,6 +503,7 @@ mod tests {
         .unwrap();
         let backing = retained.admissions.as_slice().as_ptr();
         let funded = budget.reserved_bytes();
+        crate::unit_test_support::exercise_fixture_reclamation();
         let original_wait = queue.pending_payload_lease_expiry_wait(chain.state(), &retained);
         for created in 2_001..=2_016 {
             let unrelated = accept(created);
@@ -535,6 +538,7 @@ mod tests {
 
     #[test]
     fn pending_payload_lease_prefix_keeps_original_backing_and_conservative_expiry() {
+        let _fixture_retirement = crossbeam_epoch::pin();
         let config = TestChainConfig::new(World::new(), 1_000);
         let key = config.genesis_key.clone();
         let chain = CertifiedTestChain::start(config).unwrap();
@@ -591,6 +595,7 @@ mod tests {
 
     #[test]
     fn pending_payload_admission_exhaustion_refuses_before_input_publication() {
+        let _fixture_retirement = crossbeam_epoch::pin();
         let config = TestChainConfig::new(World::new(), 1_000);
         let key = config.genesis_key.clone();
         let chain = CertifiedTestChain::start(config).unwrap();
@@ -634,6 +639,7 @@ mod tests {
     #[test]
     fn pending_payload_lease_uses_original_backing_and_retires_on_expiry_withdrawal_or_foreign_queue()
      {
+        let _fixture_retirement = crossbeam_epoch::pin();
         let configuration = TestChainConfig::new(World::new(), 1_000);
         let key = configuration.genesis_key.clone();
         let chain = CertifiedTestChain::start(configuration).unwrap();
@@ -752,6 +758,7 @@ mod tests {
 
     #[test]
     fn pending_payload_selection_cannot_adopt_clear_and_readmission_during_selection() {
+        let _fixture_retirement = crossbeam_epoch::pin();
         let configuration = TestChainConfig::new(World::new(), 1_000);
         let key = configuration.genesis_key.clone();
         let chain = CertifiedTestChain::start(configuration).unwrap();

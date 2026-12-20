@@ -51,6 +51,9 @@ struct ShadowCustody<F: KagemushaWalletFsV1> {
 }
 
 impl<F: KagemushaWalletFsV1> Custody for ShadowCustody<F> {
+    fn require_payment_authority(&mut self) -> Result<(), ProviderError> {
+        self.test.require_payment_authority()
+    }
     fn archive_checkpoint(&mut self) -> Result<Option<([u8; 32], Vec<u8>)>, ProviderError> {
         self.calls.checkpoint += 1;
         self.real
@@ -363,11 +366,15 @@ fn coordinator_run<F: KagemushaWalletFsV1>(
     recorder.fold(&mut w, "unload");
 
     recorder.record(&mut w, "snapshot", |w| w.snapshot().expect("snapshot"));
-    recorder.record(&mut w, "send_exact_retry", |w| {
+    let retry = recorder.record(&mut w, "send_exact_retry", |w| {
         w.retry(&send.capsule.body().operation_id)
             .expect("retry")
             .expect("retained Send")
     });
+    assert_eq!(
+        retry, completion,
+        "retained Send returns the original Payment"
+    );
     recorder.lines
 }
 
@@ -392,8 +399,11 @@ fn coordinator_storage_counts_are_deterministic_and_filesystem_independent() {
     // call fewer than two single publications) behind a probe before the create-new renames and
     // the probe that closes every archive access (two probes more per publication).
     // Committed operations also publish their permanent operation-to-step locator.
-    // Its additional index objects are durable before the shared manifest is selected;
-    // retained Send retry still performs no archive writes or fsync-class calls.
+    // The vector-derived operation IDs determine Patricia path lengths. Each extra branch
+    // is read once for missing_retained_output and once in sync_manifest (set reuses the
+    // duplicate check's read). Replacing it adds one put, four syncs and two write probes.
+    // Together with the two reads this adds four probes. Exact retry follows the sequence
+    // index directly and never inserts a locator.
     // Fresh commits authenticate maintenance state before taking Payment priority: Bootstrap
     // reads Enrollment, and other operations read the selected snapshot and Archive fold
     // obligation. These source fences add protected-storage probes, never writes or syncs.
@@ -413,13 +423,13 @@ fn coordinator_storage_counts_are_deterministic_and_filesystem_independent() {
         ("refresh_policy_commit", 30, 6, 362),
         ("refresh_policy_fold_turn_0", 10, 1, 123),
         ("refresh_policy_fold_turn_1", 26, 5, 134),
-        ("send_commit", 46, 10, 370),
+        ("send_commit", 50, 11, 374),
         ("send_fold_turn_0", 10, 1, 124),
         ("send_fold_turn_1", 34, 7, 141),
-        ("load_commit", 30, 6, 367),
+        ("load_commit", 34, 7, 371),
         ("load_fold_turn_0", 10, 1, 125),
         ("load_fold_turn_1", 26, 5, 136),
-        ("unload_commit", 38, 8, 368),
+        ("unload_commit", 34, 7, 364),
         ("unload_fold_turn_0", 10, 1, 124),
         ("unload_fold_turn_1", 34, 7, 141),
         ("snapshot", 0, 0, 134),
@@ -467,6 +477,33 @@ fn coordinator_storage_counts_are_deterministic_and_filesystem_independent() {
         assert_eq!((calls.advance, calls.publish), (1, 1), "{name}");
         assert!(c.index_node_saves > 0, "{name}");
     }
+    // Sequence and operation index saves, plus the first outgoing and fee claim leaves for
+    // Send. Pin the archive reads separately so fewer writes cannot mask extra reads.
+    for (name, saves, gets) in [
+        ("send_commit", 3 + 4 + 2, 23),
+        ("load_commit", 2 + 4, 28),
+        ("unload_commit", 3 + 3, 21),
+    ] {
+        let (c, _) = operation(name);
+        assert_eq!(
+            (c.index_node_saves, c.archive_gets),
+            (saves, gets),
+            "{name}"
+        );
+    }
+    let (retry, calls) = operation("send_exact_retry");
+    assert_eq!(
+        (calls.lookup, calls.checkpoint, calls.advance, calls.publish),
+        (1, 1, 0, 0)
+    );
+    assert_eq!(
+        (
+            retry.index_walks,
+            retry.index_node_loads,
+            retry.index_node_saves
+        ),
+        (1, 4, 0)
+    );
     let (receive, _) = operation("receive_fold_turn_1");
     assert_eq!(
         receive.map_inserts, 1,

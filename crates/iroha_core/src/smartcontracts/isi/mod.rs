@@ -1025,6 +1025,8 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
         iroha_data_model::isi::governance::SubmitParliamentLifecycleTransitionV1,
     >;
     let restricted_read: InstructionHandler = dispatch_restricted_dataspace_read_successor;
+    let indexed_ledger: InstructionHandler =
+        dispatch_instruction::<iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1>;
     let spartan_ledger: InstructionHandler = kagemusha_wallet::dispatch_spartan_ledger;
     let multisig_registration: InstructionHandler = dispatch_multisig_registration_successor;
     let native_amx_begin: InstructionHandler =
@@ -1043,6 +1045,13 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
         (
             crate::runtime::catalog::additions::MULTISIG_REGISTRATION.module,
             std::collections::BTreeMap::from([(CustomInstruction::WIRE_ID, multisig_registration)]),
+        ),
+        (
+            crate::runtime::catalog::additions::KAGEMUSHA_REDEMPTION.module,
+            std::collections::BTreeMap::from([(
+                iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID,
+                indexed_ledger,
+            )]),
         ),
         (
             crate::runtime::catalog::additions::KAGEMUSHA_SPARTAN.module,

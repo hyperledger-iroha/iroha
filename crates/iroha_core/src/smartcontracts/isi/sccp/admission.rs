@@ -508,13 +508,17 @@ pub struct SccpPendingIndexV1 {
 }
 
 impl SccpPendingIndexV1 {
-    /// Borrow all shared-carrier holders without copying pending transaction graphs.
+    /// Borrow shared carriers in key order, resuming after a previously removed key.
     pub(crate) fn keepalive_holders(
         &self,
+        after: Option<HashOf<TransactionEntrypoint>>,
     ) -> impl Iterator<Item = HashOf<TransactionEntrypoint>> + '_ {
-        self.by_entrypoint.iter().filter_map(|(hash, keys)| {
-            (keys.class == SccpExemptClassV1::Keepalive).then_some(*hash)
-        })
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.by_entrypoint
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .filter_map(|(hash, keys)| {
+                (keys.class == SccpExemptClassV1::Keepalive).then_some(*hash)
+            })
     }
     /// Borrow the current holder of one authority's standalone Keepalive pending slot.
     #[must_use]

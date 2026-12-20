@@ -836,12 +836,25 @@ mod tests {
             0,
             64,
         ));
-        let cause = outer
-            .with(|| approval.matches_permission(&permission))
-            .unwrap_err();
+        // Comparing the borrowed I105 bytes needs no scratch, even on a mismatch.
+        let mut changed = approval.clone();
+        changed.transaction_id[0] ^= 1;
         assert!(
-            matches!(&cause, AmxError::Resource(original) if original.local_refusal().is_some())
+            outer
+                .with(|| approval.matches_permission(&permission))
+                .unwrap()
         );
+        assert!(
+            !outer
+                .with(|| changed.matches_permission(&permission))
+                .unwrap()
+        );
+
+        // Constructing the owned canonical payload still charges its enclosing scope.
+        let cause = outer.with(|| approval.permission()).unwrap_err();
+        assert!(matches!(&cause, AmxError::Resource(original)
+                if original.kind() == norito::core::DecodeAttemptErrorKind::EnclosingLimit
+                && original.local_refusal().is_some()));
         assert_eq!(
             snapshot_error(WorldStateSnapshotError::Amx(cause))
                 .into_response()

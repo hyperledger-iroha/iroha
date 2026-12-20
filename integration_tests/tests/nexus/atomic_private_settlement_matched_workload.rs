@@ -11,7 +11,6 @@ use iroha::data_model::{
     },
     query::settlement::FindSettlementReceiptById,
 };
-use iroha_executor_data_model::permission::query::CanReadAllLedgerData;
 
 #[derive(Clone, Debug, PartialEq, Eq, norito::Encode, norito::JsonSerialize)]
 pub(super) struct BenchmarkPaymentV1 {
@@ -356,9 +355,8 @@ impl MatchedBenchmarkWorkloadV1 {
 
     pub(super) fn genesis(&self) -> Result<Vec<Vec<InstructionBox>>> {
         self.validate()?;
-        let mut transactions = vec![vec![
-            Grant::account_permission(CanReadAllLedgerData, self.sponsor.clone()).into(),
-        ]];
+        // The base genesis grants ALICE_ID ledger reads once for the session.
+        let mut transactions = Vec::with_capacity(self.payments.len() * 2 + 1);
         for (ordinal, payment) in self.payments.iter().enumerate() {
             let domain = Self::domain(
                 usize::from(self.participants),
@@ -409,20 +407,43 @@ impl MatchedBenchmarkWorkloadV1 {
     }
 }
 
+// Only the matched session reads the complete cross-route balance snapshot and
+// receipt. Install the same read grants once for both benchmark profiles, outside
+// the per-attempt funding transactions. The separate leakage fixture has none.
+fn matched_session_genesis(
+    shape: TopologyShape,
+    workloads: &[MatchedBenchmarkWorkloadV1],
+) -> Result<Vec<Vec<InstructionBox>>> {
+    use iroha_executor_data_model::permission::query::CanReadRestrictedDataspace;
+
+    shape.validate()?;
+    ensure!(!workloads.is_empty(), "session workload set is empty");
+    let mut reads = Vec::new();
+    for ordinal in 0..shape.participants {
+        if shape.participant_visibility(ordinal) == LaneVisibility::Restricted {
+            let permission = CanReadRestrictedDataspace {
+                dataspace: DataSpaceId::new(u64::try_from(ordinal + 1)?),
+            };
+            reads.push(Grant::account_permission(permission, ALICE_ID.clone()).into());
+        }
+    }
+    let mut post = vec![reads];
+    for workload in workloads {
+        ensure!(
+            usize::from(workload.participants) == shape.participants,
+            "workload does not match session topology"
+        );
+        post.extend(workload.genesis()?);
+    }
+    Ok(post)
+}
+
 pub(super) fn matched_benchmark_builder(
     shape: TopologyShape,
     workloads: &[MatchedBenchmarkWorkloadV1],
     network_seed: &str,
 ) -> Result<NetworkBuilder> {
-    ensure!(!workloads.is_empty(), "session workload set is empty");
-    let mut post = Vec::new();
-    for (index, workload) in workloads.iter().enumerate() {
-        let mut genesis = workload.genesis()?;
-        if index != 0 {
-            genesis.remove(0);
-        } // The shared AllLedger grant occurs once.
-        post.extend(genesis);
-    }
+    let post = matched_session_genesis(shape, workloads)?;
     // Benchmark sessions measure latency on the protocol-default signed cadence.
     let cadence = REAL_PROCESS_BENCHMARK_BLOCK_CADENCE;
     Ok(localnet_builder_with_cadence(shape, cadence)
@@ -550,29 +571,62 @@ pub(super) fn transparent_control_balance_expectations(
         .collect())
 }
 
+// The expiry fixture brackets the complete read, including the supply,
+// with its expected committed height. Each query selects exactly one holding.
+pub(super) fn exact_control_balances(
+    client: &Client,
+    ids: &[AssetId],
+) -> Result<Vec<TransparentControlBalanceExpectation>> {
+    ids.iter()
+        .map(|id| {
+            let reply = client.client().query_single(FindAssetById::new(id.clone()));
+            let amount = exact_control_amount(id, reply)?;
+            Ok(TransparentControlBalanceExpectation {
+                asset_id: id.clone(),
+                amount,
+            })
+        })
+        .collect()
+}
+
+fn exact_control_amount(
+    id: &AssetId,
+    reply: Result<iroha_data_model::asset::Asset, iroha::query::QueryError>,
+) -> Result<Quantity> {
+    use iroha::query::QueryError;
+    use iroha_data_model::{
+        ValidationFail,
+        query::error::{FindError, QueryExecutionFail},
+    };
+    match reply {
+        Ok(asset) => {
+            ensure!(&asset.id == id, "balance query returned a different bucket");
+            Ok(asset.value)
+        }
+        Err(QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
+            FindError::Asset(missing),
+        )))) if missing.as_ref() == id => Ok(Quantity::zero()),
+        Err(error) => Err(eyre!(error).wrap_err("cannot read exact control balance")),
+    }
+}
+
+// Establish the actual quantities through signed exact reads, then require the
+// whole vector to match one original publication on this specific validator.
+// A proxy cannot supply a mixed set of rows as a coherent local observation.
 pub(super) fn coherent_control_balances(
     client: &Client,
     ids: &[AssetId],
 ) -> Result<Vec<TransparentControlBalanceExpectation>> {
-    let assets = client.client().query(FindAssets::new()).execute_all()?;
-    let mut values = BTreeMap::new();
-    for asset in assets {
-        ensure!(
-            values
-                .insert(asset.id.clone(), asset.value().clone())
-                .is_none(),
-            "duplicate coherent asset row"
-        );
-    }
-    // FindAssets is a complete coherent WSV snapshot. Absent exact buckets have
-    // zero quantity; we do not interpret a failed point query as a zero balance.
-    Ok(ids
-        .iter()
-        .map(|id| TransparentControlBalanceExpectation {
-            asset_id: id.clone(),
-            amount: values.get(id).cloned().unwrap_or_else(Quantity::zero),
-        })
-        .collect())
+    let balances = exact_control_balances(client, ids)?;
+    let (height, commitment) = client
+        .client()
+        .private_settlement_test_network_transparent_balance_commitment_v1(ids)?;
+    ensure!(
+        height >= GENESIS_HEIGHT
+            && transparent_control_commitment(height, &balances)? == commitment,
+        "signed holdings disagree with the validator's published balance vector"
+    );
+    Ok(balances)
 }
 
 pub(super) fn read_matched_control_prestate(
@@ -721,6 +775,7 @@ pub(super) fn wait_for_matched_replay_rejection(
     use iroha::data_model::{ValidationFail, query::error::QueryExecutionFail};
     use iroha::query::QueryError;
     let started = Instant::now();
+    let genesis = network.genesis();
     while started.elapsed() <= FINALITY_TIMEOUT {
         let mut retained = Vec::new();
         for peer in network.all_peers() {
@@ -739,22 +794,10 @@ pub(super) fn wait_for_matched_replay_rejection(
                 }
             };
             validate_matched_replay_details(&details, replay, settlement)?;
-            let blocks = client.client().query(FindBlocks::new()).execute_all()?;
-            let matching = blocks
-                .iter()
-                .filter(|block| &block.hash() == details.transaction.block_hash())
-                .collect::<Vec<_>>();
-            ensure!(
-                matching.len() <= 1,
-                "replay containing block was duplicated"
-            );
-            let Some(block) = matching.first() else {
+            let history = authenticated_native_history(network, &client)?;
+            if !matched_replay_included(&genesis.0, &history, &details.transaction)? {
                 continue;
-            };
-            ensure!(
-                details.transaction.verify_inclusion_in_block(block),
-                "replay failure lacks exact entrypoint/result inclusion in canonical block"
-            );
+            }
             retained.push(norito::encode_canonical(&details.transaction)?);
         }
         if retained.len() == network.all_peers().count() {
@@ -812,6 +855,81 @@ mod tests {
     }
 
     #[test]
+    fn exact_balances_require_a_matching_holding_or_its_typed_absence() -> Result<()> {
+        use iroha::query::QueryError;
+        use iroha_data_model::{
+            ValidationFail,
+            asset::Asset,
+            query::error::{FindError, QueryExecutionFail},
+        };
+        let workload = MatchedBenchmarkWorkloadV1::new(2, 8, 0, false)?;
+        let a = workload.payments[0].source.clone();
+        let b = workload.payments[1].source.clone();
+        let missing = |id: AssetId| {
+            QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
+                FindError::Asset(Box::new(id)),
+            )))
+        };
+        assert_eq!(
+            exact_control_amount(&a, Ok(Asset::new(a.clone(), 7_u32)))?,
+            Quantity::from(7_u32)
+        );
+        assert_eq!(
+            exact_control_amount(&a, Err(missing(a.clone())))?,
+            Quantity::zero()
+        );
+        assert!(exact_control_amount(&a, Ok(Asset::new(b.clone(), 7_u32))).is_err());
+        assert!(exact_control_amount(&a, Err(missing(b))).is_err());
+        for reason in [
+            QueryExecutionFail::NotFound,
+            QueryExecutionFail::CapacityLimit,
+        ] {
+            assert!(
+                exact_control_amount(
+                    &a,
+                    Err(QueryError::Validation(ValidationFail::QueryFailed(reason),))
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn matched_session_grants_each_restricted_read_once_across_attempts() -> Result<()> {
+        use iroha_executor_data_model::permission::query::CanReadRestrictedDataspace;
+
+        iroha_test_network::init_instruction_registry();
+        for n in [2, 3, 4, 8, 16] {
+            let shape = TopologyShape::new(n);
+            let workloads = [
+                MatchedBenchmarkWorkloadV1::new(n, 8, 0, true)?,
+                MatchedBenchmarkWorkloadV1::new(n, 8, 1, false)?,
+            ];
+            let session = matched_session_genesis(shape, &workloads)?;
+            let grants = session
+                .iter()
+                .flatten()
+                .filter_map(|instruction| instruction.as_any().downcast_ref::<GrantBox>())
+                .collect::<Vec<_>>();
+            assert_eq!(grants.len(), n - 1);
+            for (id, grant) in (2..=n).zip(grants) {
+                let expected = Permission::from(CanReadRestrictedDataspace {
+                    dataspace: DataSpaceId::new(u64::try_from(id)?),
+                });
+                assert!(matches!(
+                    grant,
+                    GrantBox::Permission(read) if read.destination == *ALICE_ID && read.object == expected
+                ));
+            }
+            assert!(matched_session_genesis(shape, &[]).is_err());
+            let other = TopologyShape::new(if n == 2 { 3 } else { 2 });
+            assert!(matched_session_genesis(other, &workloads).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn matched_workload_profiles_share_exact_vector_and_genesis() {
         iroha_test_network::init_instruction_registry();
         let mut private = benchmark_terminal_request_fixture();
@@ -833,6 +951,14 @@ mod tests {
             )
         );
         assert_eq!(a.digest().unwrap(), b.digest().unwrap());
+        let genesis = a.genesis().unwrap();
+        assert_eq!(genesis.len(), 2 * a.payments.len() + 1);
+        assert!(
+            genesis
+                .iter()
+                .flatten()
+                .all(|instruction| instruction.as_any().downcast_ref::<GrantBox>().is_none())
+        );
         assert_eq!(
             norito::encode_canonical(&a.genesis().unwrap()).unwrap(),
             norito::encode_canonical(&b.genesis().unwrap()).unwrap()

@@ -6,7 +6,7 @@ use futures::future::try_join_all;
 use iroha::client::{AccountTransactionDraft, Client, FeeQuoteRequest};
 use iroha_data_model::{
     Level,
-    isi::{InstructionBox, Log},
+    isi::{InstructionBox, Log, SetKeyValue},
     transaction::FeePaymentIntent,
 };
 use iroha_model_base::metadata::Metadata;
@@ -30,12 +30,59 @@ pub(super) async fn submit_and_observe(
     preceding_applied_height: u64,
 ) -> Result<u64> {
     ensure!(
-        observers.len() == 4,
-        "public transaction observation requires four validators"
-    );
-    ensure!(
         (1..=3).contains(&sequence),
         "public transaction sequence must be one through three"
+    );
+    submit_instruction_and_observe(
+        client,
+        observers,
+        Log::new(
+            Level::INFO,
+            format!("strict Taira public transaction {sequence}"),
+        )
+        .into(),
+        preceding_applied_height,
+    )
+    .await
+}
+
+/// Exercise ordinary publication on the entire signed prefix before the
+/// first pulse. Reuse one metadata entry, keeping account growth bounded.
+pub(super) async fn advance_to_pulse_parent(observers: &[Client], installed: u64) -> Result<()> {
+    use super::epoch_retention::{CADENCE_MS, PULSE_PARENT};
+    ensure!(
+        installed == 5 && installed < PULSE_PARENT,
+        "unexpected installed height"
+    );
+    let client = observers
+        .first()
+        .ok_or_else(|| eyre!("missing fixture writer"))?;
+    let authority = client.to_builder().account;
+    let key = "beacon_prefix_height".parse::<iroha_model_base::name::Name>()?;
+    for height in installed + 1..=PULSE_PARENT {
+        let update = SetKeyValue::account(authority.clone(), key.clone(), norito::json!(height));
+        let applied =
+            submit_instruction_and_observe(client, observers, update.into(), height - 1).await?;
+        ensure!(
+            applied == height,
+            "paid epoch prefix skipped the expected height {height}"
+        );
+    }
+    // The pending observation must extend past the earliest legal proposal
+    // time. An unelapsed cadence cannot stand in for a missing provider.
+    sleep(Duration::from_millis(CADENCE_MS)).await;
+    Ok(())
+}
+
+async fn submit_instruction_and_observe(
+    client: &Client,
+    observers: &[Client],
+    instruction: InstructionBox,
+    preceding_applied_height: u64,
+) -> Result<u64> {
+    ensure!(
+        observers.len() == 4,
+        "public transaction observation requires four validators"
     );
     ensure!(
         preceding_applied_height >= 1,
@@ -47,10 +94,7 @@ pub(super) async fn submit_and_observe(
     let client = builder.build()?;
     let account = client.account_client()?;
     let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
-        vec![InstructionBox::from(Log::new(
-            Level::INFO,
-            format!("strict Taira public transaction {sequence}"),
-        ))],
+        vec![instruction],
         FeePaymentIntent::authority(Vec::new(), None),
         Metadata::default(),
     ))?;

@@ -166,12 +166,13 @@ mod raw_ivm_work {
         let mut code = vec![wide::encode_ri(opcode::arithmetic::ADDI, 5, 5, 1); 100];
         code.push(wide::encode_halt());
         let program = program(&[], &code);
-        for (signed_limit, block_limit, already_used) in [(5_u64, 0_u64, 0_u64), (10, 7, 4)] {
-            let effective = if block_limit == 0 {
-                signed_limit
-            } else {
-                signed_limit.min(block_limit - already_used)
-            };
+        let controller = AccountController::single(ALICE_KEYPAIR.public_key().clone());
+        let record_gas = crate::gas::account_controller_record_gas(&controller);
+        // The signed limit covers VM work. The finite block must also hold the
+        // authority's first record and four units of earlier work, leaving three.
+        for (signed_limit, block_limit, already_used, effective) in
+            [(5, 0, 0, 5), (10, record_gas + 7, 4, 3)]
+        {
             let (vm_result, expected_gas, _) = run_vm(&program, effective);
             assert!(matches!(
                 vm_result,
@@ -181,6 +182,7 @@ mod raw_ivm_work {
             let state = fixture();
             let transaction = signed(&state, &program, signed_limit);
             let mut block = next_block(&state);
+            assert!(block.world.account_controller(&ALICE_ID).is_none());
             block.gas_limit_per_block = block_limit;
             block.gas_used_in_block = already_used;
             let fragments = block.committed_fragment_count();
@@ -197,7 +199,10 @@ mod raw_ivm_work {
                 "{error:?}"
             );
             assert_eq!(tx.last_tx_gas_used, expected_gas);
+            assert_eq!(tx.block_controller_record_gas(), record_gas);
+            assert_eq!(tx.world.account_controller(&ALICE_ID), Some(&controller));
             drop(tx);
+            assert!(block.world.account_controller(&ALICE_ID).is_none());
             assert_eq!(block.committed_fragment_count(), fragments);
             assert_eq!(
                 block.gas_used_in_block, already_used,

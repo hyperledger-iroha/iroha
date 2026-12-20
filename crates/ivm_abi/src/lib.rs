@@ -45,6 +45,9 @@ pub enum SyscallPolicy {
     /// Descriptor-selected carrier instructions with invocation-owned indexed storage access.
     /// This closed surface is never an ordinary raw-program or deployed-contract interface.
     AbiV1GenericCarrier,
+    /// Automatic fixed-price billing under the original subscription mandate.
+    /// The only admitted artifact is the exact C10 time-trigger program.
+    AbiV1SubscriptionBilling,
 }
 
 #[cfg(test)]

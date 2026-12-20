@@ -960,7 +960,7 @@ fn generic_trigger_resolution_retains_original_allocation_refusal() {
 /// Retain an explicit component window from the original signed epoch and unchanged caps.
 /// World-only fixture publication does not advance native history or the production schedule.
 /// This helper supplies no new authority, boundary decision or lag-two parameter change.
-fn seed_trigger_component_window(
+pub(super) fn seed_trigger_component_window(
     block: &mut StateBlock<'_>,
 ) -> core::result::Result<(), crate::sumeragi::schedule::ScheduleError> {
     let retained = crate::sumeragi::schedule::test_support::retain_same_epoch_component_window(

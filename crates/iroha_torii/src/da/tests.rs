@@ -3890,39 +3890,36 @@ fn concurrent_taikai_writers_accept_only_the_winning_bytes() {
     let dir = tempdir().expect("spool");
     let ticket = StorageTicketId::new([0x11; 32]);
     let fingerprint = ReplayFingerprint::from_hash(blake3::hash(b"fingerprint"));
+    const WRITERS: usize = 8;
     for sequence in 0..16 {
-        let barrier = Barrier::new(8);
+        let barrier = Barrier::new(WRITERS);
         std::thread::scope(|scope| {
             let start = &barrier;
             let spool = dir.path();
             let ticket = &ticket;
             let fingerprint = &fingerprint;
-            let writers: Vec<_> = (0..8)
-                .map(|worker| {
-                    scope.spawn(move || {
-                        let bytes = if worker % 2 == 0 {
-                            b"original"
-                        } else {
-                            b"modified"
-                        };
-                        start.wait();
-                        let result = taikai_ingest::persist_envelope(
-                            spool,
-                            LaneId::new(3),
-                            7,
-                            sequence,
-                            ticket,
-                            fingerprint,
-                            bytes,
-                        );
-                        (bytes, result)
-                    })
+            // Spawn every participant before joining any thread at the barrier.
+            let writers: [_; WRITERS] = std::array::from_fn(|worker| {
+                scope.spawn(move || {
+                    let bytes = if worker % 2 == 0 {
+                        b"original"
+                    } else {
+                        b"modified"
+                    };
+                    start.wait();
+                    let result = taikai_ingest::persist_envelope(
+                        spool,
+                        LaneId::new(3),
+                        7,
+                        sequence,
+                        ticket,
+                        fingerprint,
+                        bytes,
+                    );
+                    (bytes, result)
                 })
-                .collect();
-            let outcomes: Vec<_> = writers
-                .into_iter()
-                .map(|worker| worker.join().unwrap())
-                .collect();
+            });
+            let outcomes = writers.map(|worker| worker.join().unwrap());
             let target = outcomes
                 .iter()
                 .find_map(|(_, result)| result.as_ref().ok()?.as_ref())

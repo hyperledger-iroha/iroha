@@ -1643,13 +1643,20 @@ mod tests {
         let (state, query, expected, scope_original) = escrow_scope_fixture(1, 0);
         let params = one_scope_query_params();
         let budget = super::super::QueryExecutionBudget::from_weighted_limit(256 * 1024, 1, 1);
-        // A complete scope includes retained nested records, not merely its index row.
+        // Leave room for the index but fall one byte short of the complete frame.
+        let scope = iroha_data_model::escrow::scoped::AssetEscrowScopeOriginalV1 {
+            scope_original: scope_original.clone(),
+            records: expected.clone(),
+        };
+        let frame_len = norito::canonical_frame_len(&scope).unwrap();
+        let short = frame_len.checked_sub(1).unwrap();
+        assert!(short > scope_original.len());
         assert!(matches!(
             asset_escrow_scope::collect(
                 &query,
                 &params,
                 OrdinaryCursorMode::Ephemeral,
-                escrow_scope_test_limits(1_024, budget),
+                escrow_scope_test_limits(u64::try_from(short).unwrap(), budget),
                 &state.view()
             ),
             Err(QueryAttemptError::Rejected(Error::CapacityLimit))
@@ -1909,8 +1916,12 @@ mod tests {
                 uid: [7; 32],
             },
         );
-        // Ten members are the most that one 1 KiB source row admits.
-        for members in [1, 10] {
+        // Size the actual policy frames, including the account commitments.
+        let first_over = (2..=u8::MAX)
+            .find(|&n| norito::canonical_frame_len(&policy(n)).unwrap() > source_bytes as usize)
+            .expect("a policy wider than a native source row");
+        assert!(first_over > 10);
+        for members in [1, 10, first_over - 1] {
             asset_fi::FiLinkReaderFixture::put(&mut tx, policy_key.clone(), &policy(members));
             let member = get(&tx, &query);
             assert!(member.binding.is_some() && member.policy.is_some());
@@ -1924,7 +1935,7 @@ mod tests {
                 "a populated context exceeds one name-ID source item"
             );
         }
-        asset_fi::FiLinkReaderFixture::put(&mut tx, policy_key.clone(), &policy(11));
+        asset_fi::FiLinkReaderFixture::put(&mut tx, policy_key.clone(), &policy(first_over));
         assert!(
             matches!(
                 asset_fi_context::collect(
@@ -1939,18 +1950,30 @@ mod tests {
             "each selected native row stays within one source item"
         );
         asset_fi::FiLinkReaderFixture::put(&mut tx, policy_key.clone(), &policy(1));
+        // The inline slot is charged before any key scratch. A page that
+        // cannot hold the slot fails admission. The exact slot leaves zero
+        // graph space, so even the first account rendering must defer.
+        let inline = u64::try_from(core::mem::size_of_val(&observed)).unwrap();
+        let single = |bytes| {
+            asset_fi_context::collect(
+                &query,
+                &params,
+                OrdinaryCursorMode::Ephemeral,
+                page_geometry_test_limits(1, bytes),
+                &tx,
+            )
+        };
+        assert!(matches!(
+            single(inline - 1),
+            Err(QueryAttemptError::Rejected(Error::CapacityLimit))
+        ));
+        assert!(matches!(
+            single(inline),
+            Err(QueryAttemptError::Deferred(_))
+        ));
         assert!(
-            matches!(
-                asset_fi_context::collect(
-                    &query,
-                    &params,
-                    OrdinaryCursorMode::Ephemeral,
-                    page_geometry_test_limits(1, source_bytes),
-                    &tx
-                ),
-                Err(QueryAttemptError::Deferred(_))
-            ),
-            "the FI row never exceeds the page that the policy reserves"
+            single(source_bytes).is_err(),
+            "one name-ID item cannot hold this FI row"
         );
         tx.world.smart_contract_state.remove(policy_key);
         tx.world
@@ -2216,8 +2239,8 @@ mod tests {
         assert!(rows.next().is_none(), "exact lookup has no continuation");
         let source_bytes = super::super::ORDINARY_NAME_ID_SOURCE_BYTES;
         assert!(
-            norito::encode_canonical(&original).unwrap().len() > source_bytes as usize,
-            "a receipt frame exceeds one name-ID source item"
+            norito::canonical_frame_len(&original).unwrap() <= source_bytes as usize,
+            "the compact receipt fits on the wire, but its owned graph and key scratch must also fit"
         );
         assert_eq!(
             composite_row_bytes(limits).unwrap(),
@@ -3138,13 +3161,18 @@ mod tests {
             Err(Error::CapacityLimit)
         ));
     }
+    // Torii admits full actions under a separate source profile (see
+    // specs/torii_query_cursor_modes.md). Active IDs keep the name/ID profile.
+    const FULL_TRIGGER_SOURCE_BYTES: u64 = 4 * 1024;
+
     #[test]
     fn bounded_trigger_rows_preserve_typed_order_and_frozen_cursor_prefix() {
         use iroha_data_model::query::parameters::FetchSize;
         use iroha_primitives::nonzero;
         let state = trigger_test_state();
         let view = state.view();
-        let limits = trigger_test_limits(super::super::ORDINARY_NAME_ID_SOURCE_BYTES);
+        let limits = trigger_test_limits(FULL_TRIGGER_SOURCE_BYTES);
+        let id_limits = trigger_test_limits(super::super::ORDINARY_NAME_ID_SOURCE_BYTES);
         let params = QueryParams {
             fetch_size: FetchSize::new(Some(nonzero!(2_u64))),
             ..QueryParams::default()
@@ -3191,7 +3219,7 @@ mod tests {
                     norito::codec::Encode::encode(&FindActiveTriggerIds),
                 )),
             ];
-            for query in queries {
+            for (query, limits) in queries.into_iter().zip([limits, id_limits]) {
                 let request = super::super::ValidQueryRequest {
                     request: QueryRequest::Start(
                         QueryWithParams::new(&query, params.clone()).unwrap(),
@@ -3274,7 +3302,7 @@ mod tests {
         let state = trigger_test_state();
         let view = state.view();
         let expected = view.world().triggers().triggers_iter().collect::<Vec<_>>();
-        let source_bytes = super::super::ORDINARY_NAME_ID_SOURCE_BYTES;
+        let source_bytes = FULL_TRIGGER_SOURCE_BYTES;
         let maximum = usize::try_from(source_bytes).unwrap();
         let mut ordinal = 0;
         view.world()
@@ -3296,35 +3324,40 @@ mod tests {
                 let before = graph.remaining_graph_bytes;
                 let owned = own_trigger_row(source, maximum, &mut graph)?;
                 let allocated = before - graph.remaining_graph_bytes;
-                assert!(allocated > 0);
+                // The fixed account ID, empty instructions and these selectors
+                // need no heap storage. Only metadata and non-inline names do.
+                assert_eq!(
+                    allocated > 0,
+                    !source.metadata().is_empty()
+                        || source.id().name().admission_clone_layout().is_some()
+                );
                 assert_eq!(norito::encode_canonical(&owned).unwrap(), canonical);
                 let exact = inline.checked_add(allocated).unwrap();
                 let (mut exact_graph, _) = RetainedDecodeBudget::new::<Trigger>(1, exact)?;
                 let exact_owned = own_trigger_row(source, maximum, &mut exact_graph)?;
                 assert_eq!(exact_graph.remaining_graph_bytes, 0);
                 assert_eq!(norito::encode_canonical(&exact_owned).unwrap(), canonical);
-                let (mut short_graph, _) = RetainedDecodeBudget::new::<Trigger>(1, exact - 1)?;
-                assert!(matches!(
-                    own_trigger_row(source, maximum, &mut short_graph),
-                    Err(Error::CapacityLimit)
-                ));
+                // One byte short fails at slot reservation for an inline row
+                // and at graph ownership for a row with separate backing.
+                let short = RetainedDecodeBudget::new::<Trigger>(1, exact - 1)
+                    .and_then(|(mut graph, _)| own_trigger_row(source, maximum, &mut graph));
+                assert!(matches!(short, Err(Error::CapacityLimit)));
                 let (mut outer_graph, _) = RetainedDecodeBudget::new::<Trigger>(1, source_bytes)?;
                 let outer = norito::DecodeLimits::new(
                     usize::MAX,
                     usize::MAX,
                     usize::MAX,
-                    usize::try_from(allocated - 1).unwrap(),
+                    usize::try_from(allocated.saturating_sub(1)).unwrap(),
                     usize::MAX,
                 );
-                assert!(
-                    norito::core::with_decode_limits_measured(outer, || own_trigger_row(
-                        source,
-                        maximum,
-                        &mut outer_graph
-                    ))
-                    .0
-                    .is_err()
-                );
+                let (result, _) = norito::core::with_decode_limits_measured(outer, || {
+                    own_trigger_row(source, maximum, &mut outer_graph)
+                });
+                if allocated == 0 {
+                    assert_eq!(norito::encode_canonical(&result?).unwrap(), canonical);
+                } else {
+                    assert!(matches!(result, Err(Error::CapacityLimit)));
+                }
                 ordinal += 1;
                 Ok(std::ops::ControlFlow::Continue(()))
             })

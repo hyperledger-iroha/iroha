@@ -60,7 +60,11 @@ pub fn fee_asset() -> AssetDefinitionId {
     .unwrap()
 }
 
-fn signed_payment(
+/// Sign the fixture's one-unit atomic settlement with the configured fee intent.
+///
+/// # Panics
+/// The reference must be a valid settlement name and metadata must fit the fixture.
+pub fn signed_payment(
     chain: &CertifiedTestChain,
     signer: &iroha_crypto::KeyPair,
     reference: &str,
@@ -123,7 +127,22 @@ pub fn payment_chain(
     kind: PaymentKind,
     principal: u32,
 ) -> (CertifiedTestChain, iroha_crypto::KeyPair) {
-    let mut config = TestChainConfig::new(World::new(), 10_000);
+    let config = payment_config(World::new(), kind, principal, 10);
+    let signer = config.genesis_key.clone();
+    (CertifiedTestChain::start(config).unwrap(), signer)
+}
+
+/// Author the same paid originals on the World whose keyed cut will be restored.
+///
+/// # Panics
+/// The fixed fixture fee policy or asset definitions cannot be encoded.
+pub fn payment_config(
+    world: World,
+    kind: PaymentKind,
+    principal: u32,
+    fee_units: u32,
+) -> TestChainConfig {
+    let mut config = TestChainConfig::new(world, 10_000);
     if kind == PaymentKind::Applied {
         let payer = AccountId::new(config.genesis_key.public_key().clone());
         let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
@@ -157,11 +176,10 @@ pub fn payment_chain(
                 None,
             ))
             .into(),
-            Mint::asset_quantity(10_u32, AssetId::of(fee_asset(), payer)).into(),
+            Mint::asset_quantity(fee_units, AssetId::of(fee_asset(), payer)).into(),
         ]);
     }
-    let signer = config.genesis_key.clone();
-    (CertifiedTestChain::start(config).unwrap(), signer)
+    config
 }
 
 #[inline(never)]

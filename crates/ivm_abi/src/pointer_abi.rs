@@ -269,6 +269,10 @@ const ABI_V1_POINTER_TYPES: &[PointerType] = &[
 pub fn policy_pointer_types(policy: SyscallPolicy) -> &'static HashSet<PointerType> {
     static ABI_V1: OnceLock<HashSet<PointerType>> = OnceLock::new();
     static CARRIER: OnceLock<HashSet<PointerType>> = OnceLock::new();
+    static BILLING: OnceLock<HashSet<PointerType>> = OnceLock::new();
+    if policy == SyscallPolicy::AbiV1SubscriptionBilling {
+        return BILLING.get_or_init(HashSet::new);
+    }
     if policy == SyscallPolicy::AbiV1GenericCarrier {
         return CARRIER.get_or_init(|| [PointerType::NoritoBytes].into_iter().collect());
     }
@@ -279,7 +283,7 @@ pub fn is_type_allowed_for_policy(policy: SyscallPolicy, ty: PointerType) -> boo
     if policy == SyscallPolicy::AbiV1GenericCarrier {
         return ty == PointerType::NoritoBytes;
     }
-    ABI_V1_POINTER_TYPES.contains(&ty)
+    policy != SyscallPolicy::AbiV1SubscriptionBilling && ABI_V1_POINTER_TYPES.contains(&ty)
 }
 thread_local! {
     static ENFORCED_POLICY: Cell<Option<(SyscallPolicy, u8)>> = const { Cell::new(None) };

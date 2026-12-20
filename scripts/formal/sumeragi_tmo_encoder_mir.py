@@ -139,7 +139,11 @@ def hash_bytes(mir):
     pattern = (r"fn types::<impl at " + re.escape(SRC) + r"types\.rs:\d+:\d+: \d+:\d+>::as_bytes\(_1: &Hash32\) "
                r"-> &\[u8; 32\] \{")
     lines = sites._lines(mir)
-    hits = [i for i, line in enumerate(lines, 1) if line.startswith("fn ") and re.fullmatch(pattern, line)]
+    # Keep the pinned scan inside this function on Python 3.11 and later.
+    hits = []
+    for i, line in enumerate(lines, 1):
+        if line.startswith("fn ") and re.fullmatch(pattern, line):
+            hits.append(i)
     runtime = [i for i in hits if i < 2 or lines[i - 2] != "// MIR FOR CTFE"]
     require(len(runtime) == 1, f"{len(runtime)} runtime definitions of Hash32::as_bytes")
     _, _, _, body = sites._body(mir, runtime[0])

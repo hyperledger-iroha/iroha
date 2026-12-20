@@ -29,11 +29,31 @@ MODELS = {
     "Sumeragi.BodyRetention": {
         "crates/iroha_core/src/sumeragi/driver/custody.rs": (
             "impl RecordLock {", "impl SignedViews {", "pub fn releasable(",
-            "pub fn new(custody: BodyCustody)", "pub fn store(", "pub fn retire_through(",
+            "pub fn new(custody: BodyCustody)", "pub(super) fn attach(", "pub fn store(", "pub fn retire_through(",
             "pub fn record_routed(", "pub fn superseded(", "pub fn durable(",
         ),
-        "crates/iroha_core/src/sumeragi/driver/mod.rs": ("fn release_bodies(",),
-        "machine/mod": ("pub fn keeps_body(",),
+        "crates/iroha_core/src/sumeragi/driver/mod.rs": (
+            "pub fn set_body_custody(", "fn release_bodies(",
+        ),
+        "machine/mod": ("pub fn keeps_body(", "pub fn restored_body_signing_ceiling("),
+        "machine/restart": ("pub fn new(",),
+        "machine/prepare_replay": ("pub(super) fn recover_prepare(", "fn stored_prepare("),
+        "crates/iroha_core/src/sumeragi/records.rs": ("fn load(&self, instance:",),
+    },
+    "Sumeragi.PrepareReplay": {
+        "crates/iroha_core/src/sumeragi/driver/mod.rs": (
+            "pub fn complete(", "pub fn poll(", "fn acknowledge_dispatched_prepare(",
+        ),
+        "api": ("pub fn bound(n: usize,", "pub(crate) const fn prepare_replay_slots("),
+        "machine/mod": ("fn finish_call(", "fn footprint("),
+        "safety": ("pub struct SafetyRecord {", "pub fn prepare_signature_verifies(", "fn verifies_prepare("),
+        "machine/prepare_replay": (
+            "pub fn retain_first_prepare(", "pub fn dispatched_prepare(", "pub fn acknowledge_prepare(",
+            "pub fn request_prepare_replay(", "pub(super) fn retire_prepare_replay(",
+            "pub(super) fn receive_prepare_replay(", "pub(super) fn replay_prepare(",
+        ),
+        "machine/intake": ("pub(super) fn on_message(",),
+        "machine/timers": ("fn rebroadcast(",),
     },
     "Sumeragi.KuraAppend": {
         "crates/iroha_core/src/block.rs": (
@@ -623,7 +643,7 @@ MODELS = {
         "machine/restart": ("fn restore_round(",),
         "machine/timeout": ("fn build_timeout(",),
         "machine/votes": ("fn record_vote(",),
-        "safety": ("fn timeout_view(", "fn resume_view(", "fn prepare_signature_verifies("),
+        "safety": ("fn timeout_view(", "fn resume_view(", "fn prepare_signature_verifies(", "fn verifies_prepare("),
     },
     "Sumeragi.NativeNoticeOrigin": {
         "crates/iroha_core/src/sumeragi/driver/exec.rs": (
@@ -776,7 +796,7 @@ MODELS = {
     "Sumeragi.CompiledRecordCheck": {
         "safety": (
             "fn check_consistency(", "fn decode(", "fn read_record(", "fn prepare_signature_verifies(",
-            "fn proposal_signature_verifies(",
+            "fn verifies_prepare(", "fn proposal_signature_verifies(",
         ),
         "message": ("fn check_qc(", "fn check_tc("),
         "types": ("fn is_well_formed(&self) -> bool",),

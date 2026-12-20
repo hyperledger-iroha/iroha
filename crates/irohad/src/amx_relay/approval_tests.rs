@@ -858,12 +858,10 @@ async fn genesis_refusal_preserves_the_last_amx_dispatch_across_restart() {
                 "a local refusal changed the seventh uncertain dispatch"
             );
         }
-        let expected = if turn < bound {
-            turn
-        } else if turn == bound {
-            bound - 1
-        } else {
-            bound
+        let expected = match turn.cmp(&bound) {
+            std::cmp::Ordering::Less => turn,
+            std::cmp::Ordering::Equal => bound - 1,
+            std::cmp::Ordering::Greater => bound,
         };
         assert_eq!(operation.attempts[0].dispatch_ordinal, expected);
         assert_eq!(operation.attempts[0].possible_admissions, expected);

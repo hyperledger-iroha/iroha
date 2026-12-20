@@ -203,16 +203,16 @@ mod tests {
         let (algorithm, payload) = key.public_key().to_bytes();
         assert_eq!(algorithm, Algorithm::Ed25519);
         let ed25519 = i64::from(u8::from(CurveId::ED25519));
-        admit_account_public_key_v1(ed25519, &payload).expect("a canonical Ed25519 key");
+        admit_account_public_key_v1(ed25519, payload).expect("a canonical Ed25519 key");
         for (curve_id, key, expected) in [
             (
                 ed25519,
                 &[0_u8; 32][..],
                 "invalid public key payload for declared curve",
             ),
-            (0xFF, &payload[..], "unknown curve identifier: 255"),
-            (256, &payload[..], "curve identifier 256 is outside 0..=255"),
-            (-1, &payload[..], "curve identifier -1 is outside 0..=255"),
+            (0xFF, payload, "unknown curve identifier: 255"),
+            (256, payload, "curve identifier 256 is outside 0..=255"),
+            (-1, payload, "curve identifier -1 is outside 0..=255"),
         ] {
             let error = admit_account_public_key_v1(curve_id, key).unwrap_err();
             Python::attach(|py| assert!(error.is_instance_of::<PyValueError>(py)));

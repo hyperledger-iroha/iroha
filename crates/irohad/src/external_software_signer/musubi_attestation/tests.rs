@@ -57,12 +57,13 @@ fn purpose(signer: &AccountController) -> SignerPurposeBindingV1 {
     SignerPurposeBindingV1::MusubiProviderAttestation {
         network_id: *network().as_bytes(),
         provider_id: [7; 32],
-        provider_owner_account_id: norito::encode_canonical(&provider_owner()).unwrap(),
+        provider_owner_account_id: norito::encode_canonical(&provider_owner()).unwrap().into(),
         provider_owner_controller: norito::encode_canonical(&provider_owner_controller()).unwrap(),
         completion_signer_account_id: norito::encode_canonical(
             &signer.account_id().expect("fixture controller commits"),
         )
-        .unwrap(),
+        .unwrap()
+        .into(),
         completion_signer_controller: norito::encode_canonical(signer).unwrap(),
         policy_id: policy().policy_id,
         policy_revision: policy().revision,

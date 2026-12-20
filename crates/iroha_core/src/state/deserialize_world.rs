@@ -8852,26 +8852,8 @@ fn decode_world_fields(
         iroha_data_model::kagemusha::KagemushaWalletLedgerKeyV1,
         Vec<u8>,
     > = take_required(&mut map, "kagemusha_wallet_ledger")?;
-    {
-        let generation = kagemusha_wallet_ledger.view();
-        crate::kagemusha_wallet_v1::validate_snapshot(generation.iter(), |key| {
-            generation.get(key).map(Vec::as_slice)
-        })
-        .map_err(|error| json::Error::InvalidField {
-            field: "world.kagemusha_wallet_ledger".to_owned(),
-            message: error.to_string(),
-        })?;
-    }
-    {
-        let generation = kagemusha_wallet_ledger.block_and_revert();
-        crate::kagemusha_wallet_v1::validate_snapshot(generation.iter(), |key| {
-            generation.get(key).map(Vec::as_slice)
-        })
-        .map_err(|error| json::Error::InvalidField {
-            field: "world.kagemusha_wallet_ledger".to_owned(),
-            message: error.to_string(),
-        })?;
-    }
+    // Validate ledger rows and their cross-table backing together on each complete
+    // World cut in validate_runtime_manifest_and_retirement_shapes below.
     let private_settlement_governance: Storage<
         PrivateSettlementPoolKeyV1,
         PrivateSettlementPoolGovernanceProjectionV1,
@@ -9713,6 +9695,12 @@ fn validate_runtime_manifest_and_retirement_shapes(
     }
     let current = world.view();
     validate(&current, "world.runtime_retirements")?;
+    crate::kagemusha_wallet_v1::redemption::validate_generation(&current).map_err(|error| {
+        json::Error::InvalidField {
+            field: "world.kagemusha_wallet_ledger".into(),
+            message: error.to_string(),
+        }
+    })?;
     crate::kagemusha_wallet_v1::spartan::validate_snapshot(&current).map_err(|error| {
         json::Error::InvalidField {
             field: "world.kagemusha_spartan_programs".into(),
@@ -9723,6 +9711,12 @@ fn validate_runtime_manifest_and_retirement_shapes(
     drop(current);
     let previous = world.try_block_and_revert(budget)?;
     validate(&previous, "world.runtime_retirements.revert")?;
+    crate::kagemusha_wallet_v1::redemption::validate_generation(&previous).map_err(|error| {
+        json::Error::InvalidField {
+            field: "world.kagemusha_wallet_ledger.revert".into(),
+            message: error.to_string(),
+        }
+    })?;
     crate::kagemusha_wallet_v1::spartan::validate_snapshot(&previous).map_err(|error| {
         json::Error::InvalidField {
             field: "world.kagemusha_spartan_programs.revert".into(),

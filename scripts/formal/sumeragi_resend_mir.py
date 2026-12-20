@@ -14,7 +14,9 @@ own votes and timeouts:
   `mine.prepare.filter(|_| !has_pqc_of_view())` or `mine.commit`, read in the
   iteration, and `route(&vote)` if present;
 * `rebroadcast` (timers.rs): `mine.timeout.clone().filter(|t| t.view == view)`,
-  broadcast as `WireMessage::Timeout` when `timeout_view == Some(view)`.
+  broadcast as `WireMessage::Timeout` when `timeout_view == Some(view)`. The
+  following `replay_prepare` call is checked for position and signer frame.
+  Its distinct historical source is modeled in `Sumeragi.PrepareReplay`.
 
 Every normal block of the three functions must equal its reviewed template. The
 `Core.mine` field read at each resend source is a placeholder, and the field name is
@@ -107,19 +109,19 @@ TEMPLATES = {
 21 ((*_1).41: [std::option::Option<machine::Retx>; 2])[_12] = move _36; | goto -> bb3;
 """,
     "rebroadcast": """
-0 _53 = const false; | _52 = const false; | _51 = const false; | _2 = copy ((*_1).12: u64); | ((*_1).69: u64) = move _2; | _3 = copy ((*_1).19: bool); | switchInt(move _3) -> [0: bb1, otherwise: bb33];
+0 _54 = const false; | _53 = const false; | _52 = const false; | _2 = copy ((*_1).12: u64); | ((*_1).69: u64) = move _2; | _3 = copy ((*_1).19: bool); | switchInt(move _3) -> [0: bb1, otherwise: bb34];
 1 _4 = copy ((*_1).20: u64); | _5 = votes::<impl Core>::retry_certificates(copy _1) -> [return: bb2, unwind continue];
 2 _7 = &(*_1); | _6 = Core::same_height(move _7, copy _4) -> [return: bb3, unwind continue];
-3 switchInt(move _6) -> [0: bb33, otherwise: bb4];
+3 switchInt(move _6) -> [0: bb34, otherwise: bb4];
 4 _9 = &(((*_1).40: machine::Mine).0: std::option::Option<message::Proposal>); | _8 = std::option::Option::<Proposal>::is_none(move _9) -> [return: bb5, unwind continue];
 5 switchInt(move _8) -> [0: bb7, otherwise: bb6];
 6 _10 = propose::<impl Core>::resend_recorded_proposal(copy _1) -> [return: bb7, unwind continue];
 7 _11 = proposal::<impl Core>::try_prepare(copy _1) -> [return: bb8, unwind continue];
 8 _13 = &(*_1); | _12 = Core::same_height(move _13, copy _4) -> [return: bb9, unwind continue];
-9 switchInt(move _12) -> [0: bb33, otherwise: bb10];
+9 switchInt(move _12) -> [0: bb34, otherwise: bb10];
 10 _14 = votes::<impl Core>::try_commit(copy _1) -> [return: bb11, unwind continue];
 11 _16 = &(*_1); | _15 = Core::same_height(move _16, copy _4) -> [return: bb12, unwind continue];
-12 switchInt(move _15) -> [0: bb33, otherwise: bb13];
+12 switchInt(move _15) -> [0: bb34, otherwise: bb13];
 13 _19 = &(((*_1).40: machine::Mine).3: std::option::Option<message::TimeoutVote>); | _18 = std::option::Option::<TimeoutVote>::as_ref(move _19) -> [return: bb14, unwind continue];
 14 _21 = &((*_1).21: u64); | _20 = {closure@crates/iroha_sumeragi/src/machine/timers.rs:211:29: 211:38} { self: move _21 }; | _17 = std::option::Option::<&TimeoutVote>::is_none_or::<{closure@crates/iroha_sumeragi/src/machine/timers.rs:211:29: 211:38}>(move _18, move _20) -> [return: bb15, unwind continue];
 15 _23 = &((*_1).33: std::option::Option<u64>); | _26 = copy ((*_1).21: u64); | _25 = std::option::Option::<u64>::Some(move _26); | _24 = &_25; | _22 = <std::option::Option<u64> as PartialEq>::eq(move _23, move _24) -> [return: bb16, unwind continue];
@@ -127,23 +129,24 @@ TEMPLATES = {
 17 switchInt(copy _17) -> [0: bb19, otherwise: bb18];
 18 _28 = copy ((*_1).21: u64); | _27 = timeout::<impl Core>::sign_timeout(copy _1, move _28) -> [return: bb19, unwind continue];
 19 _30 = &(*_1); | _29 = Core::same_height(move _30, copy _4) -> [return: bb20, unwind continue];
-20 switchInt(move _29) -> [0: bb33, otherwise: bb21];
+20 switchInt(move _29) -> [0: bb34, otherwise: bb21];
 21 _33 = &(((*_1).40: machine::Mine).@MINE@: std::option::Option<message::TimeoutVote>); | _32 = <std::option::Option<TimeoutVote> as Clone>::clone(move _33) -> [return: bb22, unwind continue];
 22 _35 = &((*_1).21: u64); | _34 = {closure@crates/iroha_sumeragi/src/machine/timers.rs:227:21: 227:30} { self: move _35 }; | _31 = std::option::Option::<TimeoutVote>::filter::<{closure@crates/iroha_sumeragi/src/machine/timers.rs:227:21: 227:30}>(move _32, move _34) -> [return: bb23, unwind continue];
-23 _51 = const true; | _37 = &((*_1).33: std::option::Option<u64>); | _40 = copy ((*_1).21: u64); | _39 = std::option::Option::<u64>::Some(move _40); | _38 = &_39; | _36 = <std::option::Option<u64> as PartialEq>::eq(move _37, move _38) -> [return: bb24, unwind: bb43];
+23 _52 = const true; | _37 = &((*_1).33: std::option::Option<u64>); | _40 = copy ((*_1).21: u64); | _39 = std::option::Option::<u64>::Some(move _40); | _38 = &_39; | _36 = <std::option::Option<u64> as PartialEq>::eq(move _37, move _38) -> [return: bb24, unwind: bb44];
 24 switchInt(move _36) -> [0: bb30, otherwise: bb25];
-25 _41 = discriminant(_31); | switchInt(move _41) -> [1: bb26, 0: bb30, otherwise: bb44];
-26 _51 = const false; | _53 = const true; | _42 = move ((_31 as Some).0: message::TimeoutVote); | _44 = &(*_1); | _43 = Core::members_except_me(move _44) -> [return: bb27, unwind: bb40];
-27 _52 = const true; | _46 = move _43; | _53 = const false; | _49 = move _42; | _48 = Box::<TimeoutVote>::new(move _49) -> [return: bb28, unwind: bb38];
-28 _47 = WireMessage::Timeout(move _48); | _52 = const false; | _45 = Core::broadcast(copy _1, move _46, move _47) -> [return: bb29, unwind: bb38];
-29 _52 = const false; | _53 = const false; | goto -> bb30;
-30 _50 = timers::<impl Core>::repush_proposal(copy _1) -> [return: bb31, unwind: bb43];
-31 _54 = discriminant(_31); | switchInt(move _54) -> [1: bb35, 0: bb32, otherwise: bb44];
-32 _51 = const false; | goto -> bb33;
-33 return;
-35 switchInt(copy _51) -> [0: bb32, otherwise: bb36];
-36 drop(((_31 as Some).0: message::TimeoutVote)) -> [return: bb32, unwind continue];
-44 unreachable;
+25 _41 = discriminant(_31); | switchInt(move _41) -> [1: bb26, 0: bb30, otherwise: bb45];
+26 _52 = const false; | _54 = const true; | _42 = move ((_31 as Some).0: message::TimeoutVote); | _44 = &(*_1); | _43 = Core::members_except_me(move _44) -> [return: bb27, unwind: bb41];
+27 _53 = const true; | _46 = move _43; | _54 = const false; | _49 = move _42; | _48 = Box::<TimeoutVote>::new(move _49) -> [return: bb28, unwind: bb39];
+28 _47 = WireMessage::Timeout(move _48); | _53 = const false; | _45 = Core::broadcast(copy _1, move _46, move _47) -> [return: bb29, unwind: bb39];
+29 _53 = const false; | _54 = const false; | goto -> bb30;
+30 _50 = prepare_replay::<impl Core>::replay_prepare(copy _1) -> [return: bb31, unwind: bb44];
+31 _51 = timers::<impl Core>::repush_proposal(copy _1) -> [return: bb32, unwind: bb44];
+32 _55 = discriminant(_31); | switchInt(move _55) -> [1: bb36, 0: bb33, otherwise: bb45];
+33 _52 = const false; | goto -> bb34;
+34 return;
+36 switchInt(copy _52) -> [0: bb33, otherwise: bb37];
+37 drop(((_31 as Some).0: message::TimeoutVote)) -> [return: bb33, unwind continue];
+45 unreachable;
 """,
 }
 
@@ -169,7 +172,7 @@ CLOSURES = {
 }
 
 # Callees between a resend source and its release: none may change `Core.mine`.
-PURE = ("route", "members_except_me", "has_pqc_of_view")
+PURE = ("route", "members_except_me", "has_pqc_of_view", "replay_prepare")
 UNSAFE = view.SIGNER_WRITERS | {"sign_timeout", "on_qc", "on_verified_tc", "commit_height"}
 
 # The leader's proposal re-sends, outside the signer model (no proposal event).

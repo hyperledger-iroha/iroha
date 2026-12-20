@@ -442,6 +442,7 @@ Smart‑contract helpers (Norito)
 - 0xA0 EXECUTE_INSTRUCTION — Args: `r10=&NoritoBytes(InstructionBox)`, `r11=operation_tag` (`1=SubmitBallot;2=SubmitPrivacyZkX509CertificateV1`) → tag 1: 0; tag 2: opaque `PendingAction` ordinal — Gas: G_sci
 - 0xA5 SUBSCRIPTION_BILL — Args: none → 0 — Gas: G_sub_bill
   - Uses trigger metadata `subscription_ref` to locate the subscription NFT, computes charges, updates subscription metadata (including `subscription_invoice`), and reschedules the billing trigger.
+  - The separately selected C10 profile `iroha.ivm.subscription_billing.v1` admits only this syscall followed by halt, with no pointer types. It checks the subscriber, provider, agreed fixed plan and one-shot trigger. The next due date stays on the original cadence across retries. The payment uses the ledger's atomic settlement receipt for that subscription and nominal due date. [Header](../../../specs/ivm_header.md) and [billing rules](../../../specs/subscriptions_api.md) describe the exact admission and retry conditions.
 - 0xA6 SUBSCRIPTION_RECORD_USAGE — Args: none → 0 — Gas: G_sub_usage
   - Parses `SubscriptionUsageDelta` from trigger args, increments usage counters, and updates subscription metadata.
 - 0xA9 CALL_CONTRACT — Args: `r10=&Blob(contract_address), r11=&NoritoBytes(ContractCallBindingV1), r12=argument-table-base, r13=exact-argument-words, r14=result-table-base, r15=exact-result-words` → `caller-owned typed result table; Unit uses one zero word` — Gas: G_call_contract + request bytes + return bytes + child gas
@@ -787,11 +788,11 @@ signed/native registration, a caller-selected subject, an inactive instance and
 an unknown or mismatched tag are refused. The frozen account-controlled
 registration instruction keeps its existing lifecycle-controller rules.
 
-Named-profile artifacts require deployable `CNTR` metadata. The header,
-`CNTR.abi_hash` and on-chain manifest must carry the same exact selected hash;
-generic programs and local test-harness artifacts cannot select this profile.
+The runtime lifecycle profile requires deployable `CNTR` metadata. The header,
+`CNTR.abi_hash` and on-chain manifest must carry the same selected hash.
+Generic programs and local test harnesses cannot select this profile.
 The generated hash table in [`ivm_header.md`](../../../specs/ivm_header.md) lists
-the two distinct definitions. No ABI V2 or node-local policy toggle is introduced.
+the distinct ABI V1 definitions. The execution root selects the active definitions.
 
 ## Restricted generic carrier profile (ABI v1)
 

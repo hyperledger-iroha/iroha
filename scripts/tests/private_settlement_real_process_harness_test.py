@@ -251,7 +251,7 @@ def native_fixture(profile):
     ready = {'process_inventory': inventory(3)}
     stages = (MODULE.runner.benchmark_report.REQUIRED_PRIVATE_STAGES if profile == 'private'
               else ('global_finality', 'end_to_end'))
-    payload = {'stages_ms': {name: 1.0 for name in stages}, 'proof_bytes': int(profile == 'private'),
+    payload = {'stages_ms': {name: (5.5 if name == 'end_to_end' else 1.0) for name in stages}, 'proof_bytes': int(profile == 'private'),
         'receipt_bytes': 1, 'storage_growth_bytes': 0, 'finalized_receipt_observed': True,
         'successful_leg_applications': 3, 'each_leg_applied_exactly_once': True,
         'partial_visible_observations': 0, 'partial_spendable_observations': 0,

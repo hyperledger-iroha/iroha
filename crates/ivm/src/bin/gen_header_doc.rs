@@ -22,7 +22,7 @@ fn render_header_layout_markdown() -> String {
          \x20 - {}..{}: `max_cycles: u64` (little‑endian cycle limit; nonzero)\n\
          \x20 - {}: `abi_version: u8`\n\
          \x20 - {}..{}: `abi_hash: [u8; 32]` (Iroha Hash v1 commitment to the canonical descriptor of the profile)\n\
-         - C10 profiles (`iroha.ivm.runtime_lifecycle.v1`, and C10 ABI V1 when selected explicitly): {} bytes total\n\
+         - C10 profiles use {} bytes, including the explicitly selected C10 ABI V1, runtime lifecycle and subscription billing profiles.\n\
          \x20 - 0..4: magic `IVM\\0`\n\
          \x20 - 4: `version_major: u8`\n\
          \x20 - 5: `version_minor: u8`\n\

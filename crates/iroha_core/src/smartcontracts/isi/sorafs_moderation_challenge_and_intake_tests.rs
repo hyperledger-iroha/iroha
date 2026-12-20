@@ -1,5 +1,4 @@
-fn sccp_retained_challenge_fixture(finalized: bool) -> Fixture {
-    let mut fixture = Fixture::new(1);
+fn sccp_retained_challenge_fixture(mut fixture: Fixture, finalized: bool) -> Fixture {
     let challenger = account(&fixture.outsider);
     fixture
         .run(2_500, |tx| {
@@ -46,7 +45,18 @@ fn sccp_unrelated_moderation_challenge_decode_refusal_defers_full_precheck() {
         isi::{Mint, Register},
         sccp::{escrow::sccp_taira_xor_asset_definition_id, registry::SccpRouteActivationV1},
     };
-    let fixture = sccp_retained_challenge_fixture(false);
+    let network = SccpNetworkV1::EthereumMainnet;
+    // The protocol escrow account must exist before the challenge is raised.
+    let fixture = Fixture::new_with_genesis(1, &policy(), |tx| {
+        test_support::install_value_route(
+            tx,
+            network,
+            1,
+            SccpRouteActivationV1::Bidirectional,
+            100 * test_support::ONE_XOR,
+        );
+    });
+    let fixture = sccp_retained_challenge_fixture(fixture, false);
     let manager = fixture.manager_id();
     let recipient = test_support::authority(72);
     let mut block = fixture.state.block(header(fixture.next_height, 2_600));
@@ -72,14 +82,6 @@ fn sccp_unrelated_moderation_challenge_decode_refusal_defers_full_precheck() {
     )
     .execute(&manager, &mut tx)
     .unwrap();
-    let network = SccpNetworkV1::EthereumMainnet;
-    test_support::install_value_route(
-        &mut tx,
-        network,
-        1,
-        SccpRouteActivationV1::Bidirectional,
-        100 * test_support::ONE_XOR,
-    );
     escrow::lock(
         &mut tx,
         network,
@@ -143,7 +145,7 @@ fn sccp_unrelated_moderation_challenge_decode_refusal_defers_full_precheck() {
 #[test]
 fn sccp_moderation_nested_challenge_case_and_outcome_readers_keep_original_refusal() {
     for stage in 0..3 {
-        let fixture = sccp_retained_challenge_fixture(true);
+        let fixture = sccp_retained_challenge_fixture(Fixture::new(1), true);
         let mut block = fixture
             .state
             .block(header(fixture.next_height, FINALIZE_AT + 1));

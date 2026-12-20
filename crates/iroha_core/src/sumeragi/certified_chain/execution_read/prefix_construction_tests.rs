@@ -165,7 +165,10 @@ fn prefix_physical_refusal_retains_original_charge_and_retries_without_credit() 
     assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
     drop(blocker);
     assert_eq!(pool.reserved_bytes(), floor + layout.size());
-    let read = attempt.advance(view.block_hashes()).unwrap();
+    let read = attempt
+        .advance(view.block_hashes())
+        .unwrap()
+        .expect("H2 authenticates genesis in one step");
     assert!(attempt.is_completed() && attempt.pending.is_none());
     assert_eq!(
         attempt.prefix.as_ref().unwrap().as_slice().as_ptr(),

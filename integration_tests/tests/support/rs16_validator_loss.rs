@@ -1,4 +1,9 @@
 //! Actual voter loss, exact surviving quorum and cold signed-row acquisition across committee sizes.
+#[path = "rs16_paid_push.rs"]
+mod paid_push;
+#[path = "rs16_paid_restart.rs"]
+mod paid_restart;
+
 use super::*;
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
@@ -22,6 +27,12 @@ fn run_with_voter_loss(n: usize) -> Result<()> {
         .with_config_layer(|layer| {
             layer.write(["logger", "format"], "json");
         });
+    let (recipe, receiver) = if n == 4 {
+        let (recipe, receiver) = paid_push::configure(recipe)?;
+        (recipe, Some(receiver))
+    } else {
+        (recipe, None)
+    };
     let Some((network, rt)) =
         sandbox::start_network_blocking_or_skip(recipe, "signed-rs16-voter-loss")?
     else {
@@ -203,6 +214,17 @@ fn run_with_voter_loss(n: usize) -> Result<()> {
             Instant::now() < repair_deadline,
             "returning voter observation exceeded its original deadline"
         );
+        if let Some(receiver) = receiver {
+            paid_restart::exercise(
+                receiver,
+                &network,
+                &rt,
+                &anchor,
+                &certified,
+                fee_policy.fee_asset_id,
+                &mut runs,
+            )?;
+        }
         eprintln!("RS16_VOTER_LOSS committee={n} stopped={f} exact_signers={q} height={target}");
         Ok(())
     })();

@@ -10,6 +10,7 @@ use crate::{
         isi::{
             sccp::test_support::{
                 ONE_XOR, install_outbound_route, outbound_record, outbound_sender, set_xor_balance,
+                with_outbound_record_block,
             },
             triggers::set::SetReadOnly as _,
         },
@@ -49,25 +50,21 @@ fn signer(seed: u8) -> KeyPair {
 /// Run `test` on a post-genesis block where live SCCP accepts an Ethereum record and the
 /// signed authority holds 10 XOR and may register its own triggers.
 fn with_record_fixture(test: impl FnOnce(&mut StateBlock<'_>, &AccountId)) {
-    crate::validation_fee::tests::with_validation_fee_payout_block_at_time(
-        2,
-        2_000,
-        |block, authority, _, _| {
-            assert_eq!(*authority, AccountId::new(signer(55).public_key().clone()));
-            let mut tx = block.transaction_for_callback_testing();
-            tx.world.add_account_permission(
-                authority,
-                iroha_executor_data_model::permission::trigger::CanRegisterTrigger {
-                    authority: authority.clone(),
-                }
-                .into(),
-            );
-            install_outbound_route(&mut tx, 100 * ONE_XOR);
-            set_xor_balance(&mut tx, authority, 10 * ONE_XOR);
-            tx.apply();
-            test(block, authority);
-        },
-    );
+    with_outbound_record_block(|block, authority| {
+        assert_eq!(*authority, AccountId::new(signer(55).public_key().clone()));
+        let mut tx = block.transaction_for_callback_testing();
+        tx.world.add_account_permission(
+            authority,
+            iroha_executor_data_model::permission::trigger::CanRegisterTrigger {
+                authority: authority.clone(),
+            }
+            .into(),
+        );
+        install_outbound_route(&mut tx, 100 * ONE_XOR);
+        set_xor_balance(&mut tx, authority, 10 * ONE_XOR);
+        tx.apply();
+        test(block, authority);
+    });
 }
 
 fn signed(

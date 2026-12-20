@@ -349,11 +349,12 @@ pub struct IvmProfileId {
 
 impl IvmProfileId {
     /// Every host profile this release can select, in a fixed order.
-    pub const IMPLEMENTED: [Self; 4] = [
+    pub const IMPLEMENTED: [Self; 5] = [
         Self::BASELINE_ABI_V1,
         Self::C10_RUNTIME_LIFECYCLE,
         Self::C10_ABI_V1,
         Self::C10_GENERIC_CARRIER,
+        Self::C10_SUBSCRIPTION_BILLING,
     ];
 
     /// The frozen baseline profile: ABI V1 on the baseline engine (ABI hash `9efc1799…`), the
@@ -384,13 +385,20 @@ impl IvmProfileId {
         policy: SyscallPolicy::AbiV1GenericCarrier,
     };
 
+    /// Automatic fixed-price subscription billing on the C10 engine.
+    pub const C10_SUBSCRIPTION_BILLING: Self = Self {
+        engine: IvmEngine::C10,
+        policy: SyscallPolicy::AbiV1SubscriptionBilling,
+    };
+
     /// The implemented profiles of `engine`, in a fixed order.
     #[must_use]
     pub fn of_engine(engine: IvmEngine) -> &'static [Self] {
-        const C10: [IvmProfileId; 3] = [
+        const C10: [IvmProfileId; 4] = [
             IvmProfileId::C10_ABI_V1,
             IvmProfileId::C10_RUNTIME_LIFECYCLE,
             IvmProfileId::C10_GENERIC_CARRIER,
+            IvmProfileId::C10_SUBSCRIPTION_BILLING,
         ];
         const BASELINE: [IvmProfileId; 1] = [IvmProfileId::BASELINE_ABI_V1];
         match engine {
@@ -408,16 +416,16 @@ impl IvmProfileId {
     pub const fn of_policy(policy: SyscallPolicy) -> Self {
         let engine = match policy {
             SyscallPolicy::AbiV1 => IvmEngine::Baseline,
-            SyscallPolicy::AbiV1RuntimeLifecycle | SyscallPolicy::AbiV1GenericCarrier => {
-                IvmEngine::C10
-            }
+            SyscallPolicy::AbiV1RuntimeLifecycle
+            | SyscallPolicy::AbiV1GenericCarrier
+            | SyscallPolicy::AbiV1SubscriptionBilling => IvmEngine::C10,
         };
         Self { engine, policy }
     }
 
     /// The implemented profile of `policy` on `engine`, if that engine implements the policy.
     ///
-    /// C10 implements both named policies (its own ABI V1 surface is
+    /// C10 implements all named policies (its own ABI V1 surface is
     /// [`Self::C10_ABI_V1`]); the baseline engine implements only [`SyscallPolicy::AbiV1`].
     #[must_use]
     pub const fn of_engine_policy(engine: IvmEngine, policy: SyscallPolicy) -> Option<Self> {
@@ -429,7 +437,9 @@ impl IvmProfileId {
             (IvmEngine::Baseline, SyscallPolicy::AbiV1) => Some(Self::BASELINE_ABI_V1),
             (
                 IvmEngine::Baseline,
-                SyscallPolicy::AbiV1RuntimeLifecycle | SyscallPolicy::AbiV1GenericCarrier,
+                SyscallPolicy::AbiV1RuntimeLifecycle
+                | SyscallPolicy::AbiV1GenericCarrier
+                | SyscallPolicy::AbiV1SubscriptionBilling,
             ) => None,
         }
     }
@@ -452,11 +462,13 @@ impl IvmProfileId {
         static ABI_V1: OnceLock<[u8; 32]> = OnceLock::new();
         static RUNTIME_LIFECYCLE: OnceLock<[u8; 32]> = OnceLock::new();
         static GENERIC_CARRIER: OnceLock<[u8; 32]> = OnceLock::new();
+        static SUBSCRIPTION_BILLING: OnceLock<[u8; 32]> = OnceLock::new();
         let cached = match (self.engine, self.policy) {
             (IvmEngine::Baseline, _) => return crate::baseline::abi_hash(),
             (IvmEngine::C10, SyscallPolicy::AbiV1) => &ABI_V1,
             (IvmEngine::C10, SyscallPolicy::AbiV1RuntimeLifecycle) => &RUNTIME_LIFECYCLE,
             (IvmEngine::C10, SyscallPolicy::AbiV1GenericCarrier) => &GENERIC_CARRIER,
+            (IvmEngine::C10, SyscallPolicy::AbiV1SubscriptionBilling) => &SUBSCRIPTION_BILLING,
         };
         *cached.get_or_init(|| crate::syscalls::compute_c10_abi_hash(self.policy))
     }
@@ -849,7 +861,8 @@ mod tests {
                 IvmProfileId::BASELINE_ABI_V1,
                 IvmProfileId::C10_RUNTIME_LIFECYCLE,
                 IvmProfileId::C10_ABI_V1,
-                IvmProfileId::C10_GENERIC_CARRIER
+                IvmProfileId::C10_GENERIC_CARRIER,
+                IvmProfileId::C10_SUBSCRIPTION_BILLING,
             ]
         );
         assert_eq!(
@@ -866,14 +879,20 @@ mod tests {
             &[
                 IvmProfileId::C10_ABI_V1,
                 IvmProfileId::C10_RUNTIME_LIFECYCLE,
-                IvmProfileId::C10_GENERIC_CARRIER
+                IvmProfileId::C10_GENERIC_CARRIER,
+                IvmProfileId::C10_SUBSCRIPTION_BILLING,
             ]
         );
         assert_eq!(
             IvmProfileId::of_engine(IvmEngine::Baseline),
             &[IvmProfileId::BASELINE_ABI_V1]
         );
-        for policy in [SyscallPolicy::AbiV1, SyscallPolicy::AbiV1RuntimeLifecycle] {
+        for policy in [
+            SyscallPolicy::AbiV1,
+            SyscallPolicy::AbiV1RuntimeLifecycle,
+            SyscallPolicy::AbiV1GenericCarrier,
+            SyscallPolicy::AbiV1SubscriptionBilling,
+        ] {
             let profile = IvmProfileId::of_policy(policy);
             assert_eq!(profile, IvmProfileId::from(policy));
             assert_eq!(profile.policy(), policy);

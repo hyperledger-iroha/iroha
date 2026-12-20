@@ -164,9 +164,22 @@ fn wallet_authorizes_the_debit_principal_and_only_the_designated_fee_note() -> R
     let network = iroha_data_model::NetworkId::from_genesis_hash(
         HashOf::<BlockHeader>::from_untyped_unchecked(hash(0xF8)),
     );
-    let governed = governed_legs(&measurement_routes_v1(3)?, 301, 401)?;
+    // Account tickets bind the complete cohort, including the ordered routes.
+    let routes = measurement_routes_v1(3)?;
+    let assets = (0..routes.len())
+        .map(cbdc_asset_definition_id)
+        .collect::<Vec<_>>();
+    let pools = private_settlement_account_pools_v1(network, &routes, &assets)?;
+    let governed = governed_legs_for_pools(&routes, 301, 401, Some(&assets), Some(&pools))?;
     let data: Vec<_> = (0..3).map(default_private_settlement_leg_data).collect();
     let plan = Payment::new(network, &governed, &data)?;
+    let mut misplaced = pools;
+    misplaced.swap(0, 1);
+    assert_eq!(
+        plan.batch
+            .authorization_for_pools(routes.into_iter().zip(misplaced)),
+        Err(PrivateSettlementAccountTicketErrorV1)
+    );
     let intent = proof_manifest(network, 302, 400, &governed)?.proof_intent();
     for (i, leg) in plan.legs.iter().enumerate() {
         let funding = leg.wallet_funding();
@@ -531,7 +544,9 @@ fn run_account_payment() -> Result<()> {
                 &network,
                 &runtime,
                 height,
-                FinalityObservationV1::LiveTransport,
+                FinalityObservationV1::LiveTransport(
+                    (height == applied.receipt.finalized_height).then_some(&applied.fees),
+                ),
                 None,
             )?;
             ensure!(finality.observations == 16);

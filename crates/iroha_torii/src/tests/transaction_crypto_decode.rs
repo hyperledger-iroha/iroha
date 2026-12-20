@@ -8,20 +8,30 @@ use axum::{
 };
 use iroha_crypto::{Algorithm, CryptoOperation, PublicKey, UnsupportedImplementation};
 use iroha_data_model::{
-    Level,
-    isi::Log,
+    account::{Account, AccountController},
+    isi::{InstructionBox, Register, frame_instruction_payload, framed_instruction_payload},
     transaction::{
         FeePaymentIntent, SignedTransaction, TransactionBuilder, TransactionEntrypoint,
         signed::TransactionSignatureError,
     },
 };
-use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use iroha_version::codec::{DecodeVersioned, EncodeVersioned};
 use norito::{codec::Encode as _, core as ncore};
 
 use crate::utils::extractors::{JsonOrNoritoVersioned, SupportsVersionedJsonDecode};
 
 const GOST: Algorithm = Algorithm::Gost3410_2012_256ParamSetA;
+
+// The account ID commits to the controller and the authority witness carries
+// unparsed bytes. Bob's explicit controller supplies one typed PublicKey while
+// the existing JSON witness checks still exercise Alice's own signing material.
+fn registration() -> InstructionBox {
+    Register::account(Account::new((*BOB_ID).clone()).with_controller(Some(
+        AccountController::single(BOB_KEYPAIR.public_key().clone()),
+    )))
+    .into()
+}
 
 fn signed_fixture() -> SignedTransaction {
     TransactionBuilder::new(
@@ -31,14 +41,14 @@ fn signed_fixture() -> SignedTransaction {
         (*ALICE_ID).clone(),
         FeePaymentIntent::authority(Vec::new(), None),
     )
-    .with_instructions([Log::new(Level::INFO, "parser readiness".to_owned())])
+    .with_instructions([registration()])
     .sign(ALICE_KEYPAIR.private_key())
 }
 
 fn retag_versioned_key(original: &[u8], tag: u8) -> Vec<u8> {
     assert_eq!(original[0], 1, "declared fixed-V1 transaction layout");
     let flags = ncore::default_encode_flags();
-    let key = ALICE_KEYPAIR.public_key();
+    let key = BOB_KEYPAIR.public_key();
     let encoded_key = key.encode();
     let (_, key_payload) = key.try_to_bytes().unwrap();
     let mut algorithm_offset = None;
@@ -48,19 +58,43 @@ fn retag_versioned_key(original: &[u8], tag: u8) -> Vec<u8> {
     })
     .unwrap();
     let algorithm_offset = algorithm_offset.unwrap();
-    let matches = original[1..]
+    // The V1 transaction is bare after its version byte. Its registered
+    // instruction has its own Norito frame. Re-encode that frame so the
+    // controller parser sees the intended tag under a valid checksum.
+    let instruction = registration();
+    let (wire_id, frame) = framed_instruction_payload(&instruction).unwrap();
+    let view = ncore::from_bytes_view(&frame).unwrap();
+    assert_eq!(view.flags(), flags);
+    assert_eq!(
+        original[1..]
+            .windows(encoded_key.len())
+            .filter(|bytes| *bytes == encoded_key)
+            .count(),
+        1,
+        "one typed key in the transaction"
+    );
+    let mut payload = view.as_bytes().to_vec();
+    let matches = payload
         .windows(encoded_key.len())
         .enumerate()
         .filter_map(|(offset, bytes)| (bytes == encoded_key).then_some(offset))
         .collect::<Vec<_>>();
-    assert_eq!(matches.len(), 1, "fixture contains the one authority key");
-    let mut payload = original[1..].to_vec();
+    assert_eq!(matches.len(), 1, "one typed controller key");
     payload[matches[0] + algorithm_offset] = tag;
-    // Version 1 fixes the bare layout; there is no nested frame to guess or
-    // checksum to repair. The absent parser is reached before key validation;
-    // this fixture does not claim its retagged key or signature is valid.
-    let mut wire = vec![original[0]];
-    wire.extend(payload);
+    let replacement = frame_instruction_payload(wire_id, &payload).unwrap();
+    assert_eq!(replacement.len(), frame.len());
+    assert_eq!(
+        ncore::from_bytes_view(&replacement).unwrap().as_bytes(),
+        payload
+    );
+    let mut wire = original.to_vec();
+    let mut offsets = original[1..]
+        .windows(frame.len())
+        .enumerate()
+        .filter_map(|(index, bytes)| (bytes == frame).then_some(index + 1));
+    let offset = offsets.next().expect("registration frame");
+    assert!(offsets.next().is_none(), "one registration frame");
+    wire[offset..offset + frame.len()].copy_from_slice(&replacement);
     wire
 }
 
@@ -78,6 +112,12 @@ fn assert_retagged_key_error<T: DecodeVersioned>(wire: &[u8]) {
             matches!(error, norito::Error::UnsupportedFeature(name) if name == GOST.as_static_str())
         );
     } else {
+        assert!(matches!(
+            &error,
+            norito::Error::InvalidValue {
+                context: "public key"
+            }
+        ));
         assert!(!matches!(error, norito::Error::UnsupportedFeature(_)));
         assert!(iroha_core::execution_attempt::crypto_public_key_decode_deferred(&error).is_none());
     }

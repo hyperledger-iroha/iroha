@@ -1,8 +1,8 @@
 //! Signed adversarial genesis fixtures whose retained outputs cannot authorize invalid inputs.
 
-use std::{borrow::Cow, time::Duration};
+use std::borrow::Cow;
 
-use eyre::{Result, ensure};
+use eyre::{Result, WrapErr as _, ensure};
 use futures_util::future::try_join_all;
 use integration_tests::sandbox::SerializedNetwork;
 use iroha_config_base::toml::WriteExt as _;
@@ -20,7 +20,6 @@ pub(super) async fn assert_rejected_by_all_peers(
     placeholder: &InstructionBox,
     invalid_instruction: InstructionBox,
     expected_cause: &str,
-    startup_timeout: Duration,
 ) -> Result<()> {
     let original = network.genesis();
     let invalid = replace_instruction(&original, placeholder, invalid_instruction)?;
@@ -39,6 +38,7 @@ pub(super) async fn assert_rejected_by_all_peers(
         norito::literal::format("hash", &invalid.0.hash().to_string().to_ascii_uppercase()),
     );
     assert_eq!(network.peers().len(), 4);
+    // Subscribe before polling any start so even an immediate refusal is observed.
     let exits = network
         .peers()
         .iter()
@@ -49,8 +49,8 @@ pub(super) async fn assert_rejected_by_all_peers(
                     match events.recv().await? {
                         PeerLifecycleEvent::Terminated { status } => {
                             ensure!(
-                                !status.success(),
-                                "invalid genesis must exit unsuccessfully"
+                                !status.success() && status.code().is_some(),
+                                "invalid genesis must exit with a nonzero code, got {status}"
                             );
                             return Ok::<_, eyre::Report>(());
                         }
@@ -66,19 +66,22 @@ pub(super) async fn assert_rejected_by_all_peers(
             }
         })
         .collect::<Vec<_>>();
+    // Use the harness's shared bootstrap budget for concurrent starts and exits.
+    let starts = network.peers().iter().map(|peer| {
+        peer.start(
+            network
+                .config_layers_for_peer(peer)
+                .chain(std::iter::once(Cow::Borrowed(&override_layer))),
+            Some(&invalid),
+        )
+    });
+    let startup_timeout = network.peer_startup_timeout();
     tokio::time::timeout(startup_timeout, async {
-        for peer in network.peers() {
-            peer.start(
-                network
-                    .config_layers_for_peer(peer)
-                    .chain(std::iter::once(Cow::Borrowed(&override_layer))),
-                Some(&invalid),
-            )
-            .await?;
-        }
+        try_join_all(starts).await?;
         try_join_all(exits).await
     })
-    .await??;
+    .await
+    .wrap_err_with(|| format!("validators did not reject genesis within {startup_timeout:?}"))??;
     for peer in network.peers() {
         let stderr_path = peer
             .latest_stderr_log_path()
