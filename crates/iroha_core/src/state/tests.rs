@@ -1537,6 +1537,7 @@ state_test! { sync trigger_batch_contract_calls_advance_nft_sequence
         events::execute_trigger::ExecuteTriggerEvent,
         transaction::{ExecutableBatchItem, executable::ContractInvocation},
     };
+    use iroha_test_samples::ALICE_KEYPAIR;
     let_row! { (program, manifest) = kotodama_lang::compiler::Compiler::new() .compile_source_with_manifest( r"
 seiyaku SequentialNfts { permission CanInvokeContractEntrypoint;
   kotoage fn run() authorize(CanInvokeContractEntrypoint) {
@@ -1564,6 +1565,19 @@ ledger::nft::create_for_all_users();
     state_transaction.world.domains.insert(
         iroha_genesis::GENESIS_DOMAIN_ID.clone(),
         Domain::new(iroha_genesis::GENESIS_DOMAIN_ID.clone()).build(&contract_authority),
+    );
+    let artifact = iroha_data_model::smart_contract::ContractArtifactId::new(DataSpaceId::UNIVERSAL, code_hash);
+    state_transaction.world.contract_code.insert(artifact, program);
+    state_transaction.world.contract_manifests.insert(artifact, manifest.try_signed(manifest_signing.context(), manifest_signing.max_frame_bytes(), &ALICE_KEYPAIR).expect("sign bounded fixture manifest"));
+    // The contract lifecycle creates the protocol account and its reverse binding.
+    state_transaction.world.bind_active_contract_subject_for_testing(
+        contract_address.clone(),
+        code_hash,
+    );
+    assert!(state_transaction.world.accounts.get(&contract_authority).is_some());
+    assert_eq!(
+        state_transaction.world.contract_subject_addresses.get(&contract_authority),
+        Some(&contract_address)
     );
     let_row! { entrypoint_permission: Permission = iroha_executor_data_model::permission::smart_contract::CanUseContractPermission {
         contract: contract_address.clone(), permission: "CanInvokeContractEntrypoint".parse().expect("valid contract permission name"),
