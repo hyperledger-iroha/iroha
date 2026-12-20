@@ -251,11 +251,12 @@ mod tests {
     }
 
     fn rows() -> String {
-        SIGNATURES
-            .iter()
-            .enumerate()
-            .map(|(i, signature)| format!("{} {MARKER} {MANIFEST} {signature}\n", i + 1))
-            .collect()
+        use std::fmt::Write as _;
+        let mut rows = String::new();
+        for (i, signature) in SIGNATURES.iter().enumerate() {
+            writeln!(rows, "{} {MARKER} {MANIFEST} {signature}", i + 1).unwrap();
+        }
+        rows
     }
 
     #[test]

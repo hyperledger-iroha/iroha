@@ -16,6 +16,7 @@ workspace = true
 iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
 iroha_crypto = { workspace = true, default-features = false }
 iroha_primitives = { workspace = true }
+iroha_sccp = { workspace = true }
 iroha_sumeragi = { workspace = true }
 hex = { workspace = true }
 norito = { workspace = true, default-features = false, features = ["base-codec"] }

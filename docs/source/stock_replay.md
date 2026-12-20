@@ -287,6 +287,76 @@ call `BpngCheckpoint::reconcile` with independent reads of its rows and
 controllers before allowing any new transaction. The staged rows cannot
 serve as that read-back.
 
+For the retained Taira backups at 22,397 and 22,411, use
+`PublishedTairaCut::stage_bpng_recovery`. These cuts additionally bind the
+signed 19-alias authority manifest, all 899 BPNG and MiBank alias bindings,
+the definition owner, supply, all nine Global balances and the entire
+164-row wallet inventory. The immutable registration and installation come
+from the original successful instructions at 47 and 48. The holder comparison
+uses exact integer hundredths and the full canonical predecessor literals.
+The operator produced the aggregate pins on both retained snapshot payloads.
+No per-account balances or wallet data belong in the repository.
+
+### Reconstruct the two closed Taira Parliament decisions
+
+Run the [historical verifier](../../scripts/taira_parliament_archive/README.md)
+with `--emit-proposals` on the original finality frames and the three private
+lookup responses. Run the [TON suffix check](../../scripts/taira_sccp_suffix/README.md)
+on the original blocks from 21,669 through 22,412. Retain the signed finality
+evidence. The importer below checks the resulting fixed commitments independently
+and does not perform the genesis-to-tip quorum walk.
+
+```sh
+cargo run --locked -p iroha_adoption_import --bin taira-replay-parliament -- \
+  "$EVIDENCE" "$TIP_DIRECTORY"
+python3.11 -IB scripts/taira_parliament_archive/check_import.py \
+  "$CARGO_TARGET_DIR/debug/taira-replay-parliament" "$EVIDENCE" "$TIP_DIRECTORY"
+```
+
+Set `CARGO_TARGET_DIR` to the build directory. The second command checks that
+the importer rejects alterations and truncations of every input in private
+temporary copies. Both input directories must be absolute, canonical and mode 0700. Supply regular
+single-link files of mode 0600. The first contains `plan.bin`,
+`proposal-18071.bin`, `proposal-21669.bin`, `rows.norito`, `sccp.norito`
+and `destination.norito`. The second holds `immutable.norito`, the proof
+of the original registration and installation at 22,412, plus `tip.norito`, the separate
+24-position response at 22,412. It combines the 17 Parliament selectors
+with the seven effective SCCP keys, including the correctly encoded
+destination. The only changed selected value must be the light-client
+state independently predicted by the suffix check. Compare each batch with
+its own certified execution root. The 22,411 published snapshot uses the
+distinct parent root committed at 22,412.
+
+For the continuation through 22,415, authenticate the original signed
+decisions and feed the importer the three additional private directories
+in order. Each contains the same two sets of selectors as at 22,412. The
+importer binds the original frames and verifies the witnesses against the
+execution roots. It checks that exactly the TON client changed at each step
+and that its bytes match the independently replayed suffix.
+
+```sh
+python3.11 -IB scripts/taira_parliament_archive/check_successor.py \
+  --rustc "$RUSTC" --debug "$RETAINED_DEBUG" --history "$TIP_ARCHIVE" \
+  --parent "$ORIGINAL_22412" --head "$ORIGINAL_22413" \
+  --following "$ORIGINAL_22414" --following "$ORIGINAL_22415" --test
+python3.11 -IB scripts/taira_parliament_archive/check_import.py \
+  "$CARGO_TARGET_DIR/debug/taira-replay-parliament" "$EVIDENCE" "$TIP_DIRECTORY" \
+  "$PROOFS_22413" "$PROOFS_22414" "$PROOFS_22415"
+```
+
+The signed parent at 22,414 commits to the published World at 22,413.
+Use that root when comparing a restored backup at 22,413. Keep the directory
+of original signed proofs separate from the converted archive.
+
+Call `ArchivedExecution::reconcile` on an independent scan of the original
+and restored historical tables at the same verified published cut. The
+complete scan must contain exactly two attempts, two boards, ten registration
+rows and no due entries. Never populate this scan from the lookup replies.
+Keep the archived three-field purpose out of current governance dispatch.
+The replay checks two enacted outcomes. It cannot qualify the original
+purpose policy, TON V2 consensus rules, a successor World, a voting handoff
+or a payment. Remove these offline readers after adoption.
+
 See [account cutover](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
 and [running network adoption](../../specs/live_runtime_upgrades.md#13-adopting-a-running-network).
 

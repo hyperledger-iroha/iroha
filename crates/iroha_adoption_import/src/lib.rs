@@ -4,7 +4,8 @@
 //! KAGEMUSHA ledger originals at its own independently certified checkpoint.
 //! The separate `taira-proof-export` binary converts the predecessor BLS
 //! certificate container into untrusted, current-format proof files. It never
-//! authorizes a checkpoint. Remove both Taira tools after adoption.
+//! authorizes a checkpoint. [`taira_parliament`] checks only the two exact
+//! completed historical decisions. Remove the Taira tools after adoption.
 //!
 //! Minamoto retains XOR balances and SORA 2 claim rights.
 //! See `specs/account_id_commitment.md` sections 9.3.2 through 9.3.6.
@@ -69,6 +70,8 @@ use self::predecessor::{
 pub mod bpng;
 pub mod predecessor;
 pub mod sora2_claim;
+pub mod taira_parliament;
+mod taira_proofs;
 pub mod xor_balances;
 pub mod xor_checkpoint;
 

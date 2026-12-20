@@ -10,6 +10,10 @@
 //! KAGEMUSHA records include signed originals, historical credentials and permanent
 //! replay indexes. Compare their exact bytes under the original keys. A release
 //! changing that layout needs separate authorization and evidence.
+//!
+//! For the two retained recovery cuts use [`PublishedTairaCut::stage_bpng_recovery`].
+//! Both generic entry points also enforce the signed authority and wallet pins
+//! at those cuts. Neither the counts nor the pins authenticate a caller's World.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,7 +30,9 @@ use thiserror::Error;
 use crate::{AccountTable, decode_retired_literal, rekey_controller_id, retired_controller};
 
 mod import;
+mod recovery;
 pub use import::{BpngImport, PublishedTairaCut};
+pub use recovery::verify_immutable_wallet_records;
 
 // Public identities of the 2026-10-22 Taira deployment, independent of either snapshot.
 const PREFIX: u16 = 369;
@@ -216,6 +222,8 @@ impl BpngCheckpoint {
     ///
     /// Rejects a foreign cut, an incomplete manifest, any unproved account or
     /// duplicate key, invalid precision, supply drift or absent wallet registration.
+    /// At the retained recovery cuts the projection must also match the original
+    /// public bindings, coverage and complete wallet inventory.
     pub fn prepare(
         anchor: &TairaCheckpoint,
         accounts: &AccountTable,
@@ -235,6 +243,10 @@ impl BpngCheckpoint {
     ) -> Result<Self, BpngError> {
         anchor.check_identity()?;
         let mut pins = authority_pins(authorities)?;
+        let recovery_cut = recovery::selected(anchor)?;
+        if recovery_cut {
+            recovery::check(authorities, registration, source)?;
+        }
         for (alias, retired) in &source.aliases {
             if pins
                 .remove(alias.as_str())
@@ -260,6 +272,9 @@ impl BpngCheckpoint {
             controllers.insert(id, controller);
             Ok(id)
         })?;
+        if recovery_cut {
+            recovery::check_accounts(source)?;
+        }
         expected.controllers = controllers;
         let (kind, scheme, asset, entry) = registration.components();
         if kind != 1

@@ -78,6 +78,33 @@ pub struct BpngImport {
 }
 
 impl PublishedTairaCut {
+    /// Borrow the independently published predecessor identity for other
+    /// projections that must be checked at the same authenticated cut.
+    pub(crate) fn anchor(&self) -> &TairaCheckpoint {
+        &self.0
+    }
+
+    /// Stage the BPNG projection from one of the two retained Taira backups.
+    /// Select the immutable registration from the authenticated public originals.
+    /// The predecessor reader still has to authenticate the complete World, and
+    /// an independent installed reader must pass [`BpngCheckpoint::reconcile`].
+    ///
+    /// # Errors
+    ///
+    /// Reject any other checkpoint, changed public originals, incomplete donor
+    /// coverage or failure of [`Self::stage_bpng`].
+    pub fn stage_bpng_recovery(
+        &self,
+        accounts: &AccountTable,
+        authorities: &[(&str, &str)],
+        source: BpngState<Vec<u8>>,
+    ) -> Result<BpngImport, BpngError> {
+        if !recovery::selected(self.anchor())? {
+            return Err(BpngError::Checkpoint);
+        }
+        self.stage_bpng(accounts, authorities, recovery::registration_key()?, source)
+    }
+
     /// Convert a projection from a separately authenticated predecessor World.
     /// Resolve all subjects and verify the entire projection before exposing
     /// any rows to the writer. Keep signed wallet originals under their old keys.

@@ -388,3 +388,68 @@ fn runtime_pins_preflight_checks_route_network_and_authority_controllers() {
     pins[0] = pins[1];
     assert_eq!(check(&route, PREFIX, &pins), Err(BpngError::Authority));
 }
+
+#[test]
+fn recovery_rejects_a_generic_published_checkpoint() {
+    let cut = check_cut(&original_cut(), &proof(3)).unwrap();
+    let rows = inventory();
+    let authorities: Vec<_> = rows
+        .authorities
+        .iter()
+        .map(|(a, id)| (*a, id.as_str()))
+        .collect();
+    assert_eq!(
+        cut.stage_bpng_recovery(&rows.accounts, &authorities, rows.source)
+            .err(),
+        Some(BpngError::Checkpoint)
+    );
+}
+
+#[test]
+fn recovery_binds_both_cuts_even_for_generic_preparation() {
+    for (height, block, root) in [
+        (
+            22_397,
+            "748b57ff4d03e11b00c5f345fe09550c32651eeb50d322dedd662834734c1239",
+            "5704444c9bb4c97dadd4f3f4ba81ec5f4d5abb121d3c632fefd05cf693344722",
+        ),
+        (
+            22_411,
+            "f8368f116da0a56f404a7252cd5590a3d43383c3d864c7c7fc2001cbaacf0dc7",
+            "5bfb8016b5a44164e2f499f88000f87226226e7dc2573b09b83b1e8f44823bb8",
+        ),
+    ] {
+        let mut rows = inventory();
+        assert_eq!(recovery::selected(&rows.anchor), Ok(false));
+        rows.anchor.height = height;
+        rows.anchor.block_hash = pin(block);
+        rows.anchor.world_root = pin(root);
+        rows.source.predecessor = rows.anchor.clone();
+        assert_eq!(recovery::selected(&rows.anchor), Ok(true));
+        assert_eq!(
+            recovery::check_accounts(&rows.source),
+            Err(BpngError::Authority)
+        );
+
+        // Generic preparation without the recovery check would accept these
+        // internally consistent but unrelated, disposable controllers.
+        assert_eq!(rows.prepare().err(), Some(BpngError::Authority));
+        for n in 19..899 {
+            rows.source
+                .aliases
+                .push((format!("more-{n}@bpng"), rows.source.owner.clone()));
+        }
+        assert_eq!(rows.prepare().err(), Some(BpngError::Authority));
+
+        rows.anchor.world_root[0] ^= 1;
+        assert_eq!(recovery::selected(&rows.anchor), Err(BpngError::Checkpoint));
+        rows.anchor.world_root = pin(root);
+        rows.anchor.block_hash[0] ^= 1;
+        assert_eq!(recovery::selected(&rows.anchor), Err(BpngError::Checkpoint));
+        rows.anchor.height -= 1;
+        assert_eq!(recovery::selected(&rows.anchor), Err(BpngError::Checkpoint));
+        rows.anchor.block_hash = pin(block);
+        rows.anchor.world_root[0] ^= 1;
+        assert_eq!(recovery::selected(&rows.anchor), Err(BpngError::Checkpoint));
+    }
+}

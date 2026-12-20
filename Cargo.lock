@@ -4231,6 +4231,7 @@ dependencies = [
  "iroha_crypto",
  "iroha_data_model",
  "iroha_primitives",
+ "iroha_sccp",
  "iroha_sumeragi",
  "norito",
  "sha2 0.11.1",
