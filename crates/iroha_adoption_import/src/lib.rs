@@ -2,7 +2,9 @@
 //!
 //! The `taira-proof-export` binary converts the predecessor BLS
 //! certificate container into untrusted, current-format proof files. It never
-//! authorizes a checkpoint. Remove the Taira tools after adoption.
+//! authorizes a checkpoint. [`taira_parliament`] checks two archived decisions,
+//! their SCCP effects and the original wallet records. Remove the Taira tools
+//! after adoption.
 //!
 //! Minamoto retains XOR balances and SORA 2 claim rights.
 //! See `specs/account_id_commitment.md` sections 9.3.2 through 9.3.6.
@@ -65,8 +67,11 @@ use self::predecessor::{
     predecessor_i105, predecessor_id_bytes, predecessor_non_signing_key,
 };
 
+pub mod issued_assets;
 pub mod predecessor;
+pub mod retained_history;
 pub mod sora2_claim;
+pub mod taira_parliament;
 pub mod xor_balances;
 pub mod xor_checkpoint;
 

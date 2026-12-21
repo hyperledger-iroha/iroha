@@ -57,6 +57,85 @@ fn pinned_original_verifies_signer_configuration_and_rejects_gaps() {
 }
 
 #[test]
+fn source_anchor_binds_verified_archive_edge_and_finalizing_committee() {
+    let genesis = proof(1);
+    let origin = TairaOriginV1::authenticate(&genesis).unwrap();
+    let mut history = origin.clone().into_history();
+    let mut reference = origin.into_history();
+    for height in [2, 3] {
+        let edge = proof(height);
+        // The proof, rather than a deserializable assertion of the result,
+        // is what a receiver must transport and authenticate again.
+        let bytes = norito::encode_canonical(&edge).unwrap();
+        let decoded: SumeragiFinalityProof = norito::decode_canonical_with_limits(
+            &bytes,
+            norito::canonical_decode_limits(bytes.len()),
+        )
+        .unwrap();
+        assert_eq!(edge, decoded);
+        let anchor = history.advance_with_source_anchor(&decoded).unwrap();
+        let commitment = reference.advance_with_commitment(&edge).unwrap();
+        assert_eq!(anchor.commitment(), &commitment);
+        assert_eq!(
+            anchor.network_id(),
+            NetworkId::from_genesis_hash(genesis.block_header.hash())
+        );
+        assert_eq!(anchor.genesis_hash(), genesis.block_header.hash());
+        assert_eq!(anchor.header(), edge.block_header);
+        assert_eq!(
+            anchor.header().prev_block_hash(),
+            Some(proof(height - 1).block_header.hash())
+        );
+        assert_eq!(anchor.block_hash(), edge.block_header.hash());
+        assert_eq!(
+            (anchor.height(), anchor.core_hash(), anchor.result()),
+            reference.tip()
+        );
+        assert_eq!(history.tip(), reference.tip());
+        assert_eq!(anchor.committee().len(), edge.committee.len());
+        for (member, signer) in anchor.committee().iter().zip(&edge.committee) {
+            assert_eq!(member.validator.public_key(), &signer.public_key);
+            assert_eq!(member.proof_of_possession, signer.proof_of_possession);
+            assert_eq!(
+                signer.public_key.try_algorithm().unwrap(),
+                Algorithm::BlsNormal
+            );
+        }
+        let execution = &commitment.execution;
+        assert_eq!(
+            anchor.parent_world_state_root(),
+            execution.parent_world_state_root
+        );
+        assert_eq!(anchor.world_state_root(), execution.world_state_root);
+        assert_eq!(anchor.parent_state_root(), execution.parent_state_root);
+        assert_eq!(anchor.post_state_root(), execution.post_state_root);
+    }
+}
+
+#[test]
+fn source_anchor_rejects_genesis_gaps_wrong_roster_and_replayed_edge_without_advancing() {
+    let mut history = TairaOriginV1::authenticate(&proof(1))
+        .unwrap()
+        .into_history();
+    let initial = history.tip();
+    let mut swapped = proof(2);
+    swapped.committee.swap(0, 1);
+    let mut missing_pop = proof(2);
+    missing_pop.committee[0].proof_of_possession.clear();
+    let mut corrupt = proof(2);
+    *corrupt.block_wire.last_mut().unwrap() ^= 1;
+    for refused in [proof(1), proof(3), swapped, missing_pop, corrupt] {
+        assert!(history.advance_with_source_anchor(&refused).is_err());
+        assert_eq!(history.tip(), initial);
+    }
+    history.advance_with_source_anchor(&proof(2)).unwrap();
+    let accepted = history.tip();
+    assert!(history.advance_with_source_anchor(&proof(2)).is_err());
+    assert_eq!(history.tip(), accepted);
+    history.advance(&proof(3)).unwrap();
+}
+
+#[test]
 fn archive_never_yields_a_stock_authorization() {
     let first = proof(1);
     let mut roster = first.committee.clone();

@@ -249,7 +249,7 @@ fn export(out: &Path, ranges: &[Range]) -> Result<()> {
     let parent = out
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
+        .unwrap_or_else(|| Path::new("."))
         .canonicalize()?;
     let mut previous = 0;
     for range in ranges {

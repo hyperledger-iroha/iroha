@@ -8856,7 +8856,7 @@ fn run_main_with_config_guard(
         if args.startup.rehearse_taira_keyed_state {
             return replay_check::run_check_keyed_state_rehearsal(&config);
         }
-        return replay_check::run_check_replay(&config, pq_runtime.is_some());
+        return replay_check::run_check_replay(&config, pq_runtime.is_some(), build);
     }
     if args.startup.check_config {
         let validated_genesis = validate_config_and_genesis_for_check(

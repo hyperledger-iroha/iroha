@@ -52,6 +52,38 @@ async function inspect(fetchImpl = async (_url, init) => new Response(JSON.strin
   return new browser.ToriiBrowserClient(BASE, { networkId: NETWORK, fetchImpl }).inspectAccountIdentity(ACCOUNT_ID);
 }
 
+test("Torii inspection binds the ML-DSA-65 testnet literal, prefix, bytes and class to one response", async () => {
+  const vectors = JSON.parse(readFileSync(new URL("../../../fixtures/account/id_commitment_vectors.json", import.meta.url)));
+  const id = vectors.positive.find(row => row.name === "single-ml-dsa-65");
+  const literal = id.i105.test;
+  const check = (accountId, change = {}) => new browser.ToriiBrowserClient(BASE, {
+    networkId: NETWORK, networkPrefix: 369,
+    async fetchImpl(_url, init) {
+      return Response.json({
+        ...JSON.parse(init.body), account_id_hex: id.canonical_hex, kind: "single_key",
+        curve_id: 2, algorithm: "ml-dsa", controller: { status: "absent" }, ...change,
+      });
+    },
+  }).inspectAccountIdentity(accountId);
+  for (const vector of vectors.positive) {
+    const inspected = await check(vector.i105.test, {
+      account_id_hex: vector.canonical_hex,
+      kind: vector.class === "single" ? "single_key" : vector.class,
+      curve_id: vector.controller?.curve_id ?? null,
+      algorithm: vector.controller?.algorithm ?? null,
+    });
+    assert.equal(inspected.accountId, vector.i105.test);
+  }
+  await assert.rejects(check(id.i105.sora));
+  await assert.rejects(check("driver@alias"));
+  for (const change of [
+    { account_id_hex: "0x0402" },
+    { account_id_hex: id.canonical_hex.slice(0, -2) + "00" },
+    { kind: "protocol", curve_id: null, algorithm: null },
+    { curve_id: 1, algorithm: "ed25519" },
+  ]) await assert.rejects(check(literal, change));
+});
+
 test("browser keeps native admission mandatory and authenticates reads with exact native-inspected identity", async () => {
   assert.ok(Object.keys(bundle.metafile.inputs).some((path) => /native\.browser\.js$/u.test(path)));
   assert.throws(() => browser.AccountAddress.fromI105(ACCOUNT_ID), {

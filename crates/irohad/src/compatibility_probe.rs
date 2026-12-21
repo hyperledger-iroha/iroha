@@ -43,7 +43,8 @@ pub struct NodeConfigIdentityV1 {
     pub node_fingerprint: String,
     /// Native fingerprint of the effective local/driver settings and retired keys.
     pub node_config_fingerprint: String,
-    /// Ready committee size obtained from the executed genesis schedule.
+    /// First ready committee of the inspected startup schedule (genesis for
+    /// a config check, or the authenticated restart window for a replay).
     pub initial_committee_size: u64,
     /// Network identity authenticated by original signed genesis execution.
     pub network_id: NetworkId,
@@ -108,7 +109,7 @@ pub struct StorageCheckReportV1 {
     pub tip_hash: Option<String>,
 }
 
-fn hex_hash(hash: impl Into<Hash>) -> String {
+pub(super) fn hex_hash(hash: impl Into<Hash>) -> String {
     let hash: Hash = hash.into();
     let bytes: &[u8; Hash::LENGTH] = hash.as_ref();
     hex::encode(bytes)
@@ -231,7 +232,9 @@ struct KuraTipV1 {
 /// store a running node owns), validates the durable commit marker and maps the hash journal
 /// read-only without repairing, creating or publishing anything. Every retained block body up to
 /// the tip is then decoded with this build's decoder and checked against the hash journal and its
-/// parent.
+/// parent. For an adopted Taira store the strict audit runs on a temporary
+/// copy, authenticating the staged predecessor chain and its encoding boundary
+/// before decoding the current suffix. It never executes the predecessor.
 ///
 /// A snapshot is authenticated only by its certified successor and the certified chain below it,
 /// which a read-only store cannot be restored against, so `--check-replay` checks snapshot
@@ -256,7 +259,30 @@ pub fn check_storage(config: &Config) -> Result<StorageCheckReportV1, String> {
         Ok(_) => {
             let kura = open_kura_read_only(config)?;
             let tip = durable_tip(&kura)?;
-            verify_retained_bodies(&store_root, &kura, tip.height)?;
+            if let Some(history) = crate::replay_check::commissioned_history(config)
+                .map_err(|error| format!("cannot authenticate predecessor archive: {error:?}"))?
+            {
+                let copy = iroha_core::sumeragi::node::replay_check::copy_store_with_history(
+                    &kura,
+                    &config.kura,
+                    &config.nexus.lane_config,
+                    &config.nexus.configured_lane_catalog,
+                    Some(history),
+                    &mut |_| {},
+                )
+                .map_err(|error| format!("cannot audit copied predecessor store: {error}"))?;
+                let copied = durable_tip(&copy)?;
+                if copy.taira_origin().is_none()
+                    || copied.height != tip.height
+                    || copied.hash != tip.hash
+                {
+                    return Err(
+                        "audited predecessor copy differs from the original durable tip".into(),
+                    );
+                }
+            } else {
+                verify_retained_bodies(&store_root, &kura, tip.height)?;
+            }
             tip
         }
     };

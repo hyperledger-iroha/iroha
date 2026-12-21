@@ -219,7 +219,8 @@ impl Operation for PricedUploadV1 {
     ) -> Result<Self::Response, Response> {
         new_work(&view, height, account, &self.intent.material)?;
         // The signer acquires its own view before verification and again
-        // before persistence. Both must match this original authorized cut.
+        // before persistence. The first must match this original authorized
+        // cut. The second may be a later committed view, rechecked in full.
         drop(view);
         let store = runtime.store()?;
         runtime

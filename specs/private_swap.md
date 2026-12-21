@@ -374,7 +374,29 @@ dispatch, encodes the request once and signs each POST with its own nonce.
 Supply only the authenticated roster for the local leg. The call joins all
 workers and returns replies in roster order. The caller verifies signer
 identities and certificates. A failed call can leave votes at some members.
-Neither API replays a failed POST. An HTTP refusal carries a redacted
+
+`Client::private_swap_committee_quorum_v1` sends the same four POSTs and
+returns the first three responses its caller accepts, in roster order. A
+certificate carries exactly three signatures, so the fourth answer cannot
+change it. One slow, stopped or faulty member therefore neither delays nor
+fails a phase, and the call fails only once two members are unavailable. The
+caller's `accept` must check the member's roster identity, signed body and
+signature, because a response it admits is not replaced later. The request to
+the remaining member is not cancelled, and its upload or vote stands.
+
+The quorum call takes a `PrivateSwapQuorumPatienceV1`. Within its window it
+asks one member again after HTTP 429, and after HTTP 503 when the caller sets
+`await_committed_state`. A member answers 429 before it runs the operation,
+and it answers 503 to a Commit request whose registration its own committed
+state does not hold yet. A sponsor learns of its registration from one peer,
+so this happens whenever that peer is a block ahead of a committee member.
+Neither answer comes from an executed operation. Only the refusing member is
+asked again, with a new nonce and signature, after pauses that double from 10
+to 160 ms. `PrivateSwapQuorumPatienceV1::ONCE` asks every member exactly once.
+The result reports how many requests were repeated.
+
+No API replays an executed POST, and `private_swap_committee_v1` and
+`private_swap_request_v1` replay none at all. An HTTP refusal carries a redacted
 `PrivateSwapHttpError`. HTTP 429 indicates pressure and cannot count as a
 protocol refusal. Priced callers recognize a rejected vote only from a bounded
 HTTP 400 error envelope carrying `private_settlement_phase_rejected`. The
@@ -401,8 +423,9 @@ two cross-leg proof substitutions, a changed payment slot, a changed successor
 root and a corrupt APX1 proof. Only a verifier rejection counts for each control.
 The network tests use a fresh signed global genesis, four global validators
 and two disjoint four-member participant committees. Both committees verify
-their own payment and the same price statement. A phase waits for every member
-and retains exactly three signatures per certificate.
+their own payment and the same price statement. In the staged tests a phase
+waits for every member and retains exactly three signatures per certificate. In
+the direct tests a phase continues at the first three members.
 
 ```sh
 cargo build --release --locked -p irohad --bin iroha3d --features test-network-private-settlement-route-control
@@ -450,6 +473,36 @@ shared-book contention or atomicity across orders is implied.
 
 `priced_dlmm_pipelined_eight` dispatches the same eight orders but permits two
 concurrent proof sets. A worker releases its slot before custody requests.
+
+The staged tests move all eight orders through each phase together and check
+all twelve peers between phases, so their chain is idle while committees work.
+`priced_dlmm_direct_eight`, `priced_dlmm_direct_pipelined` and
+`priced_dlmm_direct_stream` (eight, two and one proof set at a time) give each
+order its own timeline on the same network, funding and limits. An order
+registers as soon as its own Prepare certificates exist and takes a quorum of
+each committee. It asks for Commit as soon as it has submitted the
+registration, since each member votes on its own committed view. It submits
+both Commit records in one transport batch, so they normally share a block. Blocks of other orders land during its committee
+phases. `BCK26_XDS_SWAP_V1` reports each order's cumulative microseconds at its
+own peer: proof, custody and audit, Prepare certificates, applied registration,
+Commit certificates and the applied final record. Its `asked_again` counts the
+requests repeated to a member that was overloaded or behind the registration. `BCK26_XDS_BATCH_V1` reports
+when the last order settled, when all twelve peers held all eight receipts with
+no lock, and when the signed histories were checked. The staged tests print
+`BCK26_XDS_WAVE_V1` with the applied clock of each phase beside the checked one.
+`BCK26_BLOCK_CADENCE_MS` selects the committed block cadence of the fresh
+network and `BCK26_POLL_MS` the client's status poll. They default to the
+protocol cadence of one second and the shared 250 ms poll.
+`BCK26_TX_GOSSIP_MS` selects the node-local transaction gossip period of all
+twelve processes, with the generated localnet's 100 ms resend and reshuffle
+horizon. Without it the processes keep the node default of one second: a peer
+forwards the transactions it admitted once per period, so a carrier submitted
+to a peer that is not proposing waits up to that long before the proposer can
+see it. The rows print the period in effect as `gossip_ms`.
+`BCK26_OFFER=every` makes the sponsor of a direct run offer each signed carrier
+once to every global validator, where the default `one` offers it to the first
+validator only. Every validator must acknowledge the same transaction
+identities, and the batch row prints the choice as `offer`.
 Queueing counts in both measurements. The driver checks that all eight orders
 were dispatched before the first set finished and that the requested peak of
 eight or two overlapping proof intervals actually occurred.

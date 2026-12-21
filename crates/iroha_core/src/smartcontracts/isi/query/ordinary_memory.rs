@@ -1294,7 +1294,8 @@ pub(super) fn preflight_server_singular_source_materialization(
         }
         SingularQueryBox::FindReplayGameSessionById(query) => {
             if crate::runtime::stock_replay::selected(world.runtime_selection())
-                && let Some(session) = world.replay_game_sessions().get(&query.session_id) {
+                && let Some(session) = world.replay_game_sessions().get(&query.session_id)
+            {
                 charge(session, &mut remaining)?;
             }
         }

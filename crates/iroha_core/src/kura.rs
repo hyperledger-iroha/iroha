@@ -1198,13 +1198,39 @@ impl Kura {
         configured_lane_catalog: &LaneCatalog,
         temp_store_dir: tempfile::TempDir,
     ) -> Result<Arc<Self>> {
-        let mut temporary_config = config.clone();
-        temporary_config.store_dir = WithOrigin::inline(temp_store_dir.path().to_path_buf());
-        let (mut kura, _) = Self::new_with_configured_lane_catalog(
-            &temporary_config,
+        Self::adopt_temporary_with_history(
+            config,
             lane_config,
             configured_lane_catalog,
-        )?;
+            temp_store_dir,
+            None,
+        )
+    }
+
+    /// Install archive verification before opening a temporary journal. The
+    /// strict opening must audit the predecessor prefix, just as at startup.
+    pub(crate) fn adopt_temporary_with_history(
+        config: &Config,
+        lane_config: &LaneConfig,
+        configured_lane_catalog: &LaneCatalog,
+        temp_store_dir: tempfile::TempDir,
+        history: Option<TairaArchiveV1>,
+    ) -> Result<Arc<Self>> {
+        let mut temporary_config = config.clone();
+        temporary_config.store_dir = WithOrigin::inline(temp_store_dir.path().to_path_buf());
+        let (mut kura, _) = match history {
+            Some(archive) => Self::new_with_taira_history(
+                &temporary_config,
+                lane_config,
+                configured_lane_catalog,
+                archive,
+            ),
+            None => Self::new_with_configured_lane_catalog(
+                &temporary_config,
+                lane_config,
+                configured_lane_catalog,
+            ),
+        }?;
         let store_root = temporary_config.store_dir.resolve_relative_path();
         let kura_inner = Arc::get_mut(&mut kura).ok_or_else(|| {
             Error::IO(
@@ -1215,6 +1241,16 @@ impl Kura {
             )
         })?;
         kura_inner.temp_store_dir = Some(temp_store_dir);
+        if let Some(archive) = &kura_inner.taira_history {
+            kura_inner
+                .set_upgrade_checkpoint(&archive.checkpoint)
+                .map_err(|reason| {
+                    Error::IO(
+                        std::io::Error::new(ErrorKind::InvalidData, reason),
+                        kura_inner.store_root(),
+                    )
+                })?;
+        }
         Ok(kura)
     }
     pub(crate) fn acquire_store_root_lock(

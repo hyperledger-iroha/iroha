@@ -38,7 +38,7 @@ fn inspect_exports_the_original_matched_state_and_keeps_inventory_refusal() {
                     .into(),
             );
         }
-        let (chain, replayed, core) = replay_certified_fixture(config, 2);
+        let (chain, replayed, core, _) = replay_certified_fixture(config, 2);
         let state = replayed.as_ref();
         let before = tree(chain.kura().store_root().as_path());
         let request = request_for(chain.state());
@@ -136,7 +136,7 @@ fn inspect_exports_the_original_matched_state_and_keeps_inventory_refusal() {
 
 #[test]
 fn inspection_captures_a_genuinely_replayed_suffix() {
-    let (source, state, core) =
+    let (source, state, core, _) =
         replay_certified_fixture(TestChainConfig::new(World::new(), 1_000), 3);
     let before = tree(&source.kura().store_root());
     let request = request_for(source.state());
@@ -154,7 +154,7 @@ fn inspection_captures_a_genuinely_replayed_suffix() {
 
 #[test]
 fn inspection_refuses_every_foreign_cut_and_nonmatched_report() {
-    let (chain, state, core) =
+    let (chain, state, core, _) =
         replay_certified_fixture(TestChainConfig::new(World::new(), 1_000), 2);
     let request = request_for(chain.state());
     let owner = MatchedReplay {

@@ -754,7 +754,7 @@ impl PreparedStartup {
 // Historical startup has the same configured trust source as current genesis.
 // An independently pinned proposal and its original index-zero signature select
 // the policies. No current-format genesis or caller-provided epoch is synthesized.
-fn authenticate_taira_startup(
+pub(super) fn authenticate_taira_startup(
     config: &Config,
     trust: &ResolvedGenesisTrustAnchor,
     checkpoint: iroha_core::state::upgrade_checkpoint::UpgradeCheckpointV1,

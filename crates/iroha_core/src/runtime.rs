@@ -25,7 +25,6 @@ pub mod lifecycle_activation;
 pub mod lifecycle_preflight;
 pub(crate) mod lifecycle_support;
 pub mod migration;
-pub mod stock_replay;
 pub(crate) mod multisig_registration;
 pub(crate) mod native_amx_capture;
 pub(crate) mod native_escrow_capture;
@@ -37,6 +36,7 @@ pub(crate) mod retirement;
 pub mod soracloud_service_permission;
 pub(crate) mod sorafs_authority;
 mod sorafs_reliability;
+pub mod stock_replay;
 pub use sorafs_reliability::sorafs_reliability_enabled;
 /// The owner-authorized, all-four-certified one-time Taira SoraFS transition.
 pub mod sorafs_repair;

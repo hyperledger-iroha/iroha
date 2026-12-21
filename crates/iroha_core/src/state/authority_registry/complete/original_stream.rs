@@ -496,9 +496,8 @@ impl Collector {
         encode: &impl Fn(&V, &mut dyn Write) -> Result<(), norito::core::Error>,
     ) -> Result<(), CaptureError> {
         type Encoder<'a> = dyn Fn(&mut dyn Write) -> Result<(), norito::core::Error> + 'a;
-        let key = |writer: &mut dyn Write| bare(key, writer);
+        let key: &Encoder<'_> = &|writer| bare(key, writer);
         let value = value.map(|value| move |writer: &mut dyn Write| encode(value, writer));
-        let key: &Encoder<'_> = &key;
         let value = value.as_ref().map(|encode| -> &Encoder<'_> { encode });
         self.row(undo, key, value)
     }

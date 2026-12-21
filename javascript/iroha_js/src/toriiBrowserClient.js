@@ -1941,7 +1941,7 @@ export class ToriiBrowserClient {
         }
       },
       jsonParser: (text) => parseStrictLosslessIntegerJson(text, "native account inspection response"),
-    }));
+    }), this.#networkPrefix ?? undefined);
   }
 
   /** Discover account bootstrap policy without using configured credentials or signing callbacks. */

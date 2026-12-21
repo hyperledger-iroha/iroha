@@ -150,6 +150,7 @@ fn check_replay_reports_a_missing_store_as_nothing_to_replay() {
             missing_height: None,
             kagemusha_suffix_rows: None,
             sorafs_authority_inventory: None,
+            taira_replay_compatibility: None,
         }
     );
     assert!(
@@ -199,6 +200,36 @@ fn check_replay_refuses_a_store_owned_by_a_running_node() {
     );
     drop(owner);
     check_replay(&config).expect("the released store opens");
+}
+
+#[test]
+fn adopted_replay_and_storage_require_the_original_checkpoint_before_genesis_decode() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = store_config(root.path());
+    populate_store(&config, 1);
+    let before = tree(root.path());
+    assert!(commissioned_history(&config).unwrap().is_none());
+    config.genesis.expected_hash = iroha_crypto::HashOf::from_untyped_unchecked(
+        iroha_crypto::Hash::prehashed(iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1),
+    );
+    config.kura.init_mode = InitMode::Strict;
+    config.genesis.file = None;
+    config.snapshot.mode = SnapshotMode::Readonly;
+    config.snapshot.upgrade_checkpoint = Default::default();
+    let error = check_replay(&config).unwrap_err();
+    assert!(format!("{error:?}").contains("original foundation checkpoint"));
+    let error = crate::compatibility_probe::check_storage(&config).unwrap_err();
+    assert!(error.contains("original foundation checkpoint"));
+    config.genesis.file = Some(WithOrigin::inline(root.path().join("unused")));
+    assert!(
+        format!("{:?}", commissioned_history(&config).unwrap_err()).contains("replacement genesis")
+    );
+    config.genesis.file = None;
+    config.kura.init_mode = InitMode::Fast;
+    assert!(
+        format!("{:?}", commissioned_history(&config).unwrap_err()).contains("strict snapshot")
+    );
+    assert_eq!(tree(root.path()), before);
 }
 
 #[test]
@@ -256,6 +287,7 @@ fn reports_project_the_core_verdict_and_roundtrip_through_norito_json() {
             missing_height: None,
             kagemusha_suffix_rows: None,
             sorafs_authority_inventory: None,
+            taira_replay_compatibility: None,
         }
     );
     assert!(!diverged.is_ok());
@@ -311,6 +343,14 @@ fn reports_project_the_core_verdict_and_roundtrip_through_norito_json() {
     assert_eq!(unstarted.outcome, OUTCOME_MISSING_HISTORY);
     assert_eq!(unstarted.start.source, START_NONE);
     assert!(!unstarted.is_ok());
+    for projection in [&diverged, &missing, &unstarted, &matched] {
+        assert!(projection.taira_replay_compatibility.is_none());
+        assert!(
+            !norito::json::to_json(projection)
+                .unwrap()
+                .contains("taira_replay_compatibility")
+        );
+    }
 }
 
 #[test]
@@ -336,7 +376,12 @@ fn check_replay_error_is_described() {
 pub(super) fn replay_certified_fixture(
     mut config: TestChainConfig,
     tip: u64,
-) -> (CertifiedTestChain, Arc<State>, ReplayCheckReport) {
+) -> (
+    CertifiedTestChain,
+    Arc<State>,
+    ReplayCheckReport,
+    replay_check::PreparedReplayIdentity,
+) {
     config.clock_bootstrap_in_genesis = true;
     let mut destination = TestChainConfig::new(World::new(), config.genesis_time_ms);
     destination.clock_bootstrap_in_genesis = true;
@@ -358,7 +403,7 @@ pub(super) fn replay_certified_fixture(
             .unwrap();
     }
     let mut replayed = Vec::new();
-    let core = replay_check::check_replay(
+    let (core, prepared) = replay_check::check_replay_with_identity(
         ReplayCheckInputs {
             state: Arc::clone(&state),
             source_lanes: chain.kura().store_root().join("lanes"),
@@ -377,7 +422,26 @@ pub(super) fn replay_certified_fixture(
         chain.state().view().native_execution_tip()
     );
     assert_eq!(tree(&chain.kura().store_root()), before);
-    (chain, state, core)
+    let identity = prepared.expect("a matched nonempty replay must retain its prepared identity");
+    assert_eq!(identity.consensus_fingerprint, chain.instance().0);
+    (chain, state, core, identity)
+}
+
+#[test]
+fn matched_genesis_replay_cannot_authorize_taira_archive_inspection() {
+    let (chain, state, core, identity) =
+        replay_certified_fixture(TestChainConfig::new(World::new(), 1_000), 2);
+    let probe = store_config(&state.kura().store_root());
+    let refused = taira_compatibility::capture(
+        &probe,
+        crate::test_build_metadata(),
+        &state,
+        &core,
+        chain.height(),
+        Some(identity),
+    )
+    .expect_err("a matched current genesis has no Taira archive authority");
+    assert!(format!("{refused:?}").contains("missing signed Taira origin"));
 }
 
 #[test]
@@ -409,7 +473,7 @@ fn matched_replay_inventory_uses_real_final_state_and_keeps_replay_success_on_re
             ),
             _ => unreachable!(),
         }
-        let (chain, state, core) = replay_certified_fixture(config, 2);
+        let (chain, state, core, _) = replay_certified_fixture(config, 2);
         let selection = chain
             .state()
             .view()
@@ -419,6 +483,7 @@ fn matched_replay_inventory_uses_real_final_state_and_keeps_replay_success_on_re
             .unwrap();
         let tip = chain.height();
         let mut report = ReplayCheckReportV1::from_core(tip, &core);
+        assert!(report.taira_replay_compatibility.is_none());
         assert_eq!(
             report.sorafs_authority_inventory, None,
             "verdict projection alone has no inventory"

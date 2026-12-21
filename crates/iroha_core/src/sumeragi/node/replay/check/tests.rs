@@ -299,11 +299,15 @@ fn certified_result_this_build_does_not_reproduce_names_the_first_differing_comp
                 Some(norito::encode_canonical(&qc).unwrap()),
             )
             .unwrap();
-        let report = check_replay(
+        let (report, identity) = check_replay_with_identity(
             inputs(&seed, genesis_destination(&chain, &seed)),
             &mut |_, _| {},
         )
         .unwrap();
+        assert!(
+            identity.is_none(),
+            "a divergent execution cannot attest identity"
+        );
         assert_eq!(
             report,
             ReplayCheckReport {

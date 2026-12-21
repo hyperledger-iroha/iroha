@@ -4233,6 +4233,7 @@ dependencies = [
  "iroha_data_model",
  "iroha_fs",
  "iroha_primitives",
+ "iroha_sccp",
  "iroha_sumeragi",
  "norito",
  "sha2 0.11.1",

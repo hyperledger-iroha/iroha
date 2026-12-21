@@ -15369,6 +15369,7 @@ export interface NativeAccountIdentity {
 export function inspectToriiAccountIdentityViaNativeTransport(
   input: { networkId: NetworkId; baseUrl: string; accountId: string },
   transport: (request: Readonly<{ requestId: string; body: string }>) => Promise<unknown>,
+  networkPrefix?: number,
 ): Promise<NativeAccountIdentity>;
 
 export { PrivacyX509DirectTransactionV1, preparePrivacyX509DirectTransactionV1, buildPrivacyX509DirectTransactionV1 } from "./privacy-x509.js";

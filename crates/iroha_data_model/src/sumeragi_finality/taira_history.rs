@@ -11,7 +11,10 @@
 mod boundary;
 pub use boundary::TairaEncodingBoundaryV1;
 mod lanes;
+pub mod migration;
 mod origin;
+mod source_anchor;
+pub use source_anchor::TairaSourceAnchorV1;
 #[cfg(test)]
 mod tests;
 

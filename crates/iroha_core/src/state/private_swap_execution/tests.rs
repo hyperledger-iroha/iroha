@@ -2536,8 +2536,11 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
     let market = fixture.market.clone();
     register_markets(&mut harness, std::slice::from_ref(&market));
     // Prepare against the committed predecessor of the registration block.
+    // Availability is promised one block earlier, and a block lands while the
+    // last member is still checking: a verdict must outlive both.
+    const AVAILABILITY_HEIGHT: u64 = 18;
     const PREPARE_HEIGHT: u64 = 19;
-    for height in 1..=PREPARE_HEIGHT {
+    for height in 1..=AVAILABILITY_HEIGHT {
         harness
             .state
             .append_committed_block_header_for_tests(header(height));
@@ -2561,8 +2564,12 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
         &audits,
         &harness.state,
         &members,
-        PREPARE_HEIGHT,
+        AVAILABILITY_HEIGHT,
         keys,
+    );
+    assert_eq!(
+        u64::try_from(harness.state.view().height()).ok(),
+        Some(PREPARE_HEIGHT)
     );
     let manifest = evidence.manifest.clone();
     let bundle_id = manifest.intent.bundle_id;

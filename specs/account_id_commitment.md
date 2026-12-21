@@ -2472,7 +2472,7 @@ members' encoded lengths. `record_account_controller` re-checks it before the
 insert (`AccountAdmissionError::InvalidAccountController`). So registration with
 a controller, `MultisigRegister`, `ReplaceAccountController`, `AddSignatory`,
 `RemoveSignatory`, `SetAccountQuorum`, `FinalizeAccountRecovery`, their fee
-quotes, genesis (Taira's fresh genesis included) and snapshot restore all meet
+quotes, genesis and snapshot restore all meet
 it, and a transaction's witness meets it at step W3 (section 5.3). Consequences:
 `/v1/multisig/spec` and `FindAccountController` answer at most 262,144 encoded
 bytes (about 330 KB of JSON); inspection's 64 KiB is still smaller than the
@@ -2676,10 +2676,9 @@ symbols).
     selection, with `AccountControllerMismatch` before registration writes
     anything, and the foreign-anchor path and its rekey are deleted, so no
     registration rekeys. The successor selection keeps only its TTL rule
-    (below). Deleting the path changes no definition that a running network
-    keeps: no series commit is deployable to Taira's current chain, Taira takes
-    a fresh genesis and Minamoto adopts this layout at its import (sections 9.2
-    to 9.4). `CanRegisterAccount { domain }` stays the
+    (below). Taira needs a governed successor for each affected definition
+    before deployment. Minamoto adopts this layout at its import (sections
+    9.2 to 9.4). `CanRegisterAccount { domain }` stays the
     domain-scoped token it is and is not consulted.
   - Tests at series step 4: the baseline expectation that a foreign anchor's
     lease moves to the derived ID (handler, executor and certified-chain
@@ -2847,7 +2846,7 @@ Per [`first_release_history_cutover.md`](first_release_history_cutover.md):
 | `execution_root` | `fresh_genesis` | World keys, order and root |
 | `genesis` | `fresh_genesis` | Signed genesis manifests and profile literals name accounts by I105 |
 | `execution_semantics` | `fresh_genesis` | Account work geometry in the frozen relations (section 7.1); the per-byte fee basis, payload plus witness (section 5.8); the controller-record gas (section 7.1); the admission order and its multisig member rule (section 5.3); the refusal of implicit protocol and multisig creation and of permissionless multisig registration, the removal of `MultisigRegister`'s foreign-anchor rekey, and the `Register<Account>` refusal order (section 7.3); the stream-token gateway Check's refusal of two accounts that share a key, moved from the stateless check (`Invalid`) to `roles()` (`BindingMismatch`) (section 6.2, gateway Check rule) |
-| `abi` | `contract_redeployment`, inside Taira's fresh genesis and Minamoto's adoption (section 9.3.3, I10) | Pointer-ABI `AccountId`/`AssetId` payloads, Kotodama literals, the `ACCOUNT_RECOVERY_PROPOSE` signature and so the ABI hash (section 6.6); native bridge ABI 33 to 34 (section 6.7) |
+| `abi` | `contract_redeployment`, under Taira's governed transition and Minamoto's adoption (section 9.3.3, I10) | Pointer-ABI `AccountId`/`AssetId` payloads, Kotodama literals, the `ACCOUNT_RECOVERY_PROPOSE` signature and so the ABI hash (section 6.6); native bridge ABI 33 to 34 (section 6.7) |
 | `proof` | `fresh_genesis_when_stored` | KAGEMUSHA account digests and enrollment originals digests change value, circuit shapes unchanged (section 6.5); FASTPQ public transfer statements and balance keys encode `AccountId` (`fastpq_prover` `gadgets/public_transfer_statement.rs` `balance_key` and `digest.rs`, through `iroha_data_model::fastpq::transfer_balance_key`), so their values change |
 
 Regenerate in phase 4 (section 9.4), except the carriers of the ABI hash,
@@ -2877,8 +2876,8 @@ literals in `iroha_config/src/parameters/defaults.rs`
 (`pipeline::GAS_TECH_ACCOUNT_ID`, which `nexus::fees::FEE_SINK_ACCOUNT_ID`
 reuses, and `nexus::fees::SPONSOR_VAULT_CUSTODY_ACCOUNT_ID`), the Lean
 instruction catalog anchors for changed handlers (`scripts/formal/isi_catalog.py`),
-and `specs/sumeragi.md` Appendix E. Section 9.2's inventory lists what else
-Taira's fresh genesis invalidates.
+and `specs/sumeragi.md` Appendix E. Section 9.2 gives the requirements
+for preserving Taira's signed history.
 
 Generate `fixtures/account/address_vectors.json` with the data-model test
 `account_id_commitment_vectors::frames::regenerate_address_frames` and
@@ -2992,7 +2991,7 @@ Networks:
 
 | Network | Foundation today | Cutover for this change | Pending |
 | --- | --- | --- | --- |
-| Taira (testnet) | adopted at its upgrade checkpoint (a660d601da) | fresh genesis, entering the foundation by genesis (section 9.2) | open items 25 and 26 |
+| Taira (testnet) | adopted at its upgrade checkpoint (a660d601da) | governed successors preserving the signed genesis and complete ledger (section 9.2) | open items 25 and 26 |
 | Minamoto (mainnet) | not adopted | adopts the foundation and this layout at its own checkpoint, preserving XOR balances and claimability (section 9.3) | items 13, 14, 17, 19, 20, 24, 27 and 47 |
 
 ### 9.2 Owner decision and Taira
@@ -3790,8 +3789,8 @@ history leaves behind the signed history root and in the assignment IDs, roster
 root and credential authorization. Their original signatures remain historical
 evidence.
 
-Owner decisions are recorded where they apply, in the owner's words: the
-scoping and Taira's fresh genesis (section 9.2, 2026-12-09) and Minamoto's
+The deployment decisions cover preservation of Taira's signed history
+(section 9.2, 2026-12-16) and Minamoto's
 XOR holdings and claimability (section 9.3, 2026-12-13). Everything in
 the "Decided during implementation" lists below was ruled by the coordinator, a
 lane or this record's spec lane, is applied provisionally, and awaits the

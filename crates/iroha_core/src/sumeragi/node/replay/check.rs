@@ -341,6 +341,31 @@ pub fn copy_store(
     configured_lane_catalog: &iroha_data_model::nexus::LaneCatalog,
     progress: &mut dyn FnMut(u64),
 ) -> Result<Arc<Kura>, ReplayCheckError> {
+    copy_store_with_history(
+        source,
+        config,
+        lane_config,
+        configured_lane_catalog,
+        None,
+        progress,
+    )
+}
+
+/// Copy a locked store as in [`copy_store`], with the same optional staged
+/// predecessor evidence used at startup. An archive must pass the complete
+/// strict journal audit before its original foundation checkpoint is installed.
+///
+/// # Errors
+/// Refuses a copy or journal error, an incorrect commissioned archive or
+/// any mismatch between its foundation checkpoint and the copied journal.
+pub fn copy_store_with_history(
+    source: &Kura,
+    config: &KuraConfig,
+    lane_config: &LaneConfig,
+    configured_lane_catalog: &iroha_data_model::nexus::LaneCatalog,
+    history: Option<crate::kura::TairaArchiveV1>,
+    progress: &mut dyn FnMut(u64),
+) -> Result<Arc<Kura>, ReplayCheckError> {
     let directory = tempfile::Builder::new()
         .prefix("iroha-replay-check-")
         .tempdir()
@@ -357,11 +382,12 @@ pub fn copy_store(
     strict.init_mode = iroha_config::kura::InitMode::Strict;
     strict.max_disk_usage_bytes = iroha_config::base::util::Bytes(0);
     strict.debug_output_new_blocks = false;
-    Kura::adopt_temporary_with_configured_lane_catalog(
+    Kura::adopt_temporary_with_history(
         &strict,
         lane_config,
         configured_lane_catalog,
         directory,
+        history,
     )
     .map_err(|error| ReplayCheckError::Open(Box::new(error)))
 }
@@ -489,7 +515,34 @@ pub fn check_replay(
     inputs: ReplayCheckInputs,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<ReplayCheckReport, ReplayCheckError> {
-    check_replay_inner(inputs, progress, &mut |_| {})
+    check_replay_inner(inputs, progress, &mut |_, _| {})
+}
+
+/// Native handshake identities of the actual prepared offline executor. These
+/// are not a validator attestation or evidence of a running process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreparedReplayIdentity {
+    /// Root instance binding the authenticated network, scope and chain.
+    pub consensus_fingerprint: [u8; 32],
+    /// Signed initial epoch and explicit native consensus settings.
+    pub config_fingerprint: [u8; 32],
+}
+
+/// Run exactly [`check_replay`], retaining the prepared identities only after
+/// successful execution and cold World verification. An empty replay, a
+/// divergence or a missing block can never return an identity.
+///
+/// # Errors
+/// Fails under the same conditions as [`check_replay`].
+pub fn check_replay_with_identity(
+    inputs: ReplayCheckInputs,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(ReplayCheckReport, Option<PreparedReplayIdentity>), ReplayCheckError> {
+    let mut identity = None;
+    let report = check_replay_inner(inputs, progress, &mut |_, prepared| {
+        identity = Some(prepared);
+    })?;
+    Ok((report, identity))
 }
 
 /// The State owned by a completed ordinary replay, never reconstructed from report data.
@@ -509,7 +562,7 @@ pub(crate) fn check_replay_retained(
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<MatchedReplay, ReplayCheckError> {
     let mut matched = None;
-    let report = check_replay_inner(inputs, progress, &mut |state| {
+    let report = check_replay_inner(inputs, progress, &mut |state, _| {
         matched = Some(MatchedReplay {
             state: Arc::clone(state),
         });
@@ -520,7 +573,7 @@ pub(crate) fn check_replay_retained(
 fn check_replay_inner(
     inputs: ReplayCheckInputs,
     progress: &mut dyn FnMut(u64, u64),
-    on_matched: &mut dyn FnMut(&Arc<State>),
+    on_matched: &mut dyn FnMut(&Arc<State>, PreparedReplayIdentity),
 ) -> Result<ReplayCheckReport, ReplayCheckError> {
     let ReplayCheckInputs {
         state,
@@ -535,6 +588,14 @@ fn check_replay_inner(
         ));
     }
     let restored = startup::applied_height(&state);
+    if state.network_id_ref().as_bytes()
+        == &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1
+        && (restored == 0 || kura.taira_origin().is_none())
+    {
+        return Err(ReplayCheckError::Destination(
+            "Taira replay requires its original archive and a restored snapshot",
+        ));
+    }
     if let Some(checkpoint) = kura.history_boundary()
         && restored < checkpoint.height
     {
@@ -602,6 +663,10 @@ fn check_replay_inner(
         let (prepared, _) = prepare_restored(prepare_inputs, restored, isolated)
             .map_err(|error| ReplayCheckError::Start(Box::new(error)))?;
         prepared
+    };
+    let identity = PreparedReplayIdentity {
+        consensus_fingerprint: prepared.instance().0,
+        config_fingerprint: prepared.config_fingerprint().into(),
     };
     let Prepared {
         blocks,
@@ -692,7 +757,7 @@ fn check_replay_inner(
         Err(error) => return Err(ReplayCheckError::StateRoot(Box::new(error))),
     };
     if matches!(outcome, ReplayCheckOutcome::Matched) {
-        on_matched(&state);
+        on_matched(&state, identity);
     }
     Ok(ReplayCheckReport {
         start,

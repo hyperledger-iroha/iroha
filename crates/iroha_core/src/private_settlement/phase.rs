@@ -156,6 +156,12 @@ impl PrivateSettlementPhaseSignerV1 {
     /// objects and only then promise their joint availability. The request
     /// contains no final certificate digests.
     ///
+    /// The proofs are checked on the committed view at `authoritative_height`
+    /// without holding it. The second view is the one committed when the
+    /// check ends, at that height or a later one. Every predicate that reads
+    /// State or the committed height runs again on it, so a block that lands
+    /// during verification does not refuse a request that is still valid.
+    ///
     /// # Errors
     ///
     /// Refuses stale, unauthorized, malformed or unavailable material. A
@@ -166,6 +172,19 @@ impl PrivateSettlementPhaseSignerV1 {
         store: &PrivateSettlementFileSidecarStoreV1,
         upload: &PricedAvailabilityRequestV1<'_>,
         authoritative_height: u64,
+    ) -> Result<PricedAvailabilityShareV1, PrivateSettlementCommitteeErrorV1> {
+        self.priced_availability_share_between(state, store, upload, authoritative_height, || {})
+    }
+
+    /// [`Self::priced_availability_share`] with an observation point between
+    /// the two committed views. Production passes no work here.
+    pub(crate) fn priced_availability_share_between(
+        &self,
+        state: &State,
+        store: &PrivateSettlementFileSidecarStoreV1,
+        upload: &PricedAvailabilityRequestV1<'_>,
+        authoritative_height: u64,
+        between: impl FnOnce(),
     ) -> Result<PricedAvailabilityShareV1, PrivateSettlementCommitteeErrorV1> {
         let refused = PrivateSettlementCommitteeErrorV1::Rejected;
         let (checked, admission, verified) = {
@@ -183,11 +202,13 @@ impl PrivateSettlementPhaseSignerV1 {
             let verified = checked.verify_proofs(&view)?;
             (checked, admission, verified)
         };
+        between();
         let snapshot = state.view();
-        if u64::try_from(snapshot.height()).ok() != Some(authoritative_height) {
-            return Err(refused);
-        }
-        let view = PricedCommitteeViewV1::read(&snapshot, authoritative_height).ok_or(refused)?;
+        let committed = u64::try_from(snapshot.height())
+            .ok()
+            .filter(|height| *height >= authoritative_height)
+            .ok_or(refused)?;
+        let view = PricedCommitteeViewV1::read(&snapshot, committed).ok_or(refused)?;
         checked.recheck(&view)?;
         admission.persist().map_err(|_| refused)?;
         let share = checked.body().sign_after_custody(&self.key_pair)?;
