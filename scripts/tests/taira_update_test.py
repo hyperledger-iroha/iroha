@@ -2732,8 +2732,40 @@ class DeploymentLockTests(unittest.TestCase):
 
 
 class ArtifactPreparationPhaseTests(unittest.TestCase):
+    def test_source_pin_and_exact_tree_checked_before_transfer(self):
+        import taira_release
+        signer, tree = 'D' * 40, 'a' * 40
+        build = dict(fixture()[0], signer_fingerprint=signer, tree=tree)
+        record = {'schema': 'taira.runtime-deployment.v2'}
+        with patch.object(taira_release, 'verify_signed_source', return_value=tree) as verify:
+            for value in (None, 'B' * 40):
+                with self.assertRaisesRegex(RuntimeError, 'expected-signer'):
+                    runner.check_release_input(build, record, value, installing=True)
+            verify.assert_not_called()
+            runner.check_release_input(build, record, signer, installing=True)
+            verify.assert_called_once_with(runner.ROOT, build['commit'], signer)
+            with self.assertRaisesRegex(RuntimeError, 'prepared tree'):
+                runner.check_release_input(dict(build, tree='b' * 40), record, signer, installing=True)
+            verify.side_effect = taira_release.PrepareError('unverified source')
+            with self.assertRaisesRegex(RuntimeError, 'unverified source'):
+                runner.check_release_input(build, record, signer, installing=True)
+
+    def test_legacy_mutation_refused_before_ssh(self):
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            _, _, descriptor, result = local_inputs(folder)
+            argv = cli_argv(descriptor, result, descriptor.parent / 'attempt')[:-1]
+            stack.enter_context(patch.object(runner.subprocess, 'check_output', return_value='optimizations'))
+            stack.enter_context(patch.object(runner.retry, 'validate_ssh'))
+            remote = stack.enter_context(patch.object(runner.subprocess, 'run'))
+            for mode in ('--deploy', '--apply-prepared', '--prepare-artifacts'):
+                with patch.object(sys, 'argv', argv + [mode]), self.assertRaisesRegex(RuntimeError, 'v2 deployment'):
+                    runner.main()
+            remote.assert_not_called()
+
     def test_deploy_stages_one_plan_and_verifies_before_apply(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            # Isolate the transfer contract of the retained v1 fixture.
+            stack.enter_context(patch.object(runner, 'check_release_input'))
             deployment_record, build, descriptor, result = local_inputs(directory)
             output = descriptor.parent / 'attempt'
             argv = cli_argv(descriptor, result, output)[:-3] + ['--deploy']
@@ -2783,6 +2815,8 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
 
     def test_preview_digest_binds_the_exact_plan_before_transfer(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            # Isolate the transfer contract of the retained v1 fixture.
+            stack.enter_context(patch.object(runner, 'check_release_input'))
             _, _, descriptor, result = local_inputs(directory)
             preview = descriptor.parent / 'preview.json'
             output = descriptor.parent / 'attempt'
@@ -2852,6 +2886,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
             with patch.object(sys, 'argv', argv), \
                  patch.object(runner.subprocess, 'check_output', return_value='optimizations'), \
                  patch.object(runner.retry, 'validate_ssh'), \
+                 patch.object(runner, 'check_release_input'), \
                  patch.object(runner, 'prepare_artifacts', side_effect=RuntimeError('no transfer')), \
                  patch.object(runner.subprocess, 'run') as dispatch:
                 with self.assertRaisesRegex(RuntimeError, 'no transfer'):
@@ -2875,6 +2910,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
             with patch.object(sys, 'argv', clean), redirect_stdout(io.StringIO()), \
                  patch.object(runner.subprocess, 'check_output', return_value='optimizations'), \
                  patch.object(runner.retry, 'validate_ssh', return_value=['approved']), \
+                 patch.object(runner, 'check_release_input'), \
                  patch.object(runner, 'prepare_artifacts', return_value={}) as prepare, \
                  patch.object(runner, 'make_plan') as plan, patch.object(runner, 'apply_plan') as apply:
                 runner.main()

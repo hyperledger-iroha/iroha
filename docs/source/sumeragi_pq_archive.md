@@ -227,27 +227,45 @@ history boundary still apply.
 
 #### Offline monetary migration check
 
-After a separately authorized transition, verify the handoff on each
-validator's local copies. The archive must end at A above the original
-foundation at 5,527. The disjoint current directory holds A+1 and A+2 in
-the original current format. Pin each block and execution result independently.
+A separately authorized transition must first certify the current NPoS
+decisions at A+1 and A+2. The migration certificate confirms this
+handoff. It cannot produce either decision. The archive ends at A above
+the original foundation at 5,527. Keep the two current proofs in a separate
+directory and pin both blocks and execution results independently.
+
+Each validator authenticates both snapshot payloads, recomputes the
+published roots, reconciles the controller mappings, monetary rows and
+application obligations, and checks release and governance authorization.
+Use the resulting canonical Norito `TairaMigrationEvidenceV1` with its
+independent SHA-256 and the exported `RetainedHistoryV1` from the restored
+target. A staged copy of the source history cannot attest to target readback.
+Each invocation rechecks the four commitments against the original receipts,
+the target history and the certified successors.
+
+Run preparation independently on each validator's local copies. All four
+must reproduce identical bytes. The separate authorized local signing
+service signs those exact bytes only after independent approval. For
+assembly, supply four raw 96-byte BLS-normal signatures in the **finalizing
+committee order at A**. Use new output paths outside both proof directories.
 
 ```sh
-taira-verify-history --migration "$ARCHIVE" "$A" "$A_BLOCK" "$A_RESULT" "$RECEIPTS_TSV" \
-  verify-handoff "$CURRENT" "$A1_BLOCK" "$A1_RESULT" "$A2_BLOCK" "$A2_RESULT" \
-  "$LOCAL_EVIDENCE" "$LOCAL_EVIDENCE_SHA256" "$TARGET_HISTORY" "$CERTIFICATE"
+handoff_check() {
+  action=$1
+  shift
+  taira-verify-history --migration "$ARCHIVE" "$A" "$A_BLOCK" "$A_RESULT" "$RECEIPTS_TSV" \
+    "$action" "$CURRENT" "$A1_BLOCK" "$A1_RESULT" "$A2_BLOCK" "$A2_RESULT" \
+    "$LOCAL_EVIDENCE" "$LOCAL_EVIDENCE_SHA256" "$TARGET_HISTORY" "$@"
+}
+handoff_check prepare-handoff "$NEW_SIGNING_BYTES"
+# After the four independent signatures have arrived
+handoff_check assemble-handoff "$SIG1" "$SIG2" "$SIG3" "$SIG4" "$NEW_CERTIFICATE"
+handoff_check verify-handoff "$NEW_CERTIFICATE"
 ```
 
-Use canonical Norito `TairaMigrationEvidenceV1` and its independently
-recorded SHA-256 from local reconciliation. Keep these separate from the
-four-seat `TairaMigrationCertificateV1`. The verifier recomputes the four
-receipt and index commitments from the authenticated archive and compares
-the entire independently exported target `RetainedHistoryV1`. The local
-evidence producer must authenticate both snapshots, recompute the published
-roots, reconcile monetary rows and application obligations, and check
-the release and its authorization. A staged source copy cannot serve as
-target readback. A successful check reports the boundary digest only.
-Signing, installation and commissioning are separate operations.
+Preparation exports an unsigned statement. Assembly writes the canonical
+certificate only after complete native verification. Each validator verifies
+the resulting certificate using its own local evidence. These commands never
+sign, commission or install a change.
 
 #### Publisher commissioning
 

@@ -4,9 +4,16 @@ use super::{
     File, Hash, OpenOptions, Path, Read, Result, SumeragiFinalityProof, Write, digest, proof,
 };
 use iroha_adoption_import::retained_history::RetainedHistory;
+use iroha_crypto::Signature;
 use iroha_data_model::sumeragi_finality::taira_history::{
     TairaHistoryV1, TairaSourceAnchorV1,
-    migration::{FOUNDATION_HEIGHT, TairaMigrationCertificateV1, TairaMigrationEvidenceV1},
+    migration::{
+        FOUNDATION_HEIGHT, TairaMigrationCertificateV1, TairaMigrationEvidenceV1,
+        TairaMigrationPlanV1,
+    },
+};
+use iroha_data_model::{
+    parameter::system::ConsensusMode, sumeragi_finality::pq::TAIRA_CHAIN_ID_V1,
 };
 use sha2::{Digest as _, Sha256};
 use std::io::BufReader;
@@ -99,6 +106,77 @@ fn authenticate(
     })
 }
 
+// Statements always follow the finalizing committee of A. Neither names nor
+// transport order can supply the committee, assign a signer or change a pin.
+#[derive(Clone, Copy)]
+enum Action<'a> {
+    Prepare(&'a Path),
+    Assemble(&'a [String; 4], &'a Path),
+    Verify(&'a Path),
+}
+
+fn read_signatures(paths: [&Path; 4]) -> Result<[Signature; 4]> {
+    // Raw BLS-normal signatures alone. Accept no collector-supplied keys,
+    // alternate messages, partial roster or signature container.
+    let read_one = |path: &Path| -> Result<Signature> {
+        let raw = read(path, 96)?;
+        if raw.len() != 96 {
+            return Err("expected a 96-byte Taira migration signature".into());
+        }
+        Ok(Signature::try_from_bytes(&raw)?)
+    };
+    let signatures = [
+        read_one(paths[0])?,
+        read_one(paths[1])?,
+        read_one(paths[2])?,
+        read_one(paths[3])?,
+    ];
+    for (i, signature) in signatures.iter().enumerate() {
+        if signatures[..i]
+            .iter()
+            .any(|prior| prior.payload() == signature.payload())
+        {
+            return Err("duplicate migration signature".into());
+        }
+    }
+    Ok(signatures)
+}
+
+impl<'a> Action<'a> {
+    fn parse(action: &str, tail: &'a [String]) -> Result<Self> {
+        match (action, tail) {
+            ("prepare-handoff", [out]) => Ok(Self::Prepare(Path::new(out))),
+            ("assemble-handoff", [paths @ .., out]) => Ok(Self::Assemble(
+                paths.try_into().map_err(|_| USAGE)?,
+                Path::new(out),
+            )),
+            ("verify-handoff", [certificate]) => Ok(Self::Verify(Path::new(certificate))),
+            _ => Err(USAGE.into()),
+        }
+    }
+
+    // Never add a tool output to a proof directory. Publishing uses create_new
+    // and reads the bytes back even after this inexpensive preflight.
+    fn check_output(self, archive: &Path, current: &Path) -> Result<()> {
+        let (Self::Prepare(out) | Self::Assemble(_, out)) = self else {
+            return Ok(());
+        };
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        if out.file_name().is_none()
+            || out.try_exists()?
+            || parent.starts_with(archive.canonicalize()?)
+            || parent.starts_with(current.canonicalize()?)
+        {
+            return Err("use a new migration output outside both proof directories".into());
+        }
+        Ok(())
+    }
+}
+
 // A collector's certificate must never be the source of the local plan.
 // Every independent digest is required, including the separate BLS decisions.
 struct Handoff<'a> {
@@ -108,11 +186,11 @@ struct Handoff<'a> {
     evidence: &'a Path,
     evidence_digest: [u8; 32],
     readback: &'a Path,
-    certificate: &'a Path,
+    action: Action<'a>,
 }
 
 impl<'a> Handoff<'a> {
-    fn parse(args: &'a [String]) -> Result<Self> {
+    fn parse(action: &str, args: &'a [String]) -> Result<Self> {
         let [
             current,
             first,
@@ -122,7 +200,7 @@ impl<'a> Handoff<'a> {
             evidence,
             pin,
             readback,
-            certificate,
+            tail @ ..,
         ] = args
         else {
             return Err(USAGE.into());
@@ -134,7 +212,7 @@ impl<'a> Handoff<'a> {
             evidence: Path::new(evidence),
             evidence_digest: digest(pin)?,
             readback: Path::new(readback),
-            certificate: Path::new(certificate),
+            action: Action::parse(action, tail)?,
         })
     }
 
@@ -149,7 +227,7 @@ impl<'a> Handoff<'a> {
         if archive.starts_with(&current) || current.starts_with(&archive) {
             return Err("use disjoint predecessor and current proof directories".into());
         }
-        Ok(())
+        self.action.check_output(&archive, &current)
     }
 
     // Report unavailable inputs before spending minutes authenticating the whole
@@ -160,7 +238,16 @@ impl<'a> Handoff<'a> {
             regular(&self.current.join(format!("{height}.norito")), super::LIMIT)
                 .map_err(|e| format!("current proof at height {height}: {e}"))?;
         }
-        regular(self.certificate, 8192).map_err(|e| format!("migration certificate: {e}"))?;
+        match self.action {
+            Action::Verify(path) => {
+                regular(path, 8192).map_err(|e| format!("migration certificate: {e}"))?;
+            }
+            Action::Assemble(paths, _) => {
+                read_signatures(paths.each_ref().map(Path::new))
+                    .map_err(|e| format!("migration signatures: {e}"))?;
+            }
+            Action::Prepare(_) => {}
+        }
         regular(self.readback, HISTORY_LIMIT).map_err(|e| format!("target history: {e}"))?;
         let evidence = read(self.evidence, 4096)?;
         if <[u8; 32]>::from(Sha256::digest(evidence)) != self.evidence_digest {
@@ -193,29 +280,64 @@ impl<'a> Handoff<'a> {
         Ok(evidence)
     }
 
-    // Read only. No output pin, install, signing or fallback to archive-mode validation.
-    fn verify(&self, archive: &Path, source: Source) -> Result<()> {
+    fn run(&self, archive: &Path, source: Source) -> Result<()> {
         let last = source.anchor.height();
         self.check_paths(archive, last)?;
         let local = self.local_evidence(source.inventory.commitments())?;
         source
             .inventory
             .verify_readback(&read(self.readback, HISTORY_LIMIT)?)?;
-        let certificate = read(self.certificate, 8192)?;
         let first = proof(self.current, last + 1)?;
         let second = proof(self.current, last + 2)?;
-        // The certificate binds the first current block. Independently pin both
-        // complete decisions and both results from the reviewed cutover.
+        // These are ordinary, independently certified decisions. The migration
+        // statements cannot produce either decision or replace their quorums.
         let mut history = source.before_last.clone();
-        history.advance_with_source_anchor(&source.tip)?;
-        for (i, item) in [&first, &second].into_iter().enumerate() {
-            let decision = history.advance_current(item)?;
+        let anchor = history.advance_with_source_anchor(&source.tip)?;
+        let a1 = history.advance_current(&first)?;
+        let a2 = history.advance_current(&second)?;
+        a2.verify_immediate_global_successor_of(&a1, anchor.network_id(), TAIRA_CHAIN_ID_V1)?;
+        for (i, decision) in [&a1, &a2].into_iter().enumerate() {
             if <[u8; 32]>::from(Hash::from(decision.header().hash())) != self.block[i]
                 || decision.result().0 != self.result[i]
             {
                 return Err("current decision differs from independently selected pins".into());
             }
+            let schedule = &decision.commitment().schedule;
+            if schedule.current.mode != ConsensusMode::Npos
+                || schedule
+                    .boundary
+                    .as_ref()
+                    .is_some_and(|b| b.next.mode != ConsensusMode::Npos)
+            {
+                return Err("migration requires the original NPoS handoff".into());
+            }
         }
+        if a1.header().prev_block_hash() != Some(anchor.block_hash())
+            || a1.commitment().execution.parent_world_state_root.0 != local.published_source
+            || a2.commitment().execution.parent_world_state_root.0 != local.published_target
+        {
+            return Err("successor or published World differs from the migration cut".into());
+        }
+        let plan =
+            TairaMigrationPlanV1::prepare(&anchor, a1.header().hash(), a1.result().0, local)?;
+        self.check_paths(archive, last)?;
+        let certificate = match self.action {
+            Action::Prepare(output) => {
+                let bytes = plan.signing_bytes()?;
+                publish(output, &bytes)?;
+                println!(
+                    "statement_sha256={} signed=false verified_handoff=false installed=false",
+                    hex::encode(Sha256::digest(&bytes))
+                );
+                return Ok(());
+            }
+            Action::Assemble(paths, _) => plan
+                .assemble(read_signatures(paths.each_ref().map(Path::new))?)?
+                .to_bytes()?,
+            Action::Verify(path) => read(path, 8192)?,
+        };
+        // A file is published only after the complete native handoff verifier
+        // has checked its canonical bytes against the two original decisions.
         let boundary = TairaMigrationCertificateV1::verify_handoff(
             &certificate,
             &source.before_last,
@@ -226,6 +348,9 @@ impl<'a> Handoff<'a> {
         )?;
         self.check_paths(archive, last)?;
         let pin = Sha256::digest(norito::encode_canonical(&boundary)?);
+        if let Action::Assemble(_, output) = self.action {
+            publish(output, &certificate)?;
+        }
         println!(
             "verified_handoff=true last_archived={last} current_through={} boundary_sha256={} installed=false",
             last + 2,
@@ -235,7 +360,7 @@ impl<'a> Handoff<'a> {
     }
 }
 
-const USAGE: &str = "usage: taira-verify-history --migration ARCHIVE A A_BLOCK A_RESULT RECEIPTS.tsv (stage-history NEW_FILE | verify-handoff CURRENT_DIR A1_BLOCK A1_RESULT A2_BLOCK A2_RESULT LOCAL_EVIDENCE LOCAL_EVIDENCE_SHA256 TARGET_HISTORY CERTIFICATE)";
+const USAGE: &str = "usage: taira-verify-history --migration ARCHIVE A A_BLOCK A_RESULT RECEIPTS.tsv (stage-history NEW_FILE | ACTION CURRENT_DIR A1_BLOCK A1_RESULT A2_BLOCK A2_RESULT LOCAL_EVIDENCE LOCAL_EVIDENCE_SHA256 TARGET_HISTORY TAIL)\nACTION and TAIL: prepare-handoff NEW_SIGNING_BYTES | assemble-handoff SIG1 SIG2 SIG3 SIG4 NEW_CERTIFICATE | verify-handoff CERTIFICATE";
 
 pub(super) fn run(args: &[String]) -> Result<()> {
     let [root, height, hash, result, table, action, options @ ..] = args else {
@@ -260,10 +385,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             );
             Ok(())
         }
-        ("verify-handoff", args) => {
-            let pins = Handoff::parse(args)?;
+        (action @ ("prepare-handoff" | "assemble-handoff" | "verify-handoff"), args) => {
+            let pins = Handoff::parse(action, args)?;
             pins.preflight(root, last)?;
-            pins.verify(root, load()?)
+            pins.run(root, load()?)
         }
         _ => Err(USAGE.into()),
     }
@@ -290,14 +415,130 @@ mod tests {
     }
 
     #[test]
+    fn action_shapes_are_disjoint_and_outputs_are_fresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("archive");
+        let a = args(tmp.path());
+        let preparer = Handoff::parse("prepare-handoff", &a).unwrap();
+        let Action::Prepare(output) = preparer.action else {
+            panic!("unexpected action")
+        };
+        fs::create_dir(&archive).unwrap();
+        fs::create_dir(preparer.current).unwrap();
+        preparer.check_paths(&archive, 5528).unwrap();
+        assert!(!output.exists());
+        fs::write(output, [1]).unwrap();
+        assert!(preparer.check_paths(&archive, 5528).is_err());
+        assert_eq!(fs::read(output).unwrap(), [1]);
+        for parent in [&*archive, preparer.current] {
+            let nested = parent.join("out");
+            assert!(
+                Action::Prepare(&nested)
+                    .check_output(&archive, preparer.current)
+                    .is_err()
+            );
+        }
+        assert!(Handoff::parse("assemble-handoff", &a).is_err());
+        assert!(Handoff::parse("sign", &a).is_err());
+        let mut complete = a[..8].to_vec();
+        complete.extend(["one", "two", "three", "four", "out"].map(String::from));
+        let collector = Handoff::parse("assemble-handoff", &complete).unwrap();
+        let Action::Assemble(paths, out) = collector.action else {
+            panic!("unexpected action")
+        };
+        assert_eq!(
+            paths.each_ref().map(String::as_str),
+            ["one", "two", "three", "four"]
+        );
+        assert_eq!(out, Path::new("out"));
+        assert!(Handoff::parse("verify-handoff", &complete).is_err());
+        assert!(Handoff::parse("prepare-handoff", &complete).is_err());
+        complete.push("extra".into());
+        assert!(Handoff::parse("assemble-handoff", &complete).is_err());
+        for n in 8..13 {
+            assert!(Handoff::parse("assemble-handoff", &complete[..n]).is_err());
+        }
+    }
+
+    #[test]
+    fn only_four_distinct_fixed_width_raw_payloads_reach_native_verification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let names = ["one", "two", "three", "four"].map(|s| tmp.path().join(s));
+        let paths = names.each_ref().map(|s| s.as_path());
+        for (i, path) in paths.iter().enumerate() {
+            assert!(read_signatures(paths).is_err());
+            // Framing only. None of these bytes authorizes a migration.
+            fs::write(path, [u8::try_from(i + 1).unwrap(); 96]).unwrap();
+        }
+        let framed = read_signatures(paths).unwrap();
+        for (i, sig) in framed.iter().enumerate() {
+            assert_eq!(sig.payload(), [u8::try_from(i + 1).unwrap(); 96]);
+        }
+        for malformed in [
+            vec![],
+            vec![0; 96],
+            vec![4; 96],
+            vec![1; 95],
+            vec![1; 97],
+            vec![b'f'; 192],
+        ] {
+            fs::write(paths[0], malformed).unwrap();
+            assert!(read_signatures(paths).is_err());
+        }
+    }
+
+    #[test]
+    fn new_actions_never_publish_on_missing_decisions_or_bad_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("archive");
+        let a = args(tmp.path());
+        let mut collect = a[..8].to_vec();
+        for index in 1..=4 {
+            collect.push(
+                tmp.path()
+                    .join(format!("sig-{index}"))
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        collect.push(a[8].clone());
+        let prepare = Handoff::parse("prepare-handoff", &a).unwrap();
+        let assemble = Handoff::parse("assemble-handoff", &collect).unwrap();
+        fs::create_dir(&archive).unwrap();
+        fs::create_dir(prepare.current).unwrap();
+        for check in [&prepare, &assemble] {
+            assert!(
+                check
+                    .preflight(&archive, 5528)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("5529")
+            );
+        }
+        for h in [5529, 5530] {
+            fs::write(prepare.current.join(format!("{h}.norito")), [1]).unwrap();
+        }
+        assert!(assemble.preflight(&archive, 5528).is_err());
+        assert!(
+            prepare
+                .preflight(&archive, 5528)
+                .unwrap_err()
+                .to_string()
+                .contains("target history")
+        );
+        assert!(!Path::new(&a[8]).exists());
+    }
+
+    #[test]
     fn refuses_optional_pins_and_wrong_action_shapes() {
         let mut valid = args(Path::new("."));
-        assert!(Handoff::parse(&valid[..8]).is_err());
-        let p = Handoff::parse(&valid).unwrap();
+        assert!(Handoff::parse("verify-handoff", &valid[..8]).is_err());
+        let p = Handoff::parse("verify-handoff", &valid).unwrap();
         assert_eq!(p.block, [[1; 32], [3; 32]]);
         assert_eq!(p.result, [[2; 32], [4; 32]]);
         valid[6].pop();
-        assert!(Handoff::parse(&valid).is_err());
+        assert!(Handoff::parse("verify-handoff", &valid).is_err());
         let mut base = ["a", "5528", "b", "r", "t", "verify-handoff"].map(String::from);
         assert!(run(&base).is_err());
         base[5] = "stage-history".to_owned();
@@ -310,7 +551,7 @@ mod tests {
     fn requires_separate_complete_sources_and_space_for_two_successors() {
         let tmp = tempfile::tempdir().unwrap();
         let a = args(tmp.path());
-        let check = Handoff::parse(&a).unwrap();
+        let check = Handoff::parse("verify-handoff", &a).unwrap();
         let archive = tmp.path().join("archive");
         fs::create_dir(&archive).unwrap();
         fs::create_dir(check.current).unwrap();
@@ -337,7 +578,7 @@ mod tests {
         let archive = tmp.path().join("history");
         fs::create_dir(&archive).unwrap();
         let a = args(tmp.path());
-        let mut request = Handoff::parse(&a).unwrap();
+        let mut request = Handoff::parse("verify-handoff", &a).unwrap();
         fs::create_dir(request.current).unwrap();
         for height in [5529, 5530] {
             assert!(
@@ -356,7 +597,7 @@ mod tests {
                 .to_string()
                 .contains("certificate")
         );
-        fs::write(request.certificate, [1]).unwrap();
+        fs::write(Path::new(&a[8]), [1]).unwrap();
         assert!(
             request
                 .preflight(&archive, 5528)
@@ -377,7 +618,7 @@ mod tests {
         // Codec and comparison only. This never constructs a migration certificate.
         let tmp = tempfile::tempdir().unwrap();
         let a = args(tmp.path());
-        let mut check = Handoff::parse(&a).unwrap();
+        let mut check = Handoff::parse("verify-handoff", &a).unwrap();
         let evidence = TairaMigrationEvidenceV1 {
             source_snapshot: [1; 32],
             published_source: [2; 32],
@@ -410,7 +651,7 @@ mod tests {
         assert!(check.local_evidence(roots).is_err());
         fs::write(check.evidence, [1u8; 4097]).unwrap();
         assert!(check.local_evidence(roots).is_err());
-        assert!(!check.certificate.exists());
+        assert!(!Path::new(&a[8]).exists());
         assert!(!check.readback.exists());
     }
 }

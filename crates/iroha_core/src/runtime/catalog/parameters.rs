@@ -453,10 +453,7 @@ mod tests {
         let change = catalog
             .parameter_activation(&current, &published, network(), 9, [3; 32])
             .expect("draft");
-        assert_eq!(
-            change.transitions,
-            [SelectionTransitionV1::Activate(route)]
-        );
+        assert_eq!(change.transitions, [SelectionTransitionV1::Activate(route)]);
         assert_eq!(change.publish, [catalog.definitions[&route].clone()]);
         let applied = change
             .apply(&current, &published)

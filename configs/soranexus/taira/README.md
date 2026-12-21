@@ -25,6 +25,7 @@ private directory (mode 0700).
 
 ```sh
 python3 scripts/taira_update.py --deploy \
+  --expected-signer "$APPROVED_SIGNER_FINGERPRINT" \
   --deployment /absolute/private/taira/deployment.json \
   --prepared-result /absolute/private/build/result.json \
   --output /absolute/private/taira/update-output

@@ -666,12 +666,36 @@ reset for this deployment. [Verify the archived decisions](stock_replay.md#check
 and the [authorized handoff](sumeragi_pq_archive.md#offline-monetary-migration-check)
 separately. A successful archive check alone cannot authorize a switch.
 
+For a governed encoding transition, use `python3 scripts/taira_update.py handoff --help`.
+The four offline commands use the same independently pinned native verifier
+and absolute paths. Copy a hard-linked Cargo binary into a private directory
+as a regular single-link file and verify its approved digest. Each command
+takes `--verifier`, `--verifier-sha256`, `--archive`, `--height`, `--block`,
+`--result` and `--receipts`. Use the phase's `--help` for the additional inputs.
+
+1. Run `stage` to reproduce the source inventory. Preserve the original foundation at 5,527.
+2. Run `prepare` independently on each seat with the certified successors,
+   local evidence and an independent readback from restored storage.
+3. Once the authorized signing process has produced four signatures, pass
+   them to `assemble` in the source finalizing committee's order.
+4. Run `verify` separately on every seat against its own originals. Retain
+   the local results. No phase issues signatures, changes a service, or
+   authorizes the first current-format decisions.
+
+For routine installation use the v2 deployment record and set
+`APPROVED_SIGNER_FINGERPRINT` from the same independent selection used
+for preparation. Staging and apply both verify the signed commit and match
+its tree against the result before contacting a host. Supply the same option
+with `--plan-only` to perform that check offline. The signer authenticates
+source only. Release and ledger decisions remain separate.
+
 From the `optimizations` checkout, supply an existing deployment record, the
 completed [preparation](#local-taira-release-preparation) result and a new output
 directory under a mode 0700 parent. One command stages and verifies the entire
 release, checks capacity again, then applies it to the four validators.
 
     python3 scripts/taira_update.py --deploy \
+      --expected-signer "$APPROVED_SIGNER_FINGERPRINT" \
       --deployment /absolute/owner-private/taira/deployment.json \
       --prepared-result /absolute/completed-preparation/result.json \
       --output /absolute/owner-private/taira/update-output
@@ -749,8 +773,12 @@ there is no automatic rollback to earlier execution rules after candidate start.
 A successful update emits `next-deployment.json` for the next invocation. Confirm
 an application transaction as state-resolved Applied after installation.
 
-For an update that installed all four units and failed after starting the new
-daemon, retain the last completed deployment record and pass
+A v2 failure after startup requires explicit reconciliation. Preserve the
+last completed deployment and all attempts. The native maintenance command
+requires a v2 plan without a failed start. The updater rejects incompatible
+live requests before transfer or shutdown.
+
+To inspect historical v1 attempts offline use `--plan-only` with
 `--failed-start-chain /absolute/owner-private/taira/failed-chain.json`.
 Use schema `taira.failed-start-chain.v1` with an `attempts` array ordered oldest
 to newest. Each entry contains its exact `operation`, a `plan` reference, and
@@ -765,16 +793,10 @@ and a 32 MiB aggregate read budget. Each intent must authenticate the exact earl
 prefix. Installed unit bytes follow the immediately preceding attempt; accepted
 health remains the unchanged completed baseline. Every ancestor must have all
 four units installed and a recorded startup failure, with no completion or
-rollback marker. The guest checks every retained Kura prefix before its normal
-stop/checkpoint/start verification. Partial observations remain diagnostic.
-
-Retry the same retained `--prepared-result` after an infrastructure failure; a
-new operation does not require Cargo or a source change. Any reused source commit
-must retain the exact daemon and CLI package, size, and digest throughout the
-chain. A rebuilt binary with a different identity under that commit is rejected.
-Every retry uses fresh staging and evidence, preserves the latest authenticated
-snapshot and Kura prefix, and repeats all four-validator health checks. It never
-promotes a failed attempt to completed health or automatically restarts old code.
+rollback marker. Partial observations remain diagnostic. A historical
+review cannot promote a failed attempt to completed health. After a transfer
+failure before installation, reuse the same retained preparation with a fresh
+operation. Preserve the original executable digests and all attempt records.
 
 Probe failures identify the validator, endpoint and native exit code. Process
 observations include PID, invocation and restart count so an unavailable listener

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Install completed Taira artifacts while preserving the current ledger and custody.
 
+Use handoff --help for the separate offline four-validator migration workflow.
 Use --plan-only for an offline preview or --deploy to stage the complete
 signed-source build and update all four validators. The phased workflow uses
 --prepare-artifacts followed by --apply-prepared with the same operation ID.
 No secret files are read. Failed attempts are never overwritten.
-An explicit --failed-start-chain authenticates every failed startup since the
-completed deployment. Unchanged binaries can be retried in a fresh operation.
+For deployment use the same independently pinned --expected-signer as preparation.
+A historical --failed-start-chain is for offline review only.
 The OVH validator and unprivileged edge accounts must pin the same host. Storage admission runs
 before transfers and again before apply; no cleanup or alternate route is inferred.
 --bind-edge-route authors a new local deployment record from an explicit
@@ -192,6 +193,20 @@ def bind_edge_route(args):
     write_new(args.output, (json.dumps(value, sort_keys=True) + '\n').encode())
     print(json.dumps({'deployment': str(args.output), 'source_sha256': sha(raw),
                       'host_contacted': False, 'runtime_mutated': False}))
+
+
+def check_release_input(build, deployment, signer, *, installing):
+    """Bind the prepared tree to the independent preparation key before host contact."""
+    if installing:
+        # The current CLI maintenance_scope rejects legacy plans after stop_all.
+        # Refuse them here, before even staging a release on the host.
+        need(deployment['schema'] == 'taira.runtime-deployment.v2',
+             'native stopped-owner maintenance requires a v2 deployment; review v1 history offline')
+    need(signer and signer == build.get('signer_fingerprint'),
+         'use the independently selected --expected-signer from signed preparation')
+    import taira_release
+    tree = taira_release.verify_signed_source(ROOT, build['commit'], signer)
+    need(tree == build.get('tree'), 'prepared tree differs from the signed source')
 
 
 def validate_build(build, commit):
@@ -583,9 +598,14 @@ def observe_installation(args, deployment):
 
 
 def main():
+    if sys.argv[1:2] == ['handoff']:
+        from taira_update_handoff import main as handoff
+        return handoff(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--deployment', type=Path, required=True)
     parser.add_argument('--prepared-result', type=Path)
+    parser.add_argument('--expected-signer',
+                        help='independent preparation signing fingerprint for staging and installation')
     parser.add_argument('--retained-renderer', type=Path,
                         help='explicit public renderer source matching the unchanged deployment and predecessor digest pins')
     parser.add_argument('--output', type=Path, required=True)
@@ -621,6 +641,8 @@ def main():
     need(args.expect_plan_sha256 is None or ((args.deploy or args.apply_prepared)
          and args.operation is not None and re.fullmatch('[0-9a-f]{64}', args.expect_plan_sha256)),
          'a preview digest requires its --operation and --deploy or --apply-prepared')
+    need(args.expected_signer is None or args.prepared_result is not None,
+         'the source signer applies only to a prepared release')
     if args.bind_edge_route:
         need(args.edge_route is not None
              and args.prepared_result is None and args.operation is None
@@ -661,6 +683,9 @@ def main():
              and stat.S_IMODE(info.st_mode) == 0o600, 'invalid local deployment lock')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         build_raw = read_public(args.prepared_result)
+        if not args.plan_only or args.expected_signer is not None:
+            check_release_input(retry.decode(build_raw), deployment, args.expected_signer,
+                                installing=not args.plan_only)
         if args.prepare_artifacts:
             report = prepare_artifacts(args, deployment, build_raw)
             print(json.dumps(report))
