@@ -716,11 +716,14 @@ fn verify_prepare_inner(
     // 5. The gates above recomputed the statement digest, bound each leg
     // digest and checked both statements. Reuse only an exact positive pair.
     // Disk custody, another member's share and an in-flight check never suffice.
+    // The verdict carries no height: gate 1 has checked the live window
+    // `context <= H <= expiry` on this view, the only use either verifier
+    // makes of the committed height.
     let local_leg_digest = local.digest().map_err(|_| PricedCommitteeRefusalV1::Body)?;
     let verified_here = custody.is_some_and(|store| {
         super::availability::priced_proof_key_v1(
             member,
-            context,
+            &context.network_id,
             intent,
             &pool.config,
             shared_digest,

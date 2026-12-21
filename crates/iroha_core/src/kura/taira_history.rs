@@ -207,6 +207,19 @@ impl Kura {
         self.taira_history.as_ref().map(|history| &history.boundary)
     }
 
+    /// Source payload and certified second current header on this Kura.
+    /// Unavailable until the signed source and both publications verify.
+    pub(crate) fn published_taira_source_snapshot(
+        &self,
+    ) -> Option<([u8; 32], HashOf<BlockHeader>)> {
+        self.taira_encoding_boundary()?;
+        self.taira_history
+            .as_ref()?
+            .commission
+            .as_ref()?
+            .published_source_snapshot()
+    }
+
     /// The initial current-format snapshot must be the actual payload
     /// covered by the local migration statement. The archive walk below
     /// independently verifies the statement against all four seats.

@@ -29,12 +29,18 @@ use iroha_data_model::{
 use norito::json::{self, JsonDeserialize, Value};
 use std::{collections::BTreeMap, io::BufReader, str};
 
+#[path = "native/contracts.rs"]
+mod contracts;
 #[path = "native/identities.rs"]
 mod identities;
 #[path = "native/owners.rs"]
 mod owners;
+#[path = "native/policy.rs"]
+mod policy;
 #[path = "native/reconstruct.rs"]
 mod reconstruct;
+#[path = "native/runtime.rs"]
+mod runtime;
 #[path = "native/sccp.rs"]
 mod sccp;
 #[path = "native/triggers.rs"]
@@ -869,6 +875,11 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
             .next()
             .ok_or("missing escrow")?
             .account();
+        let committee = rows.consensus.schedule
+            .ready(g.height.checked_add(1).ok_or("invalid donor height")?)
+            .map_err(|_| "missing authenticated committee")?
+            .epoch.committee.iter().map(|seat| seat.validator.public_key().clone())
+            .collect::<Vec<_>>();
         let review = reconstruct::check(
             &donor,
             donor_pin,
@@ -878,6 +889,7 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
             &files,
             escrow_account,
             &originals,
+            &committee,
         )
         .map_err(|code| {
             eprintln!("native_state_error={code}");

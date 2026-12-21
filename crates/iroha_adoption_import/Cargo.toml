@@ -14,11 +14,13 @@ workspace = true
 
 [features]
 # Only the offline successor builder links the full native execution engine.
-native-successor = ["dep:iroha_core"]
+native-successor = ["dep:base64", "dep:iroha_core", "dep:iroha_core_privacy"]
 
 [dependencies]
+base64 = { workspace = true, features = ["alloc"], optional = true }
 iroha_claim_issuer = { workspace = true }
 iroha_core = { workspace = true, features = ["node", "simd"], optional = true }
+iroha_core_privacy = { workspace = true, optional = true }
 iroha_fs = { workspace = true }
 iroha_model_base = { workspace = true }
 norito = { workspace = true, default-features = false, features = ["base-codec"] }

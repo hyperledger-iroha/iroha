@@ -16,7 +16,7 @@ use iroha_data_model::nexus::{
     private_settlement_sidecar_material_digest_v1, validate_priced_authority_catalog_v1,
     validate_private_settlement_authority_cryptography_v1,
 };
-use iroha_data_model::privacy::PrivateSettlementValidityLimitsV1;
+use iroha_data_model::{NetworkId, privacy::PrivateSettlementValidityLimitsV1};
 use iroha_model_base::peer::PeerId;
 use norito::codec::{Decode, Encode};
 
@@ -26,7 +26,7 @@ use super::{
         PricedCommitteeRefusalV1, PricedLocalLegV1, PricedPrepareRequestV1, PricedSharedEvidenceV1,
         check_priced_note_for_vote_v1, check_shared_terms_v1, framed_hash_v1, slot_zero_of_v1,
     },
-    planner::{PricedExecutionContextV1, PrivateSwapLedgerReadV1},
+    planner::PrivateSwapLedgerReadV1,
     protocol::{Apx1PrivateSwapProofSystemV1, verify_private_swap_proof_v1},
 };
 use crate::{
@@ -57,9 +57,16 @@ impl VerifiedPricedProofsV1 {
 /// and the restricted delta. They must be computed from the actual objects,
 /// never copied from a certificate or a manifest. The remaining arguments
 /// bind the validator's identity and the exact native verifier inputs.
+///
+/// The committed height is not an input. APX1 compares no heights, and APZ1
+/// reads the height only for the live window `context <= H <= expiry` of the
+/// intent, which is not part of either transcript. Availability and Prepare
+/// both check that window against their own committed view before the
+/// verification memory is consulted, so a verdict recorded at one height stays
+/// exact at every later height of the same window.
 pub(super) fn priced_proof_key_v1(
     member: &PeerId,
-    context: &PricedExecutionContextV1,
+    network_id: &NetworkId,
     intent: &PricedSettlementIntentV1,
     config: &SwapPoolConfigV1,
     shared: Hash,
@@ -72,8 +79,7 @@ pub(super) fn priced_proof_key_v1(
     Some(Hash::new_from_chunks(&[
         b"iroha:nexus:priced-private-settlement:verified-apx1-apz1:v1\0".as_slice(),
         member.as_ref(),
-        context.network_id.as_bytes(),
-        &context.position.height.to_le_bytes(),
+        network_id.as_bytes(),
         intent.as_ref(),
         config.as_ref(),
         shared.as_ref(),
@@ -502,7 +508,9 @@ impl CheckedPricedUploadV1<'_> {
 
     /// Recheck the committed policy, routes, membership, limits, live book
     /// and payment inputs immediately before persistence. The promise may
-    /// not differ from the one reserved before verification.
+    /// not differ from the one reserved before verification. The view may be
+    /// later than the one the proofs were checked on: every predicate that
+    /// reads State or the committed height runs again here.
     pub(crate) fn recheck(&self, view: &PricedCommitteeViewV1<'_, '_>) -> Result<(), Error> {
         let (retention, authority) = self.upload.check_view(view, self.member)?;
         if retention != self.body.local.retention_until_height || authority != self.authority {
@@ -542,7 +550,7 @@ impl CheckedPricedUploadV1<'_> {
         };
         Ok(priced_proof_key_v1(
             self.member,
-            &view.context,
+            &view.context.network_id,
             upload.intent,
             &pool.config,
             self.body.shared_evidence_digest,

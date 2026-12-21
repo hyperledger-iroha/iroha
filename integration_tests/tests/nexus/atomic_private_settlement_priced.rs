@@ -449,26 +449,86 @@ fn submit(sponsor: &Client, instruction: InstructionBox) -> Result<SignedTransac
     Ok(tx)
 }
 
-/// One POST per member. Collect all four responses so an unhealthy validator cannot hide
-/// behind a quorum. Only the required three distinct signatures enter the certificate.
+/// How a sponsor gathers one committee phase.
+#[derive(Clone, Copy, Debug)]
+enum Collect<'a> {
+    /// Join all four members, so an unhealthy validator cannot hide behind a quorum.
+    All,
+    /// Continue at the first three members whose answers carry their own roster
+    /// identity. The counter receives the requests repeated to a member that was
+    /// overloaded or, for Commit, had not yet committed the registration.
+    Quorum(&'a std::sync::atomic::AtomicU32),
+}
+
+/// How long a quorum collection keeps asking one member that ran nothing.
+const QUORUM_PATIENCE: Duration = Duration::from_secs(10);
+
+/// One POST per member. `All` returns the four responses in roster order. `Quorum`
+/// returns the first three in roster order and leaves the fourth request running.
+/// Only three distinct signatures enter a certificate either way.
 fn members<R>(
     sponsor: &Client,
     committee: &CommitteeEndpoints,
     request: &R,
+    collect: Collect<'_>,
+    signer: impl Fn(&R::Response) -> &PeerId,
 ) -> Result<Vec<R::Response>>
 where
-    R: iroha_torii_shared::private_swap::PrivateSwapRequestV1 + Sync,
-    R::Response: Send,
+    R: iroha_torii_shared::private_swap::PrivateSwapRequestV1 + Sync + 'static,
+    R::Response: Send + 'static,
 {
-    sponsor
-        .client()
-        .private_swap_committee_v1(&committee.endpoints, request)
+    use iroha_torii_shared::private_swap::PrivateSwapRouteV1;
+
+    let client = sponsor.client();
+    match collect {
+        Collect::All => client.private_swap_committee_v1(&committee.endpoints, request),
+        Collect::Quorum(asked_again) => {
+            let patience = iroha::client::PrivateSwapQuorumPatienceV1 {
+                window: QUORUM_PATIENCE,
+                await_committed_state: matches!(R::ROUTE, PrivateSwapRouteV1::Commit),
+            };
+            let quorum = client.private_swap_committee_quorum_v1(
+                &committee.endpoints,
+                request,
+                patience,
+                |index, reply| committee.authority.validators.get(index) == Some(signer(reply)),
+            )?;
+            asked_again.fetch_add(quorum.asked_again, std::sync::atomic::Ordering::Relaxed);
+            Ok(quorum
+                .accepted
+                .into_iter()
+                .map(|(_, reply)| reply)
+                .collect())
+        }
+    }
+}
+
+/// Require distinct roster members in roster order, as a certificate lists them.
+fn in_roster_order<'a>(
+    committee: &CommitteeEndpoints,
+    signers: impl Iterator<Item = &'a PeerId>,
+) -> bool {
+    let roster = &committee.authority.validators;
+    let positions = signers
+        .map(|signer| roster.iter().position(|member| member == signer))
+        .collect::<Option<Vec<_>>>();
+    positions.is_some_and(|positions| positions.windows(2).all(|pair| pair[0] < pair[1]))
 }
 
 fn phase(
     committee: &CommitteeEndpoints,
     votes: &[PricedPhaseVoteV1],
 ) -> Result<PricedPhaseCertificateV1> {
+    let aggregate = |subset: &[PricedPhaseVoteV1]| {
+        aggregate_priced_phase_votes_v1(votes[0].body, &committee.authority, subset)
+    };
+    if votes.len() == 3 {
+        ensure!(
+            in_roster_order(committee, votes.iter().map(|vote| &vote.signer)),
+            "phase quorum did not originate at three roster members"
+        );
+        return Ok(aggregate(votes)?);
+    }
     ensure!(
         votes.len() == 4
             && votes
@@ -477,9 +537,6 @@ fn phase(
                 .eq(&committee.authority.validators),
         "phase vote did not originate at the requested validator"
     );
-    let aggregate = |subset: &[PricedPhaseVoteV1]| {
-        aggregate_priced_phase_votes_v1(votes[0].body, &committee.authority, subset)
-    };
     let cert = aggregate(&votes[..3])?;
     aggregate(&votes[1..])?;
     ensure!(aggregate(votes).is_err(), "accepted a signer superset");
@@ -586,13 +643,27 @@ fn prepare(
     evidence: &Evidence,
 ) -> Result<PricedPrepareBarrierV1> {
     let requests = prepare_requests(
-        sponsor, committees, legs, payments, intent, config, evidence,
+        sponsor,
+        committees,
+        legs,
+        payments,
+        intent,
+        config,
+        evidence,
+        Collect::All,
     )?;
-    certify_requests(sponsor, committees, &requests, &evidence.local)
+    certify_requests(
+        sponsor,
+        committees,
+        &requests,
+        &evidence.local,
+        Collect::All,
+    )
 }
 
 /// Collect the two independent custody certificates and auditor approvals
 /// before either committee is asked to reserve nullifiers and output commitments.
+#[allow(clippy::too_many_arguments)]
 fn prepare_requests(
     sponsor: &Client,
     committees: &[CommitteeEndpoints],
@@ -601,6 +672,7 @@ fn prepare_requests(
     intent: &PricedSettlementIntentV1,
     config: &SwapPoolConfigV1,
     evidence: &Evidence,
+    collect: Collect<'_>,
 ) -> Result<[PricedPrepareV1; 2]> {
     ensure!(committees.len() == 2 && legs.len() == 2);
     let authorities = priced_authority_catalog_from_leg_authorities_v1(
@@ -620,7 +692,16 @@ fn prepare_requests(
             capsule: evidence.capsules[i].clone(),
             policy: legs[i].policy.clone(),
         };
-        let shares = members(sponsor, committee, &request)?;
+        let shares = members(sponsor, committee, &request, collect, |share| &share.signer)?;
+        let aggregate =
+            |subset: &[_]| PricedAvailabilityCertificateV1::aggregate(&committee.authority, subset);
+        if shares.len() == 3 {
+            ensure!(
+                in_roster_order(committee, shares.iter().map(|share| &share.signer)),
+                "custody quorum did not originate at three roster members"
+            );
+            return Ok(aggregate(&shares)?);
+        }
         ensure!(
             shares
                 .iter()
@@ -628,8 +709,6 @@ fn prepare_requests(
                 .eq(&committee.authority.validators),
             "custody share did not originate at the requested validator"
         );
-        let aggregate =
-            |subset: &[_]| PricedAvailabilityCertificateV1::aggregate(&committee.authority, subset);
         let cert = aggregate(&shares[..3])?;
         aggregate(&shares[1..])?;
         ensure!(aggregate(&shares).is_err());
@@ -706,6 +785,7 @@ fn certify_requests(
     committees: &[CommitteeEndpoints],
     requests: &[PricedPrepareV1; 2],
     local: &[PricedLocalLegV1; 2],
+    collect: Collect<'_>,
 ) -> Result<PricedPrepareBarrierV1> {
     let [a, b] = requests;
     ensure!(
@@ -720,7 +800,12 @@ fn certify_requests(
     );
     let prepares = both_legs(|i| {
         let committee = &committees[i];
-        phase(committee, &members(sponsor, committee, &requests[i])?)
+        phase(
+            committee,
+            &members(sponsor, committee, &requests[i], collect, |vote| {
+                &vote.signer
+            })?,
+        )
     })?;
     let deltas = local.each_ref().map(|leg| leg.delta.clone());
     let barrier =
@@ -893,6 +978,7 @@ fn commit_votes(
     sponsor: &Client,
     committees: &[CommitteeEndpoints],
     barrier: &PricedPrepareBarrierV1,
+    collect: Collect<'_>,
 ) -> Result<[PricedPhaseCertificateV1; 2]> {
     let commit = |i: usize| -> Result<_> {
         let committee = &committees[i];
@@ -900,7 +986,10 @@ fn commit_votes(
             bundle_id: barrier.manifest.intent.bundle_id,
             leg_ordinal: u8::try_from(i)?,
         };
-        let certificate = phase(committee, &members(sponsor, committee, &request)?)?;
+        let certificate = phase(
+            committee,
+            &members(sponsor, committee, &request, collect, |vote| &vote.signer)?,
+        )?;
         ensure!(usize::from(verify_priced_commit_certificate_v1(barrier, &certificate)?) == i);
         Ok(certificate)
     };
@@ -979,7 +1068,7 @@ fn run_priced(
             "registration changed across restart"
         );
     }
-    let commits = commit_votes(&sponsor, &committees, &barrier)?;
+    let commits = commit_votes(&sponsor, &committees, &barrier, Collect::All)?;
     let voted = start.elapsed();
     let mut final_row = None;
     let mut carriers = vec![pool_tx, prepare_tx];
@@ -1103,26 +1192,138 @@ fn priced_processes(direction: SwapDirectionV1, restart: bool) -> Result<()> {
     )
 }
 
+/// Developer override for a cadence sweep of the priced benchmarks.
+const PRICED_BLOCK_CADENCE_ENV: &str = "BCK26_BLOCK_CADENCE_MS";
+
+fn parse_block_cadence(value: Option<&str>) -> Result<Duration> {
+    let Some(value) = value else {
+        return Ok(REAL_PROCESS_BENCHMARK_BLOCK_CADENCE);
+    };
+    let millis = value
+        .parse::<u64>()
+        .ok()
+        .filter(|millis| (50..=10_000).contains(millis))
+        .ok_or_else(|| eyre!("{PRICED_BLOCK_CADENCE_ENV} must be 50..=10000 milliseconds"))?;
+    Ok(Duration::from_millis(millis))
+}
+
+/// The committed block cadence of a priced run. The default is the protocol
+/// default. The override selects another genesis parameter for all twelve
+/// processes of one fresh network; it is not a node setting.
+fn priced_block_cadence() -> Result<Duration> {
+    parse_block_cadence(std::env::var(PRICED_BLOCK_CADENCE_ENV).ok().as_deref())
+}
+
+#[test]
+fn priced_block_cadence_defaults_to_the_protocol_cadence_and_bounds_the_override() -> Result<()> {
+    ensure!(parse_block_cadence(None)? == REAL_PROCESS_BENCHMARK_BLOCK_CADENCE);
+    ensure!(parse_block_cadence(Some("250"))? == Duration::from_millis(250));
+    for refused in ["", "0", "49", "10001", "1s", "-1"] {
+        ensure!(parse_block_cadence(Some(refused)).is_err());
+    }
+    Ok(())
+}
+
+/// Developer selection of the transaction gossip profile of the priced benchmarks.
+const PRICED_TX_GOSSIP_ENV: &str = "BCK26_TX_GOSSIP_MS";
+
+/// Node-local transaction gossip of one priced run: the period in
+/// milliseconds and the number of periods before a transaction is sent again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TxGossip {
+    period_ms: u64,
+    resend_ticks: u32,
+}
+
+/// Without a value every process keeps the node default: a peer forwards the
+/// transactions it admitted once per second, so one submitted to a peer that
+/// is not proposing waits up to a second before the proposer can see it. A
+/// value selects the generated localnet's profile at that period: fanout every
+/// `period` and a resend and target reshuffle horizon of 100 ms.
+fn parse_tx_gossip(value: Option<&str>) -> Result<Option<TxGossip>> {
+    use iroha_config::parameters::defaults::network::LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS as HORIZON;
+
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let period_ms = value
+        .parse::<u64>()
+        .ok()
+        .filter(|millis| (1..=1000).contains(millis))
+        .ok_or_else(|| eyre!("{PRICED_TX_GOSSIP_ENV} must be 1..=1000 milliseconds"))?;
+    Ok(Some(TxGossip {
+        period_ms,
+        resend_ticks: u32::try_from(HORIZON.div_ceil(period_ms))?,
+    }))
+}
+
+fn priced_tx_gossip() -> Result<Option<TxGossip>> {
+    parse_tx_gossip(std::env::var(PRICED_TX_GOSSIP_ENV).ok().as_deref())
+}
+
+/// The transaction gossip period in effect, for the result rows.
+fn priced_tx_gossip_ms() -> Result<u128> {
+    Ok(priced_tx_gossip()?.map_or_else(
+        || iroha_config::parameters::defaults::network::TRANSACTION_GOSSIP_PERIOD.as_millis(),
+        |gossip| u128::from(gossip.period_ms),
+    ))
+}
+
+#[test]
+fn priced_tx_gossip_keeps_the_node_default_unless_a_bounded_period_is_selected() -> Result<()> {
+    ensure!(parse_tx_gossip(None)?.is_none());
+    let profile = |period_ms, resend_ticks| {
+        Some(TxGossip {
+            period_ms,
+            resend_ticks,
+        })
+    };
+    ensure!(parse_tx_gossip(Some("100"))? == profile(100, 1));
+    ensure!(parse_tx_gossip(Some("30"))? == profile(30, 4));
+    ensure!(parse_tx_gossip(Some("1000"))? == profile(1000, 1));
+    for refused in ["", "0", "1001", "100ms", "-1"] {
+        ensure!(parse_tx_gossip(Some(refused)).is_err());
+    }
+    Ok(())
+}
+
 fn priced_network(
     seed: String,
     validator_rayon_threads: u64,
     run: impl FnOnce(&Network, &tokio::runtime::Runtime, TopologyShape) -> Result<()>,
 ) -> Result<()> {
+    use iroha_config::parameters::defaults::network::LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS as HORIZON;
+
     let shape = TopologyShape::new(2);
     shape.validate()?;
     let workers = i64::try_from(validator_rayon_threads)?;
     ensure!(workers > 0);
+    let gossip = priced_tx_gossip()?;
     let recipe = SetParameter::new(Parameter::Custom(private_swap_genesis_parameter_v1()?));
-    let builder = localnet_builder_with_genesis(
-        shape,
-        REAL_PROCESS_BENCHMARK_BLOCK_CADENCE,
-        vec![vec![recipe.into()]],
-    )
-    .with_base_seed(seed)
-    .with_config_layer(move |layer| {
-        layer.write(["concurrency", "rayon_global_threads"], workers);
-    })
-    .with_private_settlement_route_control();
+    let builder =
+        localnet_builder_with_genesis(shape, priced_block_cadence()?, vec![vec![recipe.into()]])
+            .with_base_seed(seed)
+            .with_config_layer(move |layer| {
+                layer.write(["concurrency", "rayon_global_threads"], workers);
+                if let Some(gossip) = gossip {
+                    let horizon = i64::try_from(HORIZON).expect("100 ms");
+                    for (key, value) in [
+                        (
+                            "transaction_gossip_period_ms",
+                            i64::try_from(gossip.period_ms).expect("at most one second"),
+                        ),
+                        (
+                            "transaction_gossip_resend_ticks",
+                            i64::from(gossip.resend_ticks),
+                        ),
+                        ("transaction_gossip_public_target_reshuffle_ms", horizon),
+                        ("transaction_gossip_restricted_target_reshuffle_ms", horizon),
+                    ] {
+                        layer.write(["network", key], value);
+                    }
+                }
+            })
+            .with_private_settlement_route_control();
     let context = "priced_private_swap";
     let startup = Instant::now();
     let started = sandbox::start_network_blocking_or_skip(builder, context)?;

@@ -357,11 +357,12 @@ fn wallet(
     originals: &Wallet,
     addresses: &BTreeMap<String, String>,
     history: &[u8],
+    source_snapshot: [u8; 32],
 ) -> Checked<String> {
     if &decode_wallet(raw)? != originals {
         return Err(76);
     }
-    let merged = super::wallet::merge(originals, &decode_wallet(projection)?, addresses, history)?;
+    let merged = super::wallet::merge(originals, &decode_wallet(projection)?, addresses, history, source_snapshot)?;
     encoding::wallet_generation(&merged).map_err(|_| 77u32)?;
     let field = encode_wallet(&merged)?;
     if decode_wallet(&field)? != merged {
@@ -464,6 +465,7 @@ fn materialize(
     files: &Files,
     escrow: &AccountId,
     originals: &Wallet,
+    committee: &[iroha_crypto::PublicKey],
 ) -> Checked<(Status, Census, Refusals)> {
     let (state_names, world_names) = cold::schema();
     let mut status = Status::new();
@@ -476,6 +478,54 @@ fn materialize(
     };
     let staged = parts(component("world.json")?)?;
     let census = owners(&mut world, &staged, escrow, &mut status)?;
+    // Keep every unsuccessful conversion visible even when a later independent
+    // diagnostic fails. A linked set of privacy stores is replaced atomically.
+    for (scope, fields, name) in [
+        ("state", &mut state, "nexus_runtime"),
+        ("world", &mut world, "parameters"),
+    ] {
+        let key = format!("{scope}.{name}");
+        let input = fields.get(name).ok_or(1100u32)?;
+        match super::policy::convert(name, input, &census.addresses) {
+            Ok(text) => {
+                fields.insert(name, Cow::Owned(text));
+                status.insert(key,"converted");
+            }
+            Err(code) => diagnostic.reject(&mut status,key,code),
+        }
+    }
+    const CHANGES: &str = "runtime_change_sets";
+    match super::runtime::convert(
+        world.get(CHANGES).ok_or(1101u32)?,
+        world.get("runtime_selection").ok_or(1102u32)?,
+        g.height, committee,
+    ) {
+        Ok(text) => {
+            world.insert(CHANGES,Cow::Owned(text));
+            status.insert(format!("world.{CHANGES}"),"converted");
+        }
+        Err(code) => diagnostic.reject(&mut status,format!("world.{CHANGES}"),code),
+    }
+    const MANIFESTS: &str = "contract_manifests";
+    match super::contracts::convert(MANIFESTS,world.get(MANIFESTS).ok_or(1103u32)?,&census.addresses) {
+        Ok(text) => {
+            world.insert(MANIFESTS,Cow::Owned(text));
+            status.insert(format!("world.{MANIFESTS}"),"converted");
+        }
+        Err(code) => diagnostic.reject(&mut status,format!("world.{MANIFESTS}"),code),
+    }
+    const PRIVACY: [&str;4] = ["privacy_commitments","privacy_roots","privacy_nullifiers","privacy_root_heads"];
+    let store = |name| world.get(name).map(|v| v.as_ref()).ok_or(1104u32);
+    match super::contracts::privacy(store(PRIVACY[0])?,store(PRIVACY[1])?,
+        store(PRIVACY[2])?,store(PRIVACY[3])?,&census.addresses) {
+        Ok(tables) => {
+            for (name,text) in PRIVACY.into_iter().zip(tables) {
+                world.insert(name,Cow::Owned(text));
+                status.insert(format!("world.{name}"),"converted");
+            }
+        }
+        Err(code) => diagnostic.reject(&mut status,"world.privacy_commitments".into(),code),
+    }
     const TRIGGERS: &str = "triggers";
     match super::triggers::convert(world.get(TRIGGERS).ok_or(817u32)?, &census.addresses) {
         Ok(bytes) => {
@@ -519,6 +569,7 @@ fn materialize(
         originals,
         &census.addresses,
         files.get("target-history.norito").ok_or(816u32)?,
+        g.source_snapshot,
     ) {
         Ok(rows) => {
             world.insert(LEDGER, Cow::Owned(rows));
@@ -697,6 +748,7 @@ pub(super) fn check(
     files: &Files,
     escrow: &AccountId,
     originals: &Wallet,
+    committee: &[iroha_crypto::PublicKey],
 ) -> Checked<Vec<u8>> {
     if donor_pin != g.source_snapshot
         || g.network != TAIRA_NETWORK_ID_V1
@@ -709,7 +761,7 @@ pub(super) fn check(
         return Err(63);
     }
     let raw = std::str::from_utf8(&bytes).map_err(|_| 64u32)?;
-    let (status, counts, diagnostic) = materialize(raw, g, files, escrow, originals)?;
+    let (status, counts, diagnostic) = materialize(raw, g, files, escrow, originals, committee)?;
     let mut report = json::Map::new();
     macro_rules! put {
         ($name:literal,$val:expr) => {

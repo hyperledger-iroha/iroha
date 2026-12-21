@@ -1574,6 +1574,15 @@ sponsor rejection never falls back to the authority.
 In standalone encoding examples below, `feePayment` denotes an already quoted
 ergonomic intent with canonical charge limits.
 
+### Submitting a signed standalone contract call
+
+For a compact `SignedTransaction` containing one `Executable::ContractCall`,
+use `browserSignedTransactionHashHex` to compute the transaction hash and
+`ToriiBrowserClient.submitTransaction` to submit the original signed bytes.
+The codec checks the invocation, the positive gas limit and the authority
+witness. Computing a hash does not verify the transaction signature. The
+instruction and batch signing helpers still require their own payload types.
+
 ### Mixed instruction and contract-call batches
 
 Use `buildExecutableBatchTransaction` when one atomic transaction must

@@ -4227,9 +4227,11 @@ dependencies = [
 name = "iroha_adoption_import"
 version = "2.0.0-rc.2.0"
 dependencies = [
+ "base64 0.23.1",
  "hex",
  "iroha_claim_issuer",
  "iroha_core",
+ "iroha_core_privacy",
  "iroha_crypto",
  "iroha_data_model",
  "iroha_fs",

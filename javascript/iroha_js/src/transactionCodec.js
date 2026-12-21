@@ -2405,6 +2405,7 @@ function validateInstructionTransactionPayload(
   expectedNetworkId,
   networkPrefix,
   inspection,
+  allowStandaloneCall = false,
 ) {
   normalizeNetworkPrefix(networkPrefix, FIELD_NETWORK_PREFIX);
   return validateTransactionPayloadEnvelope(
@@ -2416,6 +2417,18 @@ function validateInstructionTransactionPayload(
     (executable, _authorityId, authority) => {
       if (executable.length < 4) {
         fail(MALFORMED_PAYLOAD, (TEXT_TRANSACTION_PAYLOAD + "executable is truncated"));
+      }
+      // Only inspect already signed Torii calls. Keep instruction and batch
+      // builders, signable validation and finalizers on their existing inputs.
+      if (allowStandaloneCall && executable.readUInt32LE(0) === 1) {
+        const call = new Reader(executable, CONTEXT_TRANSACTION_PAYLOAD_EXECUTABLE);
+        call.readU32("variant");
+        validateContractInvocationArchive(
+          call.readField("contractCall"),
+          `${CONTEXT_TRANSACTION_PAYLOAD_EXECUTABLE}.contractCall`,
+        );
+        call.assertEof();
+        return { containsContractCall: true };
       }
       if (executable.readUInt32LE(0) === 4) {
         if (authority?.inspection) fail(UNSUPPORTED_EXECUTABLE, "inspected game transactions require direct instructions");
@@ -3449,7 +3462,7 @@ function signedTransactionHashHexWithLayout(signedTransaction, networkPrefix, fo
       fail(MALFORMED_SIGNED_TRANSACTION, `dense signedTransaction must be a supported transfer (${error.message})`);
     }
     try {
-      authority = validateInstructionTransactionPayload(payload, null, null, networkPrefix);
+      authority = validateInstructionTransactionPayload(payload, null, null, networkPrefix, undefined, true);
     } catch (instructionError) {
       const boundsError = [transferError, instructionError].find(
         (error) =>
@@ -3461,7 +3474,7 @@ function signedTransactionHashHexWithLayout(signedTransaction, networkPrefix, fo
       }
       fail(
         MALFORMED_SIGNED_TRANSACTION,
-        `signedTransaction payload is neither a supported transfer nor a supported deployment transaction (${transferError.message}; ${instructionError.message})`,
+        `signedTransaction payload is not a supported transfer, instruction, contract call or batch (${transferError.message}; ${instructionError.message})`,
       );
     }
   }

@@ -284,6 +284,99 @@ mod tests {
     }
 
     #[test]
+    fn row_scan_reuse_requires_the_same_goal_and_every_supporting_fact() {
+        let program = constant();
+        let TypedItem::Function(function) = &program.items[0];
+        let mut machine = Machine::new(&program, BTreeSet::new());
+        machine.track_rows = true;
+        machine.private_lists = true;
+        let mut proof = Discharge::new(
+            &machine,
+            function,
+            "test".into(),
+            "Test".into(),
+            &VerificationOptions {
+                emit_lean: true,
+                ..VerificationOptions::default()
+            },
+        );
+        let p = machine.arena.bool_var("p");
+        let q = machine.arena.bool_var("q");
+        let unused = machine.arena.bool_var("unused");
+        let other = machine.arena.bool_var("other");
+        // Complementary guards on two clauses are already handled by
+        // decisive(). Use a genuinely disjunctive third premise.
+        let r = machine.arena.bool_var("r");
+        let choice = machine.arena.or(vec![p, r]);
+        let np = machine.arena.not(p);
+        let nr = machine.arena.not(r);
+        let left = machine.arena.or(vec![nr, q]);
+        let right = machine.arena.or(vec![np, q]);
+        let row = |noise, a, b| {
+            let mut assumptions = vec![noise; 64];
+            assumptions.extend([choice, a, b]);
+            Goal {
+                assumptions,
+                goal: q,
+                full: None,
+                note: "row".into(),
+            }
+        };
+        contribute(&mut machine, &mut proof, vec![row(unused, left, right)]);
+        assert_eq!(proof.out.status, ObligationStatus::Proved);
+        assert!(proof.supports.covers(&[right, choice, left, left], q));
+        assert!(!proof.supports.covers(&[choice, right, left], p));
+        assert!(!proof.supports.covers(&[choice, left, left], q));
+        assert!(!proof.supports.covers(&[right, left], q));
+        let lean = proof.proofs.lean.clone();
+        let limits = proof.limits;
+        // With fresh search disabled only a retained proof can close this query.
+        proof.limits.steps = 0;
+        contribute(&mut machine, &mut proof, vec![row(other, right, left)]);
+        assert_eq!(proof.out.status, ObligationStatus::Proved);
+        assert_eq!(proof.proofs.lean, lean);
+        assert_eq!(proof.seen.len(), 1);
+        proof.limits = limits;
+        contribute(&mut machine, &mut proof, vec![row(other, left, left)]);
+        let report = proof.finish(&mut machine);
+        assert_eq!(report.status, ObligationStatus::Refuted);
+        assert!(report.lean.is_none() && report.certificate.is_none());
+    }
+
+    #[test]
+    fn row_scan_index_keeps_the_entire_support_or_nothing() {
+        use super::super::{Obligation, Supports};
+        let program = constant();
+        let mut machine = Machine::new(&program, BTreeSet::new());
+        let mut index = Supports::default();
+        let facts: Vec<_> = (0..513)
+            .map(|i| machine.arena.bool_var(&format!("p{i}")))
+            .collect();
+        let goal = machine.arena.and(facts.clone());
+        index.remember(&Obligation {
+            assumptions: facts.clone(),
+            goal,
+        });
+        assert!(!index.covers(&facts, goal));
+        let all = machine.arena.and(facts[..512].to_vec());
+        index.remember(&Obligation {
+            assumptions: facts[..512].to_vec(),
+            goal: all,
+        });
+        assert!(index.covers(&facts, all));
+        assert!(!index.covers(&facts[1..], all));
+        assert!(!index.covers(&facts[..511], all));
+        for &atom in &facts[..16] {
+            index.remember(&Obligation {
+                assumptions: vec![atom],
+                goal: atom,
+            });
+        }
+        assert!(!index.covers(&facts, all));
+        assert!(index.covers(&facts, facts[0]));
+    }
+
+    #[test]
     fn a_fallback_is_never_reused_for_the_shorter_candidate() {
         let program = constant();
         let TypedItem::Function(function) = &program.items[0];

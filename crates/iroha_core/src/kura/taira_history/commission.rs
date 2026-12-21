@@ -14,10 +14,16 @@ use iroha_data_model::{
     },
 };
 use iroha_fs::PrivateDirectory;
+use std::sync::OnceLock;
 
 pub(crate) struct Commission {
     local: TairaMigrationEvidenceV1,
     certificate: Vec<u8>,
+    // These observations belong to this single immutable archive and its
+    // exact boundary. Reading a file or matching a snapshot grants none.
+    signed: OnceLock<()>,
+    first: OnceLock<()>,
+    published: OnceLock<iroha_crypto::HashOf<iroha_data_model::block::BlockHeader>>,
 }
 
 impl Commission {
@@ -55,7 +61,22 @@ impl Commission {
         {
             return Err("invalid Taira migration commissioning inputs".into());
         }
-        Ok(Some(Self { local, certificate }))
+        Ok(Some(Self {
+            local,
+            certificate,
+            signed: OnceLock::new(),
+            first: OnceLock::new(),
+            published: OnceLock::new(),
+        }))
+    }
+
+    pub(super) fn published_source_snapshot(
+        &self,
+    ) -> Option<(
+        [u8; 32],
+        iroha_crypto::HashOf<iroha_data_model::block::BlockHeader>,
+    )> {
+        Some((self.local.source_snapshot, *self.published.get()?))
     }
 
     // Only the authenticated archive walk can supply a source anchor.
@@ -79,8 +100,9 @@ impl Commission {
         )
         .map_err(|e| e.to_string())?;
         TairaMigrationCertificateV1::verify_bytes(&self.certificate, &expected)
-            .map(drop)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let _ = self.signed.set(());
+        Ok(())
     }
 
     // Bind the first current-format snapshot to the local statement before
@@ -140,6 +162,21 @@ impl Commission {
             || commitment.execution.parent_world_state_root.0 != root
         {
             return Err("Taira migration published World or NPoS continuity differs".into());
+        }
+        // Keep structural staging and the publication walk independent of
+        // historical receipt reads. The latter require all three checks, in
+        // order, on this store. Never publish an intermediate capability.
+        match height.checked_sub(pins.last_archived) {
+            Some(1) if self.signed.get().is_some() => {
+                let _ = self.first.set(());
+            }
+            Some(2) if self.first.get().is_some() => {
+                let hash = current.header().hash();
+                if *self.published.get_or_init(|| hash) != hash {
+                    return Err("conflicting certified Taira successor".into());
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -205,11 +242,13 @@ mod tests {
         .unwrap();
         let loaded = Commission::read(&root, &expected).unwrap().unwrap();
         assert_eq!(loaded.local, local);
+        assert!(loaded.published_source_snapshot().is_none());
         let first = expected.last_archived + 1;
         let tip = Some(expected.current_block);
         loaded
             .verify_snapshot(&expected, first, tip, local.target_snapshot)
             .unwrap();
+        assert!(loaded.published_source_snapshot().is_none());
         for (height, block, digest) in [
             (0, tip, local.target_snapshot),
             (first - 1, tip, local.target_snapshot),

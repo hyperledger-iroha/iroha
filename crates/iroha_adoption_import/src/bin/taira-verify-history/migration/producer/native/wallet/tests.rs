@@ -153,7 +153,13 @@ impl Ledger {
     }
 
     fn merge(&self) -> Checked<Wallet> {
-        merge(&self.source, &self.selected, &self.addresses, &self.history)
+        merge(
+            &self.source,
+            &self.selected,
+            &self.addresses,
+            &self.history,
+            [9; 32],
+        )
     }
 
     fn payout(&mut self) -> Key {
@@ -294,11 +300,52 @@ fn missing_or_redirected_reserves_and_payers_fail() {
 #[test]
 fn authentic_issuance_still_requires_current_complete_core_admission() {
     let mut ledger = Ledger::new();
-    ledger.load();
-    let admitted = encoding::wallet_generation(&ledger.expected)
-        .map(|_| ledger.expected.clone())
-        .map_err(|_| 720u32);
-    assert_eq!(ledger.merge(), admitted);
+    let (id, source, path) = ledger.load();
+    let payout = ledger.payout();
+    assert!(encoding::wallet_generation(&ledger.expected).is_err());
+    let result = ledger.merge().unwrap();
+    encoding::wallet_generation(&result).unwrap();
+    assert_eq!(result.len(), ledger.source.len() + 1);
+    assert_eq!(result[&path], ledger.source[&path]);
+    assert_eq!(result[&payout], ledger.source[&payout]);
+    let load: Issuance = decode(&result[&id], 748).unwrap();
+    assert_eq!(load.body, source.body);
+    assert_eq!(load.payer, source.payer.account_id().unwrap());
+    assert_ne!(result[&id], ledger.source[&id]);
+    let (opening, evidence) = source
+        .opening(&id, &ledger.source[&id], &load, [9; 32], 2)
+        .unwrap();
+    assert_eq!(result[&opening], evidence);
+    for key in [id, path, opening] {
+        let mut missing = result.clone();
+        missing.remove(&key);
+        assert!(encoding::wallet_generation(&missing).is_err());
+    }
+}
+
+#[test]
+fn refuse_preexisting_opening_empty_origin_or_redirected_native_identity() {
+    let mut ledger = Ledger::new();
+    let (id, _, _) = ledger.load();
+    let (_, scheme, wallet, request) = id.components();
+    let evidence = Key::from_parts(ADOPTED_OPENING, scheme, wallet, request);
+    assert_eq!(
+        merge(
+            &ledger.source,
+            &ledger.selected,
+            &ledger.addresses,
+            &ledger.history,
+            [0; 32]
+        ),
+        Err(746)
+    );
+    let mut generated = ledger.merge().unwrap();
+    let mut load: Issuance = decode(&generated[&id], 748).unwrap();
+    load.payer = controller(0).account_id().unwrap();
+    generated.insert(id, encode(&load).unwrap());
+    assert!(encoding::wallet_generation(&generated).is_err());
+    ledger.source.insert(evidence, generated[&evidence].clone());
+    assert_eq!(ledger.merge(), Err(745));
 }
 
 #[test]

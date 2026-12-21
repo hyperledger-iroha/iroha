@@ -115,6 +115,7 @@ fn single_admission_publishes_one_event_and_gossip_position_only_on_success() {
     ));
     let pending = queue.pending_order.lock();
     assert_eq!(pending.gossip_len(), 1);
+    assert_eq!(pending.fresh_gossip_len(), 1);
     assert_eq!(pending.gossip_window(&mut [0; 2]), &[incarnation]);
 }
 

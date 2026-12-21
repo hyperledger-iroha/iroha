@@ -23,6 +23,16 @@ sys.modules[SPEC.name] = seal
 SPEC.loader.exec_module(seal)
 
 
+class NoritoBridgeWorkspaceGraphTests(unittest.TestCase):
+    def test_tracked_cargo_lock_matches_the_external_graph_declaration(self) -> None:
+        # Fixture graphs cannot detect a stale digest after a workspace dependency change.
+        root = SCRIPT.resolve().parents[1]
+        self.assertEqual(
+            seal.canonical_cargo_lock_sha256(root),
+            seal.lockfile_identity(root / "Cargo.lock")[-1],
+        )
+
+
 class NoritoBridgeVendoredOriginalManifestTests(unittest.TestCase):
     """Packaged Cargo originals retain byte custody and exact-path admission."""
 

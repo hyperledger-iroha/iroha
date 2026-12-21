@@ -1042,6 +1042,33 @@ struct Proofs {
     open: usize,
 }
 
+/// On long row scans, different outcomes can share a tiny proof under
+/// unrelated prefix facts. Keep a bounded index into this aspect's
+/// transcript. Each entry is the actual obligation checked by the kernel
+/// in this arena, never the candidate that led to it.
+#[derive(Default)]
+struct Supports {
+    recent: std::collections::VecDeque<(Vec<FormulaId>, FormulaId)>,
+}
+
+impl Supports {
+    fn remember(&mut self, proved: &Obligation) {
+        if proved.assumptions.len() <= 512 {
+            if self.recent.len() == 16 {
+                self.recent.pop_front();
+            }
+            self.recent
+                .push_back((proved.assumptions.clone(), proved.goal));
+        }
+    }
+
+    fn covers(&self, facts: &[FormulaId], goal: FormulaId) -> bool {
+        self.recent.iter().rev().any(|(needed, conclusion)| {
+            *conclusion == goal && needed.iter().all(|id| facts.contains(id))
+        })
+    }
+}
+
 /// Keep one proof transcript and search history for each report position.
 /// The cache keys are precisely the kernel-checked implications.
 struct Discharge {
@@ -1050,6 +1077,7 @@ struct Discharge {
     name: String,
     limits: Limits,
     seen: BTreeSet<(Vec<FormulaId>, FormulaId)>,
+    supports: Supports,
     schemas: BTreeMap<String, String>,
 }
 
@@ -1074,6 +1102,7 @@ impl Discharge {
             name,
             limits: tightest(options.limits),
             seen: BTreeSet::new(),
+            supports: Supports::default(),
             schemas: BTreeMap::new(),
         }
     }
@@ -1118,6 +1147,7 @@ fn contribute(machine: &mut Machine<'_>, proof: &mut Discharge, goals: Vec<Goal>
         proofs,
         name,
         seen,
+        supports,
         schemas,
         ..
     } = proof;
@@ -1140,7 +1170,8 @@ fn contribute(machine: &mut Machine<'_>, proof: &mut Discharge, goals: Vec<Goal>
             // A proof from a fallback's full path must not be reused as a
             // proof from a smaller set of assumptions on another path.
             let key = (assumptions, goal.goal);
-            if seen.contains(&key) {
+            let long_scan = machine.track_rows && key.0.len() >= 64;
+            if seen.contains(&key) || (long_scan && supports.covers(&key.0, key.1)) {
                 break;
             }
             let obligation = Obligation {
@@ -1150,6 +1181,9 @@ fn contribute(machine: &mut Machine<'_>, proof: &mut Discharge, goals: Vec<Goal>
             let verdict = prove(&mut machine.arena, &obligation, limits);
             if let Verdict::Proved(certificate) = &verdict {
                 let obligation = replay_obligation(&mut machine.arena, obligation, certificate);
+                if long_scan {
+                    supports.remember(&obligation);
+                }
                 if seen.contains(&(obligation.assumptions.clone(), obligation.goal)) {
                     break;
                 }

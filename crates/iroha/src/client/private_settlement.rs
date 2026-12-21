@@ -13,7 +13,7 @@ pub mod finality_custody;
 mod leg_fanout;
 mod operation;
 mod priced;
-pub use priced::PrivateSwapHttpError;
+pub use priced::{PrivateSwapHttpError, PrivateSwapQuorumPatienceV1, PrivateSwapQuorumV1};
 #[cfg(feature = "test-network-private-settlement-evidence")]
 mod test_network_balances;
 mod verified;

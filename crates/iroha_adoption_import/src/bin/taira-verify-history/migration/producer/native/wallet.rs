@@ -1,13 +1,16 @@
 //! Reconcile the complete authenticated wallet ledger with a single issue
-//! projection. Only permanent custody addresses and their indexes are rekeyed.
-//! Claim keys, signed bodies and all other application rows are immutable.
+//! projection. Rekey custody and account references, keep claim keys and
+//! signed transcripts immutable, and add one opening per historical Load.
 
 use super::{super::Wallet, TAIRA_DISCRIMINANT};
 use iroha_adoption_import::{
     predecessor::predecessor_id_bytes, retained_history::RetainedHistory, retired_literal,
 };
 use iroha_core::{
-    kagemusha_wallet_v1::{KagemushaLoadEventPathV1, Registration, WalletRecord, validate_row},
+    kagemusha_wallet_v1::{
+        Issuance, KagemushaLoadEventPathV1, LoadCharge, LoadCommand, Registration, WalletRecord,
+        stage_adopted_load, validate_row,
+    },
     state::taira_successor::encoding,
 };
 use iroha_crypto::Hash;
@@ -38,6 +41,7 @@ const ACCOUNT: u8 = 10;
 const DEFINITION: u8 = 11;
 const INSTALLATION: u8 = 14;
 const EVENT_PATH: u8 = 15;
+const ADOPTED_OPENING: u8 = 23;
 
 // Match the predecessor's canonical frames, including the transparent
 // account payload and the root schema used by each custody key.
@@ -269,6 +273,50 @@ fn executed(history: &RetainedHistory, id: Digest) -> Checked<u64> {
 }
 
 impl OriginalIssuance {
+    fn map_accounts(&self, addresses: &BTreeMap<String, String>) -> Checked<Issuance> {
+        let cmd = &self.command;
+        let charge = match &cmd.charge {
+            Some(old) => Some(LoadCharge {
+                quote: old.quote,
+                beneficiary: target(&old.beneficiary, addresses)?,
+            }),
+            None => None,
+        };
+        Ok(Issuance {
+            command: LoadCommand {
+                scheme: cmd.scheme,
+                wallet: cmd.wallet,
+                asset: cmd.asset,
+                ordinal: cmd.ordinal,
+                request_id: cmd.request_id,
+                amount: cmd.amount,
+                charge,
+            },
+            payer: target(&self.payer, addresses)?,
+            body: self.body.clone(),
+        })
+    }
+
+    fn opening(
+        &self,
+        key: &Key,
+        original: &[u8],
+        current: &Issuance,
+        snapshot: Digest,
+        through: u64,
+    ) -> Checked<(Key, Vec<u8>)> {
+        stage_adopted_load(
+            snapshot,
+            through,
+            original,
+            key,
+            current,
+            self.payer.clone(),
+            self.command.charge.as_ref().map(|c| c.beneficiary.clone()),
+        )
+        .map_err(|_| 746)
+    }
+
     fn check(
         &self,
         key: Key,
@@ -340,6 +388,9 @@ fn claims(
     let mut roots = BTreeMap::new();
     for (&key, bytes) in rows {
         let (tag, scheme, _, _) = key.components();
+        if tag == ADOPTED_OPENING {
+            return Err(745);
+        }
         if permanent(key) || tag == ISSUANCE {
             continue;
         }
@@ -414,6 +465,7 @@ pub(super) fn merge(
     projection: &Wallet,
     addresses: &BTreeMap<String, String>,
     history: &[u8],
+    source_snapshot: Digest,
 ) -> Checked<Wallet> {
     let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
     let (&first, _) = projection.first_key_value().ok_or(713u32)?;
@@ -452,16 +504,49 @@ pub(super) fn merge(
     }
     let history = RetainedHistory::from_bytes(history).map_err(|_| 744u32)?;
     claims(original, addresses, &history)?;
+    let mut expected = original.len();
     for (&key, bytes) in original {
         if permanent(key) {
             continue;
         }
-        if merged.insert(key, bytes.clone()).is_some() {
+        let value = if key.components().0 == ISSUANCE {
+            let source: OriginalIssuance = decode(bytes, 738)?;
+            let current = source.map_accounts(addresses)?;
+            let (opening, proof) =
+                source.opening(&key, bytes, &current, source_snapshot, history.through())?;
+            if opening.components().0 != ADOPTED_OPENING || merged.insert(opening, proof).is_some()
+            {
+                return Err(747);
+            }
+            expected = expected.checked_add(1).ok_or(719u32)?;
+            encode(&current)?
+        } else {
+            bytes.clone()
+        };
+        if merged.insert(key, value).is_some() {
             return Err(718);
         }
     }
-    if merged.len() != original.len() {
+    if merged.len() != expected {
         return Err(719);
+    }
+    // Reopen every pair from the finished map. The authenticated source
+    // bytes, including the complete signed charge and receipt transcript,
+    // determine precisely one opening at this source cut.
+    for (&key, bytes) in original {
+        if key.components().0 != ISSUANCE {
+            continue;
+        }
+        let source: OriginalIssuance = decode(bytes, 738)?;
+        let current: Issuance = decode(merged.get(&key).ok_or(748u32)?, 748)?;
+        let (opening, proof) =
+            source.opening(&key, bytes, &current, source_snapshot, history.through())?;
+        if current != source.map_accounts(addresses)?
+            || encode(&current.body)? != encode(&source.body)?
+            || merged.get(&opening) != Some(&proof)
+        {
+            return Err(749);
+        }
     }
     // The historical checks above do not confer native authority. Isolate
     // a current Core refusal of the complete immutable records from any
