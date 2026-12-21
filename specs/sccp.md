@@ -2516,8 +2516,14 @@ hash. A masterchain block is verified under the stored epoch its
 session (the first `main` validators, shuffled when config 28 says so) must
 carry the block's `validator_list_hash_short`, and signatures of more than two
 thirds of the subset weight must verify (ordinary or Simplex transcripts). An
-epoch is fresh until `(utime_until + stake_held_for) · 1000 − 1 h` (TON light
-clients store `ws_bound_ms = 0`). A hop's key block must name the newest epoch;
+epoch becomes stale at `(utime_until + stake_held_for) · 1000 − 3_600_000`
+milliseconds for mainnet and testnet V1. TON light clients store
+`ws_bound_ms = 0`. Only a governed selection of TON testnet V2 extends this
+deadline by 604,800,000 ms. Its policy hash commits to the V1 bytes followed
+by `SCCP/LC/TON/EXTENSION/V1` and the big-endian u64 extension. Compiling
+a version leaves the active profile unchanged. The verifier, RPC builder and
+CLI must all reject an epoch at or beyond its selected deadline.
+A hop's key block must name the newest epoch;
 re-proving a stored hop is a no-op. A proof walks from the shard block the
 anchoring masterchain block registers for the minter's shard down to the event
 block (`TON_MAX_SHARD_LINKS = 32`), and the event block's proof must reach the
@@ -3419,9 +3425,10 @@ deployments: ETH and BSC may share a proposal, while TON may proceed separately.
 Initialization requires no registered route. A combined initialization and
 registration proposal is usable only when a prior authenticated light client
 already established deployment finality. The TON light client is proposed alone
-because a TON bootstrap stays fresh only until `utime_until + stake_held_for −
-margin`, about 8.1 to 26.3 hours after capture with a one-hour margin (65 536 s rounds,
-32 768 s stake hold), and actions are atomic: a stale TON bootstrap at
+because a TON bootstrap expires at the selected profile's epoch deadline.
+For mainnet the window is about 8.1 to 26.3 hours after capture with a
+one-hour margin (65 536 s rounds, 32 768 s stake hold). Actions are atomic.
+A stale TON bootstrap at
 enactment would otherwise take its route's registration down with it. A failed
 TON initialization needs a fresh bootstrap. Production proposal and attempt
 creation require a qualified positive worst-case latency. The bootstrap

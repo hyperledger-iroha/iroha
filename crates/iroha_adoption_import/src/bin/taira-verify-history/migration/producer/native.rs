@@ -43,6 +43,8 @@ mod policy;
 pub(in crate::migration) mod reconstruct;
 #[path = "native/runtime.rs"]
 mod runtime;
+#[path = "../../../taira-review-runtime/plan.rs"]
+mod runtime_plan;
 #[path = "native/sccp.rs"]
 mod sccp;
 #[path = "native/triggers.rs"]
@@ -712,7 +714,7 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
     let (private, currency, out, donor) = match options {
         [dest] if !whole => (None, None, dest, None),
         [custody, aliases, rest @ .., dest]
-            if (!whole && rest.len() <= 1) || (whole && (3..=5).contains(&rest.len())) =>
+            if (!whole && rest.len() <= 1) || (whole && (3..=6).contains(&rest.len())) =>
         {
             (
                 Some((
@@ -888,10 +890,19 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
             .map(|seat| seat.validator.public_key().clone())
             .collect::<Vec<_>>();
         let mut manifests = contracts::Review::default();
-        let prepare = match options {
-            [_, _, _, _, _, _] => false,
-            [_, _, _, _, _, flag, _] if flag == "--prepare-manifests" => true,
-            [_, _, _, _, _, flag, directory, _] if flag == "--manifest-approvals" => {
+        // The whole-state form above has five fixed private inputs and a destination.
+        let flags = &options[5..options.len() - 1];
+        let (mode, flags) = match flags {
+            [flag] if flag == "--rehearse-runtime" => (reconstruct::Mode::Runtime, &flags[1..]),
+            [flag, rest @ ..] if flag == "--archive-terminal-support" => {
+                (reconstruct::Mode::Archive, rest)
+            }
+            _ => (reconstruct::Mode::Strict, flags),
+        };
+        let prepare = match flags {
+            [] => false,
+            [flag] if flag == "--prepare-manifests" => true,
+            [flag, directory] if flag == "--manifest-approvals" => {
                 let dir = PrivateDirectory::open(Path::new(directory))?;
                 if dir.entries(2)?.len() != 1 {
                     return Err("expected exactly one approvals file".into());
@@ -915,6 +926,7 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
             &originals,
             &committee,
             &mut manifests,
+            mode,
         )
         .map_err(|code| {
             eprintln!("native_state_error={code}");

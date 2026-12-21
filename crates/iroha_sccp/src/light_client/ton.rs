@@ -5,7 +5,7 @@
 //! block's state. A masterchain block is signed by the masterchain subset (config 34's first
 //! `main` validators, shuffled per catchain session when config 28 says so) of the epoch named
 //! by its `prev_key_block_seqno`, with more than two thirds of the subset weight. An epoch is
-//! fresh until `(utime_until + stake_held_for) · 1000 − margin` (the compiled profile's margin).
+//! fresh until the selected profile’s exclusive [deadline](TonChainProfileV1::stale_from_ms).
 //!
 //! **Advance:** at most `min(params.max_updates_per_advance, 16)` key-block hops, in order: each
 //! hop is a key block whose `prev_key_block_seqno` is the newest stored epoch, signed by that
@@ -491,9 +491,7 @@ fn epoch_ref(epoch: &TonEpochV1) -> TonEpochRef<'_> {
 }
 
 fn stale_ref(profile: &TonChainProfileV1, epoch: &TonEpochRef<'_>) -> u64 {
-    (u64::from(epoch.validators.valid_until) + u64::from(epoch.stake_held_for))
-        .saturating_mul(1000)
-        .saturating_sub(profile.freshness_margin_ms)
+    profile.stale_from_ms(epoch.validators.valid_until, epoch.stake_held_for)
 }
 
 struct Ctx<'a, V: SccpLcStateView + ?Sized> {

@@ -153,14 +153,9 @@ impl Review {
     }
 }
 
-fn translate(
-    mut old: HistoricalPayload,
-    addresses: &Addresses,
-) -> Checked<ContractManifestSignaturePayload> {
-    let mut has_trigger = false;
+fn translate(mut old: HistoricalPayload, addresses: &Addresses) -> Checked<String> {
     for entry in old.entrypoints.iter_mut().flatten() {
         for trigger in &mut entry.triggers {
-            has_trigger = true;
             if let Some(authority) = &mut trigger.authority {
                 *authority = addresses.get(authority).ok_or(916u32)?.clone();
             }
@@ -170,11 +165,7 @@ fn translate(
                 json::from_str(&json::to_json(&filter).map_err(|_| 916u32)?).map_err(|_| 916u32)?;
         }
     }
-    if !has_trigger {
-        return Err(915);
-    }
-    let raw = json::to_json_bounded(&old, super::LIMIT).map_err(|_| 916u32)?;
-    canonical(&raw, 916)
+    json::to_json_bounded(&old, super::LIMIT).map_err(|_| 916)
 }
 
 fn authorize(
@@ -218,7 +209,7 @@ fn verify(
 ) -> Checked<String> {
     let spans = fields(raw, 0..raw.len())?;
     let span = member(&spans, "provenance")?;
-    let provenance: Option<ManifestProvenance> = canonical(&raw[span.clone()], 911)?;
+    let original: ManifestProvenance = canonical(&raw[span.clone()], 911)?;
     if &raw[span.end..] != "}" {
         return Err(911);
     }
@@ -226,28 +217,28 @@ fn verify(
         .strip_suffix(",\"provenance\":")
         .ok_or(911u32)?;
     let body = format!("{prefix}}}");
-    if let Ok(current) = canonical::<ContractManifest>(raw, 912) {
-        if current.code_hash != Some(key.code_hash) {
-            return Err(913);
-        }
-        let payload: ContractManifestSignaturePayload = canonical(&body, 912)?;
-        let bytes = norito::encode_canonical(&payload).map_err(|_| 914u32)?;
-        if let Some(p) = provenance {
-            p.signature.verify(&p.signer, &bytes).map_err(|_| 918u32)?;
-        }
-        return Ok(raw.to_owned());
-    }
+    // Every row belongs to the authenticated donor, including rows with no
+    // account references. Verify its exact signing frame before any rekey.
     let old: HistoricalPayload = canonical(&body, 915)?;
-    if old.code_hash != Some(key.code_hash) {
+    if old.code_hash != Some(key.code_hash) || old.abi_hash.is_none() {
         return Err(913);
     }
-    let original = provenance.ok_or(916u32)?;
     let bytes = norito::encode_canonical(&old).map_err(|_| 917u32)?;
     original
         .signature
         .verify(&original.signer, &bytes)
         .map_err(|_| 918u32)?;
-    let payload = translate(old, addresses)?;
+    let projected = translate(old, addresses)?;
+    if projected == body {
+        // Unchanged text can keep its signature only if the native signing
+        // frame also agrees byte for byte.
+        let manifest: ContractManifest = canonical(raw, 912)?;
+        if norito::encode_canonical(&manifest.signature_payload()).map_err(|_| 914u32)? != bytes {
+            return Err(912);
+        }
+        return Ok(raw.to_owned());
+    }
+    let payload = canonical(&projected, 916)?;
     let id = hex::encode(hash(raw.as_bytes()));
     let replacement = review.approvals.as_ref().and_then(|rows| rows.get(&id));
     match authorize(&original, payload, replacement)? {
@@ -268,7 +259,7 @@ pub(super) fn convert(raw: &str, addresses: &Addresses, review: &mut Review) -> 
     review.pending.clear();
     let mut used = BTreeSet::new();
     let mut pending = BTreeMap::new();
-    let out = storage(raw, |key: ContractArtifactId, row| {
+    let out = storage(raw, |_, key: ContractArtifactId, row| {
         let projected = row
             .map(|value| verify(value, key, addresses, review, &mut used, &mut pending))
             .transpose()?;
@@ -317,6 +308,109 @@ mod tests {
             signature: Signature::try_new(pair.private_key(), body).unwrap(),
         }
     }
+    #[test]
+    fn only_a_verified_change_to_the_trigger_needs_author_review() {
+        use iroha_adoption_import::{predecessor::predecessor_id_bytes, retired_literal};
+        use iroha_data_model::{
+            account::{AccountId, address::ChainDiscriminantGuard},
+            events::{
+                EventFilterBox,
+                pipeline::{BlockEventFilter, PipelineEventFilterBox},
+                time::{ExecutionTime, TimeEventFilter},
+                trigger_completed::TriggerCompletedEventFilter,
+            },
+            smart_contract::manifest::{EntrypointDescriptor, TriggerDescriptor},
+        };
+        use iroha_model_base::topology::DataSpaceId;
+        use norito::json::JsonKeyCodec as _;
+
+        let _network = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+        let mut payload = signing_body();
+        let mut key = String::new();
+        ContractArtifactId::new(DataSpaceId::new(8), payload.code_hash.unwrap())
+            .encode_json_key(&mut key);
+        let triggers = [
+            EventFilterBox::Time(TimeEventFilter::new(ExecutionTime::PreCommit)),
+            EventFilterBox::Pipeline(PipelineEventFilterBox::Block(BlockEventFilter::default())),
+            EventFilterBox::TriggerCompleted(TriggerCompletedEventFilter::new()),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, filter)| TriggerDescriptor {
+            id: format!("wake{i}").parse().unwrap(),
+            repeats: Repeats::Exactly(1),
+            filter,
+            authority: None,
+            metadata: Metadata::default(),
+            callback: TriggerCallback {
+                namespace: None,
+                entrypoint: "run".into(),
+            },
+        })
+        .collect();
+        payload.entrypoints = Some(vec![EntrypointDescriptor {
+            name: "run".into(),
+            kind: EntryPointKind::Kotoage,
+            params: vec![],
+            argument_schema: None,
+            return_type: None,
+            return_schema: None,
+            authorization: EntrypointAuthorizationV1::Anyone,
+            read_keys: vec![],
+            write_keys: vec![],
+            access_hints_complete: None,
+            access_hints_skipped: vec![],
+            triggers,
+        }]);
+        let row = |mut body: String, proof: &ManifestProvenance| {
+            assert_eq!(body.pop(), Some('}'));
+            format!(r#"{body},"provenance":{}}}"#, json::to_json(proof).unwrap())
+        };
+        let store = |row: &str| format!(r#"{{"revert":{{}},"blocks":{{{key}:{row}}}}}"#);
+        let mut review = Review::default();
+        let original = signed(1, &norito::encode_canonical(&payload).unwrap());
+        let body = json::to_json(&payload).unwrap();
+        let mut old: HistoricalPayload = canonical(&body, 915).unwrap();
+        let unchanged = store(&row(body, &original));
+        assert_eq!(
+            convert(&unchanged, &Addresses::new(), &mut review),
+            Ok(unchanged)
+        );
+
+        let pair = KeyPair::from_seed(vec![7; 32], Algorithm::Ed25519);
+        let controller = AccountController::Single(pair.public_key().clone());
+        let prior = retired_literal(
+            &predecessor_id_bytes(&controller).unwrap(),
+            TAIRA_DISCRIMINANT,
+        )
+        .unwrap();
+        let account = AccountId::new(pair.public_key().clone());
+        let addresses = Addresses::from([(prior.clone(), account.to_string())]);
+        old.entrypoints.as_mut().unwrap()[0].triggers[0].authority = Some(prior);
+        let body = json::to_json(&old).unwrap();
+        assert_eq!(
+            convert(
+                &store(&row(body.clone(), &original)),
+                &addresses,
+                &mut review
+            ),
+            Err(918)
+        );
+        assert!(review.requests().is_err());
+
+        let source = row(body, &signed(1, &norito::encode_canonical(&old).unwrap()));
+        let id = hex::encode(hash(source.as_bytes()));
+        let input = store(&source);
+        assert_eq!(convert(&input, &addresses, &mut review), Err(919));
+        payload.entrypoints.as_mut().unwrap()[0].triggers[0].authority = Some(account);
+        assert_eq!(review.pending[&id].payload, payload);
+        let approval = signed(1, &norito::encode_canonical(&payload).unwrap());
+        let expected = store(&row(json::to_json(&payload).unwrap(), &approval));
+        let approvals = json::to_json(&BTreeMap::from([(id, approval)])).unwrap();
+        let mut review = Review::from_approvals(&approvals).unwrap();
+        assert_eq!(convert(&input, &addresses, &mut review), Ok(expected));
+    }
+
     #[test]
     fn replacement_requires_the_original_author_and_exact_new_body() {
         let body = signing_body();

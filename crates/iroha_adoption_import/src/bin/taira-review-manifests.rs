@@ -62,6 +62,7 @@ fn review(dir: &Path, expected: &str) -> Result<Frames> {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || signer != request.original_signer
             || request.payload.code_hash.is_none()
+            || request.payload.abi_hash.is_none()
             || !request
                 .payload
                 .entrypoints
@@ -333,6 +334,11 @@ mod tests {
         let edited = stage(&root.join("edited"), &rows);
         assert!(review(&root.join("edited"), &original).is_err());
         assert!(review(&root.join("edited"), &edited).is_err());
+        let unsigned = rows.get_mut(&row).unwrap();
+        unsigned.payload.abi_hash = None;
+        unsigned.payload_hex = hex::encode(norito::encode_canonical(&unsigned.payload).unwrap());
+        let missing_abi = stage(&root.join("missing-abi"), &rows);
+        assert!(review(&root.join("missing-abi"), &missing_abi).is_err());
         let other = KeyPair::from_seed(vec![13; 32], Algorithm::Ed25519);
         rows.insert(row, request(&other, 1));
         let mixed = stage(&root.join("mixed"), &rows);

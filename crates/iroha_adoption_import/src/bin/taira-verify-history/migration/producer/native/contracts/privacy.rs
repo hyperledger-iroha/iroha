@@ -3,7 +3,7 @@
 //! controller and complete asset identity before deriving either new reference.
 //! No historical proof, root or verified statement is recalculated.
 use super::super::{TAIRA_DISCRIMINANT, triggers::filters::RetiredAsset};
-use super::{Addresses, Checked, LIMIT, canonical, storage};
+use super::{Addresses, Checked, Image, LIMIT, canonical, storage};
 use iroha_adoption_import::{decode_retired_literal, retired_controller};
 use iroha_core_privacy::privacy_state::{
     PrivacyCommitmentKeyV1 as Key, PrivacyNullifierKeyV1 as Nullifier,
@@ -30,7 +30,7 @@ use norito::{
     derive::{JsonDeserialize, JsonSerialize},
     json,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Encode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::privacy::PrivacyOrchardPoolBootstrapV1")]
@@ -216,6 +216,111 @@ impl Binding {
 fn encode(v: &impl json::JsonSerialize) -> Checked<String> {
     json::to_json_bounded(v, LIMIT).map_err(|_| 943)
 }
+
+fn needs_binding(protocol: Protocol) -> bool {
+    matches!(
+        protocol,
+        Protocol::OrchardHalo2ActionsV1 | Protocol::IronwoodHalo2ActionsV1
+    )
+}
+
+// Unaffected protocols keep their exact native rows. A pool binding failure
+// must never route a record through this path.
+fn unchanged_item(
+    raw: Option<&str>,
+    commitment: Option<Key>,
+    addresses: &Addresses,
+) -> Checked<Option<String>> {
+    let Some(raw) = raw else { return Ok(None) };
+    let item: Item = canonical(raw, 1131)?;
+    item.validate().map_err(|_| 1131u32)?;
+    if matches!(
+        item,
+        Item::OrchardPoolState { .. } | Item::OrchardVerifiedNullifier { .. }
+    ) {
+        return Err(1131);
+    }
+    if let Some((asset, owner)) = item.public_reserve_custody_ref() {
+        let account = asset.account().to_string();
+        let key = Key::public_reserve_custody(owner.protocol_id(), asset).map_err(|_| 1132u32)?;
+        if commitment != Some(key) || !addresses.values().any(|a| a == &account) {
+            return Err(1132);
+        }
+    } else if matches!(commitment, Some(Key::PublicReserveCustody { .. })) {
+        return Err(1132);
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+// Record the projected rows while reading the canonical storage envelope.
+// The sparse undo map replaces or removes rows in the current image.
+struct History<K, V> {
+    current: BTreeMap<K, V>,
+    undo: BTreeMap<K, Option<V>>,
+}
+
+impl<K: json::JsonKeyCodec + Ord + Copy, V: json::JsonSerialize> History<K, V> {
+    fn project(
+        raw: &str,
+        mut project: impl FnMut(K, &str) -> Checked<V>,
+    ) -> Checked<(String, Self)> {
+        let mut current = BTreeMap::new();
+        let mut undo = BTreeMap::new();
+        let text = storage(raw, |image, key, raw| {
+            let row = raw.map(|s| project(key, s)).transpose()?;
+            let encoded = row.as_ref().map(encode).transpose()?;
+            match image {
+                Image::Current => {
+                    current.insert(key, row.ok_or(1137u32)?);
+                }
+                Image::Undo => {
+                    undo.insert(key, row);
+                }
+            }
+            Ok((key, encoded))
+        })?;
+        Ok((text, Self { current, undo }))
+    }
+
+    fn rollback(mut self) -> BTreeMap<K, V> {
+        for (key, previous) in self.undo {
+            if let Some(row) = previous {
+                self.current.insert(key, row);
+            } else {
+                self.current.remove(&key);
+            }
+        }
+        self.current
+    }
+}
+
+fn check_heads(
+    roots: &BTreeMap<Root, Provenance>,
+    heads: &BTreeMap<Head, HeadRecord>,
+) -> Checked<()> {
+    let mut epochs: BTreeMap<_, BTreeSet<u64>> = BTreeMap::new();
+    for key in roots.keys() {
+        let id = Head::new(key.namespace(), key.role()).map_err(|_| 1140u32)?;
+        let head = heads.get(&id).ok_or(1141u32)?;
+        if key.epoch() > head.epoch() {
+            return Err(1142);
+        }
+        if !epochs.entry(id).or_default().insert(key.epoch()) {
+            return Err(1145);
+        }
+    }
+    for (id, head) in heads {
+        let key =
+            Root::new(id.namespace(), id.role(), head.epoch(), head.root()).map_err(|_| 1143u32)?;
+        if roots.get(&key) != Some(head.provenance())
+            || epochs.get(id).map(BTreeSet::len) != Some(head.retained_root_count() as usize)
+        {
+            return Err(1144);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn convert(
     commitments: &str,
     roots: &str,
@@ -227,7 +332,7 @@ pub(super) fn convert(
     let mut keys = BTreeMap::new();
     // Build the mapping before processing any tombstone. Never guess the
     // predecessor of a removed key from a balance or a matching amount.
-    storage(commitments, |key: Key, raw| {
+    storage(commitments, |_, key: Key, raw| {
         if let (Key::OrchardPoolState { namespace }, Some(row)) = (key, raw) {
             let LegacyItem::OrchardPoolState { state } = canonical(row, 944)? else {
                 return Err(945);
@@ -250,7 +355,10 @@ pub(super) fn convert(
         Ok((key, raw.map(str::to_owned)))
     })?;
     let get = |namespace| links.get(&namespace).ok_or(948u32);
-    let commitments = storage(commitments, |key: Key, raw| {
+    let commitments = storage(commitments, |_, key: Key, raw| {
+        if !needs_binding(key.protocol_id()) {
+            return Ok((key, unchanged_item(raw, Some(key), addresses)?));
+        }
         let (link, target) = match key {
             Key::OrchardPoolState { namespace } => (get(namespace)?, key),
             Key::PublicReserveCustody { .. } => {
@@ -297,23 +405,12 @@ pub(super) fn convert(
         }
         let value = encode(&row)?;
         let item: Item = canonical(&value, 955)?;
-        if let Some(state) = item.orchard_pool_state_ref() {
-            state.validate().map_err(|_| 956u32)?;
-        }
+        item.validate().map_err(|_| 956u32)?;
         Ok((target, Some(value)))
     })?;
-    let roots = storage(roots, |key: Root, raw| {
-        let link = get(key.namespace())?;
-        let Some(raw) = raw else {
-            return Ok((key, None));
-        };
-        let mut row: Provenance = canonical(raw, 957)?;
-        link.provenance(&mut row)?;
-        Ok((key, Some(encode(&row)?)))
-    })?;
-    let nullifiers = storage(nullifiers, |key: Nullifier, raw| {
+    let nullifiers = storage(nullifiers, |_, key: Nullifier, raw| {
         let Nullifier::OrchardNullifier { namespace, .. } = key else {
-            return Err(958);
+            return Ok((key, unchanged_item(raw, None, addresses)?));
         };
         let link = get(namespace)?;
         let Some(raw) = raw else {
@@ -327,26 +424,41 @@ pub(super) fn convert(
             return Err(960);
         };
         link.rebind(bootstrap_digest)?;
+        row.validate().map_err(|_| 1131u32)?;
         Ok((key, Some(encode(&row)?)))
     })?;
-    let heads = storage(heads, |key: Head, raw| {
-        let link = get(key.namespace())?;
-        let Some(raw) = raw else {
-            return Ok((key, None));
-        };
+    let (roots, history) = History::project(roots, |key: Root, raw| {
+        let mut row: Provenance = canonical(raw, 957)?;
+        if needs_binding(key.namespace().protocol_id()) {
+            get(key.namespace())?.provenance(&mut row)?;
+        } else if matches!(
+            row,
+            Provenance::OrchardPoolBootstrap { .. } | Provenance::OrchardPoolSuccessor { .. }
+        ) {
+            return Err(942);
+        }
+        row.validate().map_err(|_| 1138u32)?;
+        Ok(row)
+    })?;
+    let (heads, tips) = History::project(heads, |key: Head, raw| {
         let row: HeadRecord = canonical(raw, 961)?;
+        row.validate().map_err(|_| 1139u32)?;
+        if !needs_binding(key.namespace().protocol_id()) {
+            return Ok(row);
+        }
         let mut provenance = row.provenance().clone();
-        link.provenance(&mut provenance)?;
-        let projected = HeadRecord::new(
+        get(key.namespace())?.provenance(&mut provenance)?;
+        HeadRecord::new(
             row.epoch(),
             row.root(),
             provenance,
             row.retention_anchor(),
             row.retained_root_count(),
         )
-        .map_err(|_| 962u32)?;
-        Ok((key, Some(encode(&projected)?)))
+        .map_err(|_| 962)
     })?;
+    check_heads(&history.current, &tips.current)?;
+    check_heads(&history.rollback(), &tips.rollback())?;
     Ok([commitments, roots, nullifiers, heads])
 }
 
@@ -356,6 +468,35 @@ mod tests {
     use iroha_adoption_import::{predecessor::predecessor_id_bytes, retired_literal};
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::account::address::ChainDiscriminantGuard;
+
+    #[test]
+    fn unaffected_nullifiers_are_checked_in_both_images_without_rewriting() {
+        use iroha_data_model::privacy::{
+            PrivacyPolicyIdV1, PrivacyStatementDigestV1, PrivacyZkAcePolicyRecordDigestV1,
+            PrivacyZkAceReplayNullifierV1,
+        };
+        use norito::json::JsonKeyCodec as _;
+        let policy = PrivacyPolicyIdV1::new([1; 32]);
+        let mut key = String::new();
+        Nullifier::zk_ace_replay(policy, PrivacyZkAceReplayNullifierV1::new([21; 6]).unwrap())
+            .unwrap()
+            .encode_json_key(&mut key);
+        let row = Item::zk_ace_verified_authorization(
+            policy,
+            PrivacyZkAcePolicyRecordDigestV1::new([2; 32]),
+            PrivacyStatementDigestV1::new([3; 32]),
+            1,
+            0,
+        )
+        .unwrap();
+        let row = encode(&row).unwrap();
+        let table = format!(r#"{{"revert":{{{key}:{{"value":{row}}}}},"blocks":{{{key}:{row}}}}}"#);
+        let empty = r#"{"revert":{},"blocks":{}}"#;
+        let check = |raw: &str| convert(empty, empty, raw, empty, &Addresses::new());
+        assert_eq!(check(&table).unwrap()[2], table);
+        let corrupt = table.replacen(r#""admitted_at_height":1"#, r#""admitted_at_height":0"#, 1);
+        assert_eq!(check(&corrupt), Err(1131));
+    }
 
     #[test]
     fn shared_orchard_rows_retain_their_own_bootstrap_and_custody_protocol() {

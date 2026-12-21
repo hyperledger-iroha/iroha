@@ -365,6 +365,19 @@ tables require an empty native default and must respect runtime selection.
 Core checks individual storage codecs before attempting the combined
 cold read. The process discards the reconstructed bytes.
 
+The reader checks each contract manifest's code hash against the scoped
+artifact ID and verifies the author's signature. It reconciles privacy
+root heads with the retained roots and their provenance before and after
+rollback.
+
+Runtime change sets must preserve their frozen support windows, signed
+attestations, decision chronology and selection undo data. The reader
+checks attestations against the committee authenticated for A+1. This
+check alone cannot establish membership at an earlier height. The five
+completed changes in the original donor lack frozen support windows and
+carry committee-bound signatures. These records block the review. The
+reader neither infers a window nor rewrites the signed payloads.
+
 By default the only output file is `state-review.json`. A successful command means
 the report was written and read back. Any `diagnostic` or `rejected` field
 blocks further use. Consult `field_codes` for each affected store. Multiple
@@ -377,9 +390,7 @@ Even a clean read leaves `full_state`,
 execution journal, runtime authorization and two independently certified
 successors remain mandatory. Never use a review digest as a State root.
 
-The offline reader verifies the original committee-bound support signatures
-for the five completed changes. It cannot use them to authorize another
-selection. For the two reviewed historical checkpoints it checks the exact
+For the two reviewed historical checkpoints the reader checks the exact
 terminal Parliament attempts, boards, registrations and enacted proposals
 against the signed archive. It also checks the route and light-client revision
 counters in both images. Those decisions remain in the original archive.
@@ -600,6 +611,48 @@ qualified transition. This code cannot produce them from a predecessor
 store alone. Historical transactions remain opaque to current transaction
 queries. Existing restrictions on isolated FASTPQ replay below the
 history boundary still apply.
+
+#### Offline monetary migration check
+
+A separately authorized transition must first certify the current NPoS
+decisions at A+1 and A+2. The migration certificate confirms this
+handoff. It cannot produce either decision. The archive ends at A above
+the original foundation at 5,527. Keep the two current proofs in a separate
+directory and pin both blocks and execution results independently.
+
+Each validator authenticates both snapshot payloads, recomputes the
+published roots, reconciles the controller mappings, monetary rows and
+application obligations, and checks release and governance authorization.
+Use the resulting canonical Norito `TairaMigrationEvidenceV1` with its
+independent SHA-256 and the exported `RetainedHistoryV1` from the restored
+target. A staged copy of the source history cannot attest to target readback.
+Each invocation rechecks the four commitments against the original receipts,
+the target history and the certified successors.
+
+Run preparation independently on each validator's local copies. All four
+must reproduce identical bytes. The separate authorized local signing
+service signs those exact bytes only after independent approval. For
+assembly, supply four raw 96-byte BLS-normal signatures in the **finalizing
+committee order at A**. Use new output paths outside both proof directories.
+
+```sh
+handoff_check() {
+  action=$1
+  shift
+  taira-verify-history --migration "$ARCHIVE" "$A" "$A_BLOCK" "$A_RESULT" "$RECEIPTS_TSV" \
+    "$action" "$CURRENT" "$A1_BLOCK" "$A1_RESULT" "$A2_BLOCK" "$A2_RESULT" \
+    "$LOCAL_EVIDENCE" "$LOCAL_EVIDENCE_SHA256" "$TARGET_HISTORY" "$@"
+}
+handoff_check prepare-handoff "$NEW_SIGNING_BYTES"
+# After the four independent signatures have arrived
+handoff_check assemble-handoff "$SIG1" "$SIG2" "$SIG3" "$SIG4" "$NEW_CERTIFICATE"
+handoff_check verify-handoff "$NEW_CERTIFICATE"
+```
+
+Preparation exports an unsigned statement. Assembly writes the canonical
+certificate only after complete native verification. Each validator verifies
+the resulting certificate using its own local evidence. These commands never
+sign, commission or install a change.
 
 #### Publisher commissioning
 

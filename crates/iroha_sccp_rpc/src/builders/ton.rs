@@ -129,9 +129,8 @@ pub fn signatures(set: &SignatureSet) -> TonBlockSignaturesV1 {
     }
 }
 
-/// The Taira time from which the stored epoch of key block `seqno` no longer signs:
-/// `(utime_until + stake_held_for) · 1000` less the profile's margin (§4.13.3). `None` when the
-/// light client does not store it.
+/// The selected profile's exclusive deadline for key block `seqno` (§4.13.3).
+/// Returns `None` when the light client has no matching set.
 #[must_use]
 pub fn epoch_stale_from_ms(
     profile: &TonChainProfileV1,
@@ -144,11 +143,7 @@ pub fn epoch_stale_from_ms(
     let (SccpLcSetDataV1::Ton(epoch) | SccpLcSetDataV1::TonTestnet(epoch)) = frame else {
         return None;
     };
-    Some(
-        (u64::from(epoch.validators.valid_until) + u64::from(epoch.stake_held_for))
-            .saturating_mul(1_000)
-            .saturating_sub(profile.freshness_margin_ms),
-    )
+    Some(profile.stale_from_ms(epoch.validators.valid_until, epoch.stake_held_for))
 }
 
 fn epoch_fresh_with_margin(

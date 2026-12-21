@@ -13,7 +13,14 @@ use super::{
 use iroha_core::state::taira_successor::{cold, encoding};
 use iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
 
-pub(super) const USAGE: &str = "native-state GENERATION SHA256 SOURCE RECEIPTS CATALOG CATALOG_SHA256 CUSTODY ALIASES CURRENCY DONOR DONOR_SHA256 [--prepare-manifests | --manifest-approvals DIRECTORY] NEW_DIR";
+pub(super) const USAGE: &str = "native-state GENERATION SHA256 SOURCE RECEIPTS CATALOG CATALOG_SHA256 CUSTODY ALIASES CURRENCY DONOR DONOR_SHA256 [--rehearse-runtime | [--archive-terminal-support] [--prepare-manifests | --manifest-approvals DIRECTORY]] NEW_DIR";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Strict,
+    Archive,
+    Runtime,
+}
 const LIMIT: usize = 1 << 30;
 const REPORT_LIMIT: usize = 65_536;
 type Checked<T> = std::result::Result<T, u32>;
@@ -486,6 +493,59 @@ fn historical_ballots(world: &Parts<'_>, sccp: &str, height: u64) -> Checked<[St
     )
 }
 
+// Check the complete publication map before installing anything in the
+// disposable World. Both cells have empty undo at these two cuts. Preserve
+// their donor undo exactly. Never add an activation to the source journal.
+fn review_runtime(world: &mut Parts<'_>, status: &mut Status, height: u64) -> Checked<()> {
+    use super::runtime_plan::Draft;
+    use norito::json::JsonKeyCodec;
+    const ROOT: &str = "runtime_selection";
+    const DEFS: &str = "runtime_definitions";
+    const NEW: &str = "parliament_anonymous_runtime_enactments";
+    let select = parts(world.get(ROOT).ok_or(1240u32)?)?;
+    let published = parts(world.get(DEFS).ok_or(1241u32)?)?;
+    if select.len() != 2
+        || published.len() != 2
+        || select.get("revert").map(|s| s.as_ref()) != Some("null")
+        || published.get("revert").map(|s| s.as_ref()) != Some("{}")
+        || world.contains_key(NEW)
+    {
+        return Err(1242);
+    }
+    let (draft, descriptors, change) = Draft::project(
+        select.get("blocks").ok_or(1243u32)?,
+        published.get("blocks").ok_or(1244u32)?,
+        height.checked_add(1).ok_or(1245u32)?,
+    )?;
+    if change.qualification != [0; 32] {
+        return Err(1246);
+    }
+    let mut keyed = BTreeMap::new();
+    for (id, descriptor) in descriptors {
+        let mut raw = String::new();
+        id.encode_json_key(&mut raw);
+        let name = json::from_str::<String>(&raw).map_err(|_| 1247u32)?;
+        if keyed.insert(name, descriptor).is_some() {
+            return Err(1248);
+        }
+    }
+    let root = json::to_json_bounded(&draft.selection, 4 << 20).map_err(|_| 1249u32)?;
+    let defs = json::to_json_bounded(&keyed, 64 << 20).map_err(|_| 1250u32)?;
+    world.insert(
+        ROOT,
+        Cow::Owned(format!(r#"{{"revert":null,"blocks":{root}}}"#)),
+    );
+    world.insert(
+        DEFS,
+        Cow::Owned(format!(r#"{{"revert":{{}},"blocks":{defs}}}"#)),
+    );
+    world.insert(NEW, Cow::Borrowed(r#"{"revert":{},"blocks":{}}"#));
+    for k in [ROOT, DEFS, NEW] {
+        status.insert(format!("world.{k}"), "converted");
+    }
+    Ok(())
+}
+
 fn materialize(
     input: &str,
     g: &Generation,
@@ -494,6 +554,7 @@ fn materialize(
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
     review: &mut super::contracts::Review,
+    mode: Mode,
 ) -> Checked<(Status, Census, Refusals)> {
     let (state_names, world_names) = cold::schema();
     let mut status = Status::new();
@@ -524,17 +585,42 @@ fn materialize(
         }
     }
     const CHANGES: &str = "runtime_change_sets";
-    match super::runtime::convert(
-        world.get(CHANGES).ok_or(1101u32)?,
-        world.get("runtime_selection").ok_or(1102u32)?,
-        g.height,
-        committee,
-    ) {
-        Ok(text) => {
-            world.insert(CHANGES, Cow::Owned(text));
-            status.insert(format!("world.{CHANGES}"), "converted");
+    let history = world.get(CHANGES).ok_or(1101u32)?;
+    let selection = world.get("runtime_selection").ok_or(1102u32)?;
+    let support = if mode != Mode::Strict {
+        // Authentic closed decisions still cannot serve as current-format
+        // records. Preserve them byte-for-byte, including both storage images.
+        super::runtime::historical::verify(
+            history,
+            selection,
+            g.height,
+            g.source_snapshot,
+            committee,
+        )
+        .and(Err(1239))
+    } else {
+        super::runtime::verify(history, selection, g.height, committee)
+    };
+    match support {
+        Ok(()) => {
+            status.insert(format!("world.{CHANGES}"), "verified");
         }
         Err(code) => diagnostic.reject(&mut status, format!("world.{CHANGES}"), code),
+    }
+    if mode == Mode::Runtime {
+        if let Err(code) = support
+            && code != 1239
+        {
+            return Err(code);
+        }
+        if support.is_ok() {
+            return Err(1240);
+        }
+        // Same non-live comparison point as the independently constructed
+        // release review for the 22,451 predecessor. Never build a block here.
+        if let Err(code) = review_runtime(&mut world, &mut status, 22_451) {
+            diagnostic.reject(&mut status, "world.runtime_selection".into(), code);
+        }
     }
     const MANIFESTS: &str = "contract_manifests";
     match super::contracts::convert(
@@ -815,6 +901,7 @@ pub(super) fn check(
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
     review: &mut super::contracts::Review,
+    mode: Mode,
 ) -> Checked<Vec<u8>> {
     if donor_pin != g.source_snapshot
         || g.network != TAIRA_NETWORK_ID_V1
@@ -828,7 +915,7 @@ pub(super) fn check(
     }
     let raw = std::str::from_utf8(&bytes).map_err(|_| 64u32)?;
     let (status, counts, diagnostic) =
-        materialize(raw, g, files, escrow, originals, committee, review)?;
+        materialize(raw, g, files, escrow, originals, committee, review, mode)?;
     let mut report = json::Map::new();
     macro_rules! put {
         ($name:literal,$val:expr) => {

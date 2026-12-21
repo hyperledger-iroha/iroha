@@ -1,6 +1,5 @@
-//! Historical selectors carried the whole account controller. Read only the
-//! authenticated selector types that need a new representation. Their enum
-//! labels and indices, optional constraints and event masks are unchanged.
+//! Decode the donor's exact event selectors. Project only their controller
+//! references, preserving enum indices, optional constraints and event masks.
 use super::{Checked, TAIRA_DISCRIMINANT};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroha_adoption_import::{predecessor::predecessor_id_bytes, retired_literal};
@@ -14,6 +13,9 @@ use iroha_data_model::{
             prelude::{AssetEventFilter, AssetEventSet},
         },
         execute_trigger::ExecuteTriggerEventFilter,
+        pipeline::PipelineEventFilterBox,
+        time::TimeEventFilter,
+        trigger_completed::TriggerCompletedEventFilter,
     },
     trigger::TriggerId,
 };
@@ -45,6 +47,8 @@ pub(in super::super) struct RetiredAssetFilter {
 #[derive(Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::events::data::filters::model::DataEventFilter")]
 pub(in super::super) enum RetiredData {
+    #[codec(index = 0)]
+    Any,
     #[codec(index = 4)]
     Asset(RetiredAssetFilter),
 }
@@ -61,10 +65,16 @@ pub(in super::super) struct RetiredCall {
 #[derive(Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::events::model::EventFilterBox")]
 pub(in super::super) enum RetiredBox {
+    #[codec(index = 0)]
+    Pipeline(PipelineEventFilterBox),
     #[codec(index = 1)]
     Data(RetiredData),
+    #[codec(index = 2)]
+    Time(TimeEventFilter),
     #[codec(index = 3)]
     ExecuteTrigger(RetiredCall),
+    #[codec(index = 4)]
+    TriggerCompleted(TriggerCompletedEventFilter),
 }
 
 fn account(old: &AccountController, addresses: &Map) -> Checked<AccountId> {
@@ -80,7 +90,10 @@ fn account(old: &AccountController, addresses: &Map) -> Checked<AccountId> {
 
 impl RetiredData {
     fn project(self, addresses: &Map) -> Checked<DataEventFilter> {
-        let Self::Asset(old) = self;
+        let old = match self {
+            Self::Any => return Ok(DataEventFilter::Any),
+            Self::Asset(old) => old,
+        };
         let mut filter = AssetEventFilter::new().for_events(old.event_set);
         if let Some(id) = old.id_matcher {
             filter = filter.for_asset(AssetId::with_scope(
@@ -133,15 +146,13 @@ where
 
 pub(super) fn action(name: &str, raw: &str, addresses: &Map) -> Checked<Option<String>> {
     let text = match name {
-        "data_triggers" if json::from_str::<DataEventFilter>(raw).is_err() => {
-            json::to_json(&exact::<RetiredData>(raw, 862)?.project(addresses)?)
-        }
-        "by_call_triggers" if json::from_str::<ExecuteTriggerEventFilter>(raw).is_err() => {
-            json::to_json(&exact::<RetiredCall>(raw, 865)?.project(addresses)?)
-        }
-        _ => return Ok(None),
-    };
-    text.map(Some).map_err(|_| 905)
+        "data_triggers" => json::to_json(&exact::<RetiredData>(raw, 862)?.project(addresses)?),
+        "by_call_triggers" => json::to_json(&exact::<RetiredCall>(raw, 865)?.project(addresses)?),
+        "pipeline_triggers" | "time_triggers" => return Ok(None),
+        _ => return Err(866),
+    }
+    .map_err(|_| 905u32)?;
+    Ok((text != raw).then_some(text))
 }
 
 pub(in super::super) fn historical(raw: &str) -> Checked<RetiredBox> {
@@ -149,17 +160,14 @@ pub(in super::super) fn historical(raw: &str) -> Checked<RetiredBox> {
 }
 
 pub(in super::super) fn manifest(raw: &str, addresses: &Map) -> Checked<EventFilterBox> {
-    if let Ok(current) = json::from_str::<EventFilterBox>(raw) {
-        if json::to_json(&current).map_err(|_| 906u32)? != raw {
-            return Err(906);
-        }
-        return Ok(current);
-    }
-    match exact::<RetiredBox>(raw, 907)? {
+    match historical(raw)? {
+        RetiredBox::Pipeline(filter) => Ok(EventFilterBox::Pipeline(filter)),
         RetiredBox::Data(data) => Ok(EventFilterBox::Data(data.project(addresses)?)),
+        RetiredBox::Time(filter) => Ok(EventFilterBox::Time(filter)),
         RetiredBox::ExecuteTrigger(call) => {
             Ok(EventFilterBox::ExecuteTrigger(call.project(addresses)?))
         }
+        RetiredBox::TriggerCompleted(filter) => Ok(EventFilterBox::TriggerCompleted(filter)),
     }
 }
 #[cfg(test)]
