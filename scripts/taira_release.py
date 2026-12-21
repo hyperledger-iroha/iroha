@@ -112,6 +112,11 @@ from taira_cargo_artifact import TAIRA_NODE_FEATURES, cargo_hash_path, cargo_ope
 
 # The existing explicit CLI default; helpers always receive the selected target.
 TARGET = "x86_64-unknown-linux-gnu"
+TAIRA_RELEASE_FEATURES = (
+    "irohad/external-software-signer-bin",
+    "iroha_torii/taira-connect-bin",
+    *TAIRA_NODE_FEATURES,
+)
 BINARIES = (
     ("iroha3d_taira", "irohad"),
     ("iroha", "iroha_cli"),
@@ -1220,7 +1225,7 @@ def build_command(root: Path, target_dir: Path, cargo: str, target: str) -> list
                "--profile", "release", "--target", target]
     for package in dict.fromkeys(package for _, package in BINARIES):
         command.extend(("-p", package))
-    command.extend(("--features", ",".join(("irohad/external-software-signer-bin", *TAIRA_NODE_FEATURES))))
+    command.extend(("--features", ",".join(TAIRA_RELEASE_FEATURES)))
     for name, _ in BINARIES:
         command.extend(("--bin", name))
     return command

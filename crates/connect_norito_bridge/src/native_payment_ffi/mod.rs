@@ -8,7 +8,7 @@ mod receiver;
 mod registry;
 mod runtime;
 
-use iroha::workflow::WorkflowBytes;
+use iroha_payment::workflow::WorkflowBytes;
 use libc::{c_int, c_ulong};
 use registry::{Kind, Owner};
 use std::sync::Arc;
@@ -42,7 +42,7 @@ fn context_code(error: &context::ContextError) -> c_int {
             }
         }
         context::ContextError::Payment(original) => match original.as_ref() {
-            iroha::client::NativePaymentError::InvalidRequest(_) => INVALID,
+            iroha_payment::client::NativePaymentError::InvalidRequest(_) => INVALID,
             _ => RESOURCE,
         },
         context::ContextError::Json(source) => {

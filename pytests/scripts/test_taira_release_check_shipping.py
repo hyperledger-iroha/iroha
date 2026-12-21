@@ -33,6 +33,7 @@ BINARIES = tuple((name, package) for _, name, package in SHIPPING_TARGETS)
 NATIVE_BINARIES = {"iroha3d": "irohad", "iroha": "iroha_cli", **dict(BINARIES)}
 SHIPPING_FEATURES = (
     "irohad/external-software-signer-bin",
+    "iroha_torii/taira-connect-bin",
     "iroha_torii/zk-proof-tags",
     "irohad/telegram-alerts",
     "irohad/profiling-endpoint",
@@ -92,7 +93,8 @@ class ShippingSourceTests(unittest.TestCase):
         self.assertEqual(ACTUAL_SHIPPING_AUDIT(self.root), SHIPPING)
         self.assertTrue({"daemon", "external-software-signer-bin", "telegram-alerts", "profiling-endpoint"}
                         .issubset(shipping_features("irohad")))
-        self.assertTrue({"app_api", "connect", "zk-proof-tags"}.issubset(shipping_features("iroha_torii")))
+        self.assertTrue({"app_api", "connect", "taira-connect-bin", "zk-proof-tags"}
+                        .issubset(shipping_features("iroha_torii")))
         self.assertEqual(gate.selected_regression_count("full"), existing.reviewed_regression_count(gate, "full"))
 
     def test_new_shipping_target_requires_explicit_early_coverage(self):
@@ -146,9 +148,19 @@ class ShippingSourceTests(unittest.TestCase):
                 with self.assertRaisesRegex(gate.CheckError, "missing shipping feature: " + qualified):
                     ACTUAL_SHIPPING_AUDIT(self.root)
             manifest.write_text(original)
-        with patch.object(gate, "SHIPPING_FEATURES", SHIPPING_FEATURES[1:]):
-            with self.assertRaisesRegex(gate.CheckError, "requires unselected features: sorafs_external_software_signer"):
+        for feature, binary in (("irohad/external-software-signer-bin", "sorafs_external_software_signer"),
+                                ("iroha_torii/taira-connect-bin", "iroha-taira-connect")):
+            remaining = tuple(flag for flag in SHIPPING_FEATURES if flag != feature)
+            with self.subTest(feature=feature), patch.object(gate, "SHIPPING_FEATURES", remaining), \
+                 self.assertRaisesRegex(gate.CheckError, "requires unselected features: " + binary):
                 ACTUAL_SHIPPING_AUDIT(self.root)
+
+    def test_focused_connect_harness_selects_only_torii_shipping_features(self):
+        self.assertEqual(gate.native_harness_selection(("taira-connect",)), [
+            "-p", "iroha_torii", "--bin", "iroha-taira-connect",
+            "--features", "iroha_torii/taira-connect-bin,iroha_torii/zk-proof-tags",
+        ])
+        self.assertNotIn("--features", gate.native_harness_selection(("attachment-sanitizer",)))
 
     def test_nonliteral_duplicate_or_malformed_shipping_table_is_rejected_without_execution(self):
         path = self.root / "scripts/taira_release.py"

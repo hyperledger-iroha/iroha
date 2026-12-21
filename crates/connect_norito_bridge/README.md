@@ -331,7 +331,10 @@ bytes in lowercase hexadecimal. A refused C call clears both output fields.
 ## Native payments
 
 The C `connect_norito_native_payment_*_v1` functions and Kotlin/JVM
-`NativePaymentNative` methods use the Rust SDK's native payment workflow.
+`NativePaymentNative` methods use [iroha_payment](../iroha_payment/README.md).
+The bridge links this workflow owner directly. Its HTTP adapter supports the
+capability probe, transaction submission, settlement lookup, carrier status
+and Global finality proof reads.
 Open a session with independently pinned signed genesis, explicit account and
 network settings, a journal directory and a finality directory. Supply the
 software signing key, optional API token and a separate 32-byte finality key

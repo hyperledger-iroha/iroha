@@ -299,7 +299,13 @@ delta = []
     #[test]
     fn native_bridge_links_owner_crates_without_the_rust_client_sdk() {
         let names = declared_dependency_names(BRIDGE_MANIFEST);
-        for owner in ["iroha_data_model", "iroha_crypto", "norito", "jni"] {
+        for owner in [
+            "iroha_data_model",
+            "iroha_crypto",
+            "iroha_payment",
+            "norito",
+            "jni",
+        ] {
             assert!(
                 names.iter().any(|name| name == owner),
                 "bridge manifest parser lost owner dependency {owner}: {names:?}"

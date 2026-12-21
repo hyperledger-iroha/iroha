@@ -1,0 +1,58 @@
+[package]
+name = "iroha_payment"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Durable transaction workflows, native payment recovery and verified receipts"
+
+[lints]
+workspace = true
+
+[features]
+# The C/JNI library supplies its own minimal network adapter. The Rust SDK
+# supplies its configured account transport to the same payment engine.
+mobile = ["dep:iroha_service_model", "dep:reqwest", "dep:url"]
+# File-backed workflow fixtures need the descriptor budget. The model's
+# certificate fixtures are used only by this crate's unit tests.
+test-fixtures = ["dep:rustix"]
+mutation-testing = []
+
+[dependencies]
+iroha_allocation.workspace = true
+iroha_fs.workspace = true
+iroha_model_base.workspace = true
+iroha_data_model = { workspace = true, default-features = false, features = ["application-model", "http", "transparent_api"] }
+iroha_crypto = { workspace = true, default-features = false, features = ["node-crypto"] }
+iroha_primitives.workspace = true
+iroha_torii_shared.workspace = true
+iroha_version.workspace = true
+iroha_service_model = { workspace = true, optional = true }
+norito = { workspace = true, default-features = false, features = ["node-codec"] }
+sorafs_manifest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+eyre.workspace = true
+http = "1.3.1"
+rand.workspace = true
+base64.workspace = true
+bytes.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+url = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["rustls"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["process"], optional = true }
+
+[dev-dependencies]
+url.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
+iroha_service_model.workspace = true
+iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
+iroha_test_samples.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1.4", features = ["process"] }

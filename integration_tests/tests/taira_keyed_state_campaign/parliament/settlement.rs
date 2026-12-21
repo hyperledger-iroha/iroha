@@ -1,8 +1,7 @@
-//! Second attestation round, Spartan selection, the real monetary round and offline replay.
+//! Spartan settlement and four-seat snapshot, restart and successor replay checks.
 
 use std::{
     fs,
-    num::NonZeroU64,
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -19,7 +18,11 @@ use iroha_data_model::{
             ActivateKagemushaSpartanV1, InstallKagemushaSpartanProgramsV1, UnloadKagemushaSpartanV1,
         },
     },
-    runtime::lifecycle::{ChangeSetStatusV1, ChangeSetV1},
+    runtime::{
+        definition::SelectionId,
+        lifecycle::{ChangeSetRecordV1, ChangeSetStatusV1, ChangeSetV1},
+    },
+    sumeragi_finality::VerifiedSumeragiBlock,
 };
 use iroha_test_network::NetworkPeer;
 use norito::json::{self, Value};
@@ -36,23 +39,96 @@ use crate::{
 #[path = "monetary.rs"]
 mod monetary;
 
-/// Capture each stopped seat's own authenticated G3 snapshot so that final replay traverses
-/// Spartan activation and payout, even if a fresher snapshot exists at the final tip.
-fn preserve_g3(f: &Fixture, change: &ChangeSetV1, approved: u64) -> Result<()> {
-    let network = &f.network;
-    let cut = tip(&network.client())?;
-    ensure!(
-        cut >= approved && cut < change.effective_height,
-        "G3 recovery cut outside schedule"
-    );
-    governed::await_height_on_every_peer(network, cut)?;
-    same_certified_block(network, cut)?;
-    for peer in network.peers() {
-        wait_until("seat saved the G3 cut", Duration::from_secs(300), || {
-            Ok(snapshot_heights(peer)?.contains(&cut))
-        })?;
+const G3_SNAPSHOTS: &str = "parliament-g3-snapshots";
+
+/// Validators may retain different valid certificates for the same execution. Bind each
+/// stopped copy to its own original frame and all four to the genesis-verified decision.
+struct CertifiedCut {
+    block: VerifiedSumeragiBlock,
+    selection: SelectionId,
+    frames: Vec<iroha_crypto::Hash>,
+}
+
+impl CertifiedCut {
+    fn capture(f: &Fixture) -> Result<Self> {
+        let network = &f.network;
+        ensure!(network.peers().len() == 4, "expected four fixture seats");
+        let height = tip(&network.client())?;
+        governed::await_height_on_every_peer(network, height)?;
+        let block = decision::certified_cut(f, height)?;
+        let selected = selection(&network.peers()[0])?.id()?;
+        let mut frames = Vec::with_capacity(4);
+        for peer in network.peers() {
+            let proof = peer
+                .client()
+                .client()
+                .get_sumeragi_finality_proof(block.header().height(), block.root_scope())?;
+            ensure!(
+                proof
+                    .decode_checked(block.root_scope().into())?
+                    .matches_native_execution_decision(
+                        &block.header().hash(),
+                        block.core_hash().0,
+                        block.result().0,
+                        block.commitment(),
+                    )
+                    && selection(peer)?.id()? == selected
+                    && tip(&peer.client())? == height,
+                "seat disagrees on certified execution, selection or tip at {height}"
+            );
+            frames.push(iroha_crypto::Hash::new(&proof.block_wire));
+        }
+        Ok(Self {
+            block,
+            selection: selected,
+            frames,
+        })
     }
-    let root = network.env_dir().join("parliament-g3-snapshots");
+
+    fn restart_retained(&self, f: &Fixture) -> Result<()> {
+        let network = &f.network;
+        f.runtime.block_on(async {
+            futures_util::future::try_join_all(network.peers().iter().map(|peer| async move {
+                let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
+                peer.restart_with_development_daemon(layers.iter(), &f.daemon)
+                    .await
+            }))
+            .await
+        })?;
+        wait_until(
+            "four retained stores restored",
+            Duration::from_secs(300),
+            || {
+                Ok(network.peers().iter().all(|peer| {
+                    peer.is_running() && tip(&peer.client()).is_ok_and(|h| h == self.block.height())
+                }))
+            },
+        )?;
+        let restored = Self::capture(f)?;
+        ensure!(
+            restored.block.header().hash() == self.block.header().hash()
+                && restored.block.result() == self.block.result()
+                && restored.frames == self.frames
+                && restored.block.commitment() == self.block.commitment()
+                && restored.selection == self.selection,
+            "retained stores restored a different tip, commitment or selection"
+        );
+        Ok(())
+    }
+}
+
+/// Preserve each stopped seat's authenticated snapshot independently of later periodic saves.
+fn save_snapshot(f: &Fixture, boundary: &CertifiedCut) -> Result<()> {
+    let network = &f.network;
+    let cut = boundary.block.height();
+    for peer in network.peers() {
+        wait_until(
+            "seat saved the certified cut",
+            Duration::from_secs(300),
+            || Ok(snapshot_heights(peer)?.contains(&cut)),
+        )?;
+    }
+    let root = network.env_dir().join(G3_SNAPSHOTS);
     fs::create_dir(&root)?;
     f.runtime.block_on(network.shutdown());
     for (i, peer) in network.peers().iter().enumerate() {
@@ -71,14 +147,27 @@ fn preserve_g3(f: &Fixture, change: &ChangeSetV1, approved: u64) -> Result<()> {
         )?;
     }
     fs::write(root.join("height"), cut.to_string())?;
-    f.runtime.block_on(async {
-        futures_util::future::try_join_all(network.peers().iter().map(|peer| async move {
-            let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
-            peer.restart_with_development_daemon(layers.iter(), &f.daemon)
-                .await
-        }))
-        .await
-    })?;
+    boundary.restart_retained(f)
+}
+
+/// Stop after the first copy stage. The restored cursor and rows must be
+/// observed before another paid transaction can advance staging.
+pub(super) fn restart_staging(f: &Fixture) -> Result<()> {
+    let cut = CertifiedCut::capture(f)?;
+    f.runtime.block_on(f.network.shutdown());
+    cut.restart_retained(f)
+}
+
+/// Retain the exact approved schedule before any validator signs support.
+pub(super) fn preserve_g3(f: &Fixture, change: &ChangeSetV1, approved: u64) -> Result<()> {
+    let network = &f.network;
+    let boundary = CertifiedCut::capture(f)?;
+    let cut = boundary.block.height();
+    ensure!(
+        cut >= approved && cut < change.effective_height,
+        "G3 recovery cut outside schedule"
+    );
+    save_snapshot(f, &boundary)?;
     let id = change.id()?.to_string();
     for peer in network.peers() {
         wait_until("restored the G3 schedule", Duration::from_secs(300), || {
@@ -145,18 +234,36 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn activate(f: &Fixture, change: &ChangeSetV1) -> Result<()> {
-    let network = &f.network;
-    let id = change.id()?;
-    let first = &network.peers()[0];
-    let pending = record(first, &id.to_string())?.ok_or_else(|| eyre!("G3 schedule missing"))?;
+fn fresh_schedule(f: &Fixture, change: &ChangeSetV1) -> Result<ChangeSetRecordV1> {
+    let pending = record(&f.network.peers()[0], &change.id()?.to_string())?
+        .ok_or_else(|| eyre!("G3 schedule missing"))?;
     ensure!(
         pending.change_set == *change
             && pending.status == ChangeSetStatusV1::Scheduled
             && pending.attestations.is_empty(),
-        "second round requires the exact fresh G3 schedule"
+        "support requires the exact fresh G3 schedule"
     );
-    preserve_g3(f, change, pending.approved_height)?;
+    Ok(pending)
+}
+
+/// Relay each validator's own support for the exact G3 schedule. Carry paid work to its
+/// effective block, respecting both clocks, and compare the selected successor on all seats.
+pub(super) fn attest_and_activate(f: &Fixture, change: &ChangeSetV1) -> Result<()> {
+    let network = &f.network;
+    let id = change.id()?;
+    let before = CertifiedCut::capture(f)?;
+    ensure!(
+        before.selection == change.predecessor,
+        "unexpected predecessor"
+    );
+    let pending = fresh_schedule(f, change)?;
+    for peer in network.peers() {
+        ensure!(
+            record(peer, &id.to_string())?.as_ref() == Some(&pending)
+                && tip(&peer.client())? == before.block.height(),
+            "G3 schedule or tip changed before support for {id}"
+        );
+    }
     let relay = network.client();
     let scheduled = governed::ScheduledChangeSet {
         id,
@@ -184,7 +291,7 @@ pub(super) fn activate(f: &Fixture, change: &ChangeSetV1) -> Result<()> {
     while tip(&relay)? < effective {
         ensure!(
             start.elapsed() < timeout,
-            "Spartan did not reach its effective block"
+            "change set {id} did not reach its effective block"
         );
         if tip(&relay)? == effective - 1 && unix_ms()? < earliest {
             thread::sleep(Duration::from_millis(
@@ -194,27 +301,44 @@ pub(super) fn activate(f: &Fixture, change: &ChangeSetV1) -> Result<()> {
         }
         let carrier = iroha_data_model::isi::Log::new(
             iroha_data_model::Level::INFO,
-            format!("Spartan {} carrier {sequence}", id),
+            format!("runtime change {id} carrier {sequence}"),
         );
         let hash = relay.submit(carrier, fee())?;
         relay
             .wait_for_transaction_applied(hash, iroha::client::TransactionWaitOptions::default())?;
         sequence += 1;
     }
-    governed::await_height_on_every_peer(network, effective)?;
+    let height = tip(&relay)?;
+    governed::await_height_on_every_peer(network, height)?;
     same_certified_block(network, effective)?;
     for peer in network.peers() {
         let row =
-            record(peer, &id.to_string())?.ok_or_else(|| eyre!("Spartan record disappeared"))?;
+            record(peer, &id.to_string())?.ok_or_else(|| eyre!("record for {id} disappeared"))?;
         ensure!(
             row.status == ChangeSetStatusV1::Activated(effective)
                 && row.change_set == *change
                 && row.attestations.len() == 4,
-            "Spartan at effective block {effective}: {:?}",
+            "change set {id} at effective block {effective} has status {:?}",
             row.status
         );
         let selected = selection(peer)?;
         ensure!(selected.id()? == change.successor, "unexpected successor");
+        ensure!(
+            tip(&peer.client())? == height,
+            "tip moved during activation check"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn activate(f: &Fixture, change: &ChangeSetV1) -> Result<()> {
+    let network = &f.network;
+    let id = change.id()?;
+    preserve_g3(f, change, fresh_schedule(f, change)?.approved_height)?;
+    attest_and_activate(f, change)?;
+    let effective = change.effective_height;
+    for peer in network.peers() {
+        let selected = selection(peer)?;
         let catalog = iroha_core::runtime::release_catalog()?;
         for wire in [
             InstallKagemushaSpartanProgramsV1::WIRE_ID,
@@ -268,37 +392,38 @@ fn verify_copied_tip(
     Ok(())
 }
 
-fn replay_stopped_copies(f: &Fixture) -> Result<()> {
+/// The daemon reads this selection from the matched replay's final World. Its SoraFS
+/// activation verdict is unrelated to a Parliament upgrade.
+fn check_replay(report: &Value, snapshot: u64, height: u64, selected: SelectionId) -> Result<()> {
+    let final_world = &report["sorafs_authority_inventory"];
+    ensure!(
+        snapshot > 0
+            && snapshot < height
+            && report["outcome"].as_str() == Some("matched")
+            && report["start"]["height"].as_u64() == Some(snapshot)
+            && report["start"]["source"].as_str() == Some("snapshot")
+            && report["tip_height"].as_u64() == Some(height)
+            && report["replayed_to"].as_u64() == Some(height)
+            && final_world["height"].as_u64() == Some(height)
+            && final_world["selection_id"].as_str() == Some(selected.to_string().as_str()),
+        "strict replay did not reproduce the certified span and selection"
+    );
+    Ok(())
+}
+
+fn replay_stopped_copies(f: &Fixture) -> Result<CertifiedCut> {
     let network = &f.network;
-    let height = tip(&network.client())?;
-    governed::await_height_on_every_peer(network, height)?;
-    same_certified_block(network, height)?;
-    let block = decision::certified_cut(f, height)?;
-    let expected_hash = block.header().hash();
-    let scope = iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?
-        .sumeragi_context
-        .root_scope;
-    let mut terminal_frames = Vec::with_capacity(network.peers().len());
-    for peer in network.peers() {
-        let proof = peer.client().client().get_sumeragi_finality_proof(
-            NonZeroU64::new(height).ok_or_else(|| eyre!("empty history"))?,
-            scope,
-        )?;
-        ensure!(
-            proof.block_header.hash() == expected_hash
-                && proof.decode_checked(scope.into())?.execution() == block.execution()
-                && tip(&peer.client())? == height,
-            "final cut moved"
-        );
-        terminal_frames.push(iroha_crypto::Hash::new(&proof.block_wire));
-    }
+    let original = CertifiedCut::capture(f)?;
+    let block = &original.block;
+    let height = block.height();
+    let snapshots = network.env_dir().join(G3_SNAPSHOTS);
+    let start: u64 = fs::read_to_string(snapshots.join("height"))?.parse()?;
+    ensure!(start > 0 && start < height, "no post-snapshot history");
     f.runtime.block_on(network.shutdown());
     let output = network.env_dir().join("parliament-strict-replay");
     fs::create_dir(&output)?;
-    let snapshots = network.env_dir().join("parliament-g3-snapshots");
-    let g3: u64 = fs::read_to_string(snapshots.join("height"))?.parse()?;
-    ensure!(g3 < height, "no post-G3 history");
-    for (seat, (peer, terminal_frame)) in network.peers().iter().zip(terminal_frames).enumerate() {
+    for (seat, (peer, &terminal_frame)) in network.peers().iter().zip(&original.frames).enumerate()
+    {
         let copy = output.join(seat.to_string());
         fs::create_dir(&copy)?;
         copy_tree(&peer.kura_store_dir(), &copy.join("storage"))?;
@@ -332,12 +457,10 @@ fn replay_stopped_copies(f: &Fixture) -> Result<()> {
             .env("IROHA_SKIP_BIND_CHECKS", "1")
             .current_dir(dir)
             .output()?;
-        fs::write(copy.join("stdout.log"), &run.stdout)?;
-        fs::write(copy.join("stderr.log"), &run.stderr)?;
         ensure!(
             run.status.success(),
-            "Strict replay of seat {seat} failed; see {}",
-            copy.display()
+            "strict replay of stopped seat {seat} failed with {}",
+            run.status
         );
         let stdout = String::from_utf8(run.stdout)?;
         let report: Value = json::from_json(
@@ -347,29 +470,45 @@ fn replay_stopped_copies(f: &Fixture) -> Result<()> {
                 .find(|l| l.trim_start().starts_with('{'))
                 .ok_or_else(|| eyre!("missing replay report"))?,
         )?;
-        ensure!(
-            report["outcome"].as_str() == Some("matched")
-                && report["start"]["height"].as_u64() == Some(g3)
-                && report["start"]["source"].as_str() == Some("snapshot")
-                && report["tip_height"].as_u64() == Some(height)
-                && report["replayed_to"].as_u64() == Some(height),
-            "seat {seat} missed the certified replay span: {report:?}"
-        );
+        check_replay(&report, start, height, original.selection)
+            .wrap_err_with(|| format!("checking replay of seat {seat}"))?;
         fs::write(
             copy.join("verified.json"),
             json::to_vec(&norito::json!({
-                "seat":seat, "height":height, "block_hash":(expected_hash.to_string()), "seat_frame_hash":(terminal_frame.to_string()),
+                "seat":seat, "height":height, "block_hash":(block.header().hash().to_string()), "seat_frame_hash":(terminal_frame.to_string()),
+                "selection_id":(original.selection.to_string()), "certified_result":(hex::encode(block.result().0)),
                 "world_state_root":(hex::encode(block.commitment().execution.world_state_root.payload())), "replay":report
             }))?,
         )?;
     }
+    Ok(original)
+}
+
+/// Replay every successor from the approved C10 schedule, then restart the retained stores.
+pub(super) fn replay_upgrades(f: &Fixture) -> Result<()> {
+    let original = replay_stopped_copies(f)?;
+    original.restart_retained(f)?;
+    fs::write(
+        f.network
+            .env_dir()
+            .join("parliament-strict-replay/retained.json"),
+        json::to_vec(&norito::json!({
+            "restored_seats": (original.frames.len()),
+            "height": (original.block.height()),
+            "block_hash": (original.block.header().hash().to_string()),
+            "certified_result": (hex::encode(original.block.result().0)),
+            "world_state_root": (hex::encode(original.block.execution().world_state_root.payload())),
+            "selection_id": (original.selection.to_string())
+        }))?,
+    )?;
     Ok(())
 }
 
 pub(super) fn full_campaign(f: &Fixture, change: &ChangeSetV1) -> Result<()> {
     activate(f, change)?;
     monetary::pay_once(f).wrap_err("Spartan monetary qualification")?;
-    replay_stopped_copies(f)
+    replay_stopped_copies(f)?;
+    Ok(())
 }
 
 #[test]
@@ -402,6 +541,37 @@ fn real_g3_through_spartan_payout_and_four_strict_replays() -> Result<()> {
     let parliament = bootstrap::activate(&f)?;
     let change = decision::enact(&f, &parliament)?;
     full_campaign(&f, &change)
+}
+
+#[test]
+fn strict_replay_requires_the_original_snapshot_successors_and_selection() -> Result<()> {
+    let selected = SelectionId([0x41; 32]);
+    let report = norito::json!({
+        "outcome": "matched",
+        "start": {"height": 7, "source": "snapshot"},
+        "tip_height": 12,
+        "replayed_to": 12,
+        "sorafs_authority_inventory": {"height": 12, "selection_id": (selected.to_string())}
+    });
+    check_replay(&report, 7, 12, selected)?;
+    assert!(check_replay(&report, 8, 12, selected).is_err());
+    assert!(check_replay(&report, 7, 11, selected).is_err());
+    assert!(check_replay(&report, 7, 12, SelectionId([0x42; 32])).is_err());
+    for (key, value) in [
+        ("outcome", Value::from("diverged")),
+        ("start", norito::json!({"height": 7, "source": "genesis"})),
+        ("tip_height", Value::from(13_u64)),
+        ("replayed_to", Value::from(11_u64)),
+        ("sorafs_authority_inventory", Value::Null),
+    ] {
+        let mut changed = report.clone();
+        *changed.get_mut(key).expect("report field") = value;
+        assert!(check_replay(&changed, 7, 12, selected).is_err(), "{key}");
+    }
+    let mut empty = report;
+    *empty.get_mut("start").expect("start") = norito::json!({"height": 12, "source": "snapshot"});
+    assert!(check_replay(&empty, 12, 12, selected).is_err());
+    Ok(())
 }
 
 #[test]

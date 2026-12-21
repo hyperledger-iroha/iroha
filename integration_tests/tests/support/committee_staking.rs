@@ -5,16 +5,15 @@ use iroha::{
     client::AccountTransactionDraft,
     crypto::HashOf,
     data_model::{
-        block::consensus::NexusFeeSettlementV1,
         isi::staking::{
             ClaimPublicLaneRewards, FinalizePublicLaneUnbond, SchedulePublicLaneUnbond,
         },
         nexus::{
-            FeeDebitSource, PublicLaneFeeRewardClaimV1, PublicLanePendingReward,
-            PublicLanePreparationBalanceV1, PublicLanePreparationOperationV1,
-            PublicLanePreparationRequestV1, PublicLanePreparationV1, PublicLanePrepareBondV1,
-            PublicLanePrepareClaimV1, PublicLanePrepareUnbondV1, PublicLanePreparedPlanV1,
-            PublicLaneRewardClaimPlanV1, PublicLaneUnbonding, public_lane_unbonding_commitment,
+            PublicLaneFeeRewardClaimV1, PublicLanePendingReward, PublicLanePreparationBalanceV1,
+            PublicLanePreparationOperationV1, PublicLanePreparationRequestV1,
+            PublicLanePreparationV1, PublicLanePrepareBondV1, PublicLanePrepareClaimV1,
+            PublicLanePrepareUnbondV1, PublicLanePreparedPlanV1, PublicLaneRewardClaimPlanV1,
+            PublicLaneUnbonding, public_lane_unbonding_commitment,
         },
     },
 };
@@ -25,6 +24,9 @@ use std::{
 
 #[cfg(unix)]
 const CAPACITY_REFUSAL: &str = "delegation exceeds validator's signed capacity";
+
+const COMMITTEE_HOLD: &str =
+    "unbond withdrawal requires authenticated release of current and frozen committee obligations";
 
 /// Both the validator and the distinct nominator sign these exact terms.
 pub(super) fn nomination_terms() -> Result<Metadata> {
@@ -335,6 +337,30 @@ impl NominationExit {
     }
 }
 
+/// Retain the exact paid body and both pre-restart transaction identities.
+/// A duplicate transaction or an expired plan cannot prove consumption.
+#[cfg(unix)]
+struct ConsumedWithdrawal {
+    body: FinalizePublicLaneUnbond,
+    paid: Hash,
+    rejected: Hash,
+}
+
+#[cfg(unix)]
+impl ConsumedWithdrawal {
+    fn check_retry(&self, retry: Hash, height: u64) -> Result<()> {
+        ensure!(
+            self.paid != self.rejected && retry != self.paid && retry != self.rejected,
+            "withdrawal and both retries must have three distinct transaction hashes"
+        );
+        ensure!(
+            height <= self.body.monetary_plan.valid_until_height,
+            "post-restart withdrawal retry outlived the original paid plan"
+        );
+        Ok(())
+    }
+}
+
 /// Retain the original signed inputs, terminal marker and observed transfer
 /// together across both the seven-seat and four-seat restarts.
 #[cfg(unix)]
@@ -342,6 +368,7 @@ pub(super) struct UnbondingOffence {
     sign: committee_equivocation::DoubleSign,
     penalty: committee_equivocation::AppliedPenalty,
     applied: committee_slashing::Custody,
+    pre_slash_commitment: Hash,
 }
 
 impl WithdrawalLifecycle {
@@ -698,7 +725,7 @@ impl WithdrawalLifecycle {
         &self,
         nomination: &NominationExit,
         before: Observation,
-    ) -> Result<Observation> {
+    ) -> Result<(Observation, ConsumedWithdrawal)> {
         let stale = &nomination.withdrawal;
         ensure!(
             before.prepared.observed_height > stale.monetary_plan.valid_until_height
@@ -746,7 +773,7 @@ impl WithdrawalLifecycle {
         )?;
         // The surviving validator still holds its own principal, but the
         // withdrawn nomination must no longer have a retained stake position.
-        let replay = submit_signed(&self.owner.client, fresh.into(), false).await?;
+        let replay = submit_signed(&self.owner.client, fresh.clone().into(), false).await?;
         ensure!(
             paid.hash() != replay.hash(),
             "nomination replay reused the paid transaction"
@@ -771,7 +798,14 @@ impl WithdrawalLifecycle {
             &self.owner.account,
             &fee,
         )?;
-        Ok(consumed)
+        Ok((
+            consumed,
+            ConsumedWithdrawal {
+                body: fresh,
+                paid: paid.hash().into(),
+                rejected: replay.hash().into(),
+            },
+        ))
     }
 
     /// The owner's operator double-signs while the owner still votes and its whole bond is
@@ -868,6 +902,7 @@ impl WithdrawalLifecycle {
             self.escrow.definition(),
             &slashed,
         )?;
+        let pre_slash_commitment = public_lane_unbonding_commitment(&self.pending)?;
         self.pending.amount = self.pending.amount.checked_sub(&slashed)?;
         *self
             .pending
@@ -885,15 +920,12 @@ impl WithdrawalLifecycle {
             remainder.asset(&self.escrow)?.stake_reserved == self.retained_stake,
             "pending principal differs from the bond less its one consensus slash"
         );
-        self.reject_early(
-            remainder,
-            "authenticated release of current and frozen committee obligations",
-        )
-        .await?;
+        self.reject_early(remainder, COMMITTEE_HOLD).await?;
         Ok(Box::new(UnbondingOffence {
             sign,
             penalty,
             applied: after,
+            pre_slash_commitment,
         }))
     }
 
@@ -936,8 +968,17 @@ impl WithdrawalLifecycle {
     }
 
     async fn reject_early(&self, before: Observation, reason: &str) -> Result<Observation> {
-        let transaction =
-            submit_signed(&self.owner.client, self.withdrawal(&before)?.into(), false).await?;
+        let request = self.withdrawal(&before)?;
+        self.reject_withdrawal(before, request, reason).await
+    }
+
+    async fn reject_withdrawal(
+        &self,
+        before: Observation,
+        request: FinalizePublicLaneUnbond,
+        reason: &str,
+    ) -> Result<Observation> {
+        let transaction = submit_signed(&self.owner.client, request.into(), false).await?;
         let after = self.observe(self.unbond_intent()).await?;
         self.withdrawal(&after)?;
         let fee = actual_fee(
@@ -971,7 +1012,9 @@ impl WithdrawalLifecycle {
         admin: &Client,
         restored: &Observation,
         offence: &UnbondingOffence,
+        nomination: &NominationExit,
     ) -> Result<()> {
+        let request = nomination.request();
         let deadline = Instant::now() + WAIT;
         let policy = committee_slashing::signed_policy(self.escrow.definition());
         let escrow = restored.asset(&self.escrow)?;
@@ -999,6 +1042,15 @@ impl WithdrawalLifecycle {
             custody
                 .verify_restored(&restored.chain, &offence.applied, escrow, &restored.supply)
                 .wrap_err_with(|| format!("restored custody at {}", peer.id()))?;
+            // Aggregate reserves alone cannot establish that the original
+            // nominator's position was removed on every restored process.
+            let bounded = client.client().with_request_deadline(deadline);
+            let result = committee_read_until(deadline, async || {
+                bounded.nexus().prepare_public_lane_plan(&request).await
+            })
+            .await?;
+            verify_staking_refusal(result, "stake position not found")
+                .wrap_err_with(|| format!("consumed nomination at {}", peer.id()))?;
         }
         ensure!(
             peers.len() == QualificationScenario::ActivateSevenThenReturnFour.pool_size()
@@ -1008,7 +1060,42 @@ impl WithdrawalLifecycle {
         Ok(())
     }
 
-    /// Prove replacement, retain slashable custody, then withdraw the full real bond.
+    /// Re-sign the paid body after restoring every process. The rejection
+    /// must burn exactly the inclusion fee and preserve both custody pools.
+    #[cfg(unix)]
+    async fn replay_after_restart(
+        &self,
+        before: &Observation,
+        nomination: &NominationExit,
+        consumed: &ConsumedWithdrawal,
+        reason: &str,
+    ) -> Result<Observation> {
+        let retry = submit_signed(&self.owner.client, consumed.body.clone().into(), false).await?;
+        let after = self.observe_reopened(nomination).await?;
+        consumed.check_retry(retry.hash().into(), after.prepared.observed_height)?;
+        let fee = actual_fee(
+            before,
+            &after,
+            &retry,
+            false,
+            Some(reason),
+            self.escrow.definition(),
+        )?;
+        assert_effects(
+            before,
+            &after,
+            &self.escrow,
+            &self.destination,
+            &Quantity::zero(),
+            &Quantity::zero(),
+            &Quantity::zero(),
+            &self.owner.account,
+            &fee,
+        )?;
+        Ok(after)
+    }
+
+    /// Prove replacement, retain slashable custody, then withdraw the exact remainder.
     // The restart joins the Unix external-signer broker's original shutdown evidence.
     #[cfg(unix)]
     pub(super) async fn complete_withdrawal(
@@ -1031,12 +1118,15 @@ impl WithdrawalLifecycle {
             after_replacement.chain.last().expect("authenticated tip"),
             expected,
         )?;
+        let release = self.pending.liability_release_height;
+        let reason = format!(
+            "unbond request remains slashable through the pre-transaction effects at block height {release}"
+        );
         let observed = self
-            .reject_early(after_replacement, "remains slashable")
+            .reject_early(after_replacement, &reason)
             .await?
             .prepared
             .observed_height;
-        let release = self.pending.liability_release_height;
         advance_liability_horizon(observed, release, async |checkpoint, tick| {
             advance_progress_window(
                 network,
@@ -1092,9 +1182,28 @@ impl WithdrawalLifecycle {
             Instant::now() + WAIT,
         )
         .await?;
-        let before = self.withdraw_nomination(&nomination, before).await?;
-        let transaction =
-            submit_signed(&self.owner.client, self.withdrawal(&before)?.into(), true).await?;
+        let (before, paid_nomination) = self.withdraw_nomination(&nomination, before).await?;
+        // Every hold is now over. Keep the new amount, expiry and accounts
+        // correct so that only the superseded lot commitment can reject.
+        let mut obsolete = self.withdrawal(&before)?;
+        let PublicLaneMonetaryPreconditionV1::Unbond(binding) =
+            &mut obsolete.monetary_plan.precondition
+        else {
+            return Err(eyre!("withdrawal lacks the pending lot commitment"));
+        };
+        ensure!(
+            binding.request_hash != offence.pre_slash_commitment,
+            "the slash did not change the retained lot commitment"
+        );
+        binding.request_hash = offence.pre_slash_commitment;
+        let before = Box::pin(self.reject_withdrawal(
+            before,
+            obsolete,
+            "staking monetary plan does not match its exact current transfer and custody state",
+        ))
+        .await?;
+        let body = self.withdrawal(&before)?;
+        let transaction = submit_signed(&self.owner.client, body.clone().into(), true).await?;
         let after = self.observe_reopened(&nomination).await?;
         let fee = actual_fee(
             &before,
@@ -1115,8 +1224,7 @@ impl WithdrawalLifecycle {
             &self.owner.account,
             &fee,
         )?;
-        let replay =
-            submit_signed(&self.owner.client, self.withdrawal(&before)?.into(), false).await?;
+        let replay = submit_signed(&self.owner.client, body.clone().into(), false).await?;
         ensure!(
             replay.hash() != transaction.hash(),
             "withdrawal replay must be a new signed transaction carrying the exact consumed plan"
@@ -1165,34 +1273,27 @@ impl WithdrawalLifecycle {
             &self.owner.account,
             &Quantity::zero(),
         )?;
-        Box::pin(self.verify_restored_custody(network, admin, &restored, offence)).await?;
-        let restarted_replay =
-            submit_signed(&self.owner.client, self.withdrawal(&before)?.into(), false).await?;
-        ensure!(
-            restarted_replay.hash() != replay.hash()
-                && restarted_replay.hash() != transaction.hash(),
-            "post-restart rejection must execute a fresh signed transaction carrying the consumed withdrawal plan"
-        );
-        let after_restarted_replay = self.observe_reopened(&nomination).await?;
-        let fee = actual_fee(
+        Box::pin(self.verify_restored_custody(network, admin, &restored, offence, &nomination))
+            .await?;
+        let paid_self = ConsumedWithdrawal {
+            body,
+            paid: transaction.hash().into(),
+            rejected: replay.hash().into(),
+        };
+        let after_self = Box::pin(self.replay_after_restart(
             &restored,
-            &after_restarted_replay,
-            &restarted_replay,
-            false,
-            Some("validator has no retained positive stake custody"),
-            self.escrow.definition(),
-        )?;
-        assert_effects(
-            &restored,
-            &after_restarted_replay,
-            &self.escrow,
-            &self.destination,
-            &Quantity::zero(),
-            &Quantity::zero(),
-            &Quantity::zero(),
-            &self.owner.account,
-            &fee,
-        )?;
+            &nomination,
+            &paid_self,
+            "validator has no retained positive stake custody",
+        ))
+        .await?;
+        let after_restarted_replay = Box::pin(self.replay_after_restart(
+            &after_self,
+            &nomination,
+            &paid_nomination,
+            "stake position not found",
+        ))
+        .await?;
         let successor = submit_signed(
             &self.owner.client,
             Log::new(
@@ -1358,8 +1459,8 @@ fn actual_fee(
     xor: &AssetDefinitionId,
 ) -> Result<Quantity> {
     ensure!(
-        applied || rejection.is_some(),
-        "rejected monetary work must identify its exact executed business failure"
+        applied == rejection.is_none(),
+        "only rejected monetary work must identify its exact executed business failure"
     );
     let start = before.prepared.observed_height;
     let end = after.prepared.observed_height;
@@ -1399,40 +1500,20 @@ fn actual_fee(
                 .network_output_at(u32::try_from(index)?)
                 .ok_or_else(|| eyre!("monetary input lost its explicit Network output"))?;
             ensure!(
-                output.result.0.is_ok() == applied,
+                matches_paid_outcome(&output.result, rejection),
                 "authenticated monetary outcome differs from expectation"
             );
-            if let Some(reason) = rejection {
-                ensure!(
-                    output
-                        .result
-                        .0
-                        .as_ref()
-                        .err()
-                        .is_some_and(|error| format!("{error:?}").contains(reason)),
-                    "withdrawal rejected for a different reason than the retained obligation"
-                );
-            }
             // Every interval here contains authored, separately funded work. The
             // exact business-error check above excludes admission and fee-charge
             // failures: successful work and these business rejections both settle
             // their original Nexus fee basis through the canonical fee overlay.
-            let receipt = output.result.nexus_fee_receipt().ok_or_else(|| {
-                eyre!("executed monetary transaction omitted actual real-XOR fee settlement")
-            })?;
-            receipt
-                .validate_for_network_input(entry, block.height())
-                .map_err(|error| eyre!(error))?;
-            ensure!(
-                receipt.source_id == *Hash::from(input.hash_as_entrypoint()).as_ref()
-                    && receipt.block_height == block.height()
-                    && receipt.fee_asset_id == *xor
-                    && receipt.debit_source == FeeDebitSource::Account(input.authority().clone())
-                    && matches!(receipt.settlement, NexusFeeSettlementV1::Burn)
-                    && !receipt.fee_amount.is_zero(),
-                "monetary execution must carry its actual separate authority-paid XOR burn"
-            );
-            return Ok(receipt.fee_amount.clone());
+            let fee = committee_slashing::paid_burn(
+                entry,
+                output.result.nexus_fee_receipt(),
+                block.height(),
+                xor,
+            )?;
+            return Ok(fee.clone());
         }
     }
     Err(eyre!(
@@ -1757,10 +1838,7 @@ pub async fn schedule_retained_withdrawal(
     // Honiara month boundary and a closed earning month). The slash phase asserts that no
     // claim can be prepared; positive rewards are qualified on an aged network.
     lifecycle
-        .reject_early(
-            before_reward,
-            "authenticated release of current and frozen committee obligations",
-        )
+        .reject_early(before_reward, COMMITTEE_HOLD)
         .await?;
     Ok(lifecycle)
 }
@@ -1978,6 +2056,30 @@ mod tests {
             reopened.plan = PublicLanePreparedPlanV1::Monetary(changed);
             assert!(check(&reopened).is_err(), "changed bond field {change}");
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restarted_withdrawal_requires_a_fresh_transaction_before_plan_expiry() -> Result<()> {
+        let PublicLanePreparedPlanV1::Monetary(plan) =
+            observation(1_000, 100, 800, 25, 1_100).prepared.plan
+        else {
+            unreachable!()
+        };
+        let mut consumed = ConsumedWithdrawal {
+            body: nomination_exit(&plan).withdrawal,
+            paid: Hash::new(b"paid"),
+            rejected: Hash::new(b"first retry"),
+        };
+        let fresh = Hash::new(b"second retry");
+        let expiry = consumed.body.monetary_plan.valid_until_height;
+        consumed.check_retry(fresh, expiry)?;
+        assert!(consumed.check_retry(fresh, expiry + 1).is_err());
+        assert!(consumed.check_retry(consumed.paid, expiry).is_err());
+        assert!(consumed.check_retry(consumed.rejected, expiry).is_err());
+        consumed.rejected = consumed.paid;
+        assert!(consumed.check_retry(fresh, expiry).is_err());
         Ok(())
     }
 

@@ -165,6 +165,31 @@ fn original_new_role_checked_refusals_preserve_depth_and_exact_bytes() {
     ));
 }
 #[test]
+fn parameter_writers_preserve_the_accepted_prefix_on_a_partial_key() {
+    // At five bytes a streamed field name fits in part. Update tags are
+    // atomic, and a block update includes the opening brace in its tag.
+    let update = TransactionParameter::MaxSignatures(NonZeroU64::MIN);
+    let cases: &[(&dyn JsonSerialize, &str)] = &[
+        (&Parameters::default(), r#"{"sum"#),
+        (&SumeragiNposParameters::default(), r#"{"xor"#),
+        (&SumeragiParameter::MaxClockDriftMs(19), r#"{"Max"#),
+        (&Parameter::Transaction(update), "{"),
+        (&update, "{"),
+        (&SmartContractParameter::ExecutionDepth(3), "{"),
+        (&BlockParameter::MaxTransactions(NonZeroU64::MIN), ""),
+    ];
+    for &(value, prefix) in cases {
+        let mut sink = OriginalSink::new(5);
+        assert_eq!(
+            value.json_serialize_to(&mut sink),
+            Err(BoundedJsonError::BodyTooLarge)
+        );
+        assert_eq!(sink.text, prefix);
+        assert_eq!(sink.depth, ORIGINAL_DEPTH);
+    }
+}
+
+#[test]
 fn original_npos_parameters_checked_refusals_preserve_depth_and_exact_bytes() {
     audit(&SumeragiNposParameters::default());
 }

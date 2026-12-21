@@ -261,7 +261,7 @@ Total references: **1374** · Unique variables: **386**
 - test: crates/iroha/src/client/sumeragi_api_separation_tests.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha/src/client/workflow_ledger_tests.rs — `let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha/src/sm.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
-- test: crates/iroha/src/workflow/journal_tests.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/iroha_payment/src/workflow/journal_tests.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha/tests/sm_signing.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_adoption_import/src/sora2_claim/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_adoption_import/src/tests.rs — `env!("CARGO_MANIFEST_DIR"),`

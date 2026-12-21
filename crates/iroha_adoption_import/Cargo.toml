@@ -1,5 +1,6 @@
 [package]
 name = "iroha_adoption_import"
+autobins = false
 description = "Offline adoption tools for Minamoto claims and Taira history and snapshot verification. Delete each import after adoption."
 publish = false
 
@@ -11,6 +12,34 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+adoption-tools = []
+
+[[bin]]
+name = "taira-observe-boundary"
+path = "src/bin/taira-observe-boundary.rs"
+required-features = ["adoption-tools"]
+
+[[bin]]
+name = "taira-proof-export"
+path = "src/bin/taira-proof-export.rs"
+required-features = ["adoption-tools"]
+
+[[bin]]
+name = "taira-replay-parliament"
+path = "src/bin/taira-replay-parliament.rs"
+required-features = ["adoption-tools"]
+
+[[bin]]
+name = "taira-verify-history"
+path = "src/bin/taira-verify-history.rs"
+required-features = ["adoption-tools"]
+
+[[bin]]
+name = "taira-verify-snapshot"
+path = "src/bin/taira-verify-snapshot.rs"
+required-features = ["adoption-tools"]
 
 [dependencies]
 iroha_claim_issuer = { workspace = true }

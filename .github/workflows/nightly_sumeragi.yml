@@ -237,6 +237,37 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  payment_mutation_gate:
+    needs: ci_image
+    name: Payment workflow mutations (§13.4)
+    runs-on: [self-hosted, Linux, iroha2]
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 480
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+      - name: Kill every registered payment workflow rule with its named test
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: python3 scripts/sumeragi_mutation_gate.py --payment --jobs 1 --strict
+      - name: Upload the payment workflow gate report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sumeragi-payment-mutation-gate-${{ github.run_id }}
+          path: |
+            target/sumeragi-payment-mutants/report.json
+            target/sumeragi-payment-mutants/logs
+          if-no-files-found: warn
+          retention-days: 14
+
   deploy_mutation_gate:
     needs: ci_image
     name: Deploy managed AMX source-custody mutations (§13.4)

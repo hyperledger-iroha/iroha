@@ -226,10 +226,14 @@ class CanonicalUpdateContractTests(unittest.TestCase):
     def test_taira_docker_inventory_and_node_features_match_the_linux_release(self):
         import check_release_feature_graph as graph
         import taira_cargo_artifact
+        import taira_release
 
         dockerfile = (ROOT / 'Dockerfile').read_text()
         graph._validate_dockerfile_cargo_scope(dockerfile, Path('Dockerfile'))
-        self.assertEqual(graph.TAIRA_DOCKER_FEATURES, taira_cargo_artifact.TAIRA_NODE_FEATURES)
+        self.assertEqual(graph.TAIRA_DOCKER_FEATURES,
+                         ('iroha_torii/taira-connect-bin', *taira_cargo_artifact.TAIRA_NODE_FEATURES))
+        self.assertEqual(taira_release.TAIRA_RELEASE_FEATURES,
+                         ('irohad/external-software-signer-bin', *graph.TAIRA_DOCKER_FEATURES))
         selection = re.search(r'taira\)\s+profile_daemon=([a-z0-9_]+);\s+profile_binaries="([^"]+)"',
                               dockerfile.replace('\\\n', ' '))
         self.assertIsNotNone(selection)
@@ -1025,7 +1029,7 @@ class CoordinatorTests(unittest.TestCase):
                 self.assertEqual(contents, {str(path): path.read_bytes() for path in root.rglob('*.json')})
 
     def simulate(self, failure=None, *, recovery=False, same_artifacts=False, failed_chain_depth=1,
-                 retirement_changed=True, modern=True):
+                 retirement_changed=True, modern=True, replay=None):
         build, metadata = fixture()
         if recovery:
             with tempfile.TemporaryDirectory() as temporary:
@@ -1155,6 +1159,9 @@ class CoordinatorTests(unittest.TestCase):
                 if failure == 'config-check':
                     raise RuntimeError('candidate configuration validation failed')
             stack.enter_context(patch.object(guest, 'native_private_command', side_effect=check_config))
+            # These synthetic cohorts have no ledger. The isolated replay suite supplies
+            # real copy fixtures and exercises this pre-stop decision separately.
+            stack.enter_context(patch.object(guest, 'prestop_replay', side_effect=replay, return_value=[]))
             def retire_configs(operation, action, before, prepared=None):
                 events.append('config-retirement-' + action)
                 self.assertEqual(operation, plan['operation'])
@@ -1896,7 +1903,7 @@ class CohortProgressTests(unittest.TestCase):
         self.assertEqual(guest.COHORT_STALL_TIMEOUT_SECONDS, 600)
         self.assertEqual(guest.COHORT_MAX_TIMEOUT_SECONDS, 90 * 60)
         self.assertEqual(runner.GUEST_OPERATION_TIMEOUT_SECONDS,
-                         guest.COHORT_MAX_TIMEOUT_SECONDS + 60 * 60 + guest.MAX_FAILED_START_ATTEMPTS * 4 * 20)
+                         5 * guest.COHORT_MAX_TIMEOUT_SECONDS + 60 * 60 + guest.MAX_FAILED_START_ATTEMPTS * 4 * 20)
         tree = ast.parse(Path(runner.__file__).read_text())
         apply = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'apply_plan')
         remote = [node for node in ast.walk(apply) if isinstance(node, ast.Call)
@@ -2934,6 +2941,42 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
 class StorageAdmissionTests(unittest.TestCase):
     def setUp(self):
         self.plan = plan_for()
+
+    def test_only_typed_pre_stop_decision_gets_a_distinct_unsuccessful_status(self):
+        import taira_constants
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            build_path = root / 'build.json'
+            build_path.write_text(json.dumps(fixture()[0]))
+            record = dict(self.plan['deployment'], network_id=taira_constants.NETWORK_ID)
+            plan = dict(self.plan, deployment=record, network_id=record['network_id'],
+                        build_result_path=str(build_path), build_result_sha256=runner.sha(build_path.read_bytes()))
+            plan_path = root / 'plan.json'
+            plan_path.write_text(json.dumps(plan))
+            args = SimpleNamespace(plan=plan_path, plan_sha256=runner.sha(plan_path.read_bytes()))
+            report = dict(schema='taira.replay-decision.v1', decision='incompatible', reason=guest.HISTORY_CONFLICT,
+                          network_id=plan['network_id'], commit=plan['commit'], operation=plan['operation'],
+                          deployment_sha256=guest.deployment_digest(record),
+                          tips=[dict(role=r, kura_tip=dict(height=200, hash='b'*64)) for r in record['roles']])
+
+            def child(argv, **kwargs):
+                kwargs['stdout'].write(json.dumps(report).encode())
+                return subprocess.CompletedProcess(argv, 0)
+
+            with patch.object(runner, 'retained_artifacts'), patch.object(runner.retry, 'validate_ssh'), \
+                 patch.object(runner, 'admit_storage'), patch.object(runner, 'verify_prepared_remote'), \
+                 patch.object(runner.subprocess, 'run', side_effect=child), redirect_stderr(io.StringIO()):
+                args.output = root / 'valid'
+                with self.assertRaises(SystemExit) as stopped:
+                    runner.apply_plan(args)
+                self.assertEqual(stopped.exception.code, runner.INCOMPATIBLE_EXIT)
+                self.assertFalse((args.output / 'next-deployment.json').exists())
+                self.assertEqual(json.loads((args.output / 'stdout.json').read_bytes()), report)
+                args.output = root / 'invalid'
+                report['reason'] = 'transport_timeout'
+                with self.assertRaisesRegex(RuntimeError, 'invalid Taira incompatibility'):
+                    runner.apply_plan(args)
+                self.assertFalse((args.output / 'next-deployment.json').exists())
 
     @staticmethod
     def filesystem(path, *, device=1, free=32 * 1024**3):

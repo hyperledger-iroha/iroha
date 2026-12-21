@@ -1464,7 +1464,7 @@ Run the native regression tests for authenticated replacement, durable cursor re
 ```sh
 cargo test --locked -p irohad_lib --lib -- amx_relay::ledger::retry_tests:: amx_relay::ledger::approval_tests::
 cargo test --locked -p irohad_lib --lib -- amx_relay::ledger::pending_progress_tests:: amx_relay::pending_custody::tests:: --test-threads=1
-cargo test --locked -p iroha --lib -- workflow::engine_tests:: workflow::journal_tests::
+cargo test --locked -p iroha_payment --lib -- workflow::engine_tests:: workflow::journal_tests::
 ```
 
 ## Modelling rules

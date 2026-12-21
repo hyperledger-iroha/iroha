@@ -454,36 +454,32 @@ impl<'a> SnapshotJsonField<'a> {
         }
     }
 
-    fn decode_canonical_value<T>(self) -> Result<T, json::Error>
-    where
-        T: JsonDeserialize + JsonSerialize,
-    {
+    fn decode_with<T: JsonDeserialize>(
+        self,
+        decode: impl FnOnce(&str) -> Result<T, json::Error>,
+    ) -> Result<T, json::Error> {
         match self {
             #[cfg(test)]
             Self::Owned(value) => json::value::from_value(value),
-            Self::Borrowed { raw } => (|| {
-                let value = json::from_str::<T>(raw)?;
-                // TODO: Teach Norito JSON serialization to target a comparison sink so
-                // canonical verification does not need one field-sized temporary String.
-                let canonical = json::to_json(&value)?;
-                if canonical.as_bytes() != raw.as_bytes() {
-                    return Err(json::Error::Message(
-                        "snapshot field is not canonically encoded".to_owned(),
-                    ));
-                }
-                Ok(value)
-            })(),
+            Self::Borrowed { raw } => decode(raw),
         }
+    }
+    fn decode_field_with<T: JsonDeserialize>(
+        self,
+        field: &str,
+        decode: impl FnOnce(&str) -> Result<T, json::Error>,
+    ) -> Result<T, json::Error> {
+        self.decode_with(decode)
+            .map_err(|error| json::Error::InvalidField {
+                field: field.to_owned(),
+                message: error.to_string(),
+            })
     }
     fn decode_canonical<T>(self, field: &str) -> Result<T, json::Error>
     where
         T: JsonDeserialize + JsonSerialize,
     {
-        self.decode_canonical_value()
-            .map_err(|error| json::Error::InvalidField {
-                field: field.to_owned(),
-                message: error.to_string(),
-            })
+        self.decode_field_with(field, iroha_world_tables::decode_canonical)
     }
     fn decode_transactions(
         self,
@@ -2982,7 +2978,7 @@ where
 {
     map.remove(key)
         .ok_or_else(|| json::Error::missing_field(key))?
-        .decode_canonical_value()
+        .decode_with(iroha_world_tables::decode_canonical)
         .map_err(|error| {
             crate::execution_attempt::json_decode_attempt_error(error, |error| {
                 json::Error::InvalidField {
@@ -2994,6 +2990,26 @@ where
         })
 }
 
+// The enclosing map still owns field order, omission and missing-field errors.
+// Only ordinary model-backed tables use the concrete current/undo decoders.
+fn take_required_table<T: iroha_world_tables::RestoreTable>(
+    map: &mut SnapshotJsonMap<'_>,
+    key: &str,
+) -> Result<T, json::Error> {
+    map.remove(key)
+        .ok_or_else(|| json::Error::missing_field(key))?
+        .decode_field_with(key, T::decode_table)
+}
+
+fn take_optional_table<T: iroha_world_tables::RestoreTable>(
+    map: &mut SnapshotJsonMap<'_>,
+    key: &str,
+) -> Result<Option<T>, json::Error> {
+    map.remove(key)
+        .map(|value| value.decode_field_with(key, T::decode_table))
+        .transpose()
+}
+
 fn take_required<T>(map: &mut SnapshotJsonMap<'_>, key: &str) -> Result<T, json::Error>
 where
     T: JsonDeserialize + JsonSerialize,
@@ -3003,19 +3019,11 @@ where
         .ok_or_else(|| json::Error::missing_field(key))?;
     value.decode_canonical(key)
 }
-fn take_optional<T>(map: &mut SnapshotJsonMap<'_>, key: &str) -> Result<Option<T>, json::Error>
-where
-    T: JsonDeserialize + JsonSerialize,
-{
-    map.remove(key)
-        .map(|value| value.decode_canonical(key))
-        .transpose()
-}
 fn take_musubi_namespace_bindings(
     map: &mut SnapshotJsonMap<'_>,
 ) -> Result<Storage<MusubiNamespaceV1, MusubiNamespaceBindingV1>, json::Error> {
     let bindings: Storage<MusubiNamespaceV1, MusubiNamespaceBindingV1> =
-        take_required(map, "musubi_namespace_bindings")?;
+        take_required_table(map, "musubi_namespace_bindings")?;
     for (namespace, binding) in bindings.view().iter() {
         if namespace != &binding.namespace {
             return Err(json::Error::InvalidField {
@@ -3039,7 +3047,7 @@ fn take_musubi_domain_ownership_generations(
     map: &mut SnapshotJsonMap<'_>,
 ) -> Result<Storage<DomainId, u64>, json::Error> {
     let generations: Storage<DomainId, u64> =
-        take_required(map, "musubi_domain_ownership_generations")?;
+        take_required_table(map, "musubi_domain_ownership_generations")?;
     for (domain, generation) in generations.view().iter() {
         if *generation < 2 {
             return Err(json::Error::InvalidField {
@@ -3056,7 +3064,7 @@ fn take_musubi_pin_outbox_high_waters(
     map: &mut SnapshotJsonMap<'_>,
 ) -> Result<Storage<AccountId, MusubiPinOutboxHighWaterV1>, json::Error> {
     let records: Storage<AccountId, MusubiPinOutboxHighWaterV1> =
-        take_required(map, "musubi_pin_outbox_high_waters")?;
+        take_required_table(map, "musubi_pin_outbox_high_waters")?;
     for (authority, record) in records.view().iter() {
         record
             .validate()
@@ -3424,7 +3432,7 @@ pub(super) fn validate_ram_lfe_program_policies(
 fn take_ram_lfe_program_policies(
     map: &mut SnapshotJsonMap<'_>,
 ) -> Result<Storage<RamLfeProgramId, RamLfeProgramPolicy>, json::Error> {
-    take_required(map, "ram_lfe_program_policies")
+    take_required_table(map, "ram_lfe_program_policies")
 }
 fn take_parameters_cell(
     map: &mut SnapshotJsonMap<'_>,

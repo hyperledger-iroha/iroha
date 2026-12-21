@@ -32,6 +32,21 @@ def test_repository_feature_hygiene() -> None:
     assert FEATURE_HYGIENE.check_repository(ROOT) == []
 
 
+def test_node_simd_selects_only_the_ballot_accelerator() -> None:
+    """The node can accelerate verification without activating diagnostics or fixed tapes."""
+    core = _guarded_document("iroha_core")
+    assert "iroha_parliament_ballot/accel" in core["features"]["simd"]
+    assert "features" not in core["dependencies"]["iroha_parliament_ballot"]
+    assert _guarded_document("iroha_parliament_ballot")["features"]["accel"] == [
+        "iroha_parliament_ballot_proof/accel"
+    ]
+    assert _guarded_document("iroha_parliament_ballot_proof")["features"]["accel"] == [
+        "iroha_zkp_vole/accel"
+    ]
+    core["features"]["simd"].remove("iroha_parliament_ballot/accel")
+    assert any("simd" in error for error in _guarded_errors("iroha_core", core))
+
+
 def _manifest_path(package: str) -> Path:
     split_packages = {
         "iroha_cli_lib": "iroha_cli", "iroha_cli": "iroha_cli/bins",
@@ -42,6 +57,13 @@ def _manifest_path(package: str) -> Path:
 
 def _guarded_document(package: str) -> dict:
     return FEATURE_HYGIENE._load_toml(_manifest_path(package))
+
+
+def test_payment_workflow_fixtures_do_not_enable_model_certificate_fixtures() -> None:
+    manifest = _guarded_document("iroha_payment")
+    assert manifest["features"]["test-fixtures"] == ["dep:rustix"]
+    assert "test-fixtures" not in manifest["dependencies"]["iroha_data_model"]["features"]
+    assert "test-fixtures" in manifest["dev-dependencies"]["iroha_data_model"]["features"]
 
 
 def test_model_base_scratch_allocation_probe_is_test_only() -> None:

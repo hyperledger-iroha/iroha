@@ -652,6 +652,19 @@ requires drained obligations and the authenticated startup floor above last use.
 The public proof and by-ID routes read the same authoritative table. A staged row
 cannot stand in for an active one.
 
+The opt-in [four-validator rehearsal](../integration_tests/tests/taira_keyed_state_campaign/parliament/upgrades.rs)
+uses the isolated Parliament campaign and its ordinary-daemon refusal control.
+Citizens sign their own bonds after the native key ceremony. The original ledger
+reader verifies rows at the candidate's keyed State selection. No scope grant
+is requested from the separate certificate bound to the deployed selection.
+The single-genesis fixture installs the ballot family and G3 together. It then
+requires separate public findings, jury votes, G3 schedules and validator
+statements for C10, the lifecycle kernel and each of the three Stock steps.
+It saves the approved C10 schedule before support, interrupts staging after two
+of five sessions and checks strict successor replay on four stopped copies.
+This exercises a disposable deployment only. A candidate-testing grant cannot
+authorize these decisions.
+
 A storage definition names the definition a release founded or added the field with. A field
 whose definition an identity cutover replaced is migrated by a migration compiled against the
 successor definition. Because the baseline bundle declares every baseline table, retiring a

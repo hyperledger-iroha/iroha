@@ -31,6 +31,43 @@ def test_repository_target_inventory() -> None:
     assert TARGET_INVENTORY.check_metadata(metadata) == []
 
 
+def test_operator_and_adoption_tools_require_their_own_build_selection() -> None:
+    metadata = TARGET_INVENTORY.load_metadata(ROOT)
+    defaults = TARGET_INVENTORY.resolved_default_bins(metadata)
+    packages = {p["name"]: p for p in metadata["packages"] if p["id"] in metadata["workspace_members"]}
+    for owner, feature, requires, binaries in (
+        ("irohad", "pq-launcher-bin", ["daemon"], {"iroha3d_pq"}),
+        ("iroha_cli", "stock-operator-bin", ["cli"], {"iroha-stock"}),
+        ("iroha_torii", "taira-connect-bin", ["connect"], {"iroha-taira-connect"}),
+        ("iroha_adoption_import", "adoption-tools", [], {
+            "taira-observe-boundary", "taira-proof-export", "taira-replay-parliament",
+            "taira-verify-history", "taira-verify-snapshot",
+        }),
+    ):
+        package = packages[owner]
+        assert package["features"][feature] == requires
+        declared = {
+            target["name"] for target in package["targets"]
+            if "bin" in target["kind"] and target.get("required-features") == [feature]
+        }
+        assert declared == binaries
+        selected = {(owner, name) for name in binaries}
+        assert selected <= TARGET_INVENTORY.EXPECTED_DECLARED_BINS
+        assert selected.isdisjoint(defaults)
+        node = next(row for row in metadata["resolve"]["nodes"] if row["id"] == package["id"])
+        node["features"].append(feature)
+        try:
+            assert TARGET_INVENTORY.resolved_default_bins(metadata) == defaults | selected
+            errors = TARGET_INVENTORY.check_metadata(metadata)
+            assert any(
+                "non-shipping binaries enabled by default" in error
+                and all(repr(pair) in error for pair in selected)
+                for error in errors
+            )
+        finally:
+            node["features"].pop()
+
+
 def test_workspace_feature_nodes_include_host_and_target_and_reject_incomplete_trees() -> None:
     metadata = {
         "workspace_members": ["a", "b"],

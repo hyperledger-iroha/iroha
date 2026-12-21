@@ -298,6 +298,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
+        reason: "Validator signing preimage for one Taira monetary migration archive attestation, bound to the chain and canonical statement.",
+        literals: &[r"iroha:taira:monetary-migration:attest:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Record,
         reason: "Identity and signature domains of the four-seat scoped-read activation plan.",
         literals: &[
             r"iroha:runtime:taira-read-scope:plan:v1\0",

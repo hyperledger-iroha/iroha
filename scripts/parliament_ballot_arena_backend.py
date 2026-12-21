@@ -26,7 +26,9 @@ ZKP = "crates/iroha_zkp_vole/src/"
 BALLOT = "crates/iroha_parliament_ballot_proof/src/"
 SOURCE_DIRECTORIES = (ZKP, BALLOT, "vendor/aes/src/")
 # A changed pin requires reviewing the trace against the changed implementation.
-REVIEWED_SOURCE_SHA256 = "d163a919743012dd9bc26fad6d4d104b96e0f9454db2647da18c41124f230d77"
+# Portable and accelerated field products use the same caller-owned limb
+# buffers. Native CPU detection remains subject to the native/TLS exclusion.
+REVIEWED_SOURCE_SHA256 = "73047ad3ba4b01ab305c35fcbb22e8d3cc129827589f1c0ea6d2d05717f5b00e"
 RUST_SOURCE_SHA256: dict[str, str] = {
     "alloc/alloc.rs": "3949baaebc3310d1a88a097d3b31b02445bfcad74b196ea4f6ea776de368ab97",
     "alloc/raw_vec/mod.rs": "cda0e96514e65a55b8ed559b02b7bc5f2dcb7854695a501ac0b03b0eeab0361c",

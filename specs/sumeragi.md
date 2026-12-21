@@ -3191,8 +3191,15 @@ its own State, Kura, allocation pool and mandatory native context archive. Nativ
 instructions, signed-genesis installation and managed original G1/H2 acquisition exist.
 Explicit administrative parent registration retains its original signer, fee/time terms and
 signed transaction until independently verified Global execution supplies success or rejection.
-Managed lifecycle qualification, complete outbound proof custody, durable validator relaying
-and whole-network qualification remain open.
+The [native AMX relay](native_amx_relay.md) supervises funded delivery from the original
+certified records. A verified handoff on the destination advances the route's authority
+even when a different carrier delivered it. Only authenticated execution of the exact local
+carrier can resolve its signed fee identity. Each finite handoff scan shares its proof
+allowance with that carrier and preserves progress across restart.
+The [three-root tests](../integration_tests/README.md#autonomous-two-bank-amx-acceptance)
+exercise paid delivery, idle expiry, rotation and ten relay crash boundaries. Managed
+lifecycle, complete outbound proof funding under resource pressure and whole-network
+release qualification remain open.
 Choices beyond the rules above are Appendix E, E58 (node) and E59 (simulator).
 
 - *Transaction and records* (`iroha_data_model::sumeragi_amx`): `X` is `AmxTransactionV1`, 2–16
@@ -3297,8 +3304,8 @@ Choices beyond the rules above are Appendix E, E58 (node) and E59 (simulator).
   table may reuse an obsolete row on that transition. Every unresolved Yes stays
   protected, and a failed host call leaves both tables and the height unchanged.
   Native signed-genesis installation
-  retains the participant graph and exact escrows in its original State pool. Complete outbound
-  proof funding, managed lifecycle qualification and durable validator relaying remain open.
+  retains the participant graph and exact escrows in its original State pool. The relay's
+  bounded journal and pending proof slots have separate custody from these monetary records.
   Root startup derives its Kura and configured chain identity from the original State; callers
   cannot supply a second store or chain identity. Component tests run separate signed
   Permissioned/Bootstrap dataspace roots through the production driver, with full-width IDs,
@@ -4485,7 +4492,7 @@ capacity. Progress under sustained pressure remains open (§15.2).
 Run `python3 scripts/sumeragi_mutation_gate.py --list` to enumerate the protocol
 registry, including the epoch and control rules in §7.1 and the ME and MR regressions.
 Repeat with each owner flag from `.github/workflows/nightly_sumeragi.yml` to list the
-other registries (`--core`, `--model`, `--daemon`, `--sdk`, `--deploy`, `--torii`,
+other registries (`--core`, `--model`, `--daemon`, `--sdk`, `--payment`, `--deploy`, `--torii`,
 `--norito`, `--p2p`). Each listing gives the current IDs, named tests and scenarios.
 
 Each mutation changes one rule in its owner's test build. Protocol switches use
@@ -5391,13 +5398,14 @@ restart and full release qualification remain separate required controls.
 | DM43 | Saturate the compute price percentage numerator to u64 before division | `compute::tests::price_delta_wide_numerator_rejects_extreme_reduction` | Reducing u64::MAX to one produces 9999 bps, not one bps, and violates a 1500 bps bound independently for cycles and egress. Widen before multiplication; the exact numerator fits u128. |
 | DM44 | Prepared replay resets a taken FASTPQ tape destination | `fastpq::execution_effect::admitted::tests::completed_tape_take_rejects_prepared_replay_without_reminting_custody` | A complete original graph moves once from its admitted pending slot. Incomplete finish preserves the same address, bytes, backing and physical refusal; successful finish retires only transient spans. Public prepared replay must refuse the terminal destination before admitting another graph. Core retains original canonical tape order with zero completion allocations. |
 
-SDK public-read and Deploy managed-bootstrap rules use separate owning `--sdk` and
-`--deploy` unit-test families (`SUMERAGI_SDK_MUTATION`/`sumeragi_sdk_mutation` and
-`SUMERAGI_DEPLOY_MUTATION`/`sumeragi_deploy_mutation`). Their `mutation-testing`
-features are rejected in every non-test library; neither forwards a selector to SDK,
-Core or another dependency. Both use the test profile, the original 1200/900/3600-second
+The `--sdk` gate runs SDK1 in `iroha` for public reads. The `--payment` gate runs
+SDK2 in `iroha_payment` for durable dispatch. Each crate accepts only its own
+`SUMERAGI_SDK_MUTATION`/`sumeragi_sdk_mutation` ID. Deploy managed-bootstrap rules
+use `--deploy` with `SUMERAGI_DEPLOY_MUTATION`/`sumeragi_deploy_mutation`.
+Each crate rejects `mutation-testing` in a non-test library and keeps its
+selector local. All three use the test profile, the original 1200/900/3600-second
 per-step deadlines, a positive baseline, exact discovery/terminal accounting and strict
-named-test kills. The baseline retains every registered SDK and Deploy control,
+named-test kills. The baselines retain every registered SDK, payment and Deploy control,
 including advanced-checkpoint/reopen and real private signing/staging positives.
 The public transport tests establish bounded request/media policy;
 Deploy source tests use actual executed canonical G1/H2. These rules do not establish

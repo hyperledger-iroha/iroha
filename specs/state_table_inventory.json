@@ -19,7 +19,7 @@
     "table_catalog_readers": 248,
     "commitments": 40,
     "application_accumulators": 6,
-    "classified_domain_literals": 1414,
+    "classified_domain_literals": 1415,
     "construction_users": 59,
     "state_hash_functions": 290,
     "protocol_carriers": 12,
@@ -1586,6 +1586,7 @@
       {"literal":"iroha:sumeragi:lane:stake-tenure:v1\\0","owner":"use:seed","sources":{"crates/iroha_data_model/src/sumeragi_lanes/custody.rs":1}},
       {"literal":"iroha:sumeragi:v1:consensus-parameters-fingerprint:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/block/consensus/fingerprint.rs":1}},
       {"literal":"iroha:taira-global-execution:ml-dsa-65:activation:v1\\0","owner":"use:result_binding","sources":{"crates/iroha_data_model/src/sumeragi_finality/pq.rs":1}},
+      {"literal":"iroha:taira:monetary-migration:attest:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/sumeragi_finality/taira_history/migration.rs":1}},
       {"literal":"iroha:telemetry:classified-journal:v1\\0","owner":"use:local_artifact","sources":{"crates/iroha_core/src/state/telemetry_status.rs":1}},
       {"literal":"iroha:test-network:private-settlement:ledger-evidence:v1\\0","owner":"root:private_settlement_test_network_evidence","sources":{"crates/iroha_core/src/state.rs":1}},
       {"literal":"iroha:test-network:private-settlement:replicated-staged-lock-evidence:v1\\0","owner":"root:private_settlement_test_network_evidence","sources":{"crates/iroha_core/src/state.rs":1}},
@@ -2004,6 +2005,9 @@
       ]},
       {"use":"name","reason":"Wire identity of Taira's certified scoped-read permission schedule.","literals":[
         "iroha.runtime.taira_read_scope.schedule.v1"
+      ]},
+      {"use":"record","reason":"Validator signing preimage for one Taira monetary migration archive attestation, bound to the chain and canonical statement.","literals":[
+        "iroha:taira:monetary-migration:attest:v1\\0"
       ]},
       {"use":"record","reason":"Identity and signature domains of the four-seat scoped-read activation plan.","literals":[
         "iroha:runtime:taira-read-scope:plan:v1\\0",

@@ -659,6 +659,55 @@ async fn prove_retained_successor_after_restart(
     Ok(())
 }
 
+/// A paid business refusal must come from the expected instruction invariant.
+fn matches_paid_outcome(
+    result: &iroha::data_model::transaction::TransactionResult,
+    rejection: Option<&str>,
+) -> bool {
+    use iroha::data_model::{ValidationFail, transaction::error::TransactionRejectionReason};
+
+    match (&result.0, rejection) {
+        (Ok(_), None) => true,
+        (
+            Err(TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
+                InstructionExecutionError::InvariantViolation(message),
+            ))),
+            Some(expected),
+        ) => &message[..] == expected,
+        _ => false,
+    }
+}
+
+#[test]
+fn paid_outcome_requires_the_exact_instruction_invariant() {
+    use iroha::data_model::{
+        ValidationFail,
+        transaction::{TransactionResult, error::TransactionRejectionReason},
+    };
+
+    let reason = "stake position not found";
+    let failure =
+        |error| TransactionResult::new(Err(TransactionRejectionReason::Validation(error)));
+    let refused = failure(ValidationFail::InstructionFailed(
+        InstructionExecutionError::InvariantViolation(reason.into()),
+    ));
+    assert!(matches_paid_outcome(&refused, Some(reason)));
+    assert!(!matches_paid_outcome(&refused, Some("position not found")));
+    assert!(!matches_paid_outcome(&refused, None));
+    for other in [
+        ValidationFail::NotPermitted(reason.into()),
+        ValidationFail::InstructionFailed(InstructionExecutionError::Conversion(reason.into())),
+        ValidationFail::InstructionFailed(InstructionExecutionError::InvariantViolation(
+            format!("{reason} in another operation").into(),
+        )),
+    ] {
+        assert!(!matches_paid_outcome(&failure(other), Some(reason)));
+    }
+    let applied = TransactionResult::new(Ok(Vec::new()));
+    assert!(matches_paid_outcome(&applied, None));
+    assert!(!matches_paid_outcome(&applied, Some(reason)));
+}
+
 /// Match the actual fee debit and signed input in a certified single-input block.
 fn verify_paid_input(
     proof: &CertifiedBlock,
@@ -679,38 +728,17 @@ fn verify_paid_input(
     let (_, output) = block
         .network_output_at(0)
         .ok_or_else(|| eyre!("paid input lost its paid Network output"))?;
-    match (&output.result.0, rejection) {
-        (Ok(_), None) => {}
-        (Err(error), Some(reason)) if format!("{error:?}").contains(reason) => {}
-        _ => {
-            return Err(eyre!(
-                "unexpected paid execution outcome at height {}",
-                proof.height()
-            ));
-        }
-    }
-    let receipt = output
-        .result
-        .nexus_fee_receipt()
-        .ok_or_else(|| eyre!("paid input omitted actual fee settlement"))?;
-    receipt
-        .validate_for_network_input(input, proof.height())
-        .map_err(|error| eyre!(error))?;
     ensure!(
-        receipt.source_id == *Hash::from(transaction.hash_as_entrypoint()).as_ref()
-            && receipt.block_height == proof.height()
-            && receipt.fee_asset_id == *xor
-            && receipt.debit_source
-                == iroha::data_model::nexus::FeeDebitSource::Account(
-                    transaction.authority().clone()
-                )
-            && matches!(
-                receipt.settlement,
-                iroha::data_model::block::consensus::NexusFeeSettlementV1::Burn
-            )
-            && !receipt.fee_amount.is_zero(),
-        "progress must settle its separate actual XOR fee"
+        matches_paid_outcome(&output.result, rejection),
+        "unexpected paid execution outcome at height {}",
+        proof.height()
     );
+    committee_slashing::paid_burn(
+        input,
+        output.result.nexus_fee_receipt(),
+        proof.height(),
+        xor,
+    )?;
     Ok(())
 }
 
@@ -2815,7 +2843,7 @@ async fn run_custody_or_activation_scenario(
             (
                 &renewed[usize::try_from(TARGET_FIRST + 1)?],
                 &replay,
-                Some("replacement peer signature does not authorize"),
+                Some("replacement peer signature does not authorize this network and validator"),
             ),
         ] {
             verify_equal_vote_context(block, genesis_voters)?;

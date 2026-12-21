@@ -105,6 +105,15 @@ impl PublicLaneStakeShare {
         if amount.is_zero() || amount > &self.bonded || amount.scale() > XOR_QUANTITY_SCALE {
             return Err("invalid amount of stake lots requested");
         }
+        if amount == &self.bonded {
+            // Even a reconciled total can have an unrepresentable intermediate
+            // remainder. Preserve oldest-first arithmetic before moving the map.
+            let mut remaining = QuantityAccumulator::from_quantity(amount);
+            for lot in self.lots.values() {
+                remaining.try_sub(lot).map_err(|_| "stake lot underflow")?;
+            }
+            return Ok(std::mem::take(&mut self.lots));
+        }
         let mut taken = Lots::new();
         let mut remaining = amount.clone();
         let mut residual = None;
@@ -171,6 +180,34 @@ mod tests {
             pending_unbonds: BTreeMap::new(),
             metadata: Default::default(),
         }
+    }
+
+    #[test]
+    fn full_withdrawal_moves_the_original_lots_and_preserves_intermediate_checks() {
+        let mut position = share();
+        let half = "0.5".parse::<Quantity>().unwrap();
+        position.lots = Lots::from([(1, half.clone()), (4, half.clone()), (8, 9_u64.into())]);
+        position.bonded = 10_u64.into();
+        let original = position.lots.clone();
+        let first = std::ptr::from_ref(&position.lots[&1]);
+        let taken = position.take_bonded_lots(&10_u64.into()).unwrap();
+        assert!(position.lots.is_empty());
+        assert_eq!(taken, original);
+        assert!(std::ptr::eq(first, &taken[&1]));
+
+        // 10^153 fits the V1 signed mantissa, but 10^153 - 0.5 does not.
+        let total = format!("1{}", "0".repeat(153)).parse::<Quantity>().unwrap();
+        let last = total.checked_sub(&Quantity::one()).unwrap();
+        position.lots = Lots::from([(1, half.clone()), (4, half.clone()), (8, last)]);
+        position.bonded = total.clone();
+        position.validate_lots().unwrap();
+        assert!(total.checked_sub(&half).is_err());
+        let before = position.clone();
+        assert_eq!(
+            position.take_bonded_lots(&total),
+            Err("stake lot underflow")
+        );
+        assert_eq!(position, before);
     }
 
     #[test]

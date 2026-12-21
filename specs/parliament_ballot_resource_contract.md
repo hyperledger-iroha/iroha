@@ -1,7 +1,7 @@
 # Ballot verification resource contract
 
-Status, 2026-10-20: **standalone and canonical-input diagnostic workers implemented;
-not a selected profile, production policy or activation qualification**.
+**The standalone and canonical-input diagnostic workers are implemented.
+Profile selection, production policy and activation qualification remain open.**
 The owner requested research, a concrete proposal and implementation after
 the [B6 audit](parliament_ballot_b6_requirement_audit.md) identified undefined
 charge and workspace scopes. That instruction authorizes this engineering
@@ -59,8 +59,8 @@ LEB128 prefix length, its complete frame size is
 `803 + 130*S + 17*N + K + u(8 + 130*S) + u(8 + 17*N)`.
 The maximum is **130,995 bytes**, so the maximal valid pair is **364,450
 bytes**. This includes the pinned Norito header and every field prefix. The
-measured 1,000-seat context was 130,963 bytes: it used nine bodies and a
-two-byte bond, rather than the maximum configuration.
+nine-body fixture with a two-byte bond occupies 130,963 bytes. Both valid
+and late-invalid `--max-context` fixtures reach the structural maximum.
 
 The [typed context decoder](../crates/iroha_data_model/src/governance/anonymous_ballot/context.rs)
 checks the outer cap before decoding, then limits each sequence to 1,000
@@ -196,6 +196,42 @@ unavailability as inability to validate, never a consensus-invalid ballot.
 Multiple invocations require separate worker reservations. Node admission must
 bound concurrency and add its own queue/cache/shared runtime overhead; multiplying
 64 MiB by worker count alone is not a whole-node memory certificate.
+
+## Source accounting and measurement
+
+[The executable inventory](../scripts/check_parliament_ballot_resource_accounting.py)
+joins the canonical envelope, network, window and stamp, signed registration,
+seal, logical verifier operations and workspace. The standalone proof uses a
+different input representation. The [source record](../docs/validation/parliament_ballot_resource_bindings_20261221/README.md)
+identifies the assumptions for each calculation. A direct registration uses
+a 160,469-byte framed instruction. The outer transaction still requires
+ordinary signature, size and admission checks. The work stamp commits to the
+233,418-byte authorization and canonical context. The window is a board
+decision. It adds no field to the signerless envelope.
+
+For each live buddy block retain an upper bound on its end. Let H be the
+maximum of those ends and a fixed bound on all live frontend allocations.
+A request rounded to B bytes has a free aligned block by offset
+`ceil(H/B)*B` if that block fits. Eager coalescing and leftmost placement
+bound its end by `ceil(H/B)*B+B`. Releasing an owner removes its bound.
+A provider loop can reuse one allocation only after the full allocator state
+is restored. The [workspace model](../scripts/parliament_ballot_workspace_accounting.py)
+checks these conditions for the normal backend. The candidate vote needs
+at most 31,768,576 bytes of heap address space under the 20 MiB retained
+prefix premise, including alignment and holes. The end recurrence is monotone
+in the retained prefix. Searching in 64-byte increments gives a largest
+sufficient prefix of 22,001,664 bytes for the candidate and 12,449,792 bytes
+for the comparator. One additional block exhausts this proof in either case.
+The worker records the actual
+greatest occupied end over the entire call. A finite observed prefix cannot
+establish the premise for all typed inputs or native runtime paths.
+
+The [cold runner](../scripts/check_parliament_ballot_cold.py) preserves first
+launches and reports both verification and supervised elapsed times. A fresh
+process uses no retained verifier state. The host OS may cache executable
+and data pages. The diagnostic applies the requested strict sub-250 ms
+threshold to every accelerated verification. The baseline and production
+qualification conditions in the design remain unchanged.
 
 ## What this implementation can establish
 

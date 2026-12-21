@@ -1,18 +1,8 @@
-//! Explicit mobile session construction over the Rust SDK's existing payment owners.
+//! Explicit mobile session construction over the shared payment engine.
 //! No configuration is loaded from the environment and no credentials enter a journal.
 
 use std::{num::NonZeroUsize, sync::Arc};
 
-use iroha::{
-    client::{
-        AccountClient, Client, NativePaymentError, NativePaymentFullReturnRequest,
-        NativePaymentOperation, NativePaymentRequest, NativePaymentReturnOperation,
-        NativePaymentSession,
-    },
-    config::{self, Config, HttpTransportPolicy},
-    secrecy::SecretString,
-    workflow::{FileWorkflowStorage, WorkflowStorage},
-};
 use iroha_allocation::AllocationBudget;
 use iroha_crypto::{KeyPair, PrivateKey};
 use iroha_data_model::{
@@ -27,6 +17,14 @@ use iroha_data_model::{
         authenticate_signed_genesis_v1,
     },
     transaction::FeePaymentIntent,
+};
+use iroha_payment::{
+    client::{
+        NativePaymentError, NativePaymentFullReturnRequest, NativePaymentOperation,
+        NativePaymentRequest, NativePaymentReturnOperation, NativePaymentSession, PaymentAccount,
+    },
+    mobile::PaymentConfig,
+    workflow::{FileWorkflowStorage, WorkflowStorage},
 };
 use norito::json;
 
@@ -46,7 +44,7 @@ pub(super) type Result<T> = std::result::Result<T, ContextError>;
 
 /// Native owns one original signer, trust seed and finite storage/concurrency custody.
 pub(super) struct Session {
-    pub(super) account: AccountClient,
+    pub(super) account: PaymentAccount,
     pub(super) session: NativePaymentSession,
     finality_root: std::path::PathBuf,
     finality_key: zeroize::Zeroizing<[u8; 32]>,
@@ -69,7 +67,7 @@ pub(super) enum OperationKind {
     FullReturn(Arc<NativePaymentReturnOperation>),
 }
 impl OperationKind {
-    pub(super) fn id(&self) -> iroha::workflow::WorkflowId {
+    pub(super) fn id(&self) -> iroha_payment::workflow::WorkflowId {
         match self {
             Self::Payment(value) => value.id(),
             Self::FullReturn(value) => value.id(),
@@ -169,41 +167,28 @@ pub(super) fn open(
     let token = if token.is_empty() {
         None
     } else {
-        Some(SecretString::new(
+        Some(zeroize::Zeroizing::new(
             std::str::from_utf8(token)
                 .map_err(|_| ContextError::Invalid)?
                 .to_owned(),
         ))
     };
-    let config = Config {
+    let account = PaymentConfig {
         chain: settings
             .chain_id
             .parse()
             .map_err(|_| ContextError::Invalid)?,
         network_id: settings.network_id,
         account,
-        account_chain_discriminant: settings.account_chain_discriminant,
         key_pair,
-        basic_auth: None,
         api_token: token,
-        torii_api_url: settings
+        torii_url: settings
             .torii_url
             .parse()
             .map_err(|_| ContextError::Invalid)?,
-        http_transport_policy: HttpTransportPolicy::Ordinary,
-        torii_request_timeout: config::DEFAULT_TORII_REQUEST_TIMEOUT,
-        transaction_ttl: config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
-        transaction_status_timeout: config::DEFAULT_TRANSACTION_STATUS_TIMEOUT,
-        transaction_add_nonce: config::DEFAULT_TRANSACTION_NONCE,
-        sorafs_alias_cache: config::AliasCache::default().into_policy(),
-        sorafs_anonymity_policy: Default::default(),
-        sorafs_rollout_phase: Default::default(),
-    };
-    let account = Client::builder(config)
-        .build()
-        .map_err(|_| ContextError::Invalid)?
-        .account_client()
-        .map_err(|_| ContextError::Invalid)?;
+    }
+    .bind()
+    .map_err(|_| ContextError::Invalid)?;
     let pool = AllocationBudget::new(settings.allocation_budget_bytes as usize);
     let storage: Arc<dyn WorkflowStorage> = Arc::new(
         FileWorkflowStorage::open_or_create(&settings.journals)

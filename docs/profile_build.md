@@ -284,6 +284,14 @@ For State capture, check the two encoding passes and the retained key on retry.
 These paths share the map insertion and row writer across concrete types.
 Generated code size can help explain a change but cannot establish a speedup.
 
+For ordinary World tables, measure `iroha_world_tables` together with
+`iroha_core`. The table crate compiles the concrete current and undo decoders
+and original writer initialization. A change to Core can reuse this work.
+Compare wall time, per-unit peak RSS and combined compiler CPU for both
+products. Check that Core keeps the same field order, error paths, allocation
+policies and release order. Run `cargo test --locked -p iroha_world_tables --lib`
+and the Core snapshot and acquisition tests after changing the table list.
+
 ## Cold architecture qualification
 
 Freeze the intended baseline and candidate input trees before measuring. A

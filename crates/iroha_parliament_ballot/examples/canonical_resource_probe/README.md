@@ -12,7 +12,7 @@ Registration is outside this diagnostic's scope.
 canonical_resource_probe ENVELOPE CONTEXT \
   --network 'hash:<UPPERCASE_HEX>#<CHECKSUM>' \
   --body <64-lowercase-hex-digits> --fatal-fd FD \
-  [--heap-limit N] [--units N] [--input-bytes N]
+  [--heap-limit N] [--units N] [--input-bytes N] [--measure cold]
 ```
 
 `ENVELOPE` is `AnonymousBallotEnvelopeV1::encode_canonical_bounded()`.
@@ -42,8 +42,9 @@ separate allocation scope.
 
 The current envelope is exactly 233,455 bytes. The maximal structurally valid
 context is 130,995 bytes, including all ten bodies and the largest permitted
-bond, for a combined 364,450 bytes. The genuine default-policy 1,000-seat
-fixture below is 130,963 bytes, not this maximum. The
+bond, for a combined 364,450 bytes. The default-policy 1,000-seat
+fixture has a 130,963-byte context. Use `--max-context` to exercise the
+remaining 32 bytes with a real stamp and proof. The
 [resource contract](../../../../specs/parliament_ballot_resource_contract.md#verification-and-debit-boundary)
 derives the complete wire formula; model tests exercise its prefix transitions,
 body subsets, bond widths, maximal roundtrip and malformed inner counts.
@@ -119,6 +120,34 @@ observation. Neither abnormal termination nor `_exit` promises Rust destructor
 cleanup. Normal reports have `validity_only=true` and `protocol_effect=false`;
 `accepted` names this validity request, not a committed ballot.
 
+## Cold observations
+
+The optional `--measure cold` adds `cold_verification_ns` to the ordinary
+report. The clock starts after retrieval and fatal-page installation, before
+the workspace call. It includes mapping, thread setup, stack validation,
+admission, both copies, all proof work, cleanup, join and ownership checks.
+The supervisor records elapsed process time separately, including launch.
+The default report omits the clock. Neither value affects a debit or verdict.
+
+`arena_max_block_end` is the greatest end offset of any occupied buddy block
+relative to the heap base. It includes holes and block rounding. It must be at
+least the live block peak and at most the mapped heap size. The lower
+`--heap-limit` option constrains simultaneous live blocks, not their addresses.
+
+[The cold runner](../../../../scripts/check_parliament_ballot_cold.py) takes the
+same worker, build record, fixture and output arguments as the campaign below,
+plus `--samples 31`. Supply both 1,000-seat fixtures generated with
+`--max-context`. Include late-invalid 3- and 500-seat fixtures for all six
+cases. Each late-invalid pair must share the exact context, choice and
+proof with its valid fixture except for the generator's one-bit coefficient
+change. The nonce and Norito checksum can differ. Use a build record with
+explicit `profile` set to `release` and
+`qualification` set to false. Each call runs in a new supervised process.
+The accelerated diagnostic fails on any verification at or above 250 ms.
+Malformed evidence, missing calls and source or binary drift fail in both modes.
+OS cache state, scheduling, thermal conditions and baseline identity require
+separate controls. Registration uses the separate proof worker.
+
 ## Reproduction
 
 Use a 64-bit Linux or macOS host and Python 3.11 or later. From a retained source
@@ -145,12 +174,14 @@ label; it does not independently authenticate those source/build assertions.
 A minimal digest-and-mode record alone is not proof of source correspondence.
 
 The generator's CLI is
-`canonical_resource_fixtures OUTPUT_DIR SEATS THREADS [valid|late-invalid]`.
+`canonical_resource_fixtures OUTPUT_DIR SEATS THREADS [valid|late-invalid] [--max-context]`.
 It accepts seats 3, 500 and 1000, defaults to `valid`, and refuses an existing
 output directory. Seats 3 and 500 use the default Policy Jury (target 500);
-1000 uses the default Confirmation Jury (target 1000). Both preserve the full
-default standard-tier policy; the manifest records the actual `body_role` and
-`target_seats`. Its secrets and proving tape are deterministic public test
+1000 uses the Confirmation Jury (target 1000). With `--max-context`, the
+generator requires 1000 seats, includes all ten bodies, sets the minimum
+citizenship bond to `u128::MAX` and checks the exact context length before
+proving. Otherwise it uses the default policy. The manifest records
+`maximum_context`, `body_role` and `target_seats`. Its secrets and proving tape are deterministic public test
 material, unsuitable for real credentials. Each fixture proves and verifies an
 honest candidate ballot. The late-invalid variant then changes the first
 coefficient byte, requires backend `ChallengeMismatch`, and mines a new stamp
@@ -169,6 +200,10 @@ example_dir="$PWD/target/parliament-canonical-portable/release/examples"
 "$example_dir/canonical_resource_fixtures" "$fixture_root/valid-1000" 1000 4 valid
 "$example_dir/canonical_resource_fixtures" "$fixture_root/late-invalid-1000" 1000 4 late-invalid
 ```
+
+For a separate maximum-size campaign, use a fresh output directory and append
+`--max-context` to both 1000-seat commands. Compare the two workers on the
+same inputs. Both 1000-seat cases must charge one unit and 364,450 bytes.
 
 Each completed directory contains canonical `context.norito`,
 `authorization.norito`, `envelope.norito` and a Norito JSON `manifest.json` with

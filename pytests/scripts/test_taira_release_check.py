@@ -234,7 +234,7 @@ def shipping_binary_features(binary):
                   "sorafs_governance_dag", "sorafs_external_software_signer"}:
         return ["default", "external-software-signer-bin", "telegram-alerts", "profiling-endpoint"]
     if binary in {"iroha-taira-connect", "attachment_sanitizer"}:
-        return ["default", "zk-proof-tags"]
+        return ["default", "taira-connect-bin", "zk-proof-tags"]
     return ["default"]
 
 
@@ -804,6 +804,11 @@ class BeaconGateTests(unittest.TestCase):
                 "state::tests::public_lane_staking_roundtrip_through_state_json",
                 "state::stake_reserves::tests::restored_lots_obey_both_cut_heights_and_the_original_pending_window",
                 "state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block",
+                "state::validator_committee::tests::committee_progress_authenticates_every_seat_and_rejects_cross_attempt_proofs",
+                "state::validator_committee::tests::committee_bls_consent_and_beacon_readiness_reject_network_generation_replay",
+                "state::validator_committee::tests::committee_pending_transcript_cannot_activate_or_escape_its_attempt_cutoff",
+                "state::validator_committee::tests::generation::committee_bootstrap_rejects_genuine_dkg_from_another_generation",
+                "state::validator_committee::tests::generation::committee_restore_rejects_genuine_dkg_from_another_generation",
                 "sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats",
                 "sumeragi::lanes::custody::tests::stake_compaction_uses_last_retained_cut_of_original_registration",
                 "validation_fee_rewards::exposure::historical_operator_payment_changes_start_a_new_cohort",
@@ -811,6 +816,7 @@ class BeaconGateTests(unittest.TestCase):
                 "validation_fee_rewards::reconciliation::tests::restore_accepts_claim_before_same_block_recovery_but_rejects_a_later_claim",
                 "validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_reward_stake_uses_eligible_principal_and_original_nomination_lots",
                 "validation_fee::tests::runtime_wrapper_tests::reward_tests::staking_fee_tests::staking_principal_and_distinct_retail_payment_enforce_signed_payer_bounds",
+                "validation_fee::tests::runtime_wrapper_tests::reward_tests::staking_fee_tests::retail_nomination_rejects_stale_included_quote_and_replays_paid_overage",
                 "validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_production_conversion_replays_two_validators_and_both_nominator_claims",
                 "state::deserialize::reward_service_clock_reconciles_activation_and_retired_policy_cuts",
                 "state::deserialize::unclaimed_reward_owner_is_bound_to_both_snapshot_heights",
@@ -828,6 +834,8 @@ class BeaconGateTests(unittest.TestCase):
             ),
             "primitives-quantity": ("numeric::quantity_accumulator::tests::xor_basis_points_use_currency_precision_and_preserve_refused_inputs",),
         }
+        for stage in gate.CORE_VALIDATOR_STAKING_STAGES:
+            self.assertEqual(gate.CORE_STARTUP_STAGES.count(stage), 1)
         for scope in gate.QUALIFICATION_SCOPES:
             stages = gate.qualification_stages(scope)
             for harness, required in controls.items():
@@ -5780,7 +5788,8 @@ class ShippingMetadataCheckTests(unittest.TestCase):
             "--bin", "attachment_sanitizer", "--bin", "iroha-taira-connect",
             "--bin", "taira_bootle_lantern_broker", "--bin", "sorafs_governance_dag",
             "--bin", "sorafs_external_software_signer", "--features",
-            "irohad/external-software-signer-bin,iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint",
+            "irohad/external-software-signer-bin,iroha_torii/taira-connect-bin,"
+            "iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint",
             "--message-format=json-render-diagnostics",
         ])
         for forbidden in ("--profile", "--tests", "--test", "--lib", "--all-targets",

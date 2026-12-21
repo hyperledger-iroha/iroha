@@ -8906,60 +8906,62 @@ fn decode_world_fields_for_chain(
     // Derived from the restored World: accelerated restoration recomputes it by a cold capture
     // and compares it with the certified parent World state root before use (S9).
     let state_accumulator = take_required(&mut map, "state_accumulator")?;
-    let domain_committees = take_required(&mut map, "domain_committees")?;
-    let domain_endorsement_policies = take_required(&mut map, "domain_endorsement_policies")?;
-    let domain_endorsements = take_required(&mut map, "domain_endorsements")?;
+    let domain_committees = take_required_table(&mut map, "domain_committees")?;
+    let domain_endorsement_policies = take_required_table(&mut map, "domain_endorsement_policies")?;
+    let domain_endorsements = take_required_table(&mut map, "domain_endorsements")?;
     let domain_endorsements_by_domain: Storage<DomainId, Vec<HashOf<DomainEndorsement>>> =
-        take_required(&mut map, "domain_endorsements_by_domain")?;
-    let domains: Storage<DomainId, Domain> = take_required(&mut map, "domains")?;
-    let accounts: Storage<AccountId, AccountValue> = take_required(&mut map, "accounts")?;
+        take_required_table(&mut map, "domain_endorsements_by_domain")?;
+    let domains: Storage<DomainId, Domain> = take_required_table(&mut map, "domains")?;
+    let accounts: Storage<AccountId, AccountValue> = take_required_table(&mut map, "accounts")?;
     let account_controllers: Storage<AccountId, iroha_data_model::account::AccountController> =
-        take_required(&mut map, "account_controllers")?;
-    let account_aliases = take_required(&mut map, "account_aliases")?;
+        take_required_table(&mut map, "account_controllers")?;
+    let account_aliases = take_required_table(&mut map, "account_aliases")?;
     let ram_lfe_program_policies = take_ram_lfe_program_policies(&mut map)?;
     validate_ram_lfe_program_policies(&ram_lfe_program_policies, chain_id)?;
-    let identifier_policies = take_required(&mut map, "identifier_policies")?;
-    let fee_sponsor_programs = take_required(&mut map, "fee_sponsor_programs")?;
-    let fee_sponsor_program_revisions = take_required(&mut map, "fee_sponsor_program_revisions")?;
-    let fee_sponsor_enrollments = take_required(&mut map, "fee_sponsor_enrollments")?;
-    let fee_sponsor_vaults = take_required(&mut map, "fee_sponsor_vaults")?;
-    let fee_sponsor_budget_counters = take_required(&mut map, "fee_sponsor_budget_counters")?;
-    let identifier_claims = take_required(&mut map, "identifier_claims")?;
-    let account_recovery_policies = take_required(&mut map, "account_recovery_policies")?;
-    let account_recovery_requests = take_required(&mut map, "account_recovery_requests")?;
+    let identifier_policies = take_required_table(&mut map, "identifier_policies")?;
+    let fee_sponsor_programs = take_required_table(&mut map, "fee_sponsor_programs")?;
+    let fee_sponsor_program_revisions =
+        take_required_table(&mut map, "fee_sponsor_program_revisions")?;
+    let fee_sponsor_enrollments = take_required_table(&mut map, "fee_sponsor_enrollments")?;
+    let fee_sponsor_vaults = take_required_table(&mut map, "fee_sponsor_vaults")?;
+    let fee_sponsor_budget_counters = take_required_table(&mut map, "fee_sponsor_budget_counters")?;
+    let identifier_claims = take_required_table(&mut map, "identifier_claims")?;
+    let account_recovery_policies = take_required_table(&mut map, "account_recovery_policies")?;
+    let account_recovery_requests = take_required_table(&mut map, "account_recovery_requests")?;
     let asset_definitions: Storage<AssetDefinitionId, AssetDefinition> =
-        take_required(&mut map, "asset_definitions")?;
+        take_required_table(&mut map, "asset_definitions")?;
     let asset_definition_alias_bindings =
         take_required(&mut map, "asset_definition_alias_bindings")?;
     let contract_alias_bindings = take_required(&mut map, "contract_alias_bindings")?;
-    let assets: Storage<AssetId, AssetValue> = take_required(&mut map, "assets")?;
-    let account_rekey_records = take_required(&mut map, "account_rekey_records")?;
-    let asset_metadata = take_required(&mut map, "asset_metadata")?;
-    let nfts: Storage<NftId, NftValue> = take_required(&mut map, "nfts")?;
-    let rwas: Storage<RwaId, RwaValue> = take_required(&mut map, "rwas")?;
-    let roles: Storage<RoleId, Role> = take_required(&mut map, "roles")?;
+    let assets: Storage<AssetId, AssetValue> = take_required_table(&mut map, "assets")?;
+    let account_rekey_records = take_required_table(&mut map, "account_rekey_records")?;
+    let asset_metadata = take_required_table(&mut map, "asset_metadata")?;
+    let nfts: Storage<NftId, NftValue> = take_required_table(&mut map, "nfts")?;
+    let rwas: Storage<RwaId, RwaValue> = take_required_table(&mut map, "rwas")?;
+    let roles: Storage<RoleId, Role> = take_required_table(&mut map, "roles")?;
     let account_permissions: Storage<AccountId, Permissions> =
-        take_required(&mut map, "account_permissions")?;
-    let account_roles: Storage<RoleIdWithOwner, ()> = take_required(&mut map, "account_roles")?;
-    let oracle_feeds = take_required(&mut map, "oracle_feeds")?;
+        take_required_table(&mut map, "account_permissions")?;
+    let account_roles: Storage<RoleIdWithOwner, ()> =
+        take_required_table(&mut map, "account_roles")?;
+    let oracle_feeds = take_required_table(&mut map, "oracle_feeds")?;
     let oracle_observations = take_required(&mut map, "oracle_observations")?;
-    let oracle_history = take_required(&mut map, "oracle_history")?;
-    let oracle_provider_stats = take_required(&mut map, "oracle_provider_stats")?;
-    let oracle_disputes = take_required(&mut map, "oracle_disputes")?;
-    let oracle_changes = take_required(&mut map, "oracle_changes")?;
-    let defi_oracle_attestations = take_required(&mut map, "defi_oracle_attestations")?;
-    let twitter_bindings = take_required(&mut map, "twitter_bindings")?;
-    let twitter_bindings_by_uaid = take_required(&mut map, "twitter_bindings_by_uaid")?;
+    let oracle_history = take_required_table(&mut map, "oracle_history")?;
+    let oracle_provider_stats = take_required_table(&mut map, "oracle_provider_stats")?;
+    let oracle_disputes = take_required_table(&mut map, "oracle_disputes")?;
+    let oracle_changes = take_required_table(&mut map, "oracle_changes")?;
+    let defi_oracle_attestations = take_required_table(&mut map, "defi_oracle_attestations")?;
+    let twitter_bindings = take_required_table(&mut map, "twitter_bindings")?;
+    let twitter_bindings_by_uaid = take_required_table(&mut map, "twitter_bindings_by_uaid")?;
     let viral_reward_budget = take_required(&mut map, "viral_reward_budget")?;
     let viral_campaign_budget = take_required(&mut map, "viral_campaign_budget")?;
-    let viral_daily_counters = take_required(&mut map, "viral_daily_counters")?;
-    let viral_binding_claims = take_required(&mut map, "viral_binding_claims")?;
-    let viral_escrows = take_required(&mut map, "viral_escrows")?;
-    let viral_bonus_paid = take_required(&mut map, "viral_bonus_paid")?;
+    let viral_daily_counters = take_required_table(&mut map, "viral_daily_counters")?;
+    let viral_binding_claims = take_required_table(&mut map, "viral_binding_claims")?;
+    let viral_escrows = take_required_table(&mut map, "viral_escrows")?;
+    let viral_bonus_paid = take_required_table(&mut map, "viral_bonus_paid")?;
     let axt_policies: Storage<DataSpaceId, AxtPolicyEntry> =
-        take_required(&mut map, "axt_policies")?;
+        take_required_table(&mut map, "axt_policies")?;
     let axt_handle_counters: Storage<DataSpaceId, AxtHandleCounterRecord> =
-        take_required(&mut map, "axt_handle_counters")?;
+        take_required_table(&mut map, "axt_handle_counters")?;
     let counters = axt_handle_counters.view();
     for (_, record) in counters.iter() {
         record
@@ -8970,7 +8972,7 @@ fn decode_world_fields_for_chain(
             })?;
     }
     let axt_asset_incarnations: Storage<AssetDefinitionId, AxtAssetIncarnationV1> =
-        take_required(&mut map, "axt_asset_incarnations")?;
+        take_required_table(&mut map, "axt_asset_incarnations")?;
     let definitions = asset_definitions.view();
     let incarnations = axt_asset_incarnations.view();
     for (asset_definition_id, incarnation) in incarnations.iter() {
@@ -9002,7 +9004,7 @@ fn decode_world_fields_for_chain(
         }
     }
     let asset_definition_direct_homes: Storage<AssetDefinitionId, AssetDefinitionDirectHomeV1> =
-        take_required(&mut map, "asset_definition_direct_homes")?;
+        take_required_table(&mut map, "asset_definition_direct_homes")?;
     let direct_homes = asset_definition_direct_homes.view();
     for (asset_definition_id, home) in direct_homes.iter() {
         crate::state::direct_home_dataspace(
@@ -9031,15 +9033,15 @@ fn decode_world_fields_for_chain(
     }
     drop(direct_homes);
     let axt_replay_ledger: Storage<AxtHandleReplayKey, AxtReplayRecord> =
-        take_required(&mut map, "axt_replay_ledger")?;
+        take_required_table(&mut map, "axt_replay_ledger")?;
     let axt_spend_nonce_ledger: Storage<AxtAnchoredSpendReplayKeyV1, u64> =
-        take_required(&mut map, "axt_spend_nonce_ledger")?;
+        take_required_table(&mut map, "axt_spend_nonce_ledger")?;
     let axt_source_transfer_replay_ledger: Storage<
         AxtSourceTransferReplayKeyV1,
         AxtSourceTransferReplayRecordV1,
-    > = take_required(&mut map, "axt_source_transfer_replay_ledger")?;
+    > = take_required_table(&mut map, "axt_source_transfer_replay_ledger")?;
     let axt_handle_budget_ledger: Storage<AxtHandleBudgetKey, AxtHandleBudgetRecord> =
-        take_required(&mut map, "axt_handle_budget_ledger")?;
+        take_required_table(&mut map, "axt_handle_budget_ledger")?;
     {
         {
             let nonces = axt_spend_nonce_ledger.view();
@@ -9234,7 +9236,7 @@ fn decode_world_fields_for_chain(
             }
         }
     }
-    let tx_sequences: Storage<AccountId, u64> = take_required(&mut map, "tx_sequences")?;
+    let tx_sequences: Storage<AccountId, u64> = take_required_table(&mut map, "tx_sequences")?;
     let triggers_value = map
         .remove("triggers")
         .ok_or_else(|| json::Error::missing_field("triggers"))?;
@@ -9245,10 +9247,10 @@ fn decode_world_fields_for_chain(
     let executor_data_model: Cell<ExecutorDataModel> =
         take_required(&mut map, "executor_data_model")?;
     let external_event_buf: Cell<Vec<EventBox>> = take_required(&mut map, "external_event_buf")?;
-    let verifying_keys = take_required(&mut map, "verifying_keys")?;
-    let verifying_keys_by_circuit = take_required(&mut map, "verifying_keys_by_circuit")?;
-    let consensus_keys = take_required(&mut map, "consensus_keys")?;
-    let consensus_keys_by_pk = take_required(&mut map, "consensus_keys_by_pk")?;
+    let verifying_keys = take_required_table(&mut map, "verifying_keys")?;
+    let verifying_keys_by_circuit = take_required_table(&mut map, "verifying_keys_by_circuit")?;
+    let consensus_keys = take_required_table(&mut map, "consensus_keys")?;
+    let consensus_keys_by_pk = take_required_table(&mut map, "consensus_keys_by_pk")?;
     let sumeragi_lanes = take_native_lane_custody(&mut map, execution_budget)?;
     let sumeragi_amx: Cell<iroha_data_model::sumeragi_amx::SumeragiAmxState> =
         take_required(&mut map, "sumeragi_amx")?;
@@ -9271,11 +9273,11 @@ fn decode_world_fields_for_chain(
             field: "world.private_dataspaces".to_owned(),
             message: error.to_string(),
         })?;
-    let pedersen_params = take_required(&mut map, "pedersen_params")?;
-    let poseidon_params = take_required(&mut map, "poseidon_params")?;
-    let runtime_change_sets = take_required(&mut map, "runtime_change_sets")?;
-    let runtime_containments = take_required(&mut map, "runtime_containments")?;
-    let runtime_definitions = take_required(&mut map, "runtime_definitions")?;
+    let pedersen_params = take_required_table(&mut map, "pedersen_params")?;
+    let poseidon_params = take_required_table(&mut map, "poseidon_params")?;
+    let runtime_change_sets = take_required_table(&mut map, "runtime_change_sets")?;
+    let runtime_containments = take_required_table(&mut map, "runtime_containments")?;
+    let runtime_definitions = take_required_table(&mut map, "runtime_definitions")?;
     let runtime_selection: Cell<iroha_data_model::runtime::definition::RootSelectionV1> =
         take_required(&mut map, "runtime_selection")?;
     let runtime_child_admin_state = take_required(&mut map, "runtime_child_admin_state")?;
@@ -9284,21 +9286,21 @@ fn decode_world_fields_for_chain(
     let privacy_protocol_policies: Storage<
         iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1,
         iroha_data_model::privacy::PrivacyProtocolPolicyV1,
-    > = take_required(&mut map, "privacy_protocol_policies")?;
+    > = take_required_table(&mut map, "privacy_protocol_policies")?;
     let kagemusha_wallet_ledger: Storage<
         iroha_data_model::kagemusha::KagemushaWalletLedgerKeyV1,
         Vec<u8>,
-    > = take_required(&mut map, "kagemusha_wallet_ledger")?;
+    > = take_required_table(&mut map, "kagemusha_wallet_ledger")?;
     // Validate ledger rows and their cross-table backing together on each complete
     // World cut in validate_runtime_manifest_and_retirement_shapes below.
     let private_settlement_governance: Storage<
         PrivateSettlementPoolKeyV1,
         PrivateSettlementPoolGovernanceProjectionV1,
-    > = take_required(&mut map, "private_settlement_governance")?;
+    > = take_required_table(&mut map, "private_settlement_governance")?;
     let private_settlement_padding: Storage<
         PrivateSettlementPaddingKeyV1,
         PrivateSettlementPaddingRevisionV1,
-    > = take_required(&mut map, "private_settlement_padding")?;
+    > = take_required_table(&mut map, "private_settlement_padding")?;
     for valid in [
         private_settlement_padding
             .try_committed_view()
@@ -9330,7 +9332,7 @@ fn decode_world_fields_for_chain(
     let private_settlement_pools: Storage<
         PrivateSettlementPoolKeyV1,
         PrivateSettlementPoolStateV1,
-    > = take_required(&mut map, "private_settlement_pools")?;
+    > = take_required_table(&mut map, "private_settlement_pools")?;
     let private_settlement_roots: Storage<
         PrivateSettlementRootKeyV1,
         PrivateSettlementRootProvenanceV1,
@@ -9372,30 +9374,30 @@ fn decode_world_fields_for_chain(
     let private_settlement_receipts: Storage<
         Hash,
         iroha_data_model::nexus::PrivateSettlementReceiptV1,
-    > = take_required(&mut map, "private_settlement_receipts")?;
+    > = take_required_table(&mut map, "private_settlement_receipts")?;
     let private_settlement_aborts: Storage<
         Hash,
         iroha_data_model::nexus::PrivateSettlementAbortReceiptV1,
-    > = take_required(&mut map, "private_settlement_aborts")?;
+    > = take_required_table(&mut map, "private_settlement_aborts")?;
     let sccp_risk: Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1> =
-        take_required(&mut map, "sccp_risk")?;
-    let sccp_release_at: Storage<String, u64> = take_required(&mut map, "sccp_release_at")?;
+        take_required_table(&mut map, "sccp_risk")?;
+    let sccp_release_at: Storage<String, u64> = take_required_table(&mut map, "sccp_release_at")?;
     let private_swap_pools: Storage<
         iroha_data_model::nexus::SwapPoolIdV1,
         iroha_data_model::nexus::SwapPoolRecordV1,
-    > = take_required(&mut map, "private_swap_pools")?;
+    > = take_required_table(&mut map, "private_swap_pools")?;
     let priced_settlement_bundles: Storage<
         iroha_data_model::nexus::PricedBundleIdV1,
         iroha_data_model::nexus::PricedBundleStateV1,
-    > = take_required(&mut map, "priced_settlement_bundles")?;
+    > = take_required_table(&mut map, "priced_settlement_bundles")?;
     let private_swap_head_locks: Storage<
         iroha_data_model::nexus::SwapPoolIdV1,
         iroha_data_model::nexus::SwapHeadLockV1,
-    > = take_required(&mut map, "private_swap_head_locks")?;
+    > = take_required_table(&mut map, "private_swap_head_locks")?;
     let private_swap_transitions: Storage<
         iroha_data_model::nexus::SwapTransitionKeyV1,
         iroha_data_model::nexus::SwapTransitionRecordV1,
-    > = take_required(&mut map, "private_swap_transitions")?;
+    > = take_required_table(&mut map, "private_swap_transitions")?;
     // Priced settlements share note pools, roots, replay keys and resource locks with the
     // ordinary family, so the ordinary validator alone would refuse their rows. A World
     // with any private-swap row is validated as one state, at both cuts, by
@@ -9470,93 +9472,96 @@ fn decode_world_fields_for_chain(
         field: "world.privacy_state".to_owned(),
         message,
     })?;
-    let proofs = take_required(&mut map, "proofs")?;
-    let proof_tags = take_required(&mut map, "proof_tags")?;
-    let contract_manifests = take_required(&mut map, "contract_manifests")?;
-    let contract_code = take_required(&mut map, "contract_code")?;
+    let proofs = take_required_table(&mut map, "proofs")?;
+    let proof_tags = take_required_table(&mut map, "proof_tags")?;
+    let contract_manifests = take_required_table(&mut map, "contract_manifests")?;
+    let contract_code = take_required_table(&mut map, "contract_code")?;
     let contract_code_uploads = take_required(&mut map, "contract_code_uploads")?;
     let contract_code_upload_chunks = take_required(&mut map, "contract_code_upload_chunks")?;
-    let contract_instances = take_required(&mut map, "contract_instances")?;
+    let contract_instances = take_required_table(&mut map, "contract_instances")?;
     let contract_subject_bindings = take_required(&mut map, "contract_subject_bindings")?;
-    let smart_contract_state = take_required(&mut map, "smart_contract_state")?;
+    let smart_contract_state = take_required_table(&mut map, "smart_contract_state")?;
     reject_legacy_musubi_state(&smart_contract_state)?;
     let musubi_namespace_bindings = take_musubi_namespace_bindings(&mut map)?;
     let musubi_domain_ownership_generations = take_musubi_domain_ownership_generations(&mut map)?;
-    let musubi_packages = take_required(&mut map, "musubi_packages")?;
-    let musubi_package_metadata = take_required(&mut map, "musubi_package_metadata")?;
-    let musubi_package_members = take_required(&mut map, "musubi_package_members")?;
-    let musubi_package_invitations = take_required(&mut map, "musubi_package_invitations")?;
-    let musubi_maintainer_directory = take_required(&mut map, "musubi_maintainer_directory")?;
-    let musubi_releases = take_required(&mut map, "musubi_releases")?;
-    let musubi_archives = take_required(&mut map, "musubi_archives")?;
+    let musubi_packages = take_required_table(&mut map, "musubi_packages")?;
+    let musubi_package_metadata = take_required_table(&mut map, "musubi_package_metadata")?;
+    let musubi_package_members = take_required_table(&mut map, "musubi_package_members")?;
+    let musubi_package_invitations = take_required_table(&mut map, "musubi_package_invitations")?;
+    let musubi_maintainer_directory = take_required_table(&mut map, "musubi_maintainer_directory")?;
+    let musubi_releases = take_required_table(&mut map, "musubi_releases")?;
+    let musubi_archives = take_required_table(&mut map, "musubi_archives")?;
     let musubi_pin_outbox_high_waters = take_musubi_pin_outbox_high_waters(&mut map)?;
     let musubi_provider_bundle_attestations =
-        take_required(&mut map, "musubi_provider_bundle_attestations")?;
-    let musubi_archive_locations = take_required(&mut map, "musubi_archive_locations")?;
-    let musubi_locations_by_pin = take_required(&mut map, "musubi_locations_by_pin")?;
+        take_required_table(&mut map, "musubi_provider_bundle_attestations")?;
+    let musubi_archive_locations = take_required_table(&mut map, "musubi_archive_locations")?;
+    let musubi_locations_by_pin = take_required_table(&mut map, "musubi_locations_by_pin")?;
     let musubi_locations_by_replication_order =
-        take_required(&mut map, "musubi_locations_by_replication_order")?;
-    let musubi_locations_by_provider = take_required(&mut map, "musubi_locations_by_provider")?;
-    let musubi_archive_availability = take_required(&mut map, "musubi_archive_availability")?;
+        take_required_table(&mut map, "musubi_locations_by_replication_order")?;
+    let musubi_locations_by_provider =
+        take_required_table(&mut map, "musubi_locations_by_provider")?;
+    let musubi_archive_availability = take_required_table(&mut map, "musubi_archive_availability")?;
     let musubi_archive_reverse_references =
-        take_required(&mut map, "musubi_archive_reverse_references")?;
-    let musubi_resolver_index = take_required(&mut map, "musubi_resolver_index")?;
+        take_required_table(&mut map, "musubi_archive_reverse_references")?;
+    let musubi_resolver_index = take_required_table(&mut map, "musubi_resolver_index")?;
     let musubi_resolver_index_checkpoints = take_musubi_resolver_index_checkpoints(&mut map)?;
-    let musubi_public_directory = take_required(&mut map, "musubi_public_directory")?;
-    let musubi_aliases = take_required(&mut map, "musubi_aliases")?;
-    let musubi_alias_history = take_required(&mut map, "musubi_alias_history")?;
-    let musubi_governance_decisions = take_required(&mut map, "musubi_governance_decisions")?;
+    let musubi_public_directory = take_required_table(&mut map, "musubi_public_directory")?;
+    let musubi_aliases = take_required_table(&mut map, "musubi_aliases")?;
+    let musubi_alias_history = take_required_table(&mut map, "musubi_alias_history")?;
+    let musubi_governance_decisions = take_required_table(&mut map, "musubi_governance_decisions")?;
     let musubi_registry_policy = take_musubi_registry_policy(&mut map)?;
     let musubi_resolver_index_revision = take_musubi_resolver_index_revision(&mut map)?;
     let musubi_replication_shortfall_releases =
         take_musubi_replication_shortfall_releases(&mut map, execution_budget)?;
     let soracloud_sequence_watermark: Cell<u64> =
         take_required(&mut map, "soracloud_sequence_watermark")?;
-    let soracloud_service_revisions = take_required(&mut map, "soracloud_service_revisions")?;
-    let soracloud_service_deployments = take_required(&mut map, "soracloud_service_deployments")?;
-    let soracloud_app_infra_states = take_required(&mut map, "soracloud_app_infra_states")?;
-    let soracloud_service_runtime = take_required(&mut map, "soracloud_service_runtime")?;
+    let soracloud_service_revisions = take_required_table(&mut map, "soracloud_service_revisions")?;
+    let soracloud_service_deployments =
+        take_required_table(&mut map, "soracloud_service_deployments")?;
+    let soracloud_app_infra_states = take_required_table(&mut map, "soracloud_app_infra_states")?;
+    let soracloud_service_runtime = take_required_table(&mut map, "soracloud_service_runtime")?;
     let soracloud_inrou_replica_runtime =
-        take_required(&mut map, "soracloud_inrou_replica_runtime")?;
-    let soracloud_service_audit_events = take_required(&mut map, "soracloud_service_audit_events")?;
+        take_required_table(&mut map, "soracloud_inrou_replica_runtime")?;
+    let soracloud_service_audit_events =
+        take_required_table(&mut map, "soracloud_service_audit_events")?;
     let soracloud_app_infra_audit_events =
-        take_required(&mut map, "soracloud_app_infra_audit_events")?;
+        take_required_table(&mut map, "soracloud_app_infra_audit_events")?;
     let soracloud_service_state_entries =
-        take_required(&mut map, "soracloud_service_state_entries")?;
+        take_required_table(&mut map, "soracloud_service_state_entries")?;
     let soracloud_decryption_request_records =
-        take_required(&mut map, "soracloud_decryption_request_records")?;
-    let soracloud_agent_apartments = take_required(&mut map, "soracloud_agent_apartments")?;
+        take_required_table(&mut map, "soracloud_decryption_request_records")?;
+    let soracloud_agent_apartments = take_required_table(&mut map, "soracloud_agent_apartments")?;
     let soracloud_agent_apartment_audit_events =
-        take_required(&mut map, "soracloud_agent_apartment_audit_events")?;
-    let soracloud_training_jobs = take_required(&mut map, "soracloud_training_jobs")?;
+        take_required_table(&mut map, "soracloud_agent_apartment_audit_events")?;
+    let soracloud_training_jobs = take_required_table(&mut map, "soracloud_training_jobs")?;
     let soracloud_training_job_audit_events =
-        take_required(&mut map, "soracloud_training_job_audit_events")?;
-    let soracloud_model_registries = take_required(&mut map, "soracloud_model_registries")?;
+        take_required_table(&mut map, "soracloud_training_job_audit_events")?;
+    let soracloud_model_registries = take_required_table(&mut map, "soracloud_model_registries")?;
     let soracloud_model_weight_versions =
-        take_required(&mut map, "soracloud_model_weight_versions")?;
+        take_required_table(&mut map, "soracloud_model_weight_versions")?;
     let soracloud_model_weight_audit_events =
-        take_required(&mut map, "soracloud_model_weight_audit_events")?;
-    let soracloud_model_artifacts = take_required(&mut map, "soracloud_model_artifacts")?;
+        take_required_table(&mut map, "soracloud_model_weight_audit_events")?;
+    let soracloud_model_artifacts = take_required_table(&mut map, "soracloud_model_artifacts")?;
     let soracloud_model_artifact_audit_events =
-        take_required(&mut map, "soracloud_model_artifact_audit_events")?;
+        take_required_table(&mut map, "soracloud_model_artifact_audit_events")?;
     let soracloud_uploaded_model_bundles =
-        take_required(&mut map, "soracloud_uploaded_model_bundles")?;
+        take_required_table(&mut map, "soracloud_uploaded_model_bundles")?;
     let soracloud_inrou_host_capabilities =
-        take_required(&mut map, "soracloud_inrou_host_capabilities")?;
-    let soracloud_hf_sources = take_required(&mut map, "soracloud_hf_sources")?;
+        take_required_table(&mut map, "soracloud_inrou_host_capabilities")?;
+    let soracloud_hf_sources = take_required_table(&mut map, "soracloud_hf_sources")?;
     let soracloud_hf_shared_lease_pools =
-        take_required(&mut map, "soracloud_hf_shared_lease_pools")?;
+        take_required_table(&mut map, "soracloud_hf_shared_lease_pools")?;
     let soracloud_hf_shared_lease_members =
-        take_required(&mut map, "soracloud_hf_shared_lease_members")?;
+        take_required_table(&mut map, "soracloud_hf_shared_lease_members")?;
     let soracloud_hf_shared_lease_audit_events =
-        take_required(&mut map, "soracloud_hf_shared_lease_audit_events")?;
+        take_required_table(&mut map, "soracloud_hf_shared_lease_audit_events")?;
     let soracloud_inrou_service_placements =
-        take_required(&mut map, "soracloud_inrou_service_placements")?;
-    let soracloud_mailbox_messages = take_required(&mut map, "soracloud_mailbox_messages")?;
-    let soracloud_runtime_receipts = take_required(&mut map, "soracloud_runtime_receipts")?;
-    let capacity_declarations = take_required(&mut map, "capacity_declarations")?;
-    let pin_manifests = take_required(&mut map, "pin_manifests")?;
-    let replication_orders = take_required(&mut map, "replication_orders")?;
+        take_required_table(&mut map, "soracloud_inrou_service_placements")?;
+    let soracloud_mailbox_messages = take_required_table(&mut map, "soracloud_mailbox_messages")?;
+    let soracloud_runtime_receipts = take_required_table(&mut map, "soracloud_runtime_receipts")?;
+    let capacity_declarations = take_required_table(&mut map, "capacity_declarations")?;
+    let pin_manifests = take_required_table(&mut map, "pin_manifests")?;
+    let replication_orders = take_required_table(&mut map, "replication_orders")?;
     SoracloudInrouPersistedStateV1 {
         sequence_watermark: *soracloud_sequence_watermark.view().get(),
         service_revisions: &soracloud_service_revisions,
@@ -9588,9 +9593,9 @@ fn decode_world_fields_for_chain(
         runtime_receipts: &soracloud_runtime_receipts,
     }
     .validate(chain_id)?;
-    let provider_owners = take_required(&mut map, "provider_owners")?;
+    let provider_owners = take_required_table(&mut map, "provider_owners")?;
     let provider_ingest_completion_authorities =
-        take_required(&mut map, "provider_ingest_completion_authorities")?;
+        take_required_table(&mut map, "provider_ingest_completion_authorities")?;
     validate_provider_ingest_completion_authorities(
         &provider_owners,
         &provider_ingest_completion_authorities,
@@ -9599,7 +9604,7 @@ fn decode_world_fields_for_chain(
     let zk_assets = take_required(&mut map, "zk_assets")?;
     let elections = take_required(&mut map, "elections")?;
     let citizens = take_required(&mut map, "citizens")?;
-    let ministry_agenda_proposals = take_required(&mut map, "ministry_agenda_proposals")?;
+    let ministry_agenda_proposals = take_required_table(&mut map, "ministry_agenda_proposals")?;
     let governance_proposals: Storage<[u8; 32], GovernanceProposalRecord> =
         take_required(&mut map, "governance_proposals")?;
     let governance_referenda = take_required(&mut map, "governance_referenda")?;
@@ -9610,22 +9615,23 @@ fn decode_world_fields_for_chain(
     let governance_unlock_stats = take_required(&mut map, "governance_unlock_stats")?;
     let parliament_attempts = take_required(&mut map, "parliament_attempts")?;
     let tle_key_sessions = take_required(&mut map, "tle_key_sessions")?;
-    let tle_key_session_rosters = take_required(&mut map, "tle_key_session_rosters")?;
+    let tle_key_session_rosters = take_required_table(&mut map, "tle_key_session_rosters")?;
     let tle_key_session_lifecycles = take_required(&mut map, "tle_key_session_lifecycles")?;
-    let tle_active_key_session = take_required(&mut map, "tle_active_key_session")?;
+    let tle_active_key_session = take_required_table(&mut map, "tle_active_key_session")?;
     let timed_ovn_evidence = take_required(&mut map, "timed_ovn_evidence")?;
     let validator_committee_transitions =
-        take_required(&mut map, "validator_committee_transitions")?;
+        take_required_table(&mut map, "validator_committee_transitions")?;
     let global_beacon_dkg = take_required(&mut map, "global_beacon_dkg")?;
     let global_beacon_key_sessions = take_native_beacon_sessions(&mut map, execution_budget)?;
-    let global_beacon_active_session = take_required(&mut map, "global_beacon_active_session")?;
+    let global_beacon_active_session =
+        take_required_table(&mut map, "global_beacon_active_session")?;
     let global_beacon_latest_pulse = take_required(&mut map, "global_beacon_latest_pulse")?;
-    let global_beacon_pulses = take_required(&mut map, "global_beacon_pulses")?;
-    let repo_agreements = take_required(&mut map, "repo_agreements")?;
-    let settlement_receipts = take_required(&mut map, "settlement_receipts")?;
-    let bonds = take_required(&mut map, "bonds")?;
-    let bond_entitlements = take_required(&mut map, "bond_entitlements")?;
-    let manifest_aliases = take_required(&mut map, "manifest_aliases")?;
+    let global_beacon_pulses = take_required_table(&mut map, "global_beacon_pulses")?;
+    let repo_agreements = take_required_table(&mut map, "repo_agreements")?;
+    let settlement_receipts = take_required_table(&mut map, "settlement_receipts")?;
+    let bonds = take_required_table(&mut map, "bonds")?;
+    let bond_entitlements = take_required_table(&mut map, "bond_entitlements")?;
+    let manifest_aliases = take_required_table(&mut map, "manifest_aliases")?;
     validate_musubi_location_reverse_indices(
         &musubi_archives,
         &musubi_archive_locations,
@@ -9648,53 +9654,53 @@ fn decode_world_fields_for_chain(
         &pin_manifests,
         &replication_orders,
     )?;
-    let content_bundles = take_required(&mut map, "content_bundles")?;
-    let content_chunks = take_required(&mut map, "content_chunks")?;
-    let asset_escrows = take_required(&mut map, "asset_escrows")?;
+    let content_bundles = take_required_table(&mut map, "content_bundles")?;
+    let content_chunks = take_required_table(&mut map, "content_chunks")?;
+    let asset_escrows = take_required_table(&mut map, "asset_escrows")?;
     let execution_proof_profiles =
-        take_optional(&mut map, "execution_proof_profiles")?.unwrap_or_default();
+        take_optional_table(&mut map, "execution_proof_profiles")?.unwrap_or_default();
     let execution_proof_verifications =
-        take_optional(&mut map, "execution_proof_verifications")?.unwrap_or_default();
-    let game_sessions = take_required(&mut map, "game_sessions")?;
-    let replay_game_sessions = take_required(&mut map, "replay_game_sessions")?;
+        take_optional_table(&mut map, "execution_proof_verifications")?.unwrap_or_default();
+    let game_sessions = take_required_table(&mut map, "game_sessions")?;
+    let replay_game_sessions = take_required_table(&mut map, "replay_game_sessions")?;
     let game_partitions: Storage<Hash, iroha_data_model::game_partition::GamePartitionStateV1> =
-        take_required(&mut map, "game_partitions")?;
+        take_required_table(&mut map, "game_partitions")?;
     let account_signing_keys: Storage<
         AccountId,
         iroha_data_model::account::signing_key::AccountSigningKeyRecordV1,
-    > = take_required(&mut map, "account_signing_keys")?;
+    > = take_required_table(&mut map, "account_signing_keys")?;
     let account_signing_key_reservations: Storage<
         AccountId,
         iroha_data_model::account::signing_key::AccountSigningKeyReservationV1,
-    > = take_required(&mut map, "account_signing_key_reservations")?;
+    > = take_required_table(&mut map, "account_signing_key_reservations")?;
     let runtime_obligations: Storage<
         iroha_data_model::runtime::obligation::ObligationId,
         iroha_data_model::runtime::obligation::ObligationRecordV1,
-    > = take_required(&mut map, "runtime_obligations")?;
+    > = take_required_table(&mut map, "runtime_obligations")?;
     let runtime_deferred_consents: Storage<
         iroha_data_model::runtime::deferred::DeferredConsentKeyV1,
         iroha_data_model::runtime::deferred::DeferredConsentRecordV1,
-    > = take_required(&mut map, "runtime_deferred_consents")?;
+    > = take_required_table(&mut map, "runtime_deferred_consents")?;
     let runtime_amx_captures: Storage<
         iroha_data_model::runtime::obligation::ObligationId,
         iroha_data_model::runtime::native_amx::NativeAmxCaptureV1,
-    > = take_required(&mut map, "runtime_amx_captures")?;
+    > = take_required_table(&mut map, "runtime_amx_captures")?;
     let runtime_game_transfers: Storage<
         iroha_crypto::Hash,
         iroha_data_model::runtime::native_game::NativeGameTransferV1,
-    > = take_required(&mut map, "runtime_game_transfers")?;
+    > = take_required_table(&mut map, "runtime_game_transfers")?;
     let c10_contract_manifests: Storage<
         iroha_data_model::smart_contract::ContractArtifactId,
         iroha_data_model::ivm_c10::ContractManifestC10V1,
-    > = take_required(&mut map, "c10_contract_manifests")?;
+    > = take_required_table(&mut map, "c10_contract_manifests")?;
     let c10_contract_profiles: Storage<
         iroha_data_model::smart_contract::ContractArtifactId,
         iroha_data_model::runtime::definition::DefinitionId,
-    > = take_required(&mut map, "c10_contract_profiles")?;
+    > = take_required_table(&mut map, "c10_contract_profiles")?;
     let c10_triggers: Storage<
         iroha_data_model::trigger::TriggerId,
         iroha_data_model::ivm_c10::StoredC10TriggerV1,
-    > = take_required(&mut map, "c10_triggers")?;
+    > = take_required_table(&mut map, "c10_triggers")?;
     let c10_trigger_candidates = rebuild_derived_storage_with_previous(
         c10_trigger_candidates(&c10_triggers.view(), &triggers.view())?,
         c10_trigger_candidates(
@@ -9705,11 +9711,11 @@ fn decode_world_fields_for_chain(
     let kagemusha_spartan_programs: Storage<
         [u8; 32],
         iroha_data_model::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1,
-    > = take_required(&mut map, "kagemusha_spartan_programs")?;
+    > = take_required_table(&mut map, "kagemusha_spartan_programs")?;
     let runtime_retirements: Storage<
         iroha_data_model::runtime::definition::DefinitionId,
         iroha_data_model::runtime::retirement::RuntimeRetirementStateV1,
-    > = take_required(&mut map, "runtime_retirements")?;
+    > = take_required_table(&mut map, "runtime_retirements")?;
     let runtime_generic_values = map
         .remove("runtime_generic_values")
         .ok_or_else(|| json::Error::missing_field("runtime_generic_values"))?
@@ -9727,13 +9733,13 @@ fn decode_world_fields_for_chain(
     let runtime_escrow_captures: Storage<
         iroha_data_model::escrow::EscrowId,
         iroha_data_model::runtime::native_escrow::NativeEscrowCaptureV1,
-    > = take_required(&mut map, "runtime_escrow_captures")?;
+    > = take_required_table(&mut map, "runtime_escrow_captures")?;
     let runtime_migrations: Storage<
         iroha_data_model::runtime::definition::DefinitionId,
         iroha_data_model::runtime::obligation::MigrationRecordV1,
-    > = take_required(&mut map, "runtime_migrations")?;
+    > = take_required_table(&mut map, "runtime_migrations")?;
     let runtime_boundaries: Storage<u64, iroha_data_model::runtime::checkpoint::RuntimeBoundaryV1> =
-        take_required(&mut map, "runtime_boundaries")?;
+        take_required_table(&mut map, "runtime_boundaries")?;
     let sorafs_authority_proposals: Storage<[u8; 32], SorafsAuthorityProposalRecordV1> =
         take_required(&mut map, "sorafs_authority_proposals")?;
     let sorafs_authority_heads: Storage<[u8; 32], SorafsAuthorityHeadV1> =
@@ -9747,23 +9753,24 @@ fn decode_world_fields_for_chain(
     let parliament_anonymous_registrations: Storage<
         iroha_data_model::governance::types::AssignmentId,
         iroha_data_model::governance::anonymous_ballot::ParliamentCredentialRecordV1,
-    > = take_required(&mut map, "parliament_anonymous_registrations")?;
+    > = take_required_table(&mut map, "parliament_anonymous_registrations")?;
     let parliament_anonymous_boards: Storage<
         iroha_data_model::governance::anonymous_ballot::BallotScopeV1,
         iroha_data_model::governance::anonymous_ballot::ParliamentBallotBoardRecordV1,
-    > = take_required(&mut map, "parliament_anonymous_boards")?;
+    > = take_required_table(&mut map, "parliament_anonymous_boards")?;
     let parliament_anonymous_due: Storage<
         iroha_data_model::governance::types::GovernanceAttemptId,
         Vec<iroha_data_model::governance::anonymous_ballot::BallotScopeV1>,
-    > = take_required(&mut map, "parliament_anonymous_due")?;
+    > = take_required_table(&mut map, "parliament_anonymous_due")?;
     let parliament_anonymous_runtime_enactments: Storage<
         iroha_data_model::governance::types::GovernanceAttemptId,
         iroha_data_model::governance::anonymous_ballot::RuntimeEnactmentReceiptV1,
-    > = take_required(&mut map, "parliament_anonymous_runtime_enactments")?;
-    let nft_sale_offers = take_optional(&mut map, "nft_sale_offers")?.unwrap_or_default();
-    let nft_custody_records = take_optional(&mut map, "nft_custody_records")?.unwrap_or_default();
+    > = take_required_table(&mut map, "parliament_anonymous_runtime_enactments")?;
+    let nft_sale_offers = take_optional_table(&mut map, "nft_sale_offers")?.unwrap_or_default();
+    let nft_custody_records =
+        take_optional_table(&mut map, "nft_custody_records")?.unwrap_or_default();
 
-    let vpn_leases = take_required(&mut map, "vpn_leases")?;
+    let vpn_leases = take_required_table(&mut map, "vpn_leases")?;
     let merge_hint_roots: Cell<Vec<Hash>> = take_required(&mut map, "merge_hint_roots")?;
     let merge_global_state_root: Cell<Option<Hash>> =
         take_required(&mut map, "merge_global_state_root")?;
@@ -9771,10 +9778,11 @@ fn decode_world_fields_for_chain(
         .remove("consensus_evidence")
         .ok_or_else(|| json::Error::missing_field("consensus_evidence"))?
         .decode_evidence(execution_budget)?;
-    let da_pin_intents_by_ticket = take_required(&mut map, "da_pin_intents_by_ticket")?;
-    let da_pin_intents_by_alias = take_required(&mut map, "da_pin_intents_by_alias")?;
-    let da_pin_intents_by_manifest = take_required(&mut map, "da_pin_intents_by_manifest")?;
-    let da_pin_intents_by_lane_epoch = take_required(&mut map, "da_pin_intents_by_lane_epoch")?;
+    let da_pin_intents_by_ticket = take_required_table(&mut map, "da_pin_intents_by_ticket")?;
+    let da_pin_intents_by_alias = take_required_table(&mut map, "da_pin_intents_by_alias")?;
+    let da_pin_intents_by_manifest = take_required_table(&mut map, "da_pin_intents_by_manifest")?;
+    let da_pin_intents_by_lane_epoch =
+        take_required_table(&mut map, "da_pin_intents_by_lane_epoch")?;
     reject_unknown(&map, "world")?;
     let world = World(Box::new(WorldData {
         parameters,

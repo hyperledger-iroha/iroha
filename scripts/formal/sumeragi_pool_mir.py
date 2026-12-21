@@ -420,7 +420,7 @@ _FRAME_LEAVES = {
     'epochFields': ('types', 'fmt', "(_1: &EpochConfig, _2: &mut Formatter<'_>) -> std::result::Result<(), std::fmt::Error>"),
     'epochFieldNames': ('types', 'fmt::promoted[0]', ': &[&str; 6] ='),
     'myIndex': ('machine/mod', 'my_index', '(_1: &Core) -> std::option::Option<u32>'),
-    'myIndexField': ('machine/mod', 'my_index::{closure#0}', '(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs:749:21: 749:25}, _2: Me) -> u32'),
+    'myIndexField': ('machine/mod', 'my_index::{closure#0}', '(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs:751:21: 751:25}, _2: Me) -> u32'),
     'proxyTail': ('topology', 'proxy_tail', '(_1: &Round) -> u32'),
     "route": ("machine/votes", "route", "(_1: &mut Core, _2: &Vote) -> ()"),
     "send": ("machine/mod", "send", "(_1: &mut Core, _2: types::PublicKey, _3: WireMessage) -> ()"),
@@ -428,7 +428,7 @@ _FRAME_LEAVES = {
     "report": ("machine/mod", "report", "(_1: &mut Core, _2: EvKey, _3: Evidence) -> ()"),
     "sameHeight": ("machine/mod", "same_height", "(_1: &Core, _2: u64) -> bool"),
     "signer": ("machine/mod", "signer", "(_1: &Core) -> std::option::Option<Me>"),
-    "signs": ("machine/mod", "signer::{closure#0}", "(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs:745:24: 745:28}, _2: &Me) -> bool"),
+    "signs": ("machine/mod", "signer::{closure#0}", "(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs:747:24: 747:28}, _2: &Me) -> bool"),
     "coreSize": ("machine/mod", "n", "(_1: &Core) -> usize"),
     "committeeSize": ("types", "n", "(_1: &Committee) -> usize"),
     "faultCount": ("types", "f", "(_1: &Committee) -> usize"),
@@ -619,7 +619,7 @@ return;"""),
     },
     'myIndex': {
         0: (False, """_2 = copy ((*_1).31: std::option::Option<machine::Me>);
-_0 = std::option::Option::<Me>::map::<u32, {closure@crates/iroha_sumeragi/src/machine/mod.rs:749:21: 749:25}>(move _2, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/mod.rs:749:21: 749:25}) -> [return: bb1, unwind continue];"""),
+_0 = std::option::Option::<Me>::map::<u32, {closure@crates/iroha_sumeragi/src/machine/mod.rs:751:21: 751:25}>(move _2, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/mod.rs:751:21: 751:25}) -> [return: bb1, unwind continue];"""),
         1: (False, """return;"""),
     },
     'myIndexField': {
@@ -757,9 +757,9 @@ _12 = Core::evidence_signer(move _13, copy _2) -> [return: bb5, unwind: bb19];""
 _16 = BTreeSet::<EvKey>::iter(move _17) -> [return: bb6, unwind: bb19];"""),
         6: (False, """_19 = &(*_1);
 _20 = &_12;
-_18 = {closure@crates/iroha_sumeragi/src/machine/mod.rs:872:21: 872:24} { self: move _19, signer: move _20 };
-_15 = <std::collections::btree_set::Iter<'_, EvKey> as Iterator>::filter::<{closure@crates/iroha_sumeragi/src/machine/mod.rs:872:21: 872:24}>(move _16, move _18) -> [return: bb7, unwind: bb19];"""),
-        7: (False, """_14 = <Filter<std::collections::btree_set::Iter<'_, EvKey>, {closure@crates/iroha_sumeragi/src/machine/mod.rs:872:21: 872:24}> as Iterator>::count(move _15) -> [return: bb8, unwind: bb19];"""),
+_18 = {closure@crates/iroha_sumeragi/src/machine/mod.rs:874:21: 874:24} { self: move _19, signer: move _20 };
+_15 = <std::collections::btree_set::Iter<'_, EvKey> as Iterator>::filter::<{closure@crates/iroha_sumeragi/src/machine/mod.rs:874:21: 874:24}>(move _16, move _18) -> [return: bb7, unwind: bb19];"""),
+        7: (False, """_14 = <Filter<std::collections::btree_set::Iter<'_, EvKey>, {closure@crates/iroha_sumeragi/src/machine/mod.rs:874:21: 874:24}> as Iterator>::count(move _15) -> [return: bb8, unwind: bb19];"""),
         8: (False, """_23 = &((*_1).59: std::collections::BTreeSet<machine::EvKey>);
 _22 = BTreeSet::<EvKey>::len(move _23) -> [return: bb9, unwind: bb19];"""),
         9: (False, """_21 = Ge(move _22, copy _4);
@@ -796,8 +796,8 @@ goto -> bb4;"""),
     },
     'signer': {
         0: (False, """_2 = copy ((*_1).31: std::option::Option<machine::Me>);
-_3 = {closure@crates/iroha_sumeragi/src/machine/mod.rs:745:24: 745:28} { self: copy _1 };
-_0 = std::option::Option::<Me>::filter::<{closure@crates/iroha_sumeragi/src/machine/mod.rs:745:24: 745:28}>(move _2, move _3) -> [return: bb1, unwind continue];"""),
+_3 = {closure@crates/iroha_sumeragi/src/machine/mod.rs:747:24: 747:28} { self: copy _1 };
+_0 = std::option::Option::<Me>::filter::<{closure@crates/iroha_sumeragi/src/machine/mod.rs:747:24: 747:28}>(move _2, move _3) -> [return: bb1, unwind continue];"""),
         1: (False, """return;"""),
     },
     'signs': {

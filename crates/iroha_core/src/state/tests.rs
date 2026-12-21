@@ -1836,13 +1836,17 @@ state_test! { sync world_and_world_block_keep_snapshot_skip_annotations_in_sync
         Some(&false),
         "non-reconstructible SoraFS alias authority and expiry state must be persisted"
     );
-    let parser_source = include_str!("deserialize_world.rs");
+    let parser_source = include_str!("deserialize_world.rs")
+        .split_whitespace()
+        .collect::<String>();
     for (field, skipped) in &world_annotations {
         if *skipped {
-            assert!(
-                !parser_source.contains(&format!("take_required(&mut map, \"{field}\")")),
-                "snapshot parser must not require skipped World field `{field}`"
-            );
+            for reader in ["take_required", "take_required_table"] {
+                assert!(
+                    !parser_source.contains(&format!("{reader}(&mutmap,\"{field}\"")),
+                    "snapshot parser must not require skipped World field `{field}`"
+                );
+            }
         }
     }
     for (field, world_skips) in &world_annotations {

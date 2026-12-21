@@ -8,6 +8,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -24,6 +25,51 @@ SPEC.loader.exec_module(seal)
 
 
 class NoritoBridgeWorkspaceGraphTests(unittest.TestCase):
+    def test_payment_adapters_and_fixture_features_are_separate(self) -> None:
+        root = SCRIPT.resolve().parents[1]
+
+        def manifest(owner: str) -> dict:
+            with (root / "crates" / owner / "Cargo.toml").open("rb") as source:
+                return tomllib.load(source)
+
+        bridge = manifest("connect_norito_bridge")
+        sdk = manifest("iroha")
+        payment = manifest("iroha_payment")
+        with (root / "Cargo.toml").open("rb") as source:
+            workspace = tomllib.load(source)["workspace"]
+        # Production feature unification must not depend on dev dependencies.
+        for owner in (workspace, sdk):
+            self.assertFalse(owner["dependencies"]["iroha_payment"].get("features"))
+        self.assertEqual(bridge["dependencies"]["iroha_payment"]["features"], ["mobile"])
+        self.assertFalse(payment["features"].get("default"))
+        self.assertTrue(set(payment["features"]["mobile"]).isdisjoint(
+            {"test-fixtures", "mutation-testing"}
+        ))
+        self.assertIn("iroha_payment/test-fixtures", sdk["features"]["test-fixtures"])
+
+    def test_payment_workflow_has_no_transitive_client_dependency(self) -> None:
+        # Inspect the resolved local graph so a renamed or indirect dependency
+        # cannot reintroduce the Rust SDK beneath the mobile payment owner.
+        root = SCRIPT.resolve().parents[1]
+        with (root / "Cargo.lock").open("rb") as lock:
+            packages = tomllib.load(lock)["package"]
+        graph = {
+            package["name"]: {edge.split()[0] for edge in package.get("dependencies", [])}
+            for package in packages if "source" not in package
+        }
+        self.assertIn("iroha_payment", graph["connect_norito_bridge"])
+        self.assertIn("iroha_payment", graph["iroha"])
+        pending = [("connect_norito_bridge",)]
+        seen = set()
+        while pending:
+            path = pending.pop()
+            owner = path[-1]
+            self.assertNotEqual(owner, "iroha", " -> ".join(path))
+            if owner in seen:
+                continue
+            seen.add(owner)
+            pending.extend((*path, dep) for dep in graph[owner] if dep in graph)
+
     def test_tracked_cargo_lock_matches_the_external_graph_declaration(self) -> None:
         # Fixture graphs cannot detect a stale digest after a workspace dependency change.
         root = SCRIPT.resolve().parents[1]

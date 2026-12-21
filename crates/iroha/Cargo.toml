@@ -30,7 +30,7 @@ mutation-testing = []
 # Enable every portable production algorithm while retaining one coherent TLS policy.
 default = ["tls-rustls-native-roots", "gost", "sm"]
 # Expose deterministic, secret-free fixture constructors only to repository tooling.
-test-fixtures = ["iroha_data_model/test-fixtures"]
+test-fixtures = ["iroha_data_model/test-fixtures", "iroha_payment/test-fixtures"]
 # Non-shipping, operator-authenticated reader for the feature-isolated APS
 # release-evidence state-commitment route.
 test-network-private-settlement-evidence = []
@@ -68,6 +68,7 @@ tls-rustls-webpki-roots = [
 ]
 
 [dependencies]
+iroha_payment.workspace = true
 iroha_allocation = { workspace = true }
 rustls = { workspace = true, optional = true }
 iroha_fs = { workspace = true }
@@ -109,6 +110,7 @@ blake3.workspace = true
 zeroize = { workspace = true }
 
 [dev-dependencies]
+iroha_payment = { workspace = true, features = ["test-fixtures", "mobile"] }
 iroha_parliament_ballot = { workspace = true }
 iroha_measurement = { workspace = true }
 iroha_sumeragi = { workspace = true }

@@ -108,6 +108,7 @@ packages = [
   "iroha_torii",
   "iroha_torii_shared",
   "iroha_wallet",
+  "iroha_world_tables",
   "irohad",
   "irohad_lib",
 ]
@@ -119,6 +120,7 @@ packages = [
   "iroha_js_codec",
   "iroha_js_host",
   "iroha_musubi_service",
+  "iroha_payment",
   "iroha_private_settlement",
   "iroha_sccp",
   "iroha_sccp_rpc",

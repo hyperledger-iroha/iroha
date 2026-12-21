@@ -288,7 +288,9 @@ def test_bound_inputs_and_charge_modes_are_validated():
 
 
 def test_source_drift_and_missing_inputs_fail_closed(monkeypatch, tmp_path):
-    assert len(MODULE.source_inventory(ROOT)["files"]) == 91
+    inventory = MODULE.source_inventory(ROOT)["files"]
+    assert len(inventory) == 92
+    assert "crates/iroha_zkp_vole/src/field/accel.rs" in inventory
     with pytest.raises(ValueError, match="missing"):
         MODULE.source_inventory(tmp_path)
     monkeypatch.setattr(MODULE, "REVIEWED_SOURCE_SHA256", "0" * 64)

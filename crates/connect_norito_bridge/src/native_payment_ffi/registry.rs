@@ -5,7 +5,7 @@ use super::{
     outcomes::{Call, Inbox, LinkedReturn, Outcome, Receipt},
     receiver::Receiver,
 };
-use iroha::workflow::WorkflowBytes;
+use iroha_payment::workflow::WorkflowBytes;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock},

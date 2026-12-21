@@ -7,11 +7,11 @@ use iroha_data_model::{
     asset::AssetId,
     fee_evidence::{FeeEvidencePayloadV1, FeeEvidenceRecordV1},
     isi::{error::InstructionExecutionError, staking::ClaimPublicLaneRewards},
-    nexus::{PublicLaneMonetaryScopeV1, PublicLaneRewardClaimPlanV1},
+    nexus::{FeeDebitSource, PublicLaneMonetaryScopeV1, PublicLaneRewardClaimPlanV1},
     sumeragi_finality::VerifiedSumeragiBlock,
     transaction::{Executable, TransactionEntrypoint, error::TransactionRejectionReason},
 };
-use iroha_model_base::topology::LaneId;
+use iroha_model_base::topology::{DataSpaceId, LaneId};
 use iroha_primitives::numeric::XOR_QUANTITY_SCALE;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,12 +31,23 @@ struct Payment {
 /// signed plan's next-claim counter belongs to the original beneficiary.
 #[derive(Default)]
 pub struct SignedClaims {
+    require_xor_burn: bool,
     payments: BTreeMap<PublicLaneRewardClaimPlanV1, Payment>,
     paid: BTreeSet<u64>,
     replayed: BTreeSet<u64>,
 }
 
 impl SignedClaims {
+    /// Count only claims and retries with an actual, separately assessed
+    /// authority-paid network XOR burn on the validator lane.
+    #[must_use]
+    pub fn with_authority_fees() -> Self {
+        Self {
+            require_xor_burn: true,
+            ..Self::default()
+        }
+    }
+
     /// Inspect one block after the opening checkpoint, in certificate order.
     /// The caller must first verify the entire fee window and supply exactly
     /// the authenticated records for this block. Only direct, single-instruction
@@ -111,8 +122,21 @@ impl SignedClaims {
                 }
                 continue;
             }
-            if let Some(fee) = output.result.nexus_fee_receipt() {
+            let fee = output.result.nexus_fee_receipt();
+            if let Some(fee) = fee {
                 fee.validate_for_network_input(entry, height)?;
+            }
+            // The native receipt check above verifies a positive burn, signed
+            // cap, payer, source hash, schedule and exact metered byte count.
+            // Exclude sponsored or free work from both sides of the replay.
+            if self.require_xor_burn && !fee.is_some_and(|fee| {
+                fee.dataspace_id == DataSpaceId::UNIVERSAL
+                    && fee.lane_id == claim.lane_id
+                    && fee.fee_asset_id == binding.xor_asset_id
+                    && fee.fee_amount.scale() <= XOR_QUANTITY_SCALE
+                    && matches!(&fee.debit_source, FeeDebitSource::Account(id) if id == input.authority())
+            }) {
+                continue;
             }
             let transaction = Hash::from(input.hash());
             match output.result.as_ref() {

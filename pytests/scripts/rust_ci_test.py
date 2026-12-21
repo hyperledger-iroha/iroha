@@ -1318,19 +1318,23 @@ def test_torii_test_commands_keep_explicit_integration_fixtures(workspace: bool)
 
 @pytest.mark.parametrize("workspace", (False, True))
 def test_gated_executable_owners_test_their_dev_tools_targets(workspace: bool) -> None:
-    """Test routes compile `dev-tools` executables whose unit tests live in the binary."""
+    """Test routes compile optional executables whose unit tests live in the binary."""
 
     build, test = rust_ci.commands_for_checks(
-        ("iroha_core", "iroha_native_source_delivery", "iroha_release_bundle", "iroha_torii"),
+        ("iroha_core", "iroha_native_source_delivery", "iroha_release_bundle", "iroha_torii",
+         "iroha_adoption_import"),
         ("build", "test"), workspace=workspace,
     )
     assert "--features" not in build
     assert test[test.index("--features") + 1] == (
         "iroha_torii/test-fixtures,iroha_release_bundle/dev-tools,"
-        "iroha_native_source_delivery/dev-tools,iroha_core/dev-tools"
+        "iroha_native_source_delivery/dev-tools,iroha_core/dev-tools,"
+        "iroha_adoption_import/adoption-tools"
     )
     only, = rust_ci.commands_for_checks(("iroha_release_bundle",), ("test",), workspace=workspace)
     assert only[only.index("--features") + 1] == "iroha_release_bundle/dev-tools"
+    adoption, = rust_ci.commands_for_checks(("iroha_adoption_import",), ("test",), workspace=workspace)
+    assert adoption[adoption.index("--features") + 1] == "iroha_adoption_import/adoption-tools"
 
 
 @pytest.mark.parametrize("inventory", ({}, {"iroha_data_model": ("mutation-testing",)},

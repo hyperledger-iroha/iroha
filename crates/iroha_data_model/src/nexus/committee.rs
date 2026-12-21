@@ -793,10 +793,6 @@ impl ValidatorCommitteeTransitionV1 {
     ///
     /// # Errors
     /// Rejects replaced credentials, repeated seats, inconsistent terminal decisions or incomplete activation.
-    #[expect(
-        clippy::suspicious_operation_groupings,
-        reason = "the outcome epoch intentionally binds the preparation target epoch"
-    )]
     pub fn validate(&self) -> Result<(), String> {
         let invalid = || "invalid validator committee transition progress".to_owned();
         let preparation = &self.preparation;
@@ -1499,6 +1495,9 @@ mod tests {
             .unwrap()
             .validate_successor(&preparing())
             .unwrap();
+        let mut wrong_epoch = transition.clone();
+        wrong_epoch.outcome.as_mut().unwrap().epoch += 1;
+        assert!(wrong_epoch.validate().is_err());
         let mut missing = transition.clone();
         missing.readiness.pop();
         assert!(

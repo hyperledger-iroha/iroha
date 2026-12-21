@@ -46,6 +46,26 @@ impl<A: BlockAcquisition> WorldFieldAcquisition for OrdinaryAcquisition<A> {
         self.0.into_block()
     }
 }
+// The World still owns every slot, including partially initialized pairs.
+// Resolve ordinary model tables at compile time. Prepaid maps, Cells, trigger
+// sets and Core-specific tables keep their original acquisition policy.
+pub(super) trait InitializeField<const MODEL: bool>: WorldFieldAcquisition {
+    fn initialize_field(&mut self, mode: BlockMode) -> Result<(), AdmittedStorageError>;
+}
+
+impl<A: WorldFieldAcquisition> InitializeField<false> for A {
+    fn initialize_field(&mut self, mode: BlockMode) -> Result<(), AdmittedStorageError> {
+        self.try_initialize(mode)
+    }
+}
+
+impl<A: iroha_world_tables::AcquireTable> InitializeField<true> for OrdinaryAcquisition<A> {
+    fn initialize_field(&mut self, mode: BlockMode) -> Result<(), AdmittedStorageError> {
+        self.0.initialize_table(mode);
+        Ok(())
+    }
+}
+
 /// Cells retain their original partial pair on nonblocking acquisition refusal.
 pub(super) struct CellAcquisition<
     'a,
@@ -214,10 +234,21 @@ macro_rules! declare_world_acquisition {
                 $(if let Some(field) = self.$suffix.as_mut() { field.release(); })*
             }
 
-            pub(super) fn try_initialize(&mut self, mode: BlockMode) -> Result<(), AdmittedStorageError> {
-                $(self.$prefix.as_mut().expect("original field acquisition").try_initialize(mode)?;)*
-                $(self.$privacy.as_mut().expect("original field acquisition").try_initialize(mode)?;)*
-                $(self.$suffix.as_mut().expect("original field acquisition").try_initialize(mode)?;)*
+            pub(super) fn try_initialize(&mut self, mode: BlockMode) -> Result<(), AdmittedStorageError>
+            where
+                $($prefix: InitializeField<{ iroha_world_tables::is_model_table!($prefix) }>,)*
+                $($privacy: InitializeField<{ iroha_world_tables::is_model_table!($privacy) }>,)*
+                $($suffix: InitializeField<{ iroha_world_tables::is_model_table!($suffix) }>,)*
+            {
+                $(InitializeField::<{ iroha_world_tables::is_model_table!($prefix) }>::initialize_field(
+                    self.$prefix.as_mut().expect("original field acquisition"), mode,
+                )?;)*
+                $(InitializeField::<{ iroha_world_tables::is_model_table!($privacy) }>::initialize_field(
+                    self.$privacy.as_mut().expect("original field acquisition"), mode,
+                )?;)*
+                $(InitializeField::<{ iroha_world_tables::is_model_table!($suffix) }>::initialize_field(
+                    self.$suffix.as_mut().expect("original field acquisition"), mode,
+                )?;)*
                 Ok(())
             }
         }
@@ -565,3 +596,7 @@ pub(super) fn validate_world_original_pools(
 #[cfg(test)]
 #[path = "world_acquisition/pool_identity_tests.rs"]
 mod pool_identity_tests;
+
+#[cfg(test)]
+#[path = "world_acquisition/model_tests.rs"]
+mod model_tests;

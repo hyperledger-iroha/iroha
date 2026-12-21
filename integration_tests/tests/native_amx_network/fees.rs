@@ -28,10 +28,17 @@ pub enum FeeCut {
     Advanced { observed: u64 },
 }
 
-// Singular QueryError::Http retains the validated envelope, but no HTTP headers.
-// Match the SDK's native payment reader and Torii's one-second capacity backoff.
-// Each invocation signs a fresh query nonce. The enclosing audit bounds all I/O.
-async fn read_definition_until<T, F, Fut>(deadline: tokio::time::Instant, mut read: F) -> Result<T>
+// A concurrent finality read can reserve the entire fanout pool. Other
+// query_capacity_exceeded responses include permanent size refusals.
+const FANOUT_BUSY: &str = "cross-dataspace query fanout memory capacity is exhausted";
+
+/// Retry only the two temporary admission refusals. Singular queries retain
+/// the validated envelope but no headers. Re-sign each read after one second
+/// without renewing the caller's deadline or reacquiring its certified cut.
+pub(crate) async fn read_definition_until<T, F, Fut>(
+    deadline: tokio::time::Instant,
+    mut read: F,
+) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = iroha::client::QueryResult<T>>,
@@ -45,8 +52,9 @@ where
                 if matches!(&error,
                     QueryError::Http { status, code, message }
                         if *status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                            && code == "query_validation_failed"
-                            && message == &QueryExecutionFail::CapacityLimit.to_string()
+                            && ((code == "query_validation_failed"
+                                && message == &QueryExecutionFail::CapacityLimit.to_string())
+                                || (code == "query_capacity_exceeded" && message == FANOUT_BUSY))
                 ) =>
             {
                 let wake = Instant::now() + Duration::from_secs(1);
@@ -544,6 +552,27 @@ mod definition_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn rotation_definitions_share_one_deadline_during_fanout_contention() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(2);
+        let busy = || QueryError::Http {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "query_capacity_exceeded".into(),
+            message: "cross-dataspace query fanout memory capacity is exhausted".into(),
+        };
+        let mut reads = [Err(busy()), Ok(17_u32), Err(busy())].into_iter();
+        let mut read = || ready(reads.next().expect("retried past the shared deadline"));
+        assert_eq!(
+            read_definition_until(deadline, &mut read).await.unwrap(),
+            17
+        );
+        let refusal = read_definition_until(deadline, read).await.unwrap_err();
+        assert_eq!(refusal.to_string(), busy().to_string());
+        assert!(reads.next().is_none());
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn capacity_cannot_renew_the_fee_audit_deadline() {
         let start = Instant::now();
         let mut reads = 0;
@@ -633,6 +662,22 @@ mod definition_tests {
                     code: "query_validation_failed".into(),
                     message: "permanent validation failure".into(),
                 },
+                QueryError::Http {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    code: "query_capacity_exceeded".into(),
+                    message: "response exceeds the byte limit".into(),
+                },
+                QueryError::Http {
+                    status: StatusCode::FORBIDDEN,
+                    code: "query_capacity_exceeded".into(),
+                    message: FANOUT_BUSY.into(),
+                },
+                QueryError::Http {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    code: "query_validation_failed".into(),
+                    message: FANOUT_BUSY.into(),
+                },
+                QueryError::Other(eyre!(FANOUT_BUSY)),
                 QueryError::Other(eyre!(capacity().to_string())),
             ] {
                 let expected = error.to_string();

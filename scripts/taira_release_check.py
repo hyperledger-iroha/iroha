@@ -1355,6 +1355,7 @@ TORII_UNIT_STAGES = (("released State snapshots and exact canonical outcome auth
 # import another controller from the mutable checkout.
 SHIPPING_FEATURES = (
     "irohad/external-software-signer-bin",
+    "iroha_torii/taira-connect-bin",
     "iroha_torii/zk-proof-tags",
     "irohad/telegram-alerts",
     "irohad/profiling-endpoint",
@@ -2807,6 +2808,11 @@ CORE_VALIDATOR_STAKING_STAGES = (
     ("validator readiness, retained seats and historical commission", (
         'smartcontracts::isi::staking::tests::missed_readiness_reentry_requires_fresh_owner_and_same_peer_consent',
         'state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block',
+        'state::validator_committee::tests::committee_progress_authenticates_every_seat_and_rejects_cross_attempt_proofs',
+        'state::validator_committee::tests::committee_bls_consent_and_beacon_readiness_reject_network_generation_replay',
+        'state::validator_committee::tests::committee_pending_transcript_cannot_activate_or_escape_its_attempt_cutoff',
+        'state::validator_committee::tests::generation::committee_bootstrap_rejects_genuine_dkg_from_another_generation',
+        'state::validator_committee::tests::generation::committee_restore_rejects_genuine_dkg_from_another_generation',
         'state::validator_committee::tests::certified_missing_proof_requires_renewal_and_restore_checks_the_exact_seat',
         'state::validator_committee::tests::committee_retention_extends_exit_and_pending_unbond_liability',
         'sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats',
@@ -2818,6 +2824,7 @@ CORE_VALIDATOR_STAKING_STAGES = (
         'validation_fee_rewards::reconciliation::tests::restore_accepts_claim_before_same_block_recovery_but_rejects_a_later_claim',
         'validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_reward_stake_uses_eligible_principal_and_original_nomination_lots',
         'validation_fee::tests::runtime_wrapper_tests::reward_tests::staking_fee_tests::staking_principal_and_distinct_retail_payment_enforce_signed_payer_bounds',
+        'validation_fee::tests::runtime_wrapper_tests::reward_tests::staking_fee_tests::retail_nomination_rejects_stale_included_quote_and_replays_paid_overage',
         'validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_production_conversion_replays_two_validators_and_both_nominator_claims',
         'state::deserialize::reward_service_clock_reconciles_activation_and_retired_policy_cuts',
         'state::deserialize::unclaimed_reward_owner_is_bound_to_both_snapshot_heights',
@@ -3110,7 +3117,7 @@ def native_harness_selection(harnesses: tuple[str, ...]) -> list[str]:
     # Select the feature even for a focused model-only graph; dependency unification
     # must not decide whether required cryptographic regressions exist.
     selected_features = []
-    if "sorafs-signer" in harnesses:
+    if "sorafs-signer" in harnesses or "taira-connect" in harnesses:
         selected_features.extend(feature for feature in SHIPPING_FEATURES
                                  if feature.partition("/")[0] in packages)
     if "data-model" in harnesses:

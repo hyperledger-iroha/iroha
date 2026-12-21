@@ -5,7 +5,10 @@ use super::{
     receiver::ReceiverFailure,
     runtime::{PaymentCall, Recovery, WaitError, WaitOutcome},
 };
-use iroha::{
+use iroha_allocation::AllocationBudget;
+use iroha_data_model::{account::address::ChainDiscriminantGuard, asset::AssetId};
+use iroha_model_base::name::Name;
+use iroha_payment::{
     client::{
         NativePaymentError, NativePaymentRecovery, NativePaymentReturnRecovery,
         NativePaymentRunOptions, PaymentCreditStatus, PaymentInbox, PaymentInboxError,
@@ -16,9 +19,6 @@ use iroha::{
         WorkflowRunOptions,
     },
 };
-use iroha_allocation::AllocationBudget;
-use iroha_data_model::{account::address::ChainDiscriminantGuard, asset::AssetId};
-use iroha_model_base::name::Name;
 use norito::json;
 use std::{num::NonZeroU16, sync::Arc, time::Duration};
 

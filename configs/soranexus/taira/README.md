@@ -12,26 +12,23 @@ not present the local harness below as a public-network join procedure.
 
 ## Update an existing testnet
 
-**Check history compatibility first.** The [account ID cutover](../../../status.md#deployment-state)
-requires a fresh Taira genesis under the [signed reset procedure](#public-reset). The updater
-preserves the existing ledger, signing custody, genesis and committed catalog.
-It cannot perform the cutover.
-
-For a compatible candidate, [prepare the signed Linux release](../../../docs/source/taira_release.md)
-and run this from the `optimizations` checkout with a fresh output path under a
-private directory (mode 0700).
-
 ```sh
-python3 scripts/taira_update.py --deploy \
-  --deployment /absolute/private/taira/deployment.json \
-  --prepared-result /absolute/private/build/result.json \
-  --output /absolute/private/taira/update-output
+make deploy-taira
 ```
 
-The updater stages and verifies [all nine executables](../../../docs/source/taira_release_transfer.md)
-before changing validator services. Replace `--deploy` with `--plan-only` and
-use a new file path to preview without SSH. See [update and recovery](../../../docs/source/taira_release.md#updating-an-initialized-testnet)
-for the first installation observation, pinning a preview or splitting staging and apply.
+The [controller](../../../docs/source/taira_release.md#deploy-taira) discovers the
+installation, builds the complete signed Linux release and generates the deployment,
+observation and transfer records. It verifies all nine executables and checks
+replay on private ledger copies before stopping validators. Repeating an
+installed release verifies it. Compatible releases retain the existing chain.
+
+The same command generates a signed `full_inrou` genesis on a provisioned
+empty installation or when all four validators confirm the same replay
+incompatibility. A reset starts a new testnet and archives the original
+signed history for BPNG recovery. The old payments stay on the old network.
+Probe errors, missing history and mixed results stop deployment.
+See [update and recovery](../../../docs/source/taira_release.md#updating-an-initialized-testnet)
+for the lower-level updater and retained attempts.
 
 ## Feature coverage on a fresh network
 

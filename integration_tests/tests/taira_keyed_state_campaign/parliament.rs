@@ -45,13 +45,27 @@ mod policy;
 mod recovery;
 #[path = "parliament/settlement.rs"]
 mod settlement;
+#[path = "parliament/stock.rs"]
+mod stock;
+#[path = "parliament/upgrades.rs"]
+mod upgrades;
 #[path = "parliament/witness.rs"]
 mod witness;
 
 const FEE_FLOAT: u32 = 10_000;
 const CITIZENS: usize = 16;
 
+/// Only the scoped-read campaign needs the separate permission. The upgrade
+/// campaign uses the original ledger reader and the current candidate's
+/// authenticated keyed State. Neither predecessor authorizes the other.
+#[derive(Clone, Copy)]
+enum CampaignCut {
+    CandidateKeyed,
+    CertifiedScoped,
+}
+
 pub(super) struct Fixture {
+    predecessor: iroha_data_model::runtime::definition::SelectionId,
     pub(super) network: Network,
     pub(super) runtime: Runtime,
     pub(super) citizens: PathBuf,
@@ -97,8 +111,6 @@ fn builder<const N: usize>(
     fees.per_gas_unit_fee = "0".parse()?;
     let escrow_id = escrow.to_string();
     let xor_id = xor.to_string();
-    let bond = iroha_config::parameters::defaults::governance::citizenship_bond_amount();
-    let amount = bond.try_add(&Quantity::from(FEE_FLOAT))?;
     let mut builder = NetworkBuilder::new()
         .with_peers(4)
         .with_npos_consensus()
@@ -121,33 +133,70 @@ fn builder<const N: usize>(
         )))
         .with_genesis_instruction(SetParameter::new(Parameter::Custom(
             fees.into_custom_parameter()?,
-        )))
-        .with_genesis_post_bootstrap_isi(vec![
-            Register::account(Account::new(escrow.clone())).into(),
-            Mint::asset_quantity(
-                FEE_FLOAT,
-                AssetId::new(xor.clone(), AccountId::new(genesis.public_key().clone())),
-            )
-            .into(),
-        ]);
+        )));
     for seed in 1..=5 {
         builder = builder.with_genesis_instruction(Register::account(Account::new(account(seed))));
     }
-    // Each genesis transaction owns its account registration, float and exact bond.
-    // The test network publishes XOR in its preceding post-topology bootstrap.
+    // Only the accounts belong to signed genesis. One genesis input per
+    // citizen exceeds the FASTPQ input bound, while merging the bonds into
+    // one input exceeds the intrinsic delta limit. Each owner bonds after H5.
+    for key in citizens {
+        builder = builder.with_genesis_instruction(Register::account(Account::new(
+            AccountId::new(key.public_key().clone()),
+        )));
+    }
+    Ok(builder.with_genesis_post_bootstrap_isi(vec![
+        Register::account(Account::new(escrow.clone())).into(),
+        Mint::asset_quantity(
+            FEE_FLOAT,
+            AssetId::new(xor, AccountId::new(genesis.public_key().clone())),
+        )
+        .into(),
+    ]))
+}
+
+/// Complete the original beacon ceremony before the first ordinary funding
+/// transfer. Each distinct owner pays for and signs their own registration.
+fn seat_electorate<const N: usize>(
+    network: &Network,
+    runtime: &Runtime,
+    directory: &Path,
+    genesis: &KeyPair,
+    citizens: &[KeyPair; N],
+    escrow: &AccountId,
+) -> Result<DisposableGenesisDkgOutput> {
+    runtime.block_on(network.start_all())?;
+    runtime.block_on(network.ensure_blocks(1))?;
+    let dkg = provisioning::provision(network, runtime, directory, genesis)?;
+    eprintln!("N14_DKG validators=4");
+    let admin = network.client();
+    let asset = AssetId::new(
+        SumeragiNposParameters::default().xor_asset_definition_id,
+        ALICE_ID.clone(),
+    );
+    let bond = iroha_config::parameters::defaults::governance::citizenship_bond_amount();
+    // The fixture charges one unit per transaction and no variable fees.
+    let amount = bond.try_add(&Quantity::from(FEE_FLOAT + 1))?;
     for key in citizens {
         let owner = AccountId::new(key.public_key().clone());
-        builder = builder.with_genesis_post_bootstrap_isi(vec![
-            Register::account(Account::new(owner.clone())).into(),
-            Mint::asset_quantity(amount.clone(), AssetId::new(xor.clone(), owner.clone())).into(),
+        applied(
+            &admin,
+            Transfer::asset_quantity(asset.clone(), amount.clone(), owner.clone()).into(),
+        )?;
+        let client = network.peers()[0].client_for(&owner, key.private_key().clone());
+        applied(
+            &client,
             RegisterCitizen {
                 owner,
                 amount: bond.clone(),
             }
             .into(),
-        ]);
+        )?;
     }
-    Ok(builder)
+    bootstrap::governed::await_height_on_every_peer(network, tip(&admin)?)?;
+    verify_seating(network, citizens, escrow)?;
+    eprintln!("N14_ELECTORATE bonded={N} validators=4");
+    Ok(dkg)
 }
 
 fn write_client_config(
@@ -309,7 +358,7 @@ fn scoped_step(
 
 /// Independently replay each peer's native finality prefix from its signed genesis. The
 /// selection and result at the cut are public evidence. Vote subsets may differ among peers.
-fn retain_predecessor(network: &Network, height: u64) -> Result<()> {
+fn retain_predecessor(network: &Network, height: u64, cut: CampaignCut) -> Result<()> {
     use iroha_core::sumeragi::certified_chain::CertifiedPrefix;
     use iroha_data_model::block::{SharedSignedBlock, decode_framed_signed_block};
     let genesis = network.genesis().0;
@@ -360,20 +409,28 @@ fn retain_predecessor(network: &Network, height: u64) -> Result<()> {
             }
         }
     }
-    let (header, result, root) = agreed.ok_or_else(|| eyre!("no certified scoped cut"))?;
+    let (header, result, root) = agreed.ok_or_else(|| eyre!("no certified predecessor"))?;
     let evidence = norito::json!({
         "chain": (network.chain_id().to_string()), "network": (network.network_id().to_string()), "height": height,
         "header": header, "result_hex": result, "state_root_hex": root,
-        "selection": (SCOPED_SUCCESSOR.to_string()), "ordered_seats": (committee(network)?.iter().map(|s| s.public_key().to_string()).collect::<Vec<_>>()),
+        "selection": (selection_id(&network.peers()[0])?), "ordered_seats": (committee(network)?.iter().map(|s| s.public_key().to_string()).collect::<Vec<_>>()),
     });
     fs::write(
-        network.env_dir().join("scoped-predecessor.json"),
+        network.env_dir().join(match cut {
+            CampaignCut::CandidateKeyed => "keyed-predecessor.json",
+            CampaignCut::CertifiedScoped => "scoped-predecessor.json",
+        }),
         json::to_vec(&evidence)?,
     )?;
     Ok(())
 }
 
-fn advance_from_genesis(network: &Network, daemon: &Path, manifest: &Path) -> Result<()> {
+fn advance_from_genesis(
+    network: &Network,
+    daemon: &Path,
+    manifest: &Path,
+    cut: CampaignCut,
+) -> Result<iroha_data_model::runtime::definition::SelectionId> {
     let client = network.client();
     let all: Vec<_> = network.peers().iter().collect();
     applied(
@@ -387,7 +444,12 @@ fn advance_from_genesis(network: &Network, daemon: &Path, manifest: &Path) -> Re
         .into(),
     )?;
     apply_repair(network, &client)?;
+    eprintln!("N14_REPAIRED selection={}", selection_id(&all[0])?);
     let activation = schedule_activation(network, &client)?;
+    ensure!(
+        activation.successor == TIME_IRONWOOD_SELECTION,
+        "unexpected Time and Ironwood successor"
+    );
     attest_everywhere(network, &activation.change_set)?;
     reach(&client, activation.effective_height)?;
     wait_until(
@@ -400,6 +462,8 @@ fn advance_from_genesis(network: &Network, daemon: &Path, manifest: &Path) -> Re
         },
     )?;
     same_certified_block(network, activation.effective_height)?;
+    eprintln!("N14_TIME_IRONWOOD selection={TIME_IRONWOOD_SELECTION}");
+    let mut effective = activation.effective_height;
     for (name, expected) in [
         ("kernel-adoption", "kernel_adoption"),
         ("profile-cutover", "profile_cutover"),
@@ -411,25 +475,51 @@ fn advance_from_genesis(network: &Network, daemon: &Path, manifest: &Path) -> Re
         reach(&client, step.effective_height)?;
         activated_everywhere(&all, &step)?;
         same_certified_block(network, step.effective_height)?;
+        effective = step.effective_height;
+        eprintln!(
+            "N14_KEYED step={name} height={effective} selection={}",
+            step.successor
+        );
     }
-    let step = scoped_step(
-        network,
-        deployment::digest(daemon)?,
-        deployment::digest(manifest)?,
-    )?;
-    ensure!(
-        step.drafted.predecessor == KEYED_PREDECESSOR && step.drafted.successor == SCOPED_SUCCESSOR,
-        "scoped draft uses unexpected selection"
-    );
-    applied(&client, step.instruction.clone())?;
-    attest_everywhere(network, &step.change_set)?;
-    reach(&client, step.effective_height)?;
-    activated_everywhere(&all, &step)?;
-    same_certified_block(network, step.effective_height)?;
+    let predecessor = match cut {
+        CampaignCut::CandidateKeyed => {
+            let id = selection(&all[0])?.id()?;
+            // Mirrors runtime::catalog::tests::CANDIDATE_KEYED. The read-scope
+            // certificate is pinned to another pair and cannot be used here.
+            ensure!(
+                id.to_string()
+                    == "1dc0a1e04d9b646901874a4ccbd8135ffccba9e83f0c1fa6e2678d3fe6701a23"
+                    && id != KEYED_PREDECESSOR
+                    && id != SCOPED_SUCCESSOR,
+                "unexpected candidate keyed selection"
+            );
+            id
+        }
+        CampaignCut::CertifiedScoped => {
+            let step = scoped_step(
+                network,
+                deployment::digest(daemon)?,
+                deployment::digest(manifest)?,
+            )?;
+            ensure!(
+                step.drafted.predecessor == KEYED_PREDECESSOR
+                    && step.drafted.successor == SCOPED_SUCCESSOR,
+                "scoped draft uses unexpected selection"
+            );
+            applied(&client, step.instruction.clone())?;
+            attest_everywhere(network, &step.change_set)?;
+            reach(&client, step.effective_height)?;
+            activated_everywhere(&all, &step)?;
+            same_certified_block(network, step.effective_height)?;
+            effective = step.effective_height;
+            SCOPED_SUCCESSOR
+        }
+    };
     for peer in all {
         ensure!(
-            selection(peer)?.commitment_profile == profile_id(),
-            "scoped cut lost keyed State"
+            selection(peer)?.commitment_profile == profile_id()
+                && selection(peer)?.id()? == predecessor,
+            "wrong keyed State predecessor"
         );
         let listed: Vec<String> = json::from_value(upgrades(peer)?["committee"].clone())?;
         ensure!(
@@ -438,19 +528,19 @@ fn advance_from_genesis(network: &Network, daemon: &Path, manifest: &Path) -> Re
                     .iter()
                     .map(|seat| seat.public_key().to_string())
                     .collect::<Vec<_>>(),
-            "scoped cut serves a different ordered roster"
+            "keyed cut serves a different ordered roster"
         );
     }
     // An unmodified daemon cannot replay a local identity certificate from genesis. Let every
-    // peer persist a scoped snapshot, then leave one certified ordinary block above the snapshots.
+    // peer persist a keyed snapshot, then leave one certified ordinary block above the snapshots.
     wait_until(
-        "scoped snapshot on all four seats",
+        "keyed snapshot on all four seats",
         Duration::from_secs(300),
         || {
             for peer in network.peers() {
                 if !snapshot_heights(peer)?
                     .iter()
-                    .any(|height| *height >= step.effective_height)
+                    .any(|height| *height >= effective)
                 {
                     tick(&client)?;
                     return Ok(false);
@@ -464,7 +554,7 @@ fn advance_from_genesis(network: &Network, daemon: &Path, manifest: &Path) -> Re
         .ok_or_else(|| eyre!("height overflow"))?;
     reach(&client, height)?;
     wait_until(
-        "last stable scoped block on every peer",
+        "last stable keyed block on every peer",
         Duration::from_secs(120),
         || {
             Ok(network
@@ -473,7 +563,8 @@ fn advance_from_genesis(network: &Network, daemon: &Path, manifest: &Path) -> Re
                 .all(|peer| tip(&peer.client()).is_ok_and(|h| h == height)))
         },
     )?;
-    retain_predecessor(network, height)
+    retain_predecessor(network, height, cut)?;
+    Ok(predecessor)
 }
 
 fn dkg_genesis_owner() -> Result<KeyPair> {
@@ -488,6 +579,10 @@ pub(super) fn predecessor() -> Result<Fixture> {
 
 /// The independent narrow-majority control provisions a larger disjoint Confirmation pool.
 pub(super) fn predecessor_with_citizens<const N: usize>(epoch: u64) -> Result<Fixture> {
+    campaign::<N>(epoch, CampaignCut::CertifiedScoped)
+}
+
+fn campaign<const N: usize>(epoch: u64, cut: CampaignCut) -> Result<Fixture> {
     ensure!(
         matches!((N, epoch), (16, 8 | 3600) | (32, 8)),
         "unexpected campaign citizen or epoch profile"
@@ -511,6 +606,7 @@ pub(super) fn predecessor_with_citizens<const N: usize>(epoch: u64) -> Result<Fi
             "invalid {variable}"
         );
     }
+    let _descriptors = iroha_test_network::reserve_disposable_ceremony_descriptors()?;
     iroha_test_network::init_instruction_registry();
     let citizens: [KeyPair; N] = std::array::from_fn(|_| KeyPair::random());
     let escrow = AccountId::new(KeyPair::random().public_key().clone());
@@ -535,13 +631,20 @@ pub(super) fn predecessor_with_citizens<const N: usize>(epoch: u64) -> Result<Fi
         "carrier.client.toml",
         &iroha_test_samples::ALICE_KEYPAIR,
     )?;
+    eprintln!("N14_GENESIS citizens={N} validators=4");
     let (release, daemon, source_manifest) = deployment::build(&network)?;
-    runtime.block_on(network.start_all())?;
-    runtime.block_on(network.ensure_blocks(1))?;
-    verify_seating(&network, &citizens, &escrow)?;
-    let dkg = provisioning::provision(&network, &runtime, private.path(), &genesis)?;
-    advance_from_genesis(&network, &daemon, &source_manifest)?;
+    eprintln!("N14_DAEMONS ordinary_and_fixture=true");
+    let dkg = seat_electorate(
+        &network,
+        &runtime,
+        private.path(),
+        &genesis,
+        &citizens,
+        &escrow,
+    )?;
+    let predecessor = advance_from_genesis(&network, &daemon, &source_manifest, cut)?;
     Ok(Fixture {
+        predecessor,
         network,
         runtime,
         citizens: configs.path().to_owned(),
@@ -555,6 +658,45 @@ pub(super) fn predecessor_with_citizens<const N: usize>(epoch: u64) -> Result<Fi
 }
 
 #[test]
+fn signed_genesis_fits_the_input_limit_for_both_electorates() -> Result<()> {
+    fn check<const N: usize>() -> Result<()> {
+        let citizens = std::array::from_fn::<_, N, _>(|_| KeyPair::random());
+        let escrow = AccountId::new(KeyPair::random().public_key().clone());
+        let (network, _runtime) =
+            builder(&citizens, &dkg_genesis_owner()?, &escrow, 8)?.build_blocking();
+        // Signing enforces the FASTPQ input bound before a daemon starts.
+        network.native_genesis_provisioning_bundle()?;
+        ensure!(network.validators().len() == 4, "wrong campaign committee");
+        Ok(())
+    }
+    iroha_test_network::init_instruction_registry();
+    check::<CITIZENS>()?;
+    check::<32>()
+}
+
+#[test]
+#[ignore = "four real local validators and native DKG workers"]
+fn four_validators_verify_the_bonded_electorate_before_bootstrap() -> Result<()> {
+    let _descriptors = iroha_test_network::reserve_disposable_ceremony_descriptors()?;
+    iroha_test_network::init_instruction_registry();
+    let citizens: [KeyPair; CITIZENS] = std::array::from_fn(|_| KeyPair::random());
+    let escrow = AccountId::new(KeyPair::random().public_key().clone());
+    let genesis = dkg_genesis_owner()?;
+    let (network, runtime) = builder(&citizens, &genesis, &escrow, 8)?.build_blocking();
+    let private = PrivateDirectory::open_or_create(network.env_dir().join("parliament-private"))?;
+    let _dkg = seat_electorate(
+        &network,
+        &runtime,
+        private.path(),
+        &genesis,
+        &citizens,
+        &escrow,
+    )?;
+    runtime.block_on(network.shutdown());
+    Ok(())
+}
+
+#[test]
 fn generated_genesis_owner_is_accepted_by_native_dkg() -> Result<()> {
     let owner = dkg_genesis_owner()?;
     let identity = provisioning::require_genesis_owner(owner.public_key(), &owner)?;
@@ -564,7 +706,7 @@ fn generated_genesis_owner_is_accepted_by_native_dkg() -> Result<()> {
 
 #[test]
 #[ignore = "requires real loopback and campaign daemons"]
-fn four_seats_certify_the_scoped_predecessor_with_sixteen_genesis_citizens() -> Result<()> {
+fn four_seats_certify_the_scoped_predecessor_with_sixteen_bonded_citizens() -> Result<()> {
     let fixture = predecessor()?;
     fixture.runtime.block_on(fixture.network.shutdown());
     Ok(())

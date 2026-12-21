@@ -244,9 +244,9 @@ It never writes Kura. Keep all originals and verify the resulting archive
 against the independently selected height, block hash and result.
 
 ```sh
-cargo run --locked -p iroha_adoption_import --bin taira-proof-export -- \
+cargo run --locked -p iroha_adoption_import --features adoption-tools --bin taira-proof-export -- \
   "$NEW_DIR" "$ORIGINAL_PROOFS" 1 "$LAST_PREDECESSOR"
-cargo run --locked -p iroha_adoption_import --bin taira-verify-history -- \
+cargo run --locked -p iroha_adoption_import --features adoption-tools --bin taira-verify-history -- \
   "$NEW_DIR" "$LAST_PREDECESSOR" "$BLOCK_HASH_HEX" "$EXECUTION_RESULT_HEX"
 ```
 
@@ -295,7 +295,7 @@ evidence. The importer below checks the resulting fixed commitments independentl
 and does not perform the genesis-to-tip quorum walk.
 
 ```sh
-cargo run --locked -p iroha_adoption_import --bin taira-replay-parliament -- \
+cargo run --locked -p iroha_adoption_import --features adoption-tools --bin taira-replay-parliament -- \
   "$EVIDENCE" "$TIP_DIRECTORY"
 python3.11 -IB scripts/taira_parliament_archive/check_import.py \
   "$CARGO_TARGET_DIR/debug/taira-replay-parliament" "$EVIDENCE" "$TIP_DIRECTORY"
@@ -613,8 +613,8 @@ receipt. Preserve the original approval and position for recovery.
 
 Keep the [historical Taira transition](../../specs/runtime/taira_keyed_state_v1.md)
 separate. The [account ID cutover](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
-direction of 16 December preserves the original Taira genesis, NPoS elections,
-the entire ledger and signatures. The [release catalog](../../specs/runtime_baseline_catalog.json)
+permits a new signed testnet on confirmed incompatibility. Original
+transactions remain evidence under their prior NetworkId. The [release catalog](../../specs/runtime_baseline_catalog.json)
 added `world.account_controllers` and changed `iroha.baseline` and `abi.v1`,
 moving the baseline selection from `56c23286…` to `618f1b7d…`. Core derives
 the repair, Time and Ironwood selections from that baseline. The 15 December
@@ -623,10 +623,9 @@ checks consequently reconstructed `4af02819…` for the reviewed predecessor
 Both mismatches reproduced with the 14 December test binary.
 
 Keep the historical pins unchanged. Verify the predecessor with its
-original definitions. Require a governed successor for every affected
-definition, a complete restore, independent read-back, application reconciliation
-and a rollback and restart rehearsal before switching. The disposable
-Stock network cannot qualify this transition.
+original definitions. Continuing that network requires a governed successor
+for every affected definition and a complete restore with independent read-back.
+The disposable Stock network cannot qualify this transition.
 
 The witness process needs only its separate key and local public exports.
 It replays the signed prefix through the requested block, checks its own

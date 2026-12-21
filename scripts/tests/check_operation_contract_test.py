@@ -28,7 +28,6 @@ COPIED = (
     checker.SPEC,
     checker.RESOURCE_CONTRACT,
     checker.DISPATCH_SOURCE,
-    checker.CLIENT_SOURCE,
     "crates/iroha_data_model/src/transaction/signed_attachments.rs",
     "crates/iroha_data_model/src/parameter/system.rs",
 )
@@ -198,6 +197,14 @@ class Mutations(unittest.TestCase):
 
         self.contract(change)
         self.assert_problem("the trace implies AuthorizationDenied at stage `submit`")
+
+    def test_dispatch_limit_follows_shared_owner(self) -> None:
+        self.tree.replace(
+            checker.DISPATCH_SOURCE,
+            "TRANSACTION_SUBMISSION_RESPONSE_MAX_BYTES: usize = 64 * 1024;",
+            "TRANSACTION_SUBMISSION_RESPONSE_MAX_BYTES: usize = 32 * 1024;",
+        )
+        self.assert_problem("max_response_bytes differs")
 
     def test_outcome_unknown_evidence_must_equal_the_client(self) -> None:
         def change(contract):

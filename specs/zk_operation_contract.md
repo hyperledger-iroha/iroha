@@ -286,7 +286,7 @@ dispatch from the HTTP status, the canonical error envelope and the
 | `ambiguous` | Everything else, including every outcome-unknown claim. | `dispatch_ambiguous` |
 
 The validated rows are `DEFINITE_DISPATCH_ROWS`
-(`crates/iroha/src/client/transaction_dispatch_error.rs`), published as data in
+(`crates/iroha_payment/src/transaction_dispatch_error.rs`), published as data in
 `dispatch_classification.definite_rows` of `contract.json` together with the
 outcome-unknown evidence, the acknowledged statuses and the response bound.
 Every family adopts that table unchanged. The guards of the reducer decide the
@@ -342,7 +342,7 @@ Each rule is exercised by at least one scenario fixture.
 ## 12. Open
 
 - TODO(S1-A2): the transport-free core crate with these types, the
-  single-operation reducer moved from `crates/iroha/src/workflow`, the canonical
+  single-operation reducer moved from `crates/iroha_payment/src/workflow`, the canonical
   artifact encodings and `vectors.json`.
 - TODO(S1-A3): the Rust `execute_operation`, the advanced calls, external and
   multisignature signing, and a runner that executes these scenarios.

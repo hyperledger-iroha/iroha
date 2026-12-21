@@ -7,14 +7,14 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering},
 };
 
 use iroha_data_model::{NetworkId, governance::types::BodyInstanceId};
 use norito::json::JsonSerialize;
 
 use super::{
-    arena::{Arena, HEAP_BYTES},
+    arena::{Arena, HEAP_BYTES, MIN_BLOCK},
     budget::{Budget, Charge},
     fatal, hook_scope, native,
     verify::{self, Outcome},
@@ -23,6 +23,22 @@ use super::{
 static ARENA: AtomicPtr<Arena> = AtomicPtr::new(ptr::null_mut());
 static INVOKED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+static MAX_BLOCK_END: AtomicUsize = AtomicUsize::new(0);
+
+// Arena starts at the base of the fixed control partition. Count the entire
+// buddy block, including alignment and unused tail. Report only relative ends.
+fn block_end(mapping: usize, address: usize, layout: Layout) -> Option<usize> {
+    let start = address.checked_sub(mapping.checked_add(native::CONTROL_BYTES)?)?;
+    let block = layout
+        .size()
+        .max(layout.align())
+        .max(MIN_BLOCK)
+        .checked_next_power_of_two()?;
+    start
+        .checked_add(block)
+        .filter(|end| *end <= HEAP_BYTES && start.is_multiple_of(block))
+}
 
 struct Routed;
 
@@ -40,6 +56,10 @@ unsafe impl GlobalAlloc for Routed {
             if pointer.is_null() {
                 fatal::exhausted();
             }
+            let Some(end) = block_end(arena.addr(), pointer.addr(), layout) else {
+                unsafe { libc::_exit(74) };
+            };
+            MAX_BLOCK_END.fetch_max(end, Ordering::Relaxed);
             pointer
         } else {
             unsafe { System.alloc(layout) }
@@ -101,6 +121,8 @@ struct Request {
 #[derive(Debug, JsonSerialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Report {
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub cold_verification_ns: Option<u64>,
     pub outcome: &'static str,
     pub verifier_stage: &'static str,
     pub charged_units: u64,
@@ -116,6 +138,7 @@ pub struct Report {
     pub workspace_reserved_bytes: usize,
     pub heap_limit_bytes: usize,
     pub arena_peak_block_bytes: usize,
+    pub arena_max_block_end: usize,
     pub arena_peak_requested_bytes: usize,
     pub arena_live_exit_block_bytes: usize,
     pub arena_live_exit_requested_bytes: usize,
@@ -195,6 +218,7 @@ pub fn run(options: Options<'_>) -> Result<(Report, i32), native::NativeError> {
     let result = unsafe { (*request).result };
     Ok((
         Report {
+            cold_verification_ns: None,
             outcome: result.outcome.label,
             verifier_stage: result.outcome.stage,
             charged_units: result.charge.units,
@@ -210,6 +234,7 @@ pub fn run(options: Options<'_>) -> Result<(Report, i32), native::NativeError> {
             workspace_reserved_bytes: total,
             heap_limit_bytes: options.heap_limit,
             arena_peak_block_bytes: stats.peak_blocks,
+            arena_max_block_end: MAX_BLOCK_END.load(Ordering::Relaxed),
             arena_peak_requested_bytes: stats.peak_requested,
             arena_live_exit_block_bytes: stats.live_blocks,
             arena_live_exit_requested_bytes: stats.live_requested,
@@ -280,6 +305,22 @@ fn execute(request: &Request) -> ResultState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occupied_prefix_includes_alignment_rounding_and_holes() {
+        let base = 4096;
+        let heap = base + native::CONTROL_BYTES;
+        let small = Layout::new::<u8>();
+        let aligned = Layout::from_size_align(1, 1024).unwrap();
+        let wide = Layout::from_size_align(1025, 1).unwrap();
+        assert_eq!(block_end(base, heap, small), Some(MIN_BLOCK));
+        assert_eq!(block_end(base, heap + 4096, aligned), Some(5120));
+        assert_eq!(block_end(base, heap + 4096, wide), Some(6144));
+        assert_eq!(block_end(base, heap + 64, aligned), None);
+        assert_eq!(block_end(base, heap - 1, small), None);
+        assert_eq!(block_end(base, heap + HEAP_BYTES, small), None);
+        assert_eq!(block_end(usize::MAX, heap, small), None);
+    }
 
     #[test]
     fn fatal_page_is_part_of_checked_workspace_sum() {

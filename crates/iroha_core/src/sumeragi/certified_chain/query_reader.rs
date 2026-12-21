@@ -14,9 +14,16 @@ mod retention_tests;
 /// same finite frame pool; their complete source-dependent high water is not
 /// established by this helper. Malformed leaf extents can also refuse locally.
 pub fn native_finality_source_control_bytes() -> Option<usize> {
+    use crate::sumeragi::{
+        durable_qc_codec::MAX_QC_METADATA_BYTES, durable_record_codec::MAX_HEADER_METADATA_BYTES,
+    };
     use iroha_allocation::{ChargedBuffer, ChargedShared};
-    let certificate = (iroha_sumeragi::pacemaker::FRAME_OVERHEAD as usize)
-        .checked_mul(2)?
+    // The header and CommitQC each retain one canonical metadata frame. The
+    // transport envelope includes a complete availability table, which is a
+    // separate, single leaf here. Use the same field bounds as the readers.
+    let certificate = MAX_HEADER_METADATA_BYTES
+        .checked_add(MAX_QC_METADATA_BYTES)?
+        .checked_add(norito::core::Header::SIZE.checked_mul(2)?)?
         .checked_add(iroha_data_model::sumeragi_finality::MAX_RESULT_PREIMAGE_BYTES)?
         .checked_add(iroha_sumeragi::availability::MAX_AVAILABILITY_FRAME_BYTES)?
         .checked_add(128)?
@@ -807,6 +814,12 @@ pub(super) fn capture_payload_with(
     encode: impl Fn(&mut dyn std::io::Write) -> Result<(), norito::Error>,
 ) -> Result<iroha_sumeragi::availability::PayloadBytes, ExecutionAttemptError<ChainReadError>> {
     use crate::sumeragi::driver::payload_build::{PayloadBuild, PayloadBuildError};
+    // PayloadBytes cannot retain more than the signed availability domain.
+    // Reject before allocating its writer, including on a malformed source.
+    let maximum = maximum.min(
+        usize::try_from(iroha_sumeragi::availability::MAX_DA_PAYLOAD_SIZE_BYTES)
+            .expect("availability payload bound fits usize"),
+    );
     let build = PayloadBuild::new(encode, budget.clone(), maximum.min(MAX_PROPOSAL_BYTES));
     build
         .finish(|_| Ok(length), |encode, writer| encode(writer))
@@ -819,7 +832,7 @@ pub(super) fn capture_payload_with(
                 PayloadBuildError::TooLarge | PayloadBuildError::Poisoned => {
                     ChainReadError::Malformed {
                         height,
-                        reason: "original payload exceeds its enclosing native frame".into(),
+                        reason: "original payload exceeds its enclosing frame or signed availability limit".into(),
                     }
                     .into()
                 }

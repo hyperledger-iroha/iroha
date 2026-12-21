@@ -326,6 +326,56 @@ def test_core_recovery_root_scope_does_not_admit_unreviewed_module_neighbors(
         "the audited source roots: unreviewed.rs"
     ]
 
+
+def test_paid_push_replay_seals_only_the_imported_core_fixtures(tmp_path: Path) -> None:
+    module = load_guard_module()
+    owner = tmp_path / "crates/iroha_torii/src/push/tests/paid_recovery.rs"
+    owner.parent.mkdir(parents=True)
+    relative = "../../../../iroha_core/tests/sumeragi_driver_replay"
+    imports = (
+        f'#[path = "{relative}/joined.rs"] mod joined;\n'
+        f'#[path = "{relative}/publication.rs"] mod publication;\n'
+    )
+    owner.write_text(imports, encoding="utf-8")
+    fixtures = tmp_path / "crates/iroha_core/tests/sumeragi_driver_replay"
+    fixtures.mkdir(parents=True)
+    joined = fixtures / "joined.rs"
+    publication = fixtures / "publication.rs"
+    joined.write_text("fn replay() {}\n", encoding="utf-8")
+    publication.write_text(
+        "fn publish() { std::thread::scope(|s| { s.spawn(|| {}); }); }\n",
+        encoding="utf-8",
+    )
+
+    sources, failures = module.torii_rust_source_closure(tmp_path)
+    assert failures == []
+    assert {joined.resolve(), publication.resolve()} <= {p.resolve() for p in sources}
+    records, _, counts = module.torii_boundary_inventory(tmp_path)
+    assert counts["task_spawn"] == 1
+    for fixture in (joined, publication):
+        original = fixture.read_text(encoding="utf-8")
+        fixture.write_text(original + "fn changed_replay() {}\n", encoding="utf-8")
+        observed = module.torii_boundary_inventory(tmp_path)
+        assert observed[2] == counts
+        errors = module.closed_torii_boundary_inventory_failures(
+            tmp_path, records, observed_inventory=observed,
+        )
+        assert any("source inventory drifted" in error for error in errors), errors
+        fixture.write_text(original, encoding="utf-8")
+
+    sibling = fixtures / "other.rs"
+    sibling.write_text("fn other() {}\n", encoding="utf-8")
+    owner.write_text(
+        imports + f'#[path = "{relative}/other.rs"] mod other;\n', encoding="utf-8",
+    )
+    sources, failures = module.torii_rust_source_closure(tmp_path)
+    assert sibling.resolve() not in {p.resolve() for p in sources}
+    assert failures == [
+        "crates/iroha_torii/src/push/tests/paid_recovery.rs:3: #[path] source path "
+        f"escapes the audited source roots: {relative}/other.rs"
+    ]
+
+
 def test_shared_signer_fixture_is_an_exact_audited_source(tmp_path: Path) -> None:
     module = load_guard_module()
     relative = (

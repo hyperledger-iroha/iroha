@@ -71,12 +71,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         fi; \
         if [ "${CONFIG_PROFILE}" = "taira" ]; then \
             set -- cargo ${CARGOFLAGS} build --locked --profile "${PROFILE}" --features "${FEATURES}" \
-                --features "iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint" \
+                --features "iroha_torii/taira-connect-bin,iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint" \
                 -p irohad -p iroha_cli -p sorafs_node -p iroha_kagami -p iroha_torii; \
         else \
             set -- cargo ${CARGOFLAGS} build --locked --profile "${PROFILE}" --features "${FEATURES}"; \
         fi; \
         for bin in ${build_bins}; do \
+            case "${bin}" in \
+                iroha3d_pq) set -- "$@" --features irohad/pq-launcher-bin ;; \
+                iroha-stock) set -- "$@" --features iroha_cli/stock-operator-bin ;; \
+            esac; \
             set -- "$@" --bin "${bin}"; \
         done; \
         if [ -n "${CARGO_BUILD_JOBS}" ]; then export CARGO_BUILD_JOBS; else unset CARGO_BUILD_JOBS; fi; \

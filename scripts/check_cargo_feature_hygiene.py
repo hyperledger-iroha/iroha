@@ -135,7 +135,7 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
  "json": ("iroha_crypto/json", "iroha_primitives/json"),
  "sm": ("iroha_config/sm", "iroha_crypto/sm", "iroha_data_model/sm"),
  "telemetry": (),
- "simd": ("iroha_primitives/simd-accel", "iroha_core_privacy/simd"),
+ "simd": ("iroha_primitives/simd-accel", "iroha_core_privacy/simd", "iroha_parliament_ballot/accel"),
  "zk-ipa-native": (),
  "zk-preverify": ("iroha_core_zk/zk-preverify",)},
     "iroha_core_zk": {
@@ -166,6 +166,7 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
         "app_api_https": (),
         "app_api_wss": ("dep:tokio-tungstenite",),
         "connect": (),
+        "taira-connect-bin": ("connect",),
         "telemetry": (
             "iroha_telemetry",
             "iroha_core/telemetry",
@@ -337,6 +338,7 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
             "dag-recovery-verify",
             "expensive-telemetry"),
  "external-software-signer-bin": ("daemon",),
+ "pq-launcher-bin": ("daemon",),
  "dev-tools": ("daemon", "irohad_lib/dev-tools"),
  "accel-metal": ("fastpq-gpu", "irohad_lib/accel-metal"),
  "accel-cuda": ("fastpq-gpu", "irohad_lib/accel-cuda"),
@@ -357,6 +359,7 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
  "profiling-endpoint": ("irohad_lib/profiling-endpoint",)},
     "iroha_cli": {"default": ("cli", "bridge", "offline-visual-codecs"),
  "cli": (),
+ "stock-operator-bin": ("cli",),
  "bridge": ("iroha_cli_lib/bridge",),
  "offline-visual-codecs": ("iroha_cli_lib/offline-visual-codecs",),
  "dev-tools": ("cli",),
@@ -475,6 +478,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
         "iso-native-payment-verifier",
         "mutation-testing",
         "profiling",
+        "taira-connect-bin",
         "test-fixtures",
         "test-network-private-settlement-route-control",
         "ws_integration_tests",
@@ -522,8 +526,8 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
     "iroha_kagami": ("dev-tools",),
     "iroha_zkp_halo2": ("bench", "schema-structural"),
 
-    "irohad": ("accel-cuda", "accel-metal", "beep", "dev-telemetry", "dev-tools", "external-software-signer-bin", "fastpq-gpu", "profiling-endpoint", "sm-ffi-openssl", "telegram-alerts", "test-network-disposable-broker", "test-network-parliament-signers", "test-network-private-settlement-route-control"),
-    "iroha_cli": ("cli_integration_harness", "dev-tools"),
+    "irohad": ("accel-cuda", "accel-metal", "beep", "dev-telemetry", "dev-tools", "external-software-signer-bin", "fastpq-gpu", "pq-launcher-bin", "profiling-endpoint", "sm-ffi-openssl", "telegram-alerts", "test-network-disposable-broker", "test-network-parliament-signers", "test-network-private-settlement-route-control"),
+    "iroha_cli": ("cli_integration_harness", "dev-tools", "stock-operator-bin"),
     "iroha_core_privacy": ("fastpq-replay-measurement", "privacy-release-evidence", "test-utils"),
     "iroha_core_timed_ovn": ("test-utils",),
 }

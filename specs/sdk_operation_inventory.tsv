@@ -579,6 +579,7 @@ private_settlement.phase.certificates_get	GET	/v1/nexus/private-settlements/legs
 private_settlement.phase.commit_vote	POST	/v1/nexus/private-settlements/phases/commit-votes	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true
 private_settlement.phase.prepare_vote	POST	/v1/nexus/private-settlements/phases/prepare-votes	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true
 private_settlement.test_network.state_commitment	GET	/v1/nexus/private-settlements/test-network/state-commitment	diagnostic	identity_bound_signature	validator_roster_member	read	http	feature(test-network-private-settlement-route-control)	false	false	false	true
+private_settlement.test_network.transparent_balance_commitment	POST	/v1/nexus/private-settlements/test-network/transparent-balance-commitment	diagnostic	identity_bound_signature	validator_roster_member	read	http	feature(test-network-private-settlement-route-control)	false	false	false	true
 private_swap.availability.share	POST	/v1/nexus/private-swaps/availability-shares	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true
 private_swap.bundle	POST	/v1/nexus/private-swaps/bundle	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 private_swap.phase.commit_vote	POST	/v1/nexus/private-swaps/commit-votes	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true

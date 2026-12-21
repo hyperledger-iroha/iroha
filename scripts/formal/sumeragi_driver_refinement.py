@@ -229,6 +229,8 @@ _WORKER_NEW = """fn new(driver: Driver<N, R, B, K, C, E>, config: DriverConfig, 
 _WIRING = {
     "restartReplayRange": (f"{NODE}/node.rs", None, "fn prepare_with_checkpoint_writer_inner("),
     "restartReplayState": (f"{NODE}/node.rs", None, "fn prepare_restored("),
+    # An isolated replay must retain the copied lane root and a certified successor.
+    "restartArchivedSuffix": (f"{NODE}/node.rs", "IsolatedSource", "fn admits_archived_suffix("),
     "restartCurrentIdentity": (f"{NODE}/node.rs", None, "fn restored_current_identity("),
     "restartTairaIdentity": (f"{NODE}/node.rs", None, "fn restored_taira_identity("),
     "restartReplayWorker": (REPLAY, "impl Worker<'_>", "fn replay_with_encoder("),

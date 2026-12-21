@@ -242,7 +242,8 @@ def originalWithdrawal (s : State) (l : Ledger) (x : FinalizeRequest) : Except E
       s.evidence s.accountHash ⟨k,v.activation⟩))
   check (first >= v.activation) .malformed
   check (!(← s.sccp.blocked ⟨k,v.activation⟩ (some (first,u.slashThrough))))
-  -- The preflight borrows the same original row before taking its owned copy.
+  -- The preflight and transfer borrow the same original request. Only a
+  -- successful transfer publishes the filtered pending map via storeShare.
   let sh ← shareAt s x.key
   let u ← get (sh.pending.lookup x.id)
   check (canonicalPending x.id u)
@@ -302,7 +303,6 @@ isi "iroha.instruction.v1::staking::FinalizePublicLaneUnbond" where
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(in crate::smartcontracts::isi) fn operator_refund(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn unbond_liability_release_height(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::pub(crate) fn ensure_canonical_pending_unbond(",
-    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn persist_share(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn prune_zero_custody_exited_validators(",
     "crates/iroha_core/src/smartcontracts/isi/staking_effects.rs::pub(super) fn verify_transfer_plan(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_staking_unbond_transfer(",

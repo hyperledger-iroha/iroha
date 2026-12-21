@@ -27,10 +27,11 @@ controller and payload separately. Public reset also binds the compiled CLI
 revision to the signed release. A new controller signature cannot bless a
 different release's CLI.
 
-For the [account ID cutover](../account_id_commitment.md#92-owner-decision-and-taira),
-preserve the incumbent history as evidence and use a fresh signed genesis.
-Check the live network identity before applying the authorization. Never
-repeat a completed reset.
+For [Taira](../account_id_commitment.md#92-owner-decision-and-taira),
+[`make deploy-taira`](../../docs/source/taira_release.md#deploy-taira) preserves
+compatible networks. Matching native evidence from all four validators starts
+a signed replacement on incompatibility. The reset retains the old ledger for
+BPNG transaction recovery. An inconclusive check leaves the network untouched.
 
 ## 1. Deployment policy and optional fault diagnostics
 

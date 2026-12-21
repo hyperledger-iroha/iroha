@@ -76,6 +76,7 @@ class ShippingCodegenEvidenceTests(unittest.TestCase):
         for name, feature in (("iroha3d_taira", "profiling-endpoint"),
                               ("iroha3d_taira", "telegram-alerts"),
                               ("sorafs_external_software_signer", "external-software-signer-bin"),
+                              ("iroha-taira-connect", "taira-connect-bin"),
                               ("iroha-taira-connect", "zk-proof-tags")):
             events = self.events()
             event = next(event for event in events if event["target"]["name"] == name)

@@ -1734,6 +1734,8 @@ impl QueryFanoutMemoryReservation {
         // Shared reclaims its original allocation, then drops this layout charge,
         // and only then destroys the semaphore permit on its native stack. An Arc
         // containing the permit would refund before its enclosing control freed.
+        #[cfg(test)]
+        query_memory_reclamation_tests::before_permit_allocation();
         let permit = match AdmittedFanoutPermit::try_new(charge, permit) {
             Ok(permit) => permit,
             Err((charge, permit, _)) => {

@@ -7,6 +7,7 @@ on:
     paths:
       - "crates/iroha_fs/**"
       - "crates/iroha/**"
+      - "crates/iroha_payment/**"
       - "crates/iroha_release_bundle/**"
       - "crates/iroha_test_network/**"
       - "integration_tests/**"
@@ -498,16 +499,18 @@ jobs:
         # reconstruction alone cannot establish a process restart.
         run: |
           set -euo pipefail
-          cargo test --locked -p iroha --lib -- workflow:: config::private_key_file::tests:: \
-            --test-threads=1 --format=pretty --color=never 2>&1 | tee target/platform-workflow/sdk.log
+          cargo test --locked -p iroha --lib -- config::private_key_file::tests:: \
+            --test-threads=1 --format=pretty --color=never 2>&1 | tee target/platform-workflow/iroha.log
+          cargo test --locked -p iroha_payment --lib -- workflow:: \
+            --test-threads=1 --format=pretty --color=never 2>&1 | tee target/platform-workflow/iroha_payment.log
           python - <<'PYTHON'
           from pathlib import Path
           import sys
-          from scripts.windows_native_consumers import sdk_suite, verify_result
+          from scripts.windows_native_consumers import sdk_suites, verify_result
 
-          suite = sdk_suite(windows=sys.platform == "win32")
-          log = Path("target/platform-workflow/sdk.log")
-          verify_result(suite, log.read_text(encoding="utf-8", errors="replace"))
+          for suite in sdk_suites(windows=sys.platform == "win32"):
+              log = Path("target/platform-workflow") / f"{suite.package}.log"
+              verify_result(suite, log.read_text(encoding="utf-8", errors="replace"))
           PYTHON
       - name: Retain actual SDK runtime results
         if: always()

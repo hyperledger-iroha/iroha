@@ -34,7 +34,7 @@ select the execution, authorize a key transition or supply a trusted tip.
 
 ## Launch a native ML-DSA-65 validator
 
-Build `cargo build --locked --release -p irohad --bin iroha3d_pq` using
+Build `cargo build --locked --release -p irohad --features pq-launcher-bin --bin iroha3d_pq` using
 the normal release process. Run all commands for a validator from the same
 owner-controlled working directory on durable local storage. Use a different
 directory and operating-system account for each validator. The daemon uses
@@ -53,7 +53,10 @@ the usual reviewed release inputs. A minimal selection including both is
 
 The prebuilt directory and its authenticated provenance must match that
 inventory exactly. Map `iroha3d_pq` to `irohad` and `iroha-stock` to
-`iroha_cli`. The default inventory and aggregate release pipeline omit both.
+`iroha_cli`. Build those targets with `irohad/pq-launcher-bin` and
+`iroha_cli/stock-operator-bin`, respectively. The image builder requires
+the corresponding feature in the prebuilt provenance for each selected target.
+The default inventory and aggregate release pipeline omit both.
 The image starts `iroha3d` by default. Select `iroha3d_pq` or `iroha-stock`
 explicitly as the container command.
 
@@ -200,7 +203,7 @@ hashes and execution results independently from the reviewed transition.
 The output must be a new file outside live storage.
 
 ```sh
-cargo run --locked -p iroha_adoption_import --bin taira-verify-history -- \
+cargo run --locked -p iroha_adoption_import --features adoption-tools --bin taira-verify-history -- \
   "$ARCHIVE_DIR" "$A" "$A_BLOCK_HEX" "$A_RESULT_HEX" \
   --encoding-boundary "$F" "$F_BLOCK_HEX" "$CURRENT_DIR" \
   "$FIRST_CURRENT_BLOCK_HEX" "$FIRST_CURRENT_RESULT_HEX" "$NEW_PIN_FILE"

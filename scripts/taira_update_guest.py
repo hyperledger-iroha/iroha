@@ -14,6 +14,7 @@ that receipt because atomic restoration can change the original config inode.
 """
 import ast
 import base64
+import binascii
 import contextlib
 import hashlib
 import json
@@ -23,6 +24,7 @@ import re
 from pathlib import Path
 import stat
 import subprocess
+import tempfile
 import time
 
 # One isolated remote process serves one explicit deployment and operation.
@@ -40,6 +42,11 @@ COHORT_REMAINING_ACTIONS = ('observe_cohort', 'verify_strict_restore',
 FAILED_START_RECORDS = ('intent.json', 'before.json', 'checkpoint-stopped.json',
                       'start-intent.json', 'failure.json')
 OVH_TARGET = 'x86_64-unknown-linux-gnu'
+# The guest has no checkout. Offline tests bind this to taira_constants.NETWORK_ID.
+ORIGINAL_TAIRA = 'hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774'
+HISTORY_CONFLICT = 'history_boundary_requires_genesis_replay'
+RESULT_CONFLICT = 'certified_result_diverged'
+DEFINITION_CONFLICT = 'missing_runtime_definition'
 # The guest runs from a single source file over SSH. Keep this in release
 # order and check it against taira_release.BINARIES in the offline suite.
 UPDATE_BINARIES = (
@@ -168,7 +175,7 @@ def load_capacity(plan, capacity_source):
     return capacity
 
 
-def storage_capacity(plan, capacity_source, phase):
+def storage_capacity(plan, capacity_source, phase, *, replay=None):
     """Observe every allocating guest filesystem through the maintained checker."""
     need(phase in ('prepare', 'apply'), 'unknown update storage phase')
     capacity = load_capacity(plan, capacity_source)
@@ -177,6 +184,18 @@ def storage_capacity(plan, capacity_source, phase):
     # Evidence allowances are explicit working budgets, not a promise that an
     # arbitrary service can run forever without consuming its filesystem reserve.
     requirements = [(runtime, 'update evidence and publication', 64 * 1024**2, 1024, 8)]
+    if replay is not None:
+        # The native check takes a second, Strict copy in the same private TMPDIR.
+        size = files = directories = 0
+        for path, row in replay.items():
+            copies = 2 if path.parts[:1] == ('storage',) else 1
+            if stat.S_ISREG(row[2]):
+                files += copies
+                size += copies * row[6]
+            else:
+                directories += copies
+        requirements.append((runtime, 'isolated replay and native working copy',
+                             size, files, directories))
     if phase == 'prepare':
         requirements += [(runtime, 'candidate artifact ' + name, size, 1, 1)
                          for name, _, _, size in identity]
@@ -455,6 +474,10 @@ def stamp(path, directory=False):
          'wrong path kind: ' + str(path))
     if not directory:
         need(info.st_nlink == 1, 'unexpected hard link: ' + str(path))
+    return metadata(info)
+
+
+def metadata(info):
     return [info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
             info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
@@ -511,21 +534,24 @@ def native_digest(path):
     return value
 
 
-def native_private_command(argv, *, timeout, name):
-    # Config validation bypasses runtime custody (taira_runtime_signer.rs:657).
-    # Keep every diagnostic byte native-to-file; Python observes exit only.
+def native_private_command(argv, *, timeout, name, cwd=None, tmpdir=None):
+    # Both checks bypass runtime signing custody. Keep diagnostics native-to-file.
+    # A replay refusal must supply a bounded public native report for classification.
     out_fd = os.open(ATTEMPT / (name + '.stdout'), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     err_fd = os.open(ATTEMPT / (name + '.stderr'), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         result = subprocess.run(list(map(str, argv)), stdin=subprocess.DEVNULL,
-                                stdout=out_fd, stderr=err_fd, timeout=timeout, env=ENV)
+                                stdout=out_fd, stderr=err_fd, timeout=timeout, cwd=cwd,
+                                env=ENV if tmpdir is None else dict(ENV, TMPDIR=str(tmpdir)))
         os.fsync(out_fd)
         os.fsync(err_fd)
     finally:
         os.close(out_fd)
         os.close(err_fd)
     record(name + '.result.json', {'exit_code': result.returncode})
-    need(result.returncode == 0, 'native configuration validation failed: ' + name)
+    need(result.returncode == 0 or (argv[-1] == '--check-replay' and result.returncode == 1
+         and 0 < stamp(ATTEMPT / (name + '.stdout'))[6] <= 16_384), 'native validation failed: ' + name)
+    return result.returncode
 
 
 def unit_command(raw):
@@ -683,7 +709,12 @@ def observe(row, *, after=False, allow_unavailable=False, expected_commit=None, 
     identity = retained_identity(row, after=after)
     cmd = unit_command(base64.b64decode(row['after' if after else 'before'], validate=True))
     actual = Path(f'/proc/{pid}/cmdline').read_bytes().rstrip(b'\0').decode().split('\0')
-    need(actual == cmd, 'daemon argv differs: ' + row['role'])
+    # The generated unit consumes its one-shot token before exec. A validator
+    # may still be running that original process when the first update arrives.
+    first = (not after and row['role'] in INITIAL_DAEMONS
+             and actual == [*cmd, '--sumeragi-assert-fresh-key']
+             and not os.path.lexists(STATE_ROOT / row['role'] / 'sumeragi-first-boot'))
+    need(actual == cmd or first, 'daemon argv differs: ' + row['role'])
     need(os.readlink(f'/proc/{pid}/exe') == identity['executable'],
          'daemon executable differs: ' + row['role'])
     public = None
@@ -825,6 +856,229 @@ def native_kura_hash(role, height):
 def require_retained_tip(role, tip):
     need(native_kura_hash(role, tip['height']) == tip['hash'],
          'retained Kura prefix hash changed: ' + role)
+
+
+def replay_tree(state, selector, *, output=None, expected=None):
+    """Size and copy Kura and native snapshot candidates using pinned descriptors."""
+    need(re.fullmatch('[0-9a-f]{64}', selector), 'invalid replay snapshot selector')
+    roots = {Path(): ('storage', 'snapshots')}
+    if KURA_HASH_JOURNAL.startswith('storage/kura/'):
+        roots[Path('storage')] = ('kura',)
+    observed = {}
+
+    def visit(parent, name, relative):
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        directory = stat.S_ISDIR(info.st_mode)
+        need(info.st_uid == os.geteuid() and not info.st_mode & 0o022
+             and (directory or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)),
+             'unsafe replay input')
+        row = observed[relative] = metadata(info)
+        if output is not None:
+            need(expected.get(relative) == row, 'replay input changed after sizing')
+        if not directory and output is None:
+            return
+        flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if directory else os.O_NONBLOCK)
+        fd = os.open(name, flags, dir_fd=parent)
+        try:
+            need(metadata(os.fstat(fd)) == row, 'replay input changed during open')
+            if directory:
+                if output is not None and relative.parts:
+                    (output / relative).mkdir(mode=0o700)
+                names = roots[relative] if relative in roots else os.listdir(fd)
+                if relative == Path('snapshots'):
+                    # The newest generation may still be at the tip. Only native
+                    # restore can select an earlier signed generation with a successor.
+                    names = set(names) & {'current', 'generations', 'checkpoints', 'checkpoint-pending'}
+                for child in names:
+                    visit(fd, child, relative / child)
+            else:
+                # Linux sendfile keeps private state and snapshot bytes out of Python.
+                target = os.open(output / relative, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                try:
+                    offset = 0
+                    while offset < info.st_size:
+                        copied = os.sendfile(target, fd, offset, min(info.st_size - offset, 1 << 30))
+                        need(copied > 0, 'short replay copy')
+                        offset += copied
+                finally:
+                    os.close(target)
+            need(metadata(os.fstat(fd)) == row, 'replay input changed during copy')
+        finally:
+            os.close(fd)
+
+    root = stamp(state, True)
+    visit(None, state, Path())
+    need(root == observed[Path()] == stamp(state, True) and (expected is None or observed == expected)
+         and Path('snapshots/generations') / selector in observed,
+         'replay inventory changed during copy')
+    return observed
+
+
+def replay_start(report, tip):
+    """Check the native cursor, including the original history's snapshot-only rule."""
+    start = report['start']
+    need(set(start) == {'source', 'height'}
+         and type(report['tip_height']) is int and report['tip_height'] == tip['height']
+         and type(start['height']) is int and report['missing_height'] is None
+         and ((start['source'] == 'snapshot' and 0 < start['height'] < tip['height'])
+              or (NETWORK != ORIGINAL_TAIRA and start == {'source': 'genesis', 'height': 0})),
+         'native replay did not establish complete retained history')
+    return start['height']
+
+
+def validate_replay(report, tip):
+    """Require a complete match to the copied tip, including original Taira identity."""
+    height = replay_start(report, tip)
+    need(report['outcome'] == 'matched' and report['divergence'] is None
+         and type(report['replayed_to']) is int and report['replayed_to'] == tip['height'],
+         'candidate did not reproduce retained Taira history')
+    match = report.get('taira_replay_compatibility')
+    if NETWORK != ORIGINAL_TAIRA:
+        need(match is None, 'unexpected original Taira identity on another ledger')
+        return
+    need(isinstance(match, dict) and match['status'] == 'matched_replay'
+         and type(match['last_archived']) is int and 0 < match['last_archived'] < height
+         and type(match['tip_height']) is int and match['tip_height'] == tip['height']
+         and match['tip_hash'] == tip['hash']
+         and match['diagnostic_build']['source_revision'] == CANDIDATE_COMMIT
+         and match['node_identity']['network_id'] == ORIGINAL_TAIRA
+         and match['node_identity']['genesis_hash'] == ORIGINAL_TAIRA[5:69].lower(),
+         'candidate did not reproduce the authenticated original Taira history')
+
+
+def replay_conflict(report, tip, role):
+    """Accept only a proven boundary conflict or disagreement with a certified result."""
+    if report.get('outcome') == 'incompatible':
+        height = report['boundary_height']
+        extra = {'selection_id', 'missing_definition'} if report['reason'] == DEFINITION_CONFLICT else set()
+        need(set(report) == {'outcome', 'reason', 'network_id', 'tip_height', 'tip_hash',
+                             'boundary_height', 'boundary_hash'} | extra
+             and report['reason'] in (HISTORY_CONFLICT, DEFINITION_CONFLICT)
+             and report['network_id'] == NETWORK
+             and type(report['tip_height']) is int and report['tip_height'] == tip['height']
+             and report['tip_hash'] == tip['hash'] and type(height) is int and 1 < height < tip['height']
+             and report['boundary_hash'] == native_kura_hash(role, height),
+             'invalid native replay history conflict')
+        if extra:
+            need(NETWORK == ORIGINAL_TAIRA and all(re.fullmatch('[0-9a-f]{64}', report[key]) for key in extra),
+                 'missing authenticated Taira runtime selection')
+        return (report['reason'], height, report['boundary_hash'], report.get('selection_id'),
+                report.get('missing_definition'))
+    # Kura reports missing bodies and unreadable preimages separately. Never treat
+    # a failed cold accumulator check or an uninspectable whole result as evidence.
+    need(report.get('outcome') == 'diverged' and isinstance(report.get('divergence'), dict)
+         and set(report) <= {'outcome', 'start', 'tip_height', 'replayed_to', 'divergence', 'missing_height',
+                            'kagemusha_suffix_rows', 'sorafs_authority_inventory'}
+         and report.get('kagemusha_suffix_rows') is None and report.get('sorafs_authority_inventory') is None,
+         'native replay failure is not a certified incompatibility')
+    start = replay_start(report, tip)
+    diff = report['divergence']
+    components = ('validity', 'height', 'parent_world_state_root', 'transaction_inputs',
+                  'transaction_results', 'transaction_outputs', 'events', 'witnessed_parent_state_root',
+                  'witnessed_post_state_root', 'ordinary_writes_root', 'world_state_root',
+                  'native_lanes', 'schedule', 'beacon', 'finality_header')
+    fields = diff['differing_components']
+    need(set(diff) == {'height', 'component', 'expected', 'actual', 'differing_components'}
+         and type(report['replayed_to']) is int and type(diff['height']) is int
+         and start <= report['replayed_to'] == diff['height'] - 1 < tip['height']
+         and isinstance(fields, list) and fields and fields[0] == diff['component']
+         and all(isinstance(diff[key], str) and 0 < len(diff[key]) <= 256
+                 for key in ('expected', 'actual')) and diff['expected'] != diff['actual'],
+         'invalid certified replay divergence')
+    if diff['height'] == 1:
+        need(fields == ['result'] and re.fullmatch('[0-9a-f]{64}', diff['expected'])
+             and diff['actual'] == 'a different genesis result', 'unverified genesis divergence')
+    elif fields == ['validity']:
+        need(diff['expected'] == 'valid' and diff['actual'] == 'rejected', 'unknown validity outcome')
+    else:
+        digest = '[0-9a-f]{64}'
+        merkle = 'none|' + digest + r' \([0-9]+ leaves\)'
+        syntax = {'height': '[0-9]+', 'transaction_inputs': merkle, 'transaction_outputs': merkle,
+                  'events': merkle, 'beacon': 'none|' + digest,
+                  'transaction_results': digest + r' \([0-9]+ bytes\)'}.get(diff['component'], digest)
+        need('validity' not in fields and fields == [name for name in components if name in fields]
+             and all(re.fullmatch(syntax, diff[key]) for key in ('expected', 'actual')),
+             'unverified replay component')
+    return RESULT_CONFLICT, diff
+
+
+def deployment_digest(deployment):
+    return hashlib.sha256(json.dumps(deployment, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def validate_incompatible_decision(report, plan):
+    """Bind the single positive pre-stop decision to the exact requested update."""
+    deployment = plan['deployment']
+    network = plan['network_id']
+    need(isinstance(report, dict) and set(report) == {'schema', 'decision', 'reason', 'network_id',
+         'operation', 'commit', 'deployment_sha256', 'tips'}
+         and report['schema'] == 'taira.replay-decision.v1' and report['decision'] == 'incompatible'
+         and (report['reason'] in (HISTORY_CONFLICT, RESULT_CONFLICT)
+              or (report['reason'] == DEFINITION_CONFLICT and network == ORIGINAL_TAIRA))
+         and report['network_id'] == network == deployment['network_id']
+         and re.fullmatch('hash:[0-9A-F]{63}[13579BDF]#[0-9A-F]{4}', network)
+         and int(network[-4:], 16) == binascii.crc_hqx(network[:69].encode(), 0xffff)
+         and report['operation'] == plan['operation'] and re.fullmatch('update-[0-9a-f]{32}', plan['operation'])
+         and report['commit'] == plan['commit'] and re.fullmatch('[0-9a-f]{40}', plan['commit'])
+         and report['deployment_sha256'] == deployment_digest(deployment)
+         and 'failed_start' not in plan and isinstance(report['tips'], list) and len(report['tips']) == 4
+         and deployment['roles'] == [f'taira-validator-{i}' for i in range(1, 5)],
+         'invalid Taira incompatibility decision')
+    seen = {}
+    for row, role in zip(report['tips'], deployment['roles'], strict=True):
+        tip = row['kura_tip']
+        need(set(row) == {'role', 'kura_tip'} and row['role'] == role
+             and set(tip) == {'height', 'hash'} and type(tip['height']) is int
+             and deployment['replay_floor'] <= tip['height'] < 2**64
+             and re.fullmatch('[0-9a-f]{64}', tip['hash'])
+             and seen.setdefault(tip['height'], tip['hash']) == tip['hash'], 'invalid replay decision tip')
+    return report
+
+
+def prestop_replay(plan, capacity_source, configs):
+    """Prove candidate replay without locking the serving store or changing a validator."""
+    checked, outcomes = [], []
+    for role, config in zip(ROLES, configs, strict=True):
+        state = STATE_ROOT / role
+        selection, tip = snapshot_selection(role), native_kura_tip(role)
+        original = stamp(config)
+        inputs = replay_tree(state, selection['selector'])
+        name = 'check-replay-' + role
+        record(name + '.capacity.json', storage_capacity(plan, capacity_source, 'apply', replay=inputs))
+        with tempfile.TemporaryDirectory(dir=ATTEMPT, prefix='replay-') as directory:
+            root = Path(directory)
+            replay_tree(state, selection['selector'], output=root, expected=inputs)
+            need(snapshot_selection(role) == selection and native_kura_tip(role) == tip,
+                 'Taira checkpoint changed during pre-stop replay copy')
+            # The original private config and commissioned pq-finality archive stay in place.
+            # The native daemon locks only the independently copied .kura.lock.
+            overlay = root / 'replay.toml'
+            kura = (root / KURA_HASH_JOURNAL).parents[2]
+            write_new(overlay, (f'extends = {json.dumps(str(config))}\n'
+                                f'[kura]\nstore_dir = {json.dumps(str(kura))}\n'
+                                f'[snapshot]\nstore_dir = {json.dumps(str(root / "snapshots"))}\n').encode())
+            status = native_private_command(
+                [DAEMON, '--config', overlay, '--genesis-manifest-json',
+                 GENESIS_MANIFEST, '--sora', '--check-replay'],
+                timeout=COHORT_MAX_TIMEOUT_SECONDS, name=name, cwd=state, tmpdir=root)
+            report = retained_public_record(ATTEMPT, name + '.stdout')
+            outcomes.append(validate_replay(report, tip) if status == 0 else replay_conflict(report, tip, role))
+        need(stamp(config) == original, 'configuration changed during replay')
+        checked.append({'role': role, 'kura_tip': tip})
+    verify_stopped_cohort_prefixes(checked)
+    need(len(outcomes) == 4 and all(outcome == outcomes[0] for outcome in outcomes),
+         'validators disagree on candidate replay')
+    if outcomes[0] is not None:
+        for row in checked:
+            need(native_kura_hash(row['role'], 1) == NETWORK[5:69].lower()
+                 and native_kura_tip(row['role']) == row['kura_tip'],
+                 'retained genesis or replay tip changed before decision')
+        return validate_incompatible_decision(dict(
+            schema='taira.replay-decision.v1', decision='incompatible', reason=outcomes[0][0],
+            operation=plan['operation'], commit=CANDIDATE_COMMIT, network_id=NETWORK,
+            deployment_sha256=deployment_digest(plan['deployment']), tips=checked), plan)
+    record('replayed-prefixes.json', checked)
+    return checked
 
 
 def strict_snapshot_height(events):
@@ -1666,6 +1920,11 @@ def apply(plan, capacity_source):
     command(['/usr/bin/systemd-analyze', 'verify',
              *[ATTEMPT / (f'iroha3d-{row["role"]}.service') for row in plan['units']]],
             name='verify-units')
+    replayed = prestop_replay(plan, capacity_source, check_paths)
+    if isinstance(replayed, dict):
+        record('incompatible.json', replayed)
+        print(json.dumps(replayed), flush=True)
+        return
     record('capacity-before-stop.json', storage_capacity(plan, capacity_source, 'apply'))
     installed = []
     new_start_attempted = False
@@ -1685,6 +1944,8 @@ def apply(plan, capacity_source):
                        for row, prior in zip(before, retained[1], strict=True)]
         record('checkpoint-stopped.json', checkpoints)
         retained_tip = verify_stopped_cohort_prefixes(checkpoints)
+        for replay in replayed:
+            require_retained_tip(replay['role'], replay['kura_tip'])
         record('cohort-retained-tip.json', retained_tip)
         stopped_owner_maintenance(plan['operation'])
         if prepared_configs is not None:

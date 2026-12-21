@@ -81,9 +81,12 @@ The image starts `iroha3d_taira`, which adds fixed-descriptor signer custody
 to the daemon. Packaging a helper does not provision its credentials or start
 an independent service.
 
-Only the Taira Docker source build adds `iroha_torii/zk-proof-tags`,
-`irohad/telegram-alerts` and `irohad/profiling-endpoint` to the default
-software signer. Proof tag queries keep Torii's access and rate controls.
+Only the Taira Docker source build selects the standalone relay through
+`iroha_torii/taira-connect-bin`. The in-node Connect service remains part
+of Torii's default `node-api`. The Taira image also adds
+`iroha_torii/zk-proof-tags`, `irohad/telegram-alerts` and
+`irohad/profiling-endpoint` to the default software signer.
+Proof tag queries keep Torii's access and rate controls.
 Telegram delivery requires explicit runtime settings and a Developer or
 Full telemetry profile. The CPU profiler at `/debug/pprof/profile` requires
 an operator signature.

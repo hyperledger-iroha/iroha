@@ -1014,7 +1014,7 @@
         },
         {
           "context": "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "path": "crates/iroha/src/workflow/journal_tests.rs",
+          "path": "crates/iroha_payment/src/workflow/journal_tests.rs",
           "scope": "test"
         },
         {

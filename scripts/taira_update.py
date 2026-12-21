@@ -5,6 +5,8 @@ Use --plan-only for an offline preview or --deploy to stage the complete
 signed-source build and update all four validators. The phased workflow uses
 --prepare-artifacts followed by --apply-prepared with the same operation ID.
 No secret files are read. Failed attempts are never overwritten.
+Exit 42 reports a confirmed incompatibility before any service stop.
+Only make deploy-taira handles the signed replacement and BPNG archive.
 An explicit --failed-start-chain authenticates every failed startup since the
 completed deployment. Unchanged binaries can be retried in a fresh operation.
 The OVH validator and unprivileged edge accounts must pin the same host. Storage admission runs
@@ -41,9 +43,13 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-GUEST_OPERATION_TIMEOUT_SECONDS = COHORT_MAX_TIMEOUT_SECONDS + 60 * 60 + MAX_FAILED_START_ATTEMPTS * 4 * 20
+# Four sequential original-Taira replays precede the cohort restart deadline.
+GUEST_OPERATION_TIMEOUT_SECONDS = 5 * COHORT_MAX_TIMEOUT_SECONDS + 60 * 60 + MAX_FAILED_START_ATTEMPTS * 4 * 20
 GUEST_PROGRESS_SECONDS = 30
 UPDATE_NAMES = tuple(name for name, _ in UPDATE_BINARIES)
+# This is a diagnostic outcome for the Taira deployment controller. The
+# standalone updater never changes genesis and never reports this as success.
+INCOMPATIBLE_EXIT = 42
 
 
 def need(value, reason):
@@ -554,7 +560,13 @@ def apply_plan(args, *, stage=False):
         guest_progress(args.output, started, 'failed', exit_code=process.returncode)
     need(process.returncode == 0, 'guest update failed; inspect owner-private attempt '
          + str(args.output) + ', never blindly reapply')
-    result = json.loads(read_public(args.output / 'stdout.json'))
+    result = retry.decode(read_public(args.output / 'stdout.json'))
+    if result.get('schema') == 'taira.replay-decision.v1':
+        from taira_update_guest import validate_incompatible_decision
+        validate_incompatible_decision(result, plan)
+        print('Candidate cannot replay the installed history. Validators are unchanged. '
+              f'Replay evidence in {args.output}', file=sys.stderr)
+        raise SystemExit(INCOMPATIBLE_EXIT)
     need(result.get('runtime_update_complete') is True and result.get('commit') == plan['commit']
          and result.get('network_id') == plan['network_id']
          and result.get('canary_applied_verified') is False, 'guest result differs')

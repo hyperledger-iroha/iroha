@@ -45,12 +45,16 @@ refuse native finality; the ceiling is local resource admission, not a change
 to transaction validity or a guarantee that every legal execution fits a proof.
 
 `iroha_core::sumeragi::finality::native_finality_frame_budget_bytes` derives the
-source/response corridor from `max(R + 2*B, 2*R)` plus bounded cursor,
-certificate and proof controls. `R` is the unchanged HTTP response limit and
-`B` the portable native block-frame limit. The query reader checks that its
-canonical resultless payload fits the original frame, drops a decoded body
-before decoding the next gap, and retains only bounded authenticated authority
-metadata. The remaining original grant prepays seven metadata lifetimes and one
+source/response corridor from `max(R + B + P + S, 2*R)` plus proof controls.
+`R` is the HTTP response limit, `B` the portable native block-frame limit
+and `P` the smaller of `B` and the 16 MiB signed availability payload limit.
+The reader checks both payload bounds before allocating its writer. It retains
+the target payload while reading one gap frame, releasing that frame before
+capturing its payload. The source controls `S` include the cursor and two
+certificates, each with one header, CommitQC, result preimage and availability
+table. They retire before the HTTP encoder runs. The reader drops a decoded
+body before decoding the next gap and retains only bounded authenticated
+authority metadata. The remaining original grant prepays seven metadata lifetimes and one
 transient native verification phase. The signed-genesis epoch, target and gap
 results, and old and new three-slot prefixes together retain at most 17
 committee vectors. Each result can include the current epoch, two ready
