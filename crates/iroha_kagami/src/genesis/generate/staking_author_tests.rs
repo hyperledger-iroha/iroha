@@ -201,23 +201,27 @@ fn public_profile_generation_enters_author_context_and_restores_on_success_and_e
         consensus_mode: Some(ConsensusModeArg::Npos),
         lane_policy: None,
         crypto: CryptoArgs {
-            allowed_signing: vec![Algorithm::Ed25519, Algorithm::BlsNormal],
+            allowed_signing: vec![Algorithm::Ed25519],
         },
     };
-    let mut output = BufWriter::new(Vec::new());
-    args.clone().run(&mut output).unwrap();
-    output.flush().unwrap();
-    let manifest: RawGenesisTransaction =
-        norito::json::from_slice(&output.into_inner().unwrap()).unwrap();
-    assert_eq!(
-        iroha_data_model::account::address::chain_discriminant(),
-        753
-    );
-    assert_eq!(
-        manifest.chain_discriminant(),
-        crate::genesis::profile::TAIRA_CHAIN_DISCRIMINANT
-    );
-    {
+    for validator in [Algorithm::BlsNormal, Algorithm::MlDsa] {
+        let mut valid = args.clone();
+        valid.crypto.allowed_signing.push(validator);
+        let expected = valid.crypto.clone().into_crypto_admission_policy().unwrap();
+        let mut output = BufWriter::new(Vec::new());
+        valid.run(&mut output).unwrap();
+        output.flush().unwrap();
+        let manifest: RawGenesisTransaction =
+            norito::json::from_slice(&output.into_inner().unwrap()).unwrap();
+        assert_eq!(manifest.crypto_admission_policy(), &expected);
+        assert_eq!(
+            iroha_data_model::account::address::chain_discriminant(),
+            753
+        );
+        assert_eq!(
+            manifest.chain_discriminant(),
+            crate::genesis::profile::TAIRA_CHAIN_DISCRIMINANT
+        );
         let _author = ChainDiscriminantGuard::enter(manifest.chain_discriminant());
         let asset =
             AssetDefinitionId::parse_address_literal(crate::genesis::TAIRA_XOR_ASSET_DEFINITION_ID)
@@ -228,13 +232,13 @@ fn public_profile_generation_enters_author_context_and_restores_on_success_and_e
         );
         assert_monetary_assets(&manifest, &asset);
     }
-    let mut invalid = args;
-    invalid.crypto.allowed_signing = vec![Algorithm::Ed25519];
-    let error = invalid.run(&mut BufWriter::new(Vec::new())).unwrap_err();
+    let mut output = BufWriter::new(Vec::new());
+    let error = args.run(&mut output).unwrap_err();
     assert_eq!(
         error.to_string(),
         "NPoS requires explicitly allowing the validator signature suite (bls_normal or ml-dsa)"
     );
+    assert!(output.into_inner().unwrap().is_empty());
     assert_eq!(
         iroha_data_model::account::address::chain_discriminant(),
         753

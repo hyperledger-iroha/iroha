@@ -3,7 +3,7 @@
 
 `fixtures/zk/workflow_v1/` holds the machine-readable state machine, canonical
 byte vectors and scenario fixtures of `specs/zk_durable_workflow.md`. The Rust
-tests in `crates/iroha/src/workflow/` execute them. This script checks what can
+tests in `crates/iroha_payment/src/workflow/` execute them. This script checks what can
 be checked from the files alone, so that a port to another SDK family starts
 from a set that is consistent by itself:
 

@@ -4,10 +4,6 @@ use super::{
     context::{self, ContextError},
     outcomes::{Failure, Outcome, Receipt},
 };
-use iroha::{
-    client::{PaymentReceiptVerificationError, VerifiedPaymentReceipt},
-    workflow::{WorkflowBytes, WorkflowBytesError},
-};
 use iroha_allocation::AllocationBudget;
 use iroha_crypto::HashOf;
 use iroha_data_model::{
@@ -19,6 +15,10 @@ use iroha_data_model::{
         SumeragiFinalityVerifier, VerifiedSumeragiBlock, authenticate_signed_genesis_v1,
     },
     transaction::SignedTransaction,
+};
+use iroha_payment::{
+    client::{PaymentReceiptVerificationError, VerifiedPaymentReceipt},
+    workflow::{WorkflowBytes, WorkflowBytesError},
 };
 use std::sync::{Arc, Mutex, TryLockError};
 

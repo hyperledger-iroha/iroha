@@ -8,17 +8,17 @@ are not implemented yet. Nothing here needs a network.
 | File | Content | Source |
 |---|---|---|
 | `manifest.json` | The file list. | Written with the scenarios. |
-| `state_machine.json` | Vocabularies, transition tables, limits and rules. | Rendered from `crates/iroha/src/workflow/contract.rs`. |
-| `vectors.json` | Complete semantic plans, identities and journals; canonical digest inputs, records and progress reports. | Rendered from `crates/iroha/src/workflow/journal_tests.rs`. |
+| `state_machine.json` | Vocabularies, transition tables, limits and rules. | Rendered from `crates/iroha_payment/src/workflow/contract.rs`. |
+| `vectors.json` | Complete semantic plans, identities and journals; canonical digest inputs, records and progress reports. | Rendered from `crates/iroha_payment/src/workflow/journal_tests.rs`. |
 | `scenarios/*.json` | One scenario per file. | Written by hand from the contract. |
 
-The Rust runner is `crates/iroha/src/workflow/scenario_tests.rs`. Check the set
+The Rust runner is `crates/iroha_payment/src/workflow/scenario_tests.rs`. Check the set
 without Rust with `python3 scripts/check_durable_workflow_contract.py`.
 
 Regenerate the two rendered files after changing the Rust tables:
 
 ```sh
-cargo test -p iroha --lib workflow:: -- --ignored
+cargo test -p iroha_payment --lib workflow:: -- --ignored
 ```
 
 The vector objects are complete serialization inputs: byte arrays use lowercase

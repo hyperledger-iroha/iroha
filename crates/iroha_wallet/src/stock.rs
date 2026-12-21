@@ -14,7 +14,7 @@ use iroha_data_model::{
         GamePayoutPolicyV1, GamePhaseV1, ReplayGameSessionV1, game_winner_amounts_v1,
         stock::{stock_application_id_v1, stock_replay_profile_id_v1, stock_state_witness_v1},
     },
-    isi::game::{ClaimGamePayoutV1, SettleGameSessionV1},
+    isi::game::{ClaimGamePayoutV1, SettleStockSessionV1},
     query::CommittedTransaction,
     sumeragi_finality::{
         SumeragiFinalityProof, VerifiedSumeragiBlock, WorldStateSnapshotV1,
@@ -103,7 +103,7 @@ pub struct PendingStockReadV1<'a> {
     block: VerifiedSumeragiBlock,
     trust_profile: StockTrustProfileV1,
     last_witness_height: u64,
-    settlement: Option<SettleGameSessionV1>,
+    settlement: Option<SettleStockSessionV1>,
     message: [u8; 48],
 }
 
@@ -114,7 +114,7 @@ pub struct VerifiedStockReadV1<'a> {
     block: VerifiedSumeragiBlock,
     trust_profile: StockTrustProfileV1,
     last_witness_height: u64,
-    settlement: Option<SettleGameSessionV1>,
+    settlement: Option<SettleStockSessionV1>,
 }
 
 impl StockTrustV1 {
@@ -312,7 +312,7 @@ impl StockTrustV1 {
         } else {
             let (envelope, outcome) = execution_proofs::derive_stock_settlement_v1(session)
                 .map_err(|_| eyre!("Stock replay did not yield a valid settlement"))?;
-            Some(SettleGameSessionV1::new(
+            Some(SettleStockSessionV1::new(
                 expected_session,
                 envelope,
                 outcome,
@@ -502,7 +502,7 @@ impl VerifiedStockReadV1<'_> {
             .settlement
             .as_ref()
             .ok_or_else(|| eyre!("no Stock settlement was authorized from this source"))?;
-        let settle = self.approved_instruction::<SettleGameSessionV1>(expected, committed)?;
+        let settle = self.approved_instruction::<SettleStockSessionV1>(expected, committed)?;
         ensure!(
             settle.session_id == replay.session_id
                 && settle.proof == replay.proof

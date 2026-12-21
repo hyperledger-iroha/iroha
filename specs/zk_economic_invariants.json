@@ -441,7 +441,9 @@
      "status": "defined",
      "statement": "A rejected transaction rolls back claims, balances, awards and events of the session.",
      "sites": [
-      {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1 {"}
+      {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1 {"},
+      {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleStockSessionV1 {"},
+      {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "fn settle_session("}
      ],
      "tests": [
       {
@@ -489,12 +491,27 @@
      },
      "correction": {
       "status": "defined",
-      "statement": "Joining with a stake or resources requires a qualified execution profile. An unqualified profile cannot debit the wallet.",
+      "statement": "Ordinary funded or item admission requires a qualified proof profile. Stock requires open admission under the selected release, excludes item stakes and limits funded entry to the global fee asset.",
       "sites": [
        {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "symbol": "pub const fn race_profile_is_qualified_v1() -> bool {"},
        {
         "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
         "symbol": "if (!session.stake.is_zero() || !self.resources.is_empty()) && !profile.qualified {",
+        "within": "impl Execute for JoinGameSessionV1 {"
+       },
+       {
+        "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+        "symbol": "if !stock_admission_open(st) {",
+        "within": "impl Execute for JoinGameSessionV1 {"
+       },
+       {
+        "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+        "symbol": "check_stock_asset(st, &session.manifest, &session.asset_definition)?;",
+        "within": "impl Execute for JoinGameSessionV1 {"
+       },
+       {
+        "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+        "symbol": "check_stock_admission(&session, &participant)?;",
         "within": "impl Execute for JoinGameSessionV1 {"
        }
       ],
@@ -503,7 +520,13 @@
         "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
         "test": "unqualified_proof_profile_never_debits_a_wallet",
         "status": "existing",
-        "shows": "A session under an unqualified profile never debits a wallet."
+        "shows": "The unqualified RaceV1 profile cannot debit a wallet."
+       },
+       {
+        "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+        "test": "stock_admission_checks_pool_and_separate_controller_before_debit",
+        "status": "existing",
+        "shows": "The Stock admission check rejects altered custody, pool liability, profile and reused keys."
        }
       ]
      }
@@ -6434,8 +6457,9 @@
    "id": "race.game_settlement",
    "protocol": "race",
    "operation": "game::SettleGameSessionV1",
+   "also_operations": ["game::SettleStockSessionV1"],
    "class": "settlement",
-   "summary": "A RaceV1 proof or replay of authenticated Stock history determines the outcome. Winners share the session liability. With no winner, each participant receives a refund. Funding requires profile qualification.",
+   "summary": "The RaceV1 history proof and governed Stock replay have distinct settlement instructions. Each pays winners from session liability or refunds every participant when there is no winner. Stock admission binds the original fee asset and exact stake.",
    "effect_status": "gated",
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1"},
    "authorized_issuance_source": {
@@ -6485,12 +6509,27 @@
     {
      "kind": "authorized_source",
      "status": "enforced",
-     "statement": "An unqualified execution profile refuses funded entry at join.",
+     "statement": "Joining checks the wallet-approved terms and applies the ordinary profile qualification check or the selected Stock admission, asset and roster checks before debit.",
      "sites": [
       {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "symbol": "pub const fn race_profile_is_qualified_v1() -> bool {"},
       {
        "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
        "symbol": "if (!session.stake.is_zero() || !self.resources.is_empty()) && !profile.qualified {",
+       "within": "impl Execute for JoinGameSessionV1 {"
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+       "symbol": "if !stock_admission_open(st) {",
+       "within": "impl Execute for JoinGameSessionV1 {"
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+       "symbol": "check_stock_asset(st, &session.manifest, &session.asset_definition)?;",
+       "within": "impl Execute for JoinGameSessionV1 {"
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+       "symbol": "check_stock_admission(&session, &participant)?;",
        "within": "impl Execute for JoinGameSessionV1 {"
       }
      ],
@@ -6500,7 +6539,13 @@
        "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
        "test": "unqualified_proof_profile_never_debits_a_wallet",
        "status": "existing",
-       "shows": "A session under an unqualified profile never debits a wallet."
+       "shows": "The unqualified RaceV1 profile cannot debit a wallet."
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+       "test": "stock_admission_checks_pool_and_separate_controller_before_debit",
+       "status": "existing",
+       "shows": "The Stock admission check rejects altered custody, pool liability, profile and reused keys."
       }
      ]
     }
@@ -7584,6 +7629,7 @@
    "note": "Verification that records a result. It confers no authorization and moves no value."
   },
   "game::SettleGameSessionV1": {"value_bearing": true, "effects": ["race.game_settlement"]},
+  "game::SettleStockSessionV1": {"value_bearing": true, "effects": ["race.game_settlement"]},
   "soracloud::MutateSoracloudState": {
    "value_bearing": false,
    "reason": "record_without_units",
@@ -8197,9 +8243,9 @@
    "owner": ["B.3"],
    "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
    "symbol": "crate::execution_proofs::verify_game_proof_for_history_v1(",
-   "within": "impl Execute for SettleGameSessionV1 {",
-   "line": 1296,
-   "summary": "No test settles a session through the history-bound RaceV1 verifier with a real or forced proof. Stock uses public replay. An unqualified profile refuses funding at join.",
+   "within": "fn settle_session(",
+   "line": 1505,
+   "summary": "No test settles a session through the history-bound RaceV1 verifier with a real or forced proof. The unqualified RaceV1 profile refuses funding at join. The separate Stock instruction uses public replay.",
    "required": "B.3 delivers the RaceV1 relation on the shared backend with settlement tests, including a forced-success verifier showing that a wrong outcome pays at most the session liability."
   },
   {
@@ -8227,8 +8273,8 @@
  "summary": {
   "protocols": 26,
   "value_bearing_protocols": 12,
-  "operations": 102,
-  "value_bearing_operations": 24,
+  "operations": 103,
+  "value_bearing_operations": 25,
   "effects": 37,
   "effects_by_class": {
    "deposit": 6,
@@ -8241,7 +8287,7 @@
   },
   "effects_by_status": {"absent": 3, "gated": 9, "implemented": 22, "unreachable": 3},
   "invariants_by_status": {"enforced": 101, "enforced_by_absence": 10, "not_applicable": 2, "not_enforced": 13},
-  "cited_tests": 87,
+  "cited_tests": 88,
   "added_tests": 20,
   "defects": 16,
   "suspension_switches": 0

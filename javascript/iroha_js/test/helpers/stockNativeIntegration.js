@@ -166,11 +166,11 @@ export async function checkStockNativeIntegration(binding, rawJsonText) {
     assert.equal(result.hashHex, browserSignedTransactionHashHex(result.signedTransaction, networkPrefix));
   }
   const settlementPayload = buildBrowserInstructionTransactionPayload({
-    ...identity, instructions: [buildGameInstructionV1("SettleGameSessionV1", value)],
+    ...identity, instructions: [buildGameInstructionV1("SettleStockSessionV1", value)],
     feePayment, creationTimeMs: Date.now(), ttlMs: 120_000,
   });
   const settlement = await approveStockSettlementV1(settlementPayload, pins, {
-    ...wallet(record, "SettleGameSessionV1", settlementPayload),
+    ...wallet(record, "SettleStockSessionV1", settlementPayload),
     verifySettlement: native.verifyNativeStockSettlementV1,
   });
   assert.equal(settlement.review.pool, "6");
@@ -206,7 +206,7 @@ export async function checkStockNativeIntegration(binding, rawJsonText) {
   });
   assert.equal(payout.review.amount, "2");
   checkSigned(claimPayload, payout);
-  assert.deepEqual(confirmations, ["SettleGameSessionV1", "ClaimGamePayoutV1"]);
+  assert.deepEqual(confirmations, ["SettleStockSessionV1", "ClaimGamePayoutV1"]);
   return {
     settlementHashHex: settlement.hashHex, claimHashHex: payout.hashHex,
     settlementBytes: settlement.signedTransaction.length, claimBytes: payout.signedTransaction.length,
@@ -358,7 +358,7 @@ export async function checkStockWalletIntegration(binding, rawJsonText) {
       ...receipt, transactionHashHex: entry === claim ? settlement.hash_hex : claim.hash_hex,
     }));
   }
-  assert.deepEqual(reviewed.map(item => item.operation), ["SettleGameSessionV1", "ClaimGamePayoutV1"]);
+  assert.deepEqual(reviewed.map(item => item.operation), ["SettleStockSessionV1", "ClaimGamePayoutV1"]);
   assert.equal(reviewed[0].entrants[0].account, reviewed[1].owner);
   assert.equal(reviewed[0].entrants[0].amount, reviewed[1].amount);
   assert.ok(reviewed[0].entrants.every(item => item.account !== authority));

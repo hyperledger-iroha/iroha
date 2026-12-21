@@ -1,6 +1,6 @@
 # Native deterministic game sessions V1
 
-Iroha provides an application-independent multiplayer session protocol. Applications choose an immutable compiled execution-proof profile, opaque application parameters, participant and input limits, admission capability, and payout policy. The native lifecycle does not interpret tracks, cars, physics controls, rankings, or application result bytes. The first compiled adapter implements SORA Cars; additional execution relations reuse the same session instructions and custody rules.
+Iroha provides an application-independent multiplayer session protocol. Applications choose an immutable compiled execution-proof profile, opaque application parameters, participant and input limits, admission capability, and payout policy. The native lifecycle does not interpret tracks, cars, physics controls, rankings, or application result bytes. The first compiled adapter implements SORA Cars. Stock shares the session lifecycle and custody rules and has its own governed checkpoint and settlement instructions.
 
 Wallets authorize an exact entry stake and a distinct input key. The ordinary profile uses Ed25519. [Stock](stock_replay.md) requires ML-DSA-65 gameplay keys and a single-key ML-DSA-65 transaction authority. Input keys sign only session evidence. An eligible fee-paying account can relay it. Awards remain bound to the original wallet. Only that wallet can authorize a different withdrawal destination. There is no contract owner, administrator settlement signature, spending allowance, mandatory relay or trusted result server.
 
@@ -25,7 +25,8 @@ Every instruction exposes a public Rust `new` constructor and read-only getters,
 | `CommitGameInputsV1` | Relays an exact-slot signed commitment during forced progress. |
 | `RevealGameInputsV1` | Publishes opaque bounded input bytes and salt matching a retained commitment. |
 | `AdvanceGameDeadlineV1` | Permissionlessly advances an expired consensus-height phase. |
-| `SettleGameSessionV1` | Verifies the exact selected history and outcome, fixes all awards atomically, and attempts immediate payment. Any blocked payment remains fully backed by custody. |
+| `SettleGameSessionV1` | Verifies the exact selected history and outcome of an ordinary game, fixes all awards atomically, and attempts immediate payment. Any blocked payment remains fully backed by custody. |
+| `SettleStockSessionV1` | Replays the authenticated Stock history under its governed execution charge on a root that selected this release. The same atomic award and custody rules apply. |
 | `ExpireGameSessionV1` | Fixes exact original-stake refunds for an expired lobby below its minimum participant count, with the same retained claim fallback. |
 | `ClaimGamePayoutV1` | Withdraws a positive amount from one outstanding award to the original wallet, or to another existing account authorized by that wallet. |
 

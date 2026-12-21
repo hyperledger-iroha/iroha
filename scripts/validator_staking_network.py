@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Build and exercise all six disposable validator staking networks in series.
+"""Build and exercise all disposable validator staking networks in series.
 
 Requires Python 3.11+, Unix, the workspace Rust toolchain and local TCP sockets.
 Uses CARGO_TARGET_DIR or target/ by default. Checks each executable's file
 identity before and after the scenarios. No external network or signer input
-is needed. This diagnostic cannot establish funded monthly reward eligibility.
+is needed. The separate gas asset case exercises signed pipeline gas charges.
+Retail charges and funded monthly rewards require enacted policy evidence.
 """
 
 from __future__ import annotations
@@ -27,6 +28,9 @@ else:
 
 HARNESS = "sumeragi_npos_committee_transition"
 SCENARIOS = (
+    ("self-bond with a separate gas asset", (
+        "staking_self_bond_charges_separate_gas_asset_and_preserves_custody_after_restart",
+    )),
     ("slash and withdrawal", (
         "double_signing_voter_is_slashed_to_the_signed_sink_after_the_signed_delay",
     )),

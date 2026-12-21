@@ -32,7 +32,8 @@ use iroha_data_model::{
 };
 
 use super::pending_custody::{
-    PendingCustody, PendingKey, PendingKind, PendingObservationLease, Progress, Slot,
+    LoadedProgress, PendingCustody, PendingKey, PendingKind, PendingObservationLease, Progress,
+    Slot,
 };
 use iroha_version::codec::DecodeVersioned as _;
 
@@ -55,6 +56,38 @@ enum Location {
 enum CarrierSelection {
     Pending { inspected: u64, target: u64 },
     Terminal(CommittedOutcome),
+}
+
+// A negative scan selects work only. Neither a miss nor a status hint
+// acknowledges delivery, replaces a signed carrier or enables dispatch.
+enum HandoffVisit {
+    Workflow,
+    Inspect(u64),
+    Extend(u64),
+}
+
+fn handoff_visit(inspected: u64, captured: u64, reported: Result<u64>) -> Result<HandoffVisit> {
+    if inspected < captured {
+        // The old hint can name a successor that will never exist until we
+        // deliver. Resume ordinary checks only at the exact verified prefix.
+        return Ok(
+            if !cfg!(all(test, sumeragi_daemon_mutation = "DAMX107"))
+                && reported.is_ok_and(|tip| tip == inspected)
+            {
+                HandoffVisit::Workflow
+            } else {
+                HandoffVisit::Inspect(captured)
+            },
+        );
+    }
+    let tip = reported?;
+    Ok(if tip <= captured {
+        HandoffVisit::Workflow
+    } else if cfg!(all(test, sumeragi_daemon_mutation = "DAMX108")) {
+        HandoffVisit::Inspect(tip)
+    } else {
+        HandoffVisit::Extend(tip)
+    })
 }
 
 enum ProofInput {
@@ -722,6 +755,79 @@ impl RelayLedger {
         })
     }
 
+    /// Only the authority barrier can advance on independent success. The original
+    /// workflow and its fee identity remain pending until their own verified outcome.
+    pub(super) fn handoff_applied(
+        &self,
+        lease: &PendingObservationLease,
+        result: &Result<()>,
+    ) -> bool {
+        lease.handoff_effect.is_some()
+            && self
+                .check_observation(
+                    lease,
+                    lease.source_plan,
+                    lease.instruction,
+                    lease.handoff_effect,
+                )
+                .is_ok()
+            && (result.is_ok()
+                || (!cfg!(all(test, sumeragi_daemon_mutation = "DAMX106"))
+                    && locked(&self.handoff)
+                        .is_ok_and(|state| matches!(state.as_ref(), Some((_, true))))))
+    }
+
+    async fn extend_handoff(
+        &self,
+        slot: Slot,
+        mut saved: Box<LoadedProgress>,
+        inspected_height: u64,
+        next_tip: u64,
+    ) -> Result<Box<LoadedProgress>> {
+        // Freeze the new finite window before giving the exact
+        // carrier a turn. Even with one proof per visit, restart
+        // or a failed carrier read leaves the next turn to the
+        // effect walk. Both walks share the original budget.
+        let (extended, carrier) = self
+            .native(move |ledger| {
+                let carrier = ledger
+                    .custody
+                    .load(&Slot::Pending(ledger.carrier_key()?))?
+                    .ok_or_else(|| eyre!("AMX admitted carrier is missing"))?;
+                let identity = match carrier.progress {
+                    Progress::Reserved => return Ok((saved, None)),
+                    Progress::SignedCarrier { identity } | Progress::Carrier { identity, .. } => {
+                        identity
+                    }
+                    _ => return Err(eyre!("AMX saved carrier kind differs")),
+                };
+                drop(carrier);
+                saved.digest = ledger.custody.compare_and_publish(
+                    &slot,
+                    Some(&saved.digest),
+                    Progress::Handoff {
+                        inspected_height,
+                        captured_tip: next_tip,
+                    },
+                    saved
+                        .verifier
+                        .as_ref()
+                        .ok_or_else(|| eyre!("AMX handoff prefix is missing"))?,
+                    saved
+                        .proof
+                        .as_ref()
+                        .ok_or_else(|| eyre!("AMX handoff proof is missing"))?,
+                )?;
+                Ok::<_, eyre::Report>((saved, Some(identity)))
+            })
+            .await??;
+        if let Some(identity) = carrier {
+            // Read-only. Only the workflow owner may act on this outcome.
+            Box::pin(self.outcome(&identity)).await?;
+        }
+        Ok(extended)
+    }
+
     /// Recover this original effect through its own contiguous inspected prefix.
     pub(super) async fn recover_handoff(&self, expected: &InstructionBox) -> Result<bool> {
         if cfg!(all(test, sumeragi_daemon_mutation = "HC331")) {
@@ -738,7 +844,7 @@ impl RelayLedger {
         }
         let slot = Slot::Pending(key.clone());
         let load_slot = slot.clone();
-        let (saved, recovered) = self
+        let (mut saved, recovered) = self
             .native(move |ledger| {
                 let saved = ledger
                     .custody
@@ -753,8 +859,6 @@ impl RelayLedger {
                 Ok::<_, eyre::Report>((Box::new(saved), recovered))
             })
             .await??;
-        let mut digest = saved.digest;
-        let mut verifier = saved.verifier.unwrap_or_else(|| self.original.clone());
         let captured_tip = match saved.progress {
             Progress::Reserved => self.source.applied_height().await?,
             Progress::Handoff {
@@ -765,10 +869,16 @@ impl RelayLedger {
                     *locked(&self.handoff)? = Some((key, true));
                     return Ok(true);
                 }
-                if inspected_height < captured_tip {
-                    captured_tip
-                } else {
-                    captured_tip.max(self.source.applied_height().await?)
+                let reported = self.source.applied_height().await;
+                match handoff_visit(inspected_height, captured_tip, reported)? {
+                    HandoffVisit::Workflow => return Ok(false),
+                    HandoffVisit::Inspect(tip) => tip,
+                    HandoffVisit::Extend(tip) => {
+                        saved = self
+                            .extend_handoff(slot.clone(), saved, inspected_height, tip)
+                            .await?;
+                        tip
+                    }
                 }
             }
             _ => return Err(eyre!("AMX saved handoff kind differs")),
@@ -776,6 +886,10 @@ impl RelayLedger {
         if captured_tip < 2 {
             return Ok(false);
         }
+        let mut digest = saved.digest;
+        let mut verifier = saved.verifier.unwrap_or_else(|| self.original.clone());
+        drop(saved.proof);
+        drop(saved.tip);
         loop {
             let next = verifier
                 .authenticated_height()

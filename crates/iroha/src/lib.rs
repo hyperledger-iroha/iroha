@@ -11,7 +11,7 @@ pub mod client;
 pub mod collections;
 pub mod config;
 pub mod da;
-mod error;
+use iroha_payment::error;
 pub mod http;
 mod http_default;
 pub mod kagemusha_enrollment;
@@ -25,7 +25,6 @@ pub mod sm;
 pub mod sns;
 pub mod stream;
 pub mod subscriptions;
-pub mod workflow;
 pub use error::{
     ApiError, ApiErrorDetails, CanonicalDecodeFailure, Error, NativeFinalityDecodeFailure, Result,
     StatusFailureReason, TransactionPreparationError, TransactionSigningError, TransportErrorKind,
@@ -33,6 +32,7 @@ pub use error::{
 pub use iroha_crypto as crypto;
 pub use iroha_data_model as data_model;
 pub use iroha_executor_data_model as executor_data_model;
+pub use iroha_payment::workflow;
 /// QR rendering and unsigned network-bound payment requests.
 pub use iroha_torii_shared::qr;
 

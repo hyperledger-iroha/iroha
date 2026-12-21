@@ -89,20 +89,59 @@ pub(super) fn drive_and_check(
     ) -> Result<()>,
 ) -> Result<ChangeSetV1> {
     let (policy, change) = policy::commit_and_draft_for(fixture, parliament, policy_seats)?;
+    drive_prepared(
+        fixture,
+        &policy,
+        change,
+        "spartan",
+        create_with_cli,
+        run,
+        verdict,
+    )
+}
+
+/// The bootstrap remains the original authority across selections. Each
+/// subsequent proposal requires a fresh signed creator and a separate vote.
+pub(super) fn enact_upgrade(
+    fixture: &Fixture,
+    policy: &CampaignPolicy,
+    parliament: &ChangeSetV1,
+    change: ChangeSetV1,
+) -> Result<ChangeSetV1> {
+    let label = change.id()?.to_string();
+    drive_prepared(
+        fixture,
+        policy,
+        change.clone(),
+        &label,
+        |config, _, evidence| create_certified(fixture, policy, &change, config, evidence),
+        |command, timeout, _| Ok(output_with_timeout(command()?, timeout)?),
+        |policy, change, id, finding, evidence| {
+            verify_decision(
+                fixture,
+                policy,
+                parliament,
+                change,
+                id,
+                finding,
+                evidence,
+                (super::CITIZENS, 3, 0),
+            )
+            .map(drop)
+        },
+    )
+}
+
+fn create_with_cli(
+    config: &Path,
+    change_path: &Path,
+    evidence: &Path,
+) -> Result<GovernanceAttemptId> {
     let cli = iroha_program()?;
-    let config = fixture.citizens.join("citizen-01.client.toml");
-    let evidence = fixture
-        .citizens
-        .parent()
-        .ok_or_else(|| eyre!("missing campaign directory"))?
-        .join("spartan-parliament-decision");
-    fs::create_dir(&evidence)?;
-    let change_path = evidence.join("spartan-change.json");
-    fs::write(&change_path, json::to_vec(&change)?)?;
     let mut create = cli.command()?;
     create
         .arg("--config")
-        .arg(&config)
+        .arg(config)
         .args([
             "--output-format",
             "json",
@@ -115,7 +154,7 @@ pub(super) fn drive_and_check(
             "create",
             "--change-set",
         ])
-        .arg(&change_path);
+        .arg(change_path);
     let output = output_with_timeout(create, Duration::from_secs(180))?;
     ensure!(
         output.status.success(),
@@ -133,12 +172,139 @@ pub(super) fn drive_and_check(
         "creator returned no committed entrypoint"
     );
     fs::write(evidence.join("creator.json"), output.stdout)?;
+    Ok(id)
+}
+
+/// The certificate designates the signer. The original ledger reader checks
+/// the signed input and its explicit output in the genesis-verified block.
+/// Derive the ID from committed time without ever resubmitting a creator.
+fn create_certified(
+    f: &Fixture,
+    policy: &CampaignPolicy,
+    change: &ChangeSetV1,
+    config: &Path,
+    evidence: &Path,
+) -> Result<GovernanceAttemptId> {
+    use iroha_data_model::{
+        governance::{
+            anonymous_ballot::{
+                AnonymousRuntimeUpgradeRequestV1, CreateAnonymousRuntimeUpgradeAttemptV1,
+                checked_anonymous_governance_attempt_id_v1,
+            },
+            types::ProposalContentId,
+        },
+        isi::InstructionBox,
+        transaction::{Executable, TransactionEntrypoint},
+    };
+
+    let proposer = iroha::blocking::Client::new(
+        iroha::config::Config::load_file(config)
+            .map_err(|_| eyre!("invalid proposer configuration"))?,
+    )?;
+    ensure!(
+        proposer.client().account() == &f.proposer
+            && proposer.client().network_id() == &f.network.network_id(),
+        "wrong bootstrap proposer or network"
+    );
+    let creator: InstructionBox = CreateAnonymousRuntimeUpgradeAttemptV1 {
+        request: AnonymousRuntimeUpgradeRequestV1::Initial {
+            action: RuntimeUpgradeActionV1::Schedule(change.clone()),
+            provenance: Vec::new(),
+        },
+    }
+    .into();
+    let hash = proposer.submit(creator.clone(), crate::fee())?;
+    let height = proposer
+        .wait_for_transaction_applied(hash, iroha::client::TransactionWaitOptions::default())?
+        .block_height
+        .ok_or_else(|| eyre!("no certified creator height"))?;
+    bootstrap::governed::await_height_on_every_peer(&f.network, height)?;
+    let cut = certified_cut(f, height)?;
+    let block = cut.block();
+    let (index, tx) = block
+        .external_entrypoints_cloned()
+        .enumerate()
+        .find_map(|(index, entry)| match entry {
+            TransactionEntrypoint::External(tx) if tx.hash() == hash => Some((index, tx)),
+            _ => None,
+        })
+        .ok_or_else(|| eyre!("missing direct signed creator"))?;
+    ensure!(
+        tx.authority() == &f.proposer
+            && matches!(tx.instructions(), Executable::Instructions(items) if items.as_ref() == std::slice::from_ref(&creator))
+            && block
+                .network_execution_output_at(u32::try_from(index)?)
+                .is_some_and(|(_, output)| output.result().is_ok()),
+        "creator or certified outcome differs"
+    );
+    let proposal = bootstrap::governed::runtime_upgrade_proposal(
+        &f.proposer,
+        change,
+        policy.notice,
+        u64::try_from(cut.header().creation_time().as_millis())?,
+    );
+    let id = checked_anonymous_governance_attempt_id_v1(
+        ProposalContentId::derive_checked_v1(&proposal)?,
+        0,
+    )?;
+    eprintln!("N14_CREATOR certified_height={height}");
+    let bytes = f
+        .network
+        .client()
+        .client()
+        .anonymous_parliament_attempt(&id)?;
+    let state: Attempt = norito::decode_canonical(&bytes)?;
+    ensure!(
+        state.proposal() == &proposal,
+        "admitted proposal differs from the signed input"
+    );
+    fs::write(
+        evidence.join("creator.json"),
+        json::to_vec(&norito::json!({
+            "governance_attempt_id": (id.to_hex()), "entrypoint_hash": (tx.hash_as_entrypoint().to_string()),
+            "height": height, "block": (cut.header().hash().to_string())
+        }))?,
+    )?;
+    Ok(id)
+}
+
+fn drive_prepared(
+    fixture: &Fixture,
+    policy: &CampaignPolicy,
+    change: ChangeSetV1,
+    label: &str,
+    create: impl FnOnce(&Path, &Path, &Path) -> Result<GovernanceAttemptId>,
+    run: impl FnOnce(
+        &dyn Fn() -> Result<iroha_test_network::ResolvedCommand>,
+        Duration,
+        GovernanceAttemptId,
+    ) -> Result<std::process::Output>,
+    verdict: impl FnOnce(
+        &CampaignPolicy,
+        &ChangeSetV1,
+        GovernanceAttemptId,
+        [u8; 32],
+        &Path,
+    ) -> Result<()>,
+) -> Result<ChangeSetV1> {
+    let cli = iroha_program()?;
+    let config = fixture.citizens.join("citizen-01.client.toml");
+    let evidence = fixture
+        .citizens
+        .parent()
+        .ok_or_else(|| eyre!("missing campaign directory"))?
+        .join(format!("{label}-parliament-decision"));
+    fs::create_dir(&evidence)?;
+    let change_path = evidence.join(format!("{label}-change.json"));
+    fs::write(&change_path, json::to_vec(&change)?)?;
+    let id = create(&config, &change_path, &evidence)?;
+    eprintln!("N14_ATTEMPT created=true");
     let client = fixture.network.client();
     let admitted: Attempt =
         norito::decode_from_bytes(&client.client().anonymous_parliament_attempt(&id)?)?;
     admitted.validate(&fixture.network.network_id())?;
     policy.check_frozen(&admitted)?;
-    verify_proposal(fixture, &policy, &change, id, &admitted)?;
+    verify_proposal(fixture, policy, &change, id, &admitted)?;
 
     // All six public bodies endorse the SHA-256 of the same published change-set document.
     let finding: [u8; 32] = Sha256::digest(fs::read(&change_path)?).into();
@@ -179,6 +345,7 @@ pub(super) fn drive_and_check(
             .arg(&wallet);
         Ok(drive)
     };
+    eprintln!("N14_DRIVE verified_creator=true");
     let output = run(&drive_command, policy.driver_timeout(), id)?;
     fs::write(evidence.join("driver.txt"), &output.stdout)?;
     ensure!(
@@ -186,7 +353,7 @@ pub(super) fn drive_and_check(
         "Parliament drive: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    verdict(&policy, &change, id, finding, &evidence)?;
+    verdict(policy, &change, id, finding, &evidence)?;
     Ok(change)
 }
 
@@ -288,6 +455,22 @@ pub(super) fn certified_cut(fixture: &Fixture, height: u64) -> Result<VerifiedSu
     Ok(cut)
 }
 
+/// A transient refusal of proof capacity does not invalidate the certified decision.
+/// Reissue only the signed read, with a fresh nonce, within the capture attempt budget.
+fn row_read_backoff(error: &iroha::Error, round: u32) -> Option<Duration> {
+    let iroha::Error::Http {
+        operation: "ledger.state_rows.read",
+        status: 429,
+        retry_after,
+        ..
+    } = error
+    else {
+        return None;
+    };
+    let delay = Duration::from_millis(250 << round.min(4)).max(retry_after.unwrap_or_default());
+    (delay <= Duration::from_secs(10)).then_some(delay)
+}
+
 /// Torii proves rows only at its current execution tip. Acquire all four original batches
 /// before walking the signed history; a tip overtaken during acquisition gets a fresh cut.
 pub(super) fn current_rows(
@@ -299,7 +482,8 @@ pub(super) fn current_rows(
         peers.len() == 4,
         "expected four independently served batches"
     );
-    for _ in 0..8 {
+    const ROUNDS: u32 = 8;
+    'capture: for round in 0..ROUNDS {
         let height = tip(&fixture.network.client())?;
         bootstrap::governed::await_height_on_every_peer(&fixture.network, height)?;
         let mut rows = Vec::with_capacity(peers.len());
@@ -311,6 +495,13 @@ pub(super) fn current_rows(
             {
                 Ok(batch) => rows.push(batch),
                 Err(error) => {
+                    if round + 1 < ROUNDS
+                        && let Some(delay) = row_read_backoff(&error, round)
+                    {
+                        // Discard partial batches in case publication moved the tip.
+                        std::thread::sleep(delay);
+                        continue 'capture;
+                    }
                     if tip(&client)? == height {
                         return Err(error).wrap_err_with(|| {
                             format!("cannot serve certified rows at height {height}")
@@ -327,6 +518,30 @@ pub(super) fn current_rows(
     Err(eyre!(
         "failed to capture four original keyed batches at one current tip"
     ))
+}
+
+#[test]
+fn row_backoff_respects_proof_capacity_and_never_retries_an_authority_error() {
+    let error = |operation, status, retry_after| iroha::Error::Http {
+        operation,
+        status,
+        retry_after,
+        body: vec![],
+    };
+    let op = "ledger.state_rows.read";
+    let busy = error(op, 429, None);
+    assert_eq!(row_read_backoff(&busy, 0), Some(Duration::from_millis(250)));
+    assert_eq!(row_read_backoff(&busy, 6), Some(Duration::from_secs(4)));
+    let hint = Some(Duration::from_secs(6));
+    assert_eq!(row_read_backoff(&error(op, 429, hint), 1), hint);
+    for err in [
+        error(op, 429, Some(Duration::from_secs(11))),
+        error(op, 403, None),
+        error(op, 500, None),
+        error("different.operation", 429, None),
+    ] {
+        assert_eq!(row_read_backoff(&err, 0), None);
+    }
 }
 
 /// Cross-check the witness schema built from public descriptors against Core's selected storage owners.
@@ -359,8 +574,8 @@ pub(super) fn verify_decision(
     let network = &fixture.network;
     let selected = selection(&network.peers()[0])?;
     ensure!(
-        selected.id()? == parliament.successor,
-        "G3 cut is outside Parliament selection"
+        selected.id()? == exact.predecessor,
+        "G3 cut differs from the proposed predecessor"
     );
     let schema = witness_schema(&selected)?;
     let selectors = [
@@ -442,7 +657,7 @@ pub(super) fn verify_decision(
                 && record.approved_height == receipt.anchor.height
                 && record.approved_ms == receipt.anchor.timestamp_ms
                 && record.attestations.is_empty(),
-            "G3 did not schedule the exact un-attested Spartan change at its approval anchor"
+            "G3 did not schedule the exact un-attested change at its approval anchor"
         );
         let generation = state
             .generations()
@@ -491,7 +706,7 @@ pub(super) fn verify_decision(
         let batch_bytes = wire.len();
         fs::write(directory.join(format!("seat-{seat}-g3-rows.nrt")), wire)?;
         eprintln!(
-            "seat {seat}: certified G3 height {}, approval {:?}, Spartan {:?} Scheduled; attempt bytes {attempt_bytes}, complete four-row batch bytes {batch_bytes}",
+            "seat {seat}: certified G3 height {}, approval {:?}, change {:?} Scheduled; attempt bytes {attempt_bytes}, complete four-row batch bytes {batch_bytes}",
             receipt.anchor.height,
             id,
             exact.id()?

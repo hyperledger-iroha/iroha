@@ -189,12 +189,38 @@ async fn prepared_workflow_dispatch_sends_only_after_the_journal_can_commit() {
             ..
         })
     ));
+    let mut wrong_entrypoint = identity;
+    wrong_entrypoint.entrypoint_hash[0] ^= 1;
+    let mut wrong_marker = identity;
+    wrong_marker.signed_transaction_hash[31] ^= 1;
+    for changed in [wrong_entrypoint, wrong_marker] {
+        assert!(matches!(
+            context.prepare_dispatch(&bytes, &changed).await,
+            Err(StepFailure {
+                code: WorkflowErrorCode::NonCanonicalEncoding,
+                ..
+            })
+        ));
+    }
     // A losing journal writer drops its fully prepared request.
     drop(context.prepare_dispatch(&bytes, &identity).await.unwrap());
     let send = context.prepare_dispatch(&bytes, &identity).await.unwrap();
     assert!(snapshots.lock().unwrap().is_empty());
     assert_eq!(send.await, DispatchOutcome::Accepted);
     let requests = snapshots.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body, bytes);
+}
+
+#[tokio::test]
+async fn malformed_proof_on_success_cannot_acknowledge_or_retry_a_post() {
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header("sora-proof", "invalid!")
+        .body(Vec::new())
+        .unwrap();
+    let (outcome, requests, bytes) = dispatch_one(Ok(response)).await;
+    assert!(matches!(outcome, DispatchOutcome::Ambiguous { .. }));
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].body, bytes);
 }
@@ -1299,7 +1325,11 @@ async fn original_signed_preflight_refusal_sends_nothing_and_retries_identical_b
     let context = context_of(account);
     let limits = |n| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, n, 64);
     let (_, usage) = norito::core::with_decode_limits_measured(limits(usize::MAX), || {
-        super::TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(&payload).unwrap()
+        super::TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(
+            payload.as_bytes(),
+            payload.hash(),
+        )
+        .unwrap()
     });
     assert!(usage.total_allocated_bytes() > 0);
     for budget in [0, usage.total_allocated_bytes() - 1] {

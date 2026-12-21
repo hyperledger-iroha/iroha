@@ -1,4 +1,4 @@
-# Iroha network and dataspace deployment
+# Iroha network and data space deployment
 
 Status: operator deployment design under implementation. This specification covers
 definition-driven `iroha network` and `iroha dataspace` workflows. The first-release
@@ -68,17 +68,21 @@ Approved decision (2026-10-26):
 
 ## 0. Summary
 
-**Problem.** Deploying public Taira, or a private dataspace on Taira, currently goes through about 153k lines of Taira-specific tooling:
-- 80.6k lines of Rust in `iroha_cli` `taira*`;
-- about 30k lines of Python scripts and 28.5k lines of Python tests;
-- plus shell and docs;
-- plus 16.7k lines of `kagami localnet`.
+### Current deployment commands
 
-The operator faces 19 `public-reset` subcommands and a hand-written topology intent of about 238 values, of which about 24 are real choices. Behind it sit four journals, four locks, a root host dispatcher (rotating it is a ceremony of its own), all validators on one SSH host, seven Taira definitions that disagree with each other, and a release gate that runs on every deploy.
+| Task | Entry point |
+|---|---|
+| Run a local network | [`kagami localnet up`](../README.md#run-a-local-network) retains the ledger. `scripts/deploy_localnet.sh --release --smoke-transfer` creates a disposable network. |
+| Prepare Docker Compose | [`bash scripts/check_docker_compose.sh --prepare DIR IMAGE`](../README.md#run-a-local-network) generates a private project from a local image. |
+| Build and deploy Taira | [`make deploy-taira`](../docs/source/taira_release.md#deploy-taira) discovers the installation and deploys all nine programs. It preserves compatible history and generates signed genesis on vacant seats or confirmed incompatibility. The old signed history stays archived for BPNG recovery. |
+| Prepare only or inspect an update | [`scripts/taira_release.py prepare`](../docs/source/taira_release.md#local-taira-release-preparation) captures the binaries. [`scripts/taira_update.py`](../docs/source/taira_release.md#updating-an-initialized-testnet) supports separate planning, staging and recovery. |
 
-One run of 32 release attempts took about 91 hours, and roughly half of those failures came from the tooling itself. Public Taira has been down since 2026-09-15: an update crossed the first mandatory NPoS beacon pulse with no beacon session installed, and nothing checked for that. No private dataspace deployment has ever completed.
+### Proposed deployment engine
 
-**Design.** One compiled engine lives in the new library crate `crates/iroha_deploy`. It is exposed as two small verb families in the existing `iroha` CLI:
+The reset, release and update tools still maintain separate inventories and
+recovery journals. Operators must bind the validator and edge hosts, signing
+authority and startup inputs to the same release. The proposed design moves
+these operations into `crates/iroha_deploy` behind two command families.
 
 ```
 iroha network   plan | apply | reset | verify | status | up | down
@@ -753,7 +757,7 @@ $ iroha network apply networks/taira.toml --release 2026.10.1
 - **healthy**: all validators are live.
 - **degraded**: at most f validators are stalled or lagging, and 2f+1 are live with G4 satisfied.
 - **halted**: more than f are stalled.
-- **BLOCKED**: there is no beacon session and the fresh-bootstrap window has closed, which is the 09-15 state. Only `reset` can recover it.
+- **BLOCKED** means there is no beacon session and the fresh-bootstrap window has closed. Only `reset` can recover it.
 
 **Strategy `rolling`** (healthy). Canary order v4, v3, v2, v1. Before each restart, the G4 margin must hold (`blocks_to_pulse ≥ max(32, 3n)`); otherwise the tool first runs a supervised pulse crossing, driving writes until every validator is observed past the pulse with readyz 200. Then, for each node:
 1. Stop.
@@ -1457,7 +1461,7 @@ It also has:
 
 ## 12. Deletion list
 
-Line counts come from `wc -l` on this branch unless marked ~. Everything below is deleted at the **cutover (P8)** unless another phase is given. Every consumer is ported before that change or within it.
+Line counts are planning estimates from the original inventory. Everything below is deleted at the **cutover (P8)** unless another phase is given. Every consumer is ported before that change or within it.
 
 | What | Lines | Replaced by | Phase |
 |---|---|---|---|

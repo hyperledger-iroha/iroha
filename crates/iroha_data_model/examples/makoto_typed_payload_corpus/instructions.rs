@@ -151,6 +151,7 @@ macro_rules! makoto_typed_payload_instructions {
     $cb!(iroha_data_model::isi::game::StartGameSessionV1, "iroha.instruction.v1::game::StartGameSessionV1", false, "game::StartGameSessionV1");
     $cb!(iroha_data_model::isi::game::CommitGameCheckpointV1, "iroha.instruction.v1::game::CommitGameCheckpointV1", false, "game::CommitGameCheckpointV1");
     $cb!(iroha_data_model::isi::game::CommitStockCheckpointV1, "iroha.instruction.v1::game::CommitStockCheckpointV1", true, "game::CommitStockCheckpointV1");
+    $cb!(iroha_data_model::isi::game::SettleStockSessionV1, "iroha.instruction.v1::game::SettleStockSessionV1", true, "game::SettleStockSessionV1");
     $cb!(iroha_data_model::isi::game::ChallengeGameSessionV1, "iroha.instruction.v1::game::ChallengeGameSessionV1", false, "game::ChallengeGameSessionV1");
     $cb!(iroha_data_model::isi::game::CommitGameInputsV1, "iroha.instruction.v1::game::CommitGameInputsV1", false, "game::CommitGameInputsV1");
     $cb!(iroha_data_model::isi::game::RevealGameInputsV1, "iroha.instruction.v1::game::RevealGameInputsV1", false, "game::RevealGameInputsV1");

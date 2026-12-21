@@ -6,9 +6,8 @@ implements a product XOR into a supplied output register, with exact gate and
 clean-work counts. It does not compile the simulator, mutate the Rust runtime,
 adopt a primitive advantage, or qualify a profile.
 
-The [helper](../../../scripts/parliament_ballot_gf_circuit.py) and
-[tests](../../../scripts/tests/parliament_ballot_gf_circuit_test.py) are installed
-byte for byte from the reviewed and tested staged sources. The retained capture
+The original capture predates the current [helper](../../../scripts/parliament_ballot_gf_circuit.py)
+and [tests](../../../scripts/tests/parliament_ballot_gf_circuit_test.py). The retained capture
 records **99 tests passed in 0.71 seconds**, normal CLI exit 0 and qualification
 refusal exit 2 with identical reports. Root and a separate local reviewer
 checked the construction and source correspondence; these automated local
@@ -19,13 +18,16 @@ into a simulator resource vector.
 
 ## Source interface
 
-The complete `crates/iroha_zkp_vole/src/field.rs` is pinned at
+The historical `crates/iroha_zkp_vole/src/field.rs` was pinned at
 `df65fd59ae7970752ec71c18212e3aee09fc8f498068dff29e3ac23da9d5e3a8`.
 It is also the field source identity in the frozen ideal-sampler accounting
 report. Three additional pins bind that report, its accounting note, and the
-existing oracle-log circuit's elementary-gate convention. The helper checks
-all four before and after reporting. This is a selected source inventory, not
-a complete compiler, dependency or historical-accounting closure.
+existing oracle-log circuit's elementary-gate convention. The current helper
+also binds the accelerated module and a [source comparison](../parliament_ballot_resource_bindings_20261220/field-source-delta.json).
+It checks six inputs before and after reporting, reconstructs the previous
+field source, and removes the pinned decoder attribute to check the historical
+digest. This preserves historical provenance. Compiler, dependency, target
+behavior and complete historical-accounting closure remain separate obligations.
 
 The source encodes polynomial coefficient `x^i` at bit `i mod 8` of byte
 `i/8`; limbs are little endian. `mul_limbs` produces carry-less convolution,

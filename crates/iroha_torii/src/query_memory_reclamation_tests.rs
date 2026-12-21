@@ -11,9 +11,12 @@ use std::{
     ptr,
 };
 
+use iroha_allocation::{AllocationCharge, ChargedShared, shared::Reserved};
+
 use crate::{
     AdmittedFanoutPermit, ByteWeightedMemoryPool, QueryFanoutMemoryEnvelope,
-    QueryFanoutMemoryReservation, history_producer::HistoryProducerOwner,
+    QueryFanoutMemoryReservation,
+    history_producer::{HistoryProducerOwner, ProducerBudget},
 };
 
 const WORKING: usize = 48 * 1024 * 1024;
@@ -35,12 +38,26 @@ struct Observation {
     length: usize,
     capturing: bool,
     refuse_layout: Option<Layout>,
+    permit_allocation_next: bool,
     refused: usize,
     bad_order: bool,
 }
 
 thread_local! {
     static OBSERVATION: Cell<Option<Observation>> = const { Cell::new(None) };
+}
+
+// AllocationBudget's infallible refund control can have the same layout as the
+// query permit. Only arm the allocator at the fallible permit allocation itself.
+pub(super) fn before_permit_allocation() {
+    let _ = OBSERVATION.try_with(|cell| {
+        if let Some(mut observation) = cell.get()
+            && observation.capturing
+        {
+            observation.permit_allocation_next = true;
+            cell.set(Some(observation));
+        }
+    });
 }
 
 struct QueryAllocator;
@@ -56,11 +73,14 @@ unsafe impl GlobalAlloc for QueryAllocator {
         let _ = OBSERVATION.try_with(|cell| {
             if let Some(mut observation) = cell.get()
                 && observation.capturing
-                && observation.refuse_layout == Some(layout)
+                && observation.permit_allocation_next
             {
-                observation.refused += 1;
-                observation.capturing = false;
-                refuse = true;
+                observation.permit_allocation_next = false;
+                if observation.refuse_layout == Some(layout) {
+                    observation.refused += 1;
+                    observation.capturing = false;
+                    refuse = true;
+                }
                 cell.set(Some(observation));
             }
         });
@@ -148,6 +168,7 @@ impl<'pool> ObservedQuery<'pool> {
                 length: 0,
                 capturing: true,
                 refuse_layout,
+                permit_allocation_next: false,
                 refused: 0,
                 bad_order: false,
             }));
@@ -248,18 +269,27 @@ fn query_memory_reclamation_cancellation_releases_only_the_last_native_owner() {
 }
 
 #[test]
+fn query_memory_reclamation_refusal_ignores_an_unrelated_identical_layout() {
+    let pool = ByteWeightedMemoryPool::new(WORKING).unwrap();
+    let permit = pool.try_acquire_parts([WORKING as u64]).unwrap();
+    let layout = AdmittedFanoutPermit::layout();
+    let observation = ObservedQuery::start(&pool, Some(layout));
+    // Allocate the very same shell without going through the query constructor.
+    let shell = Reserved::<AllocationCharge, _>::try_new(permit)
+        .expect("an unrelated shell must not consume the permit refusal");
+    observation.constructed();
+    drop(shell);
+    let observation = observation.finish();
+    assert_eq!(observation.refused, 0);
+    assert_eq!(observation.length, 1);
+    assert_eq!(observation.original[0].layout, layout);
+    assert_physically_reclaimed(&observation);
+    assert_eq!(pool.available_bytes(), WORKING as u64);
+}
+
+#[test]
 fn query_memory_reclamation_native_control_refusal_reclaims_partial_constructor_first() {
     let layout = AdmittedFanoutPermit::layout();
-    // Refuse the actual permit allocation, after funding the genuine producer/counters.
-    // These assertions prevent a layout collision from turning this into an earlier refusal.
-    assert_ne!(
-        layout,
-        norito::core::DecodeBudgetContext::allocation_layout()
-    );
-    assert_ne!(
-        layout,
-        iroha_allocation::ChargedShared::<crate::history_producer::ProducerBudget>::allocation_layout()
-    );
     let pool = ByteWeightedMemoryPool::new(WORKING).unwrap();
     let permit = pool.try_acquire_parts([WORKING as u64]).unwrap();
     let observation = ObservedQuery::start(&pool, Some(layout));
@@ -267,6 +297,17 @@ fn query_memory_reclamation_native_control_refusal_reclaims_partial_constructor_
     observation.constructed();
     let observation = observation.finish();
     assert_eq!(observation.refused, 1);
+    for expected in [
+        norito::core::DecodeBudgetContext::allocation_layout(),
+        ChargedShared::<ProducerBudget>::allocation_layout(),
+    ] {
+        assert!(
+            observation.original[..observation.length]
+                .iter()
+                .any(|allocation| allocation.layout == expected),
+            "the producer and counters must both precede the refused permit"
+        );
+    }
     assert_physically_reclaimed(&observation);
     assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(pool.available_bytes(), WORKING as u64);

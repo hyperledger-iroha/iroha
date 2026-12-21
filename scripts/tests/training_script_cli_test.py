@@ -98,6 +98,8 @@ run=1
 PEER_STATUS_URLS=("http://127.0.0.1:29080/status")
 TRAINING_ASSET_DEFINITION_ID=training
 sleep() { :; }
+wait_for_height() { :; }
+height_traffic_start=$SECONDS
 if run_training_transactions sender.toml . "$1"; then
   [[ "$asset_ok" == true && "$multisig_ok" == true ]]
 else
@@ -235,7 +237,7 @@ fetch_status_fields http://127.0.0.1:29080/status 2
 
 
 def test_training_status_does_not_start_requests_after_deadline() -> None:
-    code = SOURCE[SOURCE.index("fetch_status_fields() {") : SOURCE.index("array_contains() {")]
+    code = SOURCE[SOURCE.index("fetch_status_fields() {") : SOURCE.index("dump_peer_status_snapshot() {")]
     probe = r"""
 curl() { echo "unexpected request" >&2; return 1; }
 PEER_STATUS_NAMES=(peer0 peer1)

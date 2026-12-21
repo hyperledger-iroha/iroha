@@ -87,6 +87,7 @@ test("rejects mixed instructions, fee changes, extra fields, oversized, invalid 
   const [first] = f.feePayment.chargeLimits;
   const drafts = [
     { instructions: [f.instruction(), f.instruction()] },
+    { instructions: [buildGameInstructionV1("SettleGameSessionV1", f.settlement)] },
     { instructions: [buildGameInstructionV1("StartGameSessionV1", { session_id: sessionId })] },
     { feePayment: { ...f.feePayment, gasLimit: 100 } },
     { feePayment: { ...f.feePayment, chargeLimits: [first, { ...first, kind: "pipelineGas" }] } },

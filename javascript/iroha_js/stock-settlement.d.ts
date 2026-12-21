@@ -15,7 +15,7 @@ export function stockCheckpointDigestV1(input: {
 export function stockReplayProofBytesV1(sessionRecordBytes: Uint8Array): Uint8Array;
 /** Convert Torii record JSON to canonical Norito bytes. This does not establish finality. */
 export function canonicalStockSessionV1(recordJson: string, networkPrefix: number): Uint8Array;
-/** Node builder. Returns the complete SettleGameSessionV1 value, ready for buildGameInstructionV1. */
+/** Node builder. Returns the complete SettleStockSessionV1 value, ready for buildGameInstructionV1. */
 export function deriveStockSettlementV1(sessionRecordBytes: Uint8Array, networkPrefix: number): {
   session_id: string;
   proof: ExecutionProofEnvelopeV1;
@@ -64,7 +64,7 @@ export interface StockVerificationReceiptV1 {
   readonly entrants: readonly { readonly account: string; readonly amount: string }[];
 }
 export interface StockSettlementReviewV1 {
-  readonly operation: "SettleGameSessionV1";
+  readonly operation: "SettleStockSessionV1";
   readonly networkId: string;
   readonly networkPrefix: number;
   readonly applicationId: string;

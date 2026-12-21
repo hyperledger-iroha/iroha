@@ -848,10 +848,10 @@ def default_base(root: Path = ROOT) -> str | None:
 
 
 # These owning features select spec §13.4 mutations and are deliberately rejected
-# by ordinary non-test Model/Core/daemon/SDK/Deploy/Torii compilation (Sumeragi isolates its cfg
+# by ordinary non-test Model/Core/daemon/SDK/payment/Deploy/Torii compilation (Sumeragi isolates its cfg
 # through build.rs). Dedicated nightly mutation jobs own their valid libtests.
 MUTATION_FEATURE_OWNERS = frozenset(
-    {"iroha_data_model", "iroha_core", "irohad_lib", "iroha_sumeragi", "iroha", "iroha_deploy", "iroha_torii", "norito", "iroha_p2p"}
+    {"iroha_data_model", "iroha_core", "irohad_lib", "iroha_sumeragi", "iroha", "iroha_payment", "iroha_deploy", "iroha_torii", "norito", "iroha_p2p"}
 )
 
 
@@ -962,6 +962,7 @@ TEST_FEATURES = (
     ("iroha_release_bundle", "iroha_release_bundle/dev-tools"),
     ("iroha_native_source_delivery", "iroha_native_source_delivery/dev-tools"),
     ("iroha_core", "iroha_core/dev-tools"),
+    ("iroha_adoption_import", "iroha_adoption_import/adoption-tools"),
 )
 
 
@@ -1007,9 +1008,8 @@ def commands_for_checks(
         elif check == "build":
             commands.append(["cargo", "build", "--locked", *package_args])
         elif check == "test":
-            # Test routes opt into the features their own targets need: Torii integration
-            # targets use fixture entry points, and the release publisher and Python
-            # delivery helper keep their unit tests in `dev-tools` executables. A self
+            # Test routes opt into Torii fixtures and optional binaries with unit tests,
+            # including the offline adoption tools. A self
             # dev-dependency would also compile its owning mutation feature as a library.
             selected_test_features = [
                 feature for package, feature in TEST_FEATURES if package in packages

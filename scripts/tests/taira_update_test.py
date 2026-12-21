@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -33,6 +34,8 @@ ROOT = Path(renderer.__file__).resolve().parents[1]
 runner.ROOT = ROOT
 GUEST_FILE = SCRIPTS / 'taira_update_guest.py'
 OPERATION = 'update-' + '1' * 32
+SIGNER = 'D' * 40
+TREE = 'e' * 40
 CAPACITY_SOURCE = (SCRIPTS / 'taira_disk_capacity.py').read_bytes()
 
 
@@ -64,14 +67,23 @@ def deployment():
           'local_plan_sha256':'c'*64}}
 
 
+def current_deployment():
+    value = deployment()
+    value.update(schema='taira.runtime-deployment.v2', config_filename='config.toml',
+                 kura_hash_journal='storage/kura/blocks/canonical/blocks.hashes')
+    value['current'].update(kind='completed-update', plan_schema='taira.daemon-update.plan.v2',
+                            result_schema='taira.daemon-update.result.v2')
+    return value
+
+
 def installed_unit(role):
     raw=renderer.render(role, '/fixture/retained/key', '/fixture/retained/seed').encode()
     old=f'/srv/taira/{role}/current/bin/iroha3d_taira'.encode()
     return raw.replace(old, deployment()['current']['daemon'].encode(), 1)
 
 
-def fixture():
-    value=deployment()
+def fixture(value=None):
+    value = deployment() if value is None else value
     build={'commit':'a'*40, 'target':'x86_64-unknown-linux-gnu', 'profile':'release',
         'environment_sha256':'e'*64,
         'jobs':6, 'source_unchanged':True, 'toolchain_unchanged':True,
@@ -89,7 +101,7 @@ def fixture():
 def plan_for(build=None, prior=None, value=None, failed_start=None):
     global guest
     if build is None or prior is None:
-        default_build,default_prior=fixture()
+        default_build,default_prior=fixture(value)
         build=default_build if build is None else build
         prior=default_prior if prior is None else prior
     guest=fresh_guest()
@@ -175,8 +187,10 @@ def failed_chain_fixture(directory, commits=('a', 'c'), historical_second=False)
     return build, prior, chain, entries
 
 
-def local_inputs(directory):
-    build,prior=fixture();value=deployment()
+def local_inputs(directory, *, historical=False):
+    value = deployment() if historical else current_deployment()
+    build, prior = fixture(value)
+    build.update(signer_fingerprint=SIGNER, tree=TREE)
     root=Path(directory).resolve()
     prior_path=root/'prior.json';prior_raw=json.dumps(prior).encode();prior_path.write_bytes(prior_raw)
     value['current'].update(local_plan=str(prior_path),local_plan_sha256=runner.sha(prior_raw))
@@ -195,7 +209,22 @@ class CanonicalUpdateContractTests(unittest.TestCase):
     def test_updater_installs_every_binary_from_the_release_builder(self):
         import taira_release
         import taira_disk_capacity
+        import taira_release_check
+        import taira_release_transfer
+        import taira_retained_release
+
+        # The guest, transfer and retirement controllers travel independently.
+        # Compare actual selection order as well as role names across all three.
+        self.assertEqual(taira_release.BINARIES, taira_release_transfer.BINARIES)
+        self.assertEqual(tuple(runner.retry.BINARY_ROLES.items()),
+                         tuple(taira_retained_release.ROLE_NAMES.items()))
         self.assertEqual(runner.retry.BINARY_ROLES, taira_disk_capacity.BINARY_ROLES)
+        shipping = taira_release_check.shipping_harnesses(ROOT)
+        self.assertEqual(tuple(taira_release_check.HARNESS_TARGETS[key][1] for key in shipping),
+                         runner.UPDATE_NAMES)
+        command = taira_release.build_command(ROOT, ROOT / 'target', 'cargo', runner.OVH_TARGET)
+        self.assertEqual(command[command.index('--features') + 1].split(','),
+                         list(taira_release_check.SHIPPING_FEATURES))
         self.assertEqual(tuple(runner.retry.BINARY_ROLES.values()), runner.UPDATE_NAMES)
         build, _ = fixture()
         selected = runner.validate_build(build, build['commit'])
@@ -206,6 +235,22 @@ class CanonicalUpdateContractTests(unittest.TestCase):
             next(row for row in changed['artifacts'] if row['name'] == 'sorafs-node')[key] = value
             with self.assertRaisesRegex(RuntimeError, 'sorafs-node'):
                 runner.validate_build(changed, build['commit'])
+
+    def test_taira_docker_inventory_and_node_features_match_the_linux_release(self):
+        import check_release_feature_graph as graph
+        import taira_cargo_artifact
+        import taira_release
+
+        dockerfile = (ROOT / 'Dockerfile').read_text()
+        graph._validate_dockerfile_cargo_scope(dockerfile, Path('Dockerfile'))
+        self.assertEqual(graph.TAIRA_DOCKER_FEATURES,
+                         ('iroha_torii/taira-connect-bin', *taira_cargo_artifact.TAIRA_NODE_FEATURES))
+        self.assertEqual(taira_release.TAIRA_RELEASE_FEATURES,
+                         ('irohad/external-software-signer-bin', *graph.TAIRA_DOCKER_FEATURES))
+        selection = re.search(r'taira\)\s+profile_daemon=([a-z0-9_]+);\s+profile_binaries="([^"]+)"',
+                              dockerfile.replace('\\\n', ' '))
+        self.assertIsNotNone(selection)
+        self.assertEqual((selection[1], *selection[2].split()), runner.UPDATE_NAMES)
 
     def test_small_helpers_still_require_an_elf_header_and_daemon_keeps_its_floor(self):
         build, _ = fixture()
@@ -278,7 +323,7 @@ class CoordinatorTests(unittest.TestCase):
 
     def test_cli_failed_start_uses_installed_units_without_promoting_failed_health(self):
         with tempfile.TemporaryDirectory() as temporary:
-            value, build, descriptor, result = local_inputs(temporary)
+            value, build, descriptor, result = local_inputs(temporary, historical=True)
             prior = json.loads(Path(value['current']['local_plan']).read_bytes())
             failed, records = failed_fixture(value, prior)
             reference = write_failed_reference(descriptor.parent / 'failed', records)
@@ -1104,7 +1149,7 @@ class CoordinatorTests(unittest.TestCase):
                 self.assertEqual(contents, {str(path): path.read_bytes() for path in root.rglob('*.json')})
 
     def simulate(self, failure=None, *, recovery=False, same_artifacts=False, failed_chain_depth=1,
-                 retirement_changed=True, modern=True):
+                 retirement_changed=True, modern=True, replay=None):
         build, metadata = fixture()
         if recovery:
             with tempfile.TemporaryDirectory() as temporary:
@@ -1234,6 +1279,9 @@ class CoordinatorTests(unittest.TestCase):
                 if failure == 'config-check':
                     raise RuntimeError('candidate configuration validation failed')
             stack.enter_context(patch.object(guest, 'native_private_command', side_effect=check_config))
+            # These synthetic cohorts have no ledger. The isolated replay suite supplies
+            # real copy fixtures and exercises this pre-stop decision separately.
+            stack.enter_context(patch.object(guest, 'prestop_replay', side_effect=replay, return_value=[]))
             def retire_configs(operation, action, before, prepared=None):
                 events.append('config-retirement-' + action)
                 self.assertEqual(operation, plan['operation'])
@@ -1975,7 +2023,7 @@ class CohortProgressTests(unittest.TestCase):
         self.assertEqual(guest.COHORT_STALL_TIMEOUT_SECONDS, 600)
         self.assertEqual(guest.COHORT_MAX_TIMEOUT_SECONDS, 90 * 60)
         self.assertEqual(runner.GUEST_OPERATION_TIMEOUT_SECONDS,
-                         guest.COHORT_MAX_TIMEOUT_SECONDS + 60 * 60 + guest.MAX_FAILED_START_ATTEMPTS * 4 * 20)
+                         5 * guest.COHORT_MAX_TIMEOUT_SECONDS + 60 * 60 + guest.MAX_FAILED_START_ATTEMPTS * 4 * 20)
         tree = ast.parse(Path(runner.__file__).read_text())
         apply = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'apply_plan')
         remote = [node for node in ast.walk(apply) if isinstance(node, ast.Call)
@@ -2426,7 +2474,7 @@ class FailedStartChainTests(unittest.TestCase):
 
     def test_same_artifact_cli_plans_a_fresh_operation_without_building_or_contacting_host(self):
         with tempfile.TemporaryDirectory() as temporary:
-            value, build, descriptor, result = local_inputs(temporary)
+            value, build, descriptor, result = local_inputs(temporary, historical=True)
             prior = json.loads(Path(value['current']['local_plan']).read_bytes())
             failed, records = failed_fixture(value, prior)
             reference = write_failed_reference(Path(temporary) / failed['operation'], records)
@@ -2811,11 +2859,61 @@ class DeploymentLockTests(unittest.TestCase):
 
 
 class ArtifactPreparationPhaseTests(unittest.TestCase):
+    def test_source_pin_and_exact_tree_checked_before_transfer(self):
+        signer, tree = 'D' * 40, 'a' * 40
+        build = dict(fixture()[0], signer_fingerprint=signer, tree=tree)
+        record = {'schema': 'taira.runtime-deployment.v2'}
+        ok = subprocess.CompletedProcess([], 0, (tree + '\n').encode())
+        with patch.object(runner.subprocess, 'run', return_value=ok) as verify:
+            for value in (None, 'B' * 40):
+                with self.assertRaisesRegex(RuntimeError, 'expected-signer'):
+                    runner.check_release_input(build, record, value, installing=True)
+            verify.assert_not_called()
+            runner.check_release_input(build, record, signer, installing=True)
+            command = verify.call_args.args[0]
+            self.assertEqual(command[:3], [sys.executable, '-IBS', '-c'])
+            self.assertEqual(command[-2:], [build['commit'], signer])
+            self.assertEqual(verify.call_args.kwargs['cwd'], runner.ROOT)
+            with self.assertRaisesRegex(RuntimeError, 'prepared tree'):
+                runner.check_release_input(dict(build, tree='b' * 40), record, signer, installing=True)
+            for status, body in ((1, ok.stdout), (0, b''), (0, ok.stdout + ok.stdout)):
+                verify.return_value = subprocess.CompletedProcess([], status, body)
+                with self.assertRaisesRegex(RuntimeError, 'signed preparation verification failed'):
+                    runner.check_release_input(build, record, signer, installing=True)
+
+    def test_legacy_mutation_refused_before_ssh(self):
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            _, _, descriptor, result = local_inputs(folder, historical=True)
+            argv = cli_argv(descriptor, result, descriptor.parent / 'attempt')[:-1]
+            stack.enter_context(patch.object(runner.subprocess, 'check_output', return_value='optimizations'))
+            stack.enter_context(patch.object(runner.retry, 'validate_ssh'))
+            remote = stack.enter_context(patch.object(runner.subprocess, 'run'))
+            for mode in ('--deploy', '--apply-prepared', '--prepare-artifacts'):
+                with patch.object(sys, 'argv', argv + [mode]), self.assertRaisesRegex(RuntimeError, 'v2 deployment'):
+                    runner.main()
+            plan = descriptor.parent / 'historical.json'
+            plan.write_text(json.dumps(plan_for()))
+            args = SimpleNamespace(plan=plan, plan_sha256=runner.sha(plan.read_bytes()))
+            with self.assertRaisesRegex(RuntimeError, 'only v2 update plans'):
+                runner.apply_plan(args)
+            remote.assert_not_called()
+
+    def test_failed_start_chain_is_offline_only(self):
+        args = cli_argv('/deployment', '/result', '/output')[:-1] + ['--failed-start-chain', '/chain']
+        for mode in ('--deploy', '--apply-prepared'):
+            with self.subTest(mode=mode), patch.object(sys, 'argv', args + [mode]), \
+                 patch.object(runner, 'read_public') as read, patch.object(runner.subprocess, 'run') as remote:
+                with self.assertRaisesRegex(RuntimeError, 'offline review with --plan-only'):
+                    runner.main()
+                read.assert_not_called()
+                remote.assert_not_called()
+
     def test_deploy_stages_one_plan_and_verifies_before_apply(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            verify_tree = stack.enter_context(patch.object(runner, 'signed_preparation_tree', return_value=TREE))
             deployment_record, build, descriptor, result = local_inputs(directory)
             output = descriptor.parent / 'attempt'
-            argv = cli_argv(descriptor, result, output)[:-3] + ['--deploy']
+            argv = cli_argv(descriptor, result, output)[:-3] + ['--deploy', '--expected-signer', SIGNER]
             stack.enter_context(patch.object(sys, 'argv', argv))
             stack.enter_context(patch.object(runner.subprocess, 'check_output', return_value='optimizations'))
             stack.enter_context(patch.object(runner.retry, 'validate_ssh'))
@@ -2824,6 +2922,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
             events = []
 
             def admission(plan, phase, path):
+                verify_tree.assert_called_once_with(build['commit'], SIGNER)
                 events.append(phase)
                 return admission_for(plan, phase)
 
@@ -2847,8 +2946,13 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
             stack.enter_context(patch.object(runner, 'verify_prepared_remote', side_effect=verify))
             stack.enter_context(patch.object(runner.subprocess, 'run', side_effect=dispatch))
             printed = stack.enter_context(redirect_stdout(io.StringIO()))
-            stack.enter_context(redirect_stderr(io.StringIO()))
+            progress = stack.enter_context(redirect_stderr(io.StringIO()))
             runner.main()
+            uploads = [row for row in map(json.loads, progress.getvalue().splitlines())
+                       if row['phase'] == 'artifact-transfer']
+            self.assertEqual([row['artifact'] for row in uploads], list(runner.UPDATE_NAMES))
+            self.assertEqual([row['index'] for row in uploads], list(range(1, len(uploads) + 1)))
+            self.assertTrue(all(row['total'] == len(uploads) for row in uploads))
             self.assertEqual(events, ['prepare', *runner.UPDATE_NAMES, 'verify', 'apply', 'verify', 'apply-runtime'])
             next_path = Path(json.loads(printed.getvalue())['next_deployment'])
             current = json.loads(next_path.read_bytes())['current']
@@ -2857,6 +2961,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
 
     def test_preview_digest_binds_the_exact_plan_before_transfer(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            stack.enter_context(patch.object(runner, 'signed_preparation_tree', return_value=TREE))
             _, _, descriptor, result = local_inputs(directory)
             preview = descriptor.parent / 'preview.json'
             output = descriptor.parent / 'attempt'
@@ -2868,7 +2973,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
                 runner.main()
             receipt = json.loads(printed.getvalue())
             self.assertEqual(receipt['plan_sha256'], runner.sha(preview.read_bytes()))
-            argv = cli_argv(descriptor, result, output)[:-3] + ['--operation', receipt['operation'],
+            argv = cli_argv(descriptor, result, output)[:-3] + ['--expected-signer', SIGNER, '--operation', receipt['operation'],
                 '--expect-plan-sha256', receipt['plan_sha256']]
             with patch.object(sys, 'argv', argv + ['--apply-prepared']), \
                  patch.object(runner, 'apply_plan') as apply:
@@ -2899,13 +3004,34 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
                 runner.main()
             read.assert_not_called()
 
+    def test_failed_upload_identifies_exact_artifact_without_printing_the_remote_command(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            record, _, _, result = local_inputs(directory)
+            args = SimpleNamespace(operation=OPERATION, output=result.parent / 'attempt', prepared_result=result)
+            stack.enter_context(patch.object(runner, 'retained_artifacts',
+                side_effect=lambda rows: [(row, result) for row in rows]))
+            stack.enter_context(patch.object(runner.retry, 'validate_ssh'))
+            stack.enter_context(patch.object(runner, 'admit_storage',
+                side_effect=lambda plan, phase, output: admission_for(plan, phase)))
+            upload = stack.enter_context(patch.object(runner.subprocess, 'run', side_effect=[
+                subprocess.CompletedProcess([], 0), subprocess.TimeoutExpired('PRIVATE-SSH-ARGV', 300)]))
+            verify = stack.enter_context(patch.object(runner, 'verify_prepared_remote'))
+            private = stack.enter_context(redirect_stderr(io.StringIO()))
+            with self.assertRaisesRegex(RuntimeError, 'iroha transfer timed out') as failure:
+                runner.prepare_artifacts(args, record, result.read_bytes())
+            self.assertIn('iroha-transfer.stderr', str(failure.exception))
+            self.assertNotIn('PRIVATE-SSH-ARGV', str(failure.exception) + private.getvalue())
+            self.assertEqual(upload.call_count, 2)
+            verify.assert_not_called()
+
     def test_failed_stage_never_dispatches_apply(self):
         with tempfile.TemporaryDirectory() as directory:
             _, _, descriptor, result = local_inputs(directory)
-            argv = cli_argv(descriptor, result, descriptor.parent/'attempt')[:-1] + ['--deploy']
+            argv = cli_argv(descriptor, result, descriptor.parent/'attempt')[:-1] + ['--deploy', '--expected-signer', SIGNER]
             with patch.object(sys, 'argv', argv), \
                  patch.object(runner.subprocess, 'check_output', return_value='optimizations'), \
                  patch.object(runner.retry, 'validate_ssh'), \
+                 patch.object(runner, 'signed_preparation_tree', return_value=TREE), \
                  patch.object(runner, 'prepare_artifacts', side_effect=RuntimeError('no transfer')), \
                  patch.object(runner.subprocess, 'run') as dispatch:
                 with self.assertRaisesRegex(RuntimeError, 'no transfer'):
@@ -2924,11 +3050,12 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
                         runner.main()
                     remote.assert_not_called(); observation.assert_not_called()
             clean = ['taira_update.py', '--prepare-artifacts', '--deployment', str(descriptor),
-                '--prepared-result', str(result), '--operation', OPERATION,
+                '--prepared-result', str(result), '--expected-signer', SIGNER, '--operation', OPERATION,
                 '--output', str(descriptor.parent/'prepared-output')]
             with patch.object(sys, 'argv', clean), redirect_stdout(io.StringIO()), \
                  patch.object(runner.subprocess, 'check_output', return_value='optimizations'), \
                  patch.object(runner.retry, 'validate_ssh', return_value=['approved']), \
+                 patch.object(runner, 'signed_preparation_tree', return_value=TREE), \
                  patch.object(runner, 'prepare_artifacts', return_value={}) as prepare, \
                  patch.object(runner, 'make_plan') as plan, patch.object(runner, 'apply_plan') as apply:
                 runner.main()
@@ -2987,7 +3114,43 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
 
 class StorageAdmissionTests(unittest.TestCase):
     def setUp(self):
-        self.plan = plan_for()
+        self.plan = plan_for(value=current_deployment())
+
+    def test_only_typed_pre_stop_decision_gets_a_distinct_unsuccessful_status(self):
+        import taira_constants
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            build_path = root / 'build.json'
+            build_path.write_text(json.dumps(fixture()[0]))
+            record = dict(self.plan['deployment'], network_id=taira_constants.NETWORK_ID)
+            plan = dict(self.plan, deployment=record, network_id=record['network_id'],
+                        build_result_path=str(build_path), build_result_sha256=runner.sha(build_path.read_bytes()))
+            plan_path = root / 'plan.json'
+            plan_path.write_text(json.dumps(plan))
+            args = SimpleNamespace(plan=plan_path, plan_sha256=runner.sha(plan_path.read_bytes()))
+            report = dict(schema='taira.replay-decision.v1', decision='incompatible', reason=guest.HISTORY_CONFLICT,
+                          network_id=plan['network_id'], commit=plan['commit'], operation=plan['operation'],
+                          deployment_sha256=guest.deployment_digest(record),
+                          tips=[dict(role=r, kura_tip=dict(height=200, hash='b'*64)) for r in record['roles']])
+
+            def child(argv, **kwargs):
+                kwargs['stdout'].write(json.dumps(report).encode())
+                return subprocess.CompletedProcess(argv, 0)
+
+            with patch.object(runner, 'retained_artifacts'), patch.object(runner.retry, 'validate_ssh'), \
+                 patch.object(runner, 'admit_storage'), patch.object(runner, 'verify_prepared_remote'), \
+                 patch.object(runner.subprocess, 'run', side_effect=child), redirect_stderr(io.StringIO()):
+                args.output = root / 'valid'
+                with self.assertRaises(SystemExit) as stopped:
+                    runner.apply_plan(args)
+                self.assertEqual(stopped.exception.code, runner.INCOMPATIBLE_EXIT)
+                self.assertFalse((args.output / 'next-deployment.json').exists())
+                self.assertEqual(json.loads((args.output / 'stdout.json').read_bytes()), report)
+                args.output = root / 'invalid'
+                report['reason'] = 'transport_timeout'
+                with self.assertRaisesRegex(RuntimeError, 'invalid Taira incompatibility'):
+                    runner.apply_plan(args)
+                self.assertFalse((args.output / 'next-deployment.json').exists())
 
     @staticmethod
     def filesystem(path, *, device=1, free=32 * 1024**3):
@@ -3056,7 +3219,7 @@ class StorageAdmissionTests(unittest.TestCase):
         self.assertFalse(any(row['label'].startswith('candidate artifact')
                              for row in shared['guest_plan']['allocations']))
         paths = (self.plan['deployment']['runtime_root'],
-                 '/etc/systemd/system', self.plan['deployment']['state_root'])
+                 '/etc/systemd/system', self.plan['deployment']['state_root'], self.plan['deployment']['config_root'])
         separate = admission_for(self.plan, 'apply', inspect=lambda path:
                                  self.filesystem(path, device=paths.index(str(path)) + 1))
         self.assertEqual(len(separate['guest_capacity']['filesystems']), len(paths))

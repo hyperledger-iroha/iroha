@@ -302,8 +302,10 @@ retention frontier, and reject corrupt or missing retained history. Discarded lo
 certificate history cannot be resurrected after replica application advances. The remaining startup
 groups collect their failures before stopping expensive work. On success, the
 four-peer fixture's shipping codegen builds the authoritative shipping binaries with
-package defaults and `irohad/external-software-signer-bin` for the software
-signer. It excludes test targets, the test profile and fixture features.
+the [Taira release feature selection](taira_release.md) for proof tags, operator
+profiling, telemetry alerts and the software signer. The metadata and executable
+checks verify that Cargo reports the requested features on each affected binary.
+The build excludes test targets, the test profile and fixture features.
 It preserves the warm target, tool environment and locks, and must observe every
 production binary. Core and Torii library artifact events must exclude their
 `iroha-core-tests` and `test-fixtures` features, so a dependency/default-feature

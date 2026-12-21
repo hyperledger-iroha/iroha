@@ -38864,8 +38864,8 @@
               "$ref": "#/components/schemas/PublicLaneStakeLot"
             },
             "maxItems": 64,
-            "type": "array",
-            "minItems": 1
+            "minItems": 1,
+            "type": "array"
           },
           "release_at_ms": {
             "description": "Release timestamp (ms).",
@@ -48923,8 +48923,8 @@
               "minimum": 0,
               "type": "integer"
             },
-            "type": "array",
-            "maxItems": 524288
+            "maxItems": 524288,
+            "type": "array"
           },
           "signatures": {
             "description": "Every original participant signature in increasing slot order.",
@@ -134587,18 +134587,12 @@
           {
             "IrohaCanonicalAccount": [],
             "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
             "IrohaCanonicalSignature": [],
             "IrohaCanonicalTimestampMs": []
           },
           {
             "IrohaCanonicalWitness": []
-          },
-          {
-            "IrohaCanonicalAccount": [],
-            "IrohaCanonicalNonce": [],
-            "IrohaCanonicalPublicKey": [],
-            "IrohaCanonicalSignature": [],
-            "IrohaCanonicalTimestampMs": []
           }
         ],
         "tags": [

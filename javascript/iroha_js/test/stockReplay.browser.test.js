@@ -158,7 +158,7 @@ test("browser package verifies an ML-DSA-65 witness without loading the native r
   const settlement = { session_id: proof.statement.session_id, proof, outcome };
   for (const instruction of [
     { OpenGameSessionV1: { ...publicGame, manifest } }, { JoinGameSessionV1: join },
-    { CommitStockCheckpointV1: commit }, { SettleGameSessionV1: settlement },
+    { CommitStockCheckpointV1: commit }, { SettleStockSessionV1: settlement },
   ]) {
     const payloadBytes = sdk.buildBrowserInstructionTransactionPayload({
       ...identity, creationTimeMs: 1234, ttlMs: 60000, instructions: [instruction],

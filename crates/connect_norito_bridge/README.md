@@ -332,10 +332,12 @@ bytes in lowercase hexadecimal. A refused C call clears both output fields.
 
 The C `connect_norito_native_payment_*_v1` functions and Kotlin/JVM
 `NativePaymentNative` methods share the [mobile payment owner](../iroha_mobile_payment/src/lib.rs).
-It holds signing sessions, receipts, journals and the asynchronous runtime.
-Both adapters use the same bounded inputs and handle registry. The distributed
-library includes the Rust SDK through this owner. Neither adapter has direct
-access to a client, signing session or general Torii routes.
+It manages bounded inputs, the handle registry, signing sessions, receipts and
+the asynchronous runtime. It uses the [shared payment engine](../iroha_payment/README.md)
+for journals and recovery. The engine's mobile HTTP adapter supports the
+capability probe, transaction submission, settlement lookup, carrier status
+and Global finality proof reads. The bridge does not link the Rust client SDK.
+
 Open a session with independently pinned signed genesis, explicit account and
 network settings, a journal directory and a finality directory. Supply the
 software signing key, optional API token and a separate 32-byte finality key

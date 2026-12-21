@@ -43,8 +43,8 @@ export async function connectStockSettlementV1({ settlement, sessionRecordBytes,
   }
   const expected = stockReplayProofBytesV1(sessionRecordBytes);
   // Canonical round-trip takes ownership of all nested proof and outcome data.
-  const instruction = buildGameInstructionV1("SettleGameSessionV1", settlement);
-  const { session_id, proof, outcome } = instruction.SettleGameSessionV1;
+  const instruction = buildGameInstructionV1("SettleStockSessionV1", settlement);
+  const { session_id, proof, outcome } = instruction.SettleStockSessionV1;
   if (session_id !== pins.sessionId || proof.statement.session_id !== pins.sessionId
       || proof.statement.network_id !== pins.networkId || proof.version !== 1 || proof.profile_id !== PROFILE
       || proof.proof_bytes.length !== expected.length
@@ -55,7 +55,7 @@ export async function connectStockSettlementV1({ settlement, sessionRecordBytes,
     throw new Error("Stock SCP1 candidate differs from the selected network, session, archive or outcome");
   }
   return pair(pins, instruction, {
-    operation: "SettleGameSessionV1", terminalTick: outcome.terminal_tick,
+    operation: "SettleStockSessionV1", terminalTick: outcome.terminal_tick,
     winnerSlots: Object.freeze([...outcome.winner_slots]), outcomeHash: proof.statement.outcome_hash,
   });
 }

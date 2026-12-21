@@ -1200,6 +1200,7 @@ def test_release_package_inventory_is_derived_from_shipping_declarations() -> No
             package=target.package,
             features=target.features,
             default_features=target.default_features,
+            taira_docker=target.taira_docker,
         ) in profiles
 
     profile_packages = {profile.package for profile in profiles}
@@ -2356,12 +2357,7 @@ def test_qualified_cargo_release_feature_stays_bound_to_its_package() -> None:
 @pytest.mark.parametrize("dockerfile", ("Dockerfile", "Dockerfile.cross", "Dockerfile.musl"))
 def test_every_linux_docker_producer_resolves_mandatory_backend(dockerfile: str, tmp_path: Path) -> None:
     checker = load_checker()
-    names = ("iroha3d", "iroha3d_taira", "sorafs_governance_dag", "iroha", "kagami", "attachment_sanitizer", "sorafs_external_software_signer")
-    catalog = checker.WorkspaceCatalog(
-        package_features={"irohad": frozenset({"safe", "external-software-signer-bin", "profiling"})},
-        binaries={name: (checker.CargoBinary("irohad", name, ()),) for name in names},
-        native_libraries={}, workspace_docker_bins=names,
-    )
+    catalog = checker.workspace_catalog(REPO)
     rows = checker.docker_shipping_targets(REPO, catalog, Path(dockerfile))
     assert rows and all("safe" not in row.features for row in rows)
     assert checker.docker_shipping_targets(REPO, catalog, Path(dockerfile), features=("profiling",))
@@ -2376,23 +2372,94 @@ def test_every_linux_docker_producer_resolves_mandatory_backend(dockerfile: str,
 
 def test_root_dockerfile_reviews_every_profile_daemon(tmp_path: Path) -> None:
     checker = load_checker()
-    names = ("iroha3d", "iroha3d_taira", "sorafs_governance_dag", "iroha", "kagami", "attachment_sanitizer", "sorafs_external_software_signer")
-    catalog = checker.WorkspaceCatalog(
-        package_features={"irohad": frozenset({"external-software-signer-bin"})},
-        binaries={name: (checker.CargoBinary("irohad", name, ()),) for name in names},
-        native_libraries={}, workspace_docker_bins=names,
-    )
+    names = ("iroha3d", "iroha3d_taira", "sorafs_governance_dag", "iroha", "kagami",
+             "attachment_sanitizer", "sorafs_external_software_signer", "sorafs-node",
+             "iroha-taira-connect", "taira_bootle_lantern_broker")
+    catalog = checker.workspace_catalog(REPO)
     source = (REPO / "Dockerfile").read_text()
     default = source.split('ARG BINARIES="', 1)[1].split('"', 1)[0].split()
     # The default links neither daemon; CONFIG_PROFILE selects one, and both stay reviewed.
     assert "iroha3d" not in default and "iroha3d_taira" not in default
     shipped = {row.binary for row in checker.docker_shipping_targets(REPO, catalog, Path("Dockerfile"))}
     assert shipped == set(names)
+    # Stock operators can request these in a standalone prebuilt image.
+    for package, binary, feature in (
+        ("irohad", "iroha3d_pq", "pq-launcher-bin"),
+        ("iroha_cli", "iroha-stock", "stock-operator-bin"),
+    ):
+        assert checker._resolve_binary(catalog, binary, package).required_features == (feature,)
+        assert binary not in shipped
     (tmp_path / "Dockerfile").write_text(
         source.replace("profile_daemon=iroha3d_taira", 'profile_daemon="${TAIRA_DAEMON}"')
     )
     with pytest.raises(RuntimeError, match="profile daemon must be a literal binary name"):
         checker.docker_shipping_targets(tmp_path, catalog, Path("Dockerfile"))
+    (tmp_path / "Dockerfile").write_text(
+        source.replace('profile_binaries="iroha ', 'profile_binaries="${TAIRA_CLI} ')
+    )
+    with pytest.raises(RuntimeError, match="profile binaries must be literal binary names"):
+        checker.docker_shipping_targets(tmp_path, catalog, Path("Dockerfile"))
+
+
+def test_stock_dockerfile_features_only_apply_to_the_requested_binary() -> None:
+    checker = load_checker()
+    source = (REPO / "Dockerfile").read_text()
+    checker._validate_dockerfile_cargo_scope(source, Path("Dockerfile"))
+    for changed in (
+        source.replace("iroha3d_pq)", "iroha3d)"),
+        source.replace("iroha-stock)", "*)"),
+        source.replace("iroha_cli/stock-operator-bin", "iroha_cli/dev-tools"),
+        source.replace('case "${bin}" in', 'case "${PROFILE}" in'),
+        source.replace('set -- "$@" --bin', 'set -- "$@" --features irohad/pq-launcher-bin; set -- "$@" --bin'),
+    ):
+        with pytest.raises(RuntimeError, match="unreviewed mutation"):
+            checker._validate_dockerfile_cargo_scope(changed, Path("Dockerfile"))
+
+
+def test_taira_docker_features_are_scoped_to_the_reviewed_workspace_targets(tmp_path: Path) -> None:
+    checker = load_checker()
+    catalog = checker.workspace_catalog(REPO)
+    targets = checker.docker_shipping_targets(REPO, catalog)
+    profiles = checker._shipping_profiles_from_catalog(REPO, catalog, targets)
+    checker.validate_shipping_profile_policy(profiles)
+    taira = {row.binary: row for row in targets if row.taira_docker}
+    assert len(taira) == 9
+    assert taira["sorafs-node"].package == "sorafs_node"
+    assert taira["sorafs-node"].features == ()
+    with pytest.raises(RuntimeError, match="package has no shipping feature policy"):
+        checker.validate_shipping_profile_policy((checker.ShippingProfile("sorafs_node"),))
+    assert "external-software-signer-bin" in taira["iroha3d_taira"].features
+    assert all(row.binary != "iroha3d" for row in taira.values())
+    for owner, feature in (
+        ("irohad", "profiling-endpoint"),
+        ("irohad", "telegram-alerts"),
+        ("iroha_torii", "taira-connect-bin"),
+        ("iroha_torii", "zk-proof-tags"),
+    ):
+        scoped = [row for row in targets if row.package == owner]
+        assert {row.taira_docker for row in scoped} == {True, False}
+        assert all((feature in row.features) == row.taira_docker for row in scoped)
+        graph = f'{owner} feature "{feature}"\n'
+        assert checker.unauthorized_root_features_in_graph(graph, owner, taira_docker=True) == ()
+        assert checker.unauthorized_root_features_in_graph(graph, owner) == (feature,)
+        with pytest.raises(RuntimeError, match="unreviewed root features"):
+            checker.validate_shipping_profile_policy((checker.ShippingProfile(owner, (feature,)),))
+    for package, extra in (("irohad", "dev-tools"), ("sorafs_node", "default")):
+        with pytest.raises(RuntimeError, match="unreviewed root features"):
+            checker.validate_shipping_profile_policy((
+                checker.ShippingProfile(package, (extra,), taira_docker=True),
+            ))
+
+    source = (REPO / "Dockerfile").read_text(encoding="utf-8")
+    for changed in (
+        source.replace('if [ "${CONFIG_PROFILE}" = "taira" ]', 'if [ "${CONFIG_PROFILE}" = "single" ]'),
+        source.replace("irohad/profiling-endpoint", "irohad/dev-tools"),
+        source.replace("iroha_torii/taira-connect-bin,", ""),
+        source.replace("iroha_torii/zk-proof-tags,", ""),
+    ):
+        (tmp_path / "Dockerfile").write_text(changed, encoding="utf-8")
+        with pytest.raises(RuntimeError, match="Taira Docker features"):
+            checker.docker_shipping_targets(tmp_path, catalog)
 
 
 def test_release_workflow_overrides_keep_cuda_and_forward_public_review_input() -> None:

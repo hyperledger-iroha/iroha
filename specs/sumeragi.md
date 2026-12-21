@@ -3191,8 +3191,15 @@ its own State, Kura, allocation pool and mandatory native context archive. Nativ
 instructions, signed-genesis installation and managed original G1/H2 acquisition exist.
 Explicit administrative parent registration retains its original signer, fee/time terms and
 signed transaction until independently verified Global execution supplies success or rejection.
-Managed lifecycle qualification, complete outbound proof custody, durable validator relaying
-and whole-network qualification remain open.
+The [native AMX relay](native_amx_relay.md) supervises funded delivery from the original
+certified records. A verified handoff on the destination advances the route's authority
+even when a different carrier delivered it. Only authenticated execution of the exact local
+carrier can resolve its signed fee identity. Each finite handoff scan shares its proof
+allowance with that carrier and preserves progress across restart.
+The [three-root tests](../integration_tests/README.md#autonomous-two-bank-amx-acceptance)
+exercise paid delivery, idle expiry, rotation and ten relay crash boundaries. Managed
+lifecycle, complete outbound proof funding under resource pressure and whole-network
+release qualification remain open.
 Choices beyond the rules above are Appendix E, E58 (node) and E59 (simulator).
 
 - *Transaction and records* (`iroha_data_model::sumeragi_amx`): `X` is `AmxTransactionV1`, 2–16
@@ -3297,8 +3304,8 @@ Choices beyond the rules above are Appendix E, E58 (node) and E59 (simulator).
   table may reuse an obsolete row on that transition. Every unresolved Yes stays
   protected, and a failed host call leaves both tables and the height unchanged.
   Native signed-genesis installation
-  retains the participant graph and exact escrows in its original State pool. Complete outbound
-  proof funding, managed lifecycle qualification and durable validator relaying remain open.
+  retains the participant graph and exact escrows in its original State pool. The relay's
+  bounded journal and pending proof slots have separate custody from these monetary records.
   Root startup derives its Kura and configured chain identity from the original State; callers
   cannot supply a second store or chain identity. Component tests run separate signed
   Permissioned/Bootstrap dataspace roots through the production driver, with full-width IDs,
@@ -4485,7 +4492,7 @@ capacity. Progress under sustained pressure remains open (§15.2).
 Run `python3 scripts/sumeragi_mutation_gate.py --list` to enumerate the protocol
 registry, including the epoch and control rules in §7.1 and the ME and MR regressions.
 Repeat with each owner flag from `.github/workflows/nightly_sumeragi.yml` to list the
-other registries (`--core`, `--model`, `--daemon`, `--sdk`, `--deploy`, `--torii`,
+other registries (`--core`, `--model`, `--daemon`, `--sdk`, `--payment`, `--deploy`, `--torii`,
 `--norito`, `--p2p`). Each listing gives the current IDs, named tests and scenarios.
 
 Each mutation changes one rule in its owner's test build. Protocol switches use
@@ -5301,6 +5308,12 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC997 | Reuse a retired position for a concurrent resend | `gossip_retry_cannot_replace_another_position_in_the_same_poll` | One poll consumes only its sampled admission identities. A retry remains available for a subsequent poll. |
 | HC1016 | Dispatch against a superseded State publication | `gossip_dispatch_rechecks_original_publication_before_each_target` | Each transport handoff requires the original stable publication covering route, visibility and target selection. |
 | HC1017 | Transfer a prepared frame to a later admission of the same hash | `gossip_dispatch_and_delayed_retry_cannot_adopt_same_hash_readmission` | Dispatch checks the original Queue incarnation. Delayed retries schedule only that admission. |
+| HC1023 | Schedule a new admission behind due resends | `queue_admission_joins_the_fresh_gossip_list` | A new admission joins the fresh gossip list. It returns only as a due resend once offered. |
+| HC1024 | Hold a forwarded admission in the slot the next tick releases | `forwarded_admission_waits_a_full_resend_horizon` | An admission forwarded between ticks waits `transaction_gossip_resend_ticks` full periods before its first resend. |
+| HC1025 | Leave fresh admissions for the next gossip tick | `queue_admission_wakes_the_gossiper` | Every admission wakes the gossiper. Fresh admissions are forwarded before the next tick. |
+| HC1026 | Forward fresh admissions through relay back-pressure | `forward_pass_holds_fresh_admissions_under_relay_backpressure` | A relay drop pauses forward passes as it pauses ticks. Held admissions stay in the fresh list for the tick after the cooldown. |
+| HC1027 | Let every admission postpone an armed forward deadline | `a_stream_of_admissions_cannot_postpone_an_armed_forward` | The first fresh admission arms one deadline 5 ms ahead. Later admissions keep it. A full wire batch leaves at once. |
+| HC1028 | Offer due resends in a forward pass | `forward_pass_leaves_due_resends_to_the_tick` | Forward passes sample only the fresh list. Resends remain paced by the periodic tick. |
 | HC259 | Global and routing-lane selection includes future signed inputs | `proposer_clock_selection_retains_future_signed_inputs_until_the_exact_time`; `lane_proposer_clock_selection_preserves_future_inputs_and_resumes_after_advance` | A valid queued input one millisecond ahead of the injected proposer clock remains resident and unselected; advancing to its exact time selects its unchanged identity, and rewinding withholds it again. |
 | HC260 | Publish an original canonical payload before its proposer clock boundary | `proposer_clock_retains_final_input_and_canonical_output_until_due`; `proposer_clock_retains_certified_lane_floor_and_completed_original` | Genuine signed Queue inputs and certified lane ranges wait through canonical assembly and completed output reuse. Advancing the injected clock releases the same original backing; rewinding withholds it again. `clock_ahead_payload_retries_without_another_queue_notification` separately checks the actual scheduler's timed retry with no new input. |
 | HC264 | Routing lane builder collapses a clock wait into an empty answer | `sumeragi::lanes::executor::tests::future_only_lane_work_retries_without_an_empty_answer_or_new_traffic` | Future-only work yields a local retry and no empty callback. Advancing the injected clock lets the unchanged queue source produce the same signed transaction without another admission event. |
@@ -5385,13 +5398,14 @@ restart and full release qualification remain separate required controls.
 | DM43 | Saturate the compute price percentage numerator to u64 before division | `compute::tests::price_delta_wide_numerator_rejects_extreme_reduction` | Reducing u64::MAX to one produces 9999 bps, not one bps, and violates a 1500 bps bound independently for cycles and egress. Widen before multiplication; the exact numerator fits u128. |
 | DM44 | Prepared replay resets a taken FASTPQ tape destination | `fastpq::execution_effect::admitted::tests::completed_tape_take_rejects_prepared_replay_without_reminting_custody` | A complete original graph moves once from its admitted pending slot. Incomplete finish preserves the same address, bytes, backing and physical refusal; successful finish retires only transient spans. Public prepared replay must refuse the terminal destination before admitting another graph. Core retains original canonical tape order with zero completion allocations. |
 
-SDK public-read and Deploy managed-bootstrap rules use separate owning `--sdk` and
-`--deploy` unit-test families (`SUMERAGI_SDK_MUTATION`/`sumeragi_sdk_mutation` and
-`SUMERAGI_DEPLOY_MUTATION`/`sumeragi_deploy_mutation`). Their `mutation-testing`
-features are rejected in every non-test library; neither forwards a selector to SDK,
-Core or another dependency. Both use the test profile, the original 1200/900/3600-second
+The `--sdk` gate runs SDK1 in `iroha` for public reads. The `--payment` gate runs
+SDK2 in `iroha_payment` for durable dispatch. Each crate accepts only its own
+`SUMERAGI_SDK_MUTATION`/`sumeragi_sdk_mutation` ID. Deploy managed-bootstrap rules
+use `--deploy` with `SUMERAGI_DEPLOY_MUTATION`/`sumeragi_deploy_mutation`.
+Each crate rejects `mutation-testing` in a non-test library and keeps its
+selector local. All three use the test profile, the original 1200/900/3600-second
 per-step deadlines, a positive baseline, exact discovery/terminal accounting and strict
-named-test kills. The baseline retains every registered SDK and Deploy control,
+named-test kills. The baselines retain every registered SDK, payment and Deploy control,
 including advanced-checkpoint/reopen and real private signing/staging positives.
 The public transport tests establish bounded request/media policy;
 Deploy source tests use actual executed canonical G1/H2. These rules do not establish
@@ -5412,6 +5426,9 @@ whole-network bootstrap, complete nested verifier allocation or durable validato
 | DAMX103 | Limit a restored pending sweep to the refused fresh frontier | `amx_relay::admission::tests::restart_reaches_pending_original_beyond_refused_fresh_frontier` | An existing reservation beyond the first refused fresh carrier must still receive service. |
 | DAMX105 | Leave a known pending boundary until another history scan despite time remaining in this visit | `amx_relay::handoff_ack_tests::delayed_boundary_acknowledgements_use_the_original_visit_before_ordinary_work` | At most one extra read-only observation of the same identity uses the remaining cadence and original proof budget. No additional scan turn, signature or dispatch is authorized. |
 | DAMX104 | Keep a retired expiry's local scan after authenticated absence | `amx_relay::expiry::tests::retired_expiry_cannot_pin_the_only_slot_after_restart` | The earliest pending expiry must regain service after the previous reservation retires. |
+| DAMX106 | Keep authority blocked until the local signed carrier finishes | `amx_relay::ledger::handoff_recovery_tests::independent_handoff_advances_authority_without_retiring_absent_local_carrier` | Independent verified success lets ordinary deliveries proceed while the absent local carrier remains in custody. |
+| DAMX107 | Wait forever for an overreported destination height | `amx_relay::ledger::handoff_recovery_tests::corrected_handoff_tip_resumes_at_verified_idle_prefix` | A corrected tip at the inspected prefix permits the normal workflow checks without lowering the durable checkpoint or approving delivery. |
+| DAMX108 | Spend every proof read on new destination heights | `amx_relay::ledger::handoff_recovery_tests::one_read_growing_handoff_recovers_exact_rejected_carrier_across_restart` | One proof per visit advances both the exact signed carrier and the finite handoff scan across restart. |
 | DEP7 | Reconstruct completed authenticated genesis metadata during retained signed-profile validation | `sora_network::private_root::tests::private_root_preparation_executes_signed_genesis_and_retains_owner_on_reopen` | Every private caller lends the Copy scalar from canonical authentication of the same original block. Profile/output/network/account/material validation preserves its existing order and original error mapping. The genuine independently signed private-root control executes and reopens the retained generation, then validates that exact original profile under zero additional decoder quota. No cached result, replacement source or new authority graph substitutes for the original signed block. |
 
 Torii canonical-outcome custody uses its own `--torii` unit-test family

@@ -557,10 +557,19 @@ async fn restarted_peer_with_mismatched_genesis_pubkey_is_rejected() -> Result<(
         return Ok(());
     }
     let config_layers: Vec<_> = network.config_layers().collect();
+    let genesis = network.genesis();
+    let original_key = genesis
+        .0
+        .external_transactions()
+        .next()
+        .and_then(|tx| tx.bound_authority_witness().ok())
+        .and_then(|bound| bound.view().single_public_key().ok())
+        .ok_or_else(|| eyre!("expected a single-key genesis authority"))?
+        .to_string();
     let wrong_genesis_pubkey = KeyPair::random().public_key().to_string();
+    assert_ne!(wrong_genesis_pubkey, original_key);
     let override_layer =
         Table::new().write(["genesis", "public_key"], wrong_genesis_pubkey.clone());
-    let genesis = network.genesis();
     network.shutdown().await;
     let first_run_log = peer.latest_stderr_log_path();
     let start_result = timeout(network.peer_startup_timeout(), async {
@@ -599,8 +608,8 @@ async fn restarted_peer_with_mismatched_genesis_pubkey_is_rejected() -> Result<(
             "sandboxed network restriction detected while restarting peer with mismatched genesis pubkey: {reason}"
         )));
     }
-    // Startup reports the field without dumping a potentially large public key.
-    // Check only this restart's diagnostic, independently of the bounded preview.
+    // Inspect this restart's full diagnostic. A bounded preview could hide a
+    // printed key or truncate the refusal when the authority uses ML-DSA.
     let restart_log = peer
         .latest_stderr_log_path()
         .filter(|path| Some(path) != first_run_log.as_ref())
@@ -610,6 +619,7 @@ async fn restarted_peer_with_mismatched_genesis_pubkey_is_rejected() -> Result<(
         stderr.contains("genesis authority does not match configured genesis.public_key"),
         "restart failed for an unexpected reason: {rejection:?}"
     );
+    assert!(!stderr.contains(&original_key));
     assert!(!stderr.contains(&wrong_genesis_pubkey));
     network.shutdown().await;
     Ok(())

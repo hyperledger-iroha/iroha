@@ -1,6 +1,6 @@
 //! Mobile payment sessions shared by the C and JNI adapters.
 //!
-//! Only this owner opens the Rust client and retains workflow and finality capabilities.
+//! Only this owner opens the mobile transport and retains workflow and finality capabilities.
 //! Adapters exchange bounded inputs, typed handles and funded read-only projections.
 #![forbid(unsafe_code)]
 
@@ -10,7 +10,7 @@ mod receiver;
 mod registry;
 mod runtime;
 
-use iroha::workflow::WorkflowBytes;
+use iroha_payment::workflow::WorkflowBytes;
 use registry::{Kind, Owner};
 use std::ffi::c_int;
 use std::sync::Arc;
@@ -38,7 +38,7 @@ enum Reason {
     Invalid,
     OutputCapacity,
 }
-/// Payment failure with the original SDK or allocation error held privately.
+/// Payment failure with the original payment or allocation error held privately.
 #[derive(Debug)]
 pub struct Error(Reason);
 
@@ -73,7 +73,7 @@ fn context_code(error: &context::ContextError) -> c_int {
             }
         }
         context::ContextError::Payment(original) => match original.as_ref() {
-            iroha::client::NativePaymentError::InvalidRequest(_) => INVALID,
+            iroha_payment::client::NativePaymentError::InvalidRequest(_) => INVALID,
             _ => RESOURCE,
         },
         context::ContextError::Json(source) => {
@@ -380,7 +380,7 @@ pub fn inbox_acknowledge(id: u64, proof: u64, customer: &[u8], destination: &[u8
         .map_err(|source| Error(Reason::Operation(source)))
 }
 
-/// Borrow a funded output through its retained owner without exposing SDK capabilities.
+/// Borrow a funded output through its retained owner without exposing workflow capabilities.
 pub fn bytes(id: u64) -> Result<impl AsRef<[u8]>> {
     match registry::get(id, Kind::Bytes).map_err(Reason::Registry)? {
         Owner::Bytes(bytes) => Ok(bytes),

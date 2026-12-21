@@ -454,36 +454,32 @@ impl<'a> SnapshotJsonField<'a> {
         }
     }
 
-    fn decode_canonical_value<T>(self) -> Result<T, json::Error>
-    where
-        T: JsonDeserialize + JsonSerialize,
-    {
+    fn decode_with<T: JsonDeserialize>(
+        self,
+        decode: impl FnOnce(&str) -> Result<T, json::Error>,
+    ) -> Result<T, json::Error> {
         match self {
             #[cfg(test)]
             Self::Owned(value) => json::value::from_value(value),
-            Self::Borrowed { raw } => (|| {
-                let value = json::from_str::<T>(raw)?;
-                // TODO: Teach Norito JSON serialization to target a comparison sink so
-                // canonical verification does not need one field-sized temporary String.
-                let canonical = json::to_json(&value)?;
-                if canonical.as_bytes() != raw.as_bytes() {
-                    return Err(json::Error::Message(
-                        "snapshot field is not canonically encoded".to_owned(),
-                    ));
-                }
-                Ok(value)
-            })(),
+            Self::Borrowed { raw } => decode(raw),
         }
+    }
+    fn decode_field_with<T: JsonDeserialize>(
+        self,
+        field: &str,
+        decode: impl FnOnce(&str) -> Result<T, json::Error>,
+    ) -> Result<T, json::Error> {
+        self.decode_with(decode)
+            .map_err(|error| json::Error::InvalidField {
+                field: field.to_owned(),
+                message: error.to_string(),
+            })
     }
     fn decode_canonical<T>(self, field: &str) -> Result<T, json::Error>
     where
         T: JsonDeserialize + JsonSerialize,
     {
-        self.decode_canonical_value()
-            .map_err(|error| json::Error::InvalidField {
-                field: field.to_owned(),
-                message: error.to_string(),
-            })
+        self.decode_field_with(field, iroha_world_tables::decode_canonical)
     }
     fn decode_transactions(
         self,
@@ -1804,113 +1800,23 @@ impl KuraSeed {
     }
     fn into_state_from_snapshot_map(
         self,
-        mut map: SnapshotJsonMap<'_>,
+        map: SnapshotJsonMap<'_>,
         allow_durable_recovery: bool,
         replay_nexus: Option<&iroha_config::parameters::actual::Nexus>,
     ) -> Result<Box<State>, StateRestoreError> {
-        map.require_source_order(STATE_SNAPSHOT_FIELDS, "state")?;
-        let world_value = map
-            .remove("world")
-            .ok_or_else(|| json::Error::missing_field("world"))?;
-        let mut world_map = world_value.into_object(
-            "world",
-            canonical_world_field_order(),
-            &self.execution_budget,
-        )?;
-        let keyed_state = world_map.omit_uninstalled_world_members()?;
-        world_map.require_source_order(canonical_world_field_order(), "world")?;
-        if !world_map.contains_key("contract_subject_bindings") {
-            return Err((json::Error::missing_field("world.contract_subject_bindings")).into());
-        }
-        let ivm_runtime = IVM::try_new(0).map_err(StateRestoreError::VmInitialization)?;
-        let ivm_seed = IvmSeed {
-            ivm: &ivm_runtime,
-            _marker: PhantomData,
-        };
-        // Apply the same profile admission rule as live execution using the
-        // signed State envelope. No node-local setting can enable test profiles.
-        let chain_id: ChainId = take_required(&mut map, "chain_id")?;
-        let mut world = parse_world_for_chain(
-            &self.execution_budget,
-            world_map,
-            &ivm_seed,
-            Some(&chain_id),
-        )?;
-        world.public_lane_validators =
-            take_required::<snapshot_storage::SnapshotStorage>(&mut map, "public_lane_validators")?
-                .decode(
-                    "public_lane_validators",
-                    public_lane_validator_record_matches_key,
-                )?;
-        world.public_lane_stake_shares = take_required::<snapshot_storage::SnapshotStorage>(
-            &mut map,
-            "public_lane_stake_shares",
-        )?
-        .decode(
-            "public_lane_stake_shares",
-            public_lane_stake_share_matches_key,
-        )?;
-        world.public_lane_stake_custody = take_required::<snapshot_storage::SnapshotStorage>(
-            &mut map,
-            "public_lane_stake_custody",
-        )?
-        .decode(
-            "public_lane_stake_custody",
-            |_: &(LaneId, AccountId), value: &(AssetId, Quantity)| !value.1.is_zero(),
-        )?;
-        world.public_lane_stake_reserves = take_required::<snapshot_storage::SnapshotStorage>(
-            &mut map,
-            "public_lane_stake_reserves",
-        )?
-        .decode(
-            "public_lane_stake_reserves",
-            |_: &AssetId, value: &Quantity| !value.is_zero(),
-        )?;
-        let block_hashes: Vec<HashOf<BlockHeader>> = take_required(&mut map, "block_hashes")?;
-        let committed_height =
-            u64::try_from(block_hashes.hash_count()).map_err(|_| json::Error::InvalidField {
-                field: "state.block_hashes".to_owned(),
-                message: "committed height does not fit u64".to_owned(),
-            })?;
-        validate_staking_versions(&world, committed_height, &self.execution_budget)?;
-
-        world.space_directory_manifests = take_required::<snapshot_storage::SnapshotStorage>(
-            &mut map,
-            "space_directory_manifests",
-        )?
-        .decode(
-            "space_directory_manifests",
-            snapshot_storage::manifest_set_matches_key,
-        )?;
-        snapshot_service_state::SnapshotServiceState {
-            capacity_fee_ledger: take_required(&mut map, "capacity_fee_ledger")?,
-            capacity_disputes: take_required(&mut map, "capacity_disputes")?,
-            provider_credit_ledger: take_required(&mut map, "provider_credit_ledger")?,
-            sorafs_pricing: take_required(&mut map, "sorafs_pricing")?,
-            soradns_directory_records: take_required(&mut map, "soradns_directory_records")?,
-            soradns_directory_pending: take_required(&mut map, "soradns_directory_pending")?,
-            soradns_directory_history: take_required(&mut map, "soradns_directory_history")?,
-            soradns_directory_prev_of: take_required(&mut map, "soradns_directory_prev_of")?,
-            soradns_directory_revocations: take_required(
-                &mut map,
-                "soradns_directory_revocations",
-            )?,
-            soradns_release_signers: take_required(&mut map, "soradns_release_signers")?,
-            soradns_directory_latest: take_required(&mut map, "soradns_directory_latest")?,
-            soradns_rotation_policy: take_required(&mut map, "soradns_rotation_policy")?,
-            soradns_last_publish_ms: take_required(&mut map, "soradns_last_publish_ms")?,
-            soradns_history_len: take_required(&mut map, "soradns_history_len")?,
-        }
-        .restore(&mut world)?;
-        let network_id = restore_sccp_at_height(
-            &mut map,
-            &mut world,
-            &self.execution_budget,
-            committed_height,
-        )?;
-        let canonical_runtime: Cell<SnapshotNexusRuntime> =
-            take_required(&mut map, "nexus_runtime")?;
-        let snapshot_nexus_runtime = canonical_runtime.view().get().clone();
+        let (
+            DecodedStorage {
+                keyed_state,
+                ivm_runtime,
+                chain_id,
+                mut world,
+                block_hashes,
+                committed_height,
+                network_id,
+                canonical_runtime,
+            },
+            mut map,
+        ) = DecodedStorage::decode(map, &self.execution_budget)?;
         // Committee progress of this World and of its predecessor is checked against the
         // same certified walk as the native tip. Revert the original World rather than
         // reconstructing H-1 from the current lane policy. A no-op Cell legitimately has no
@@ -2021,152 +1927,24 @@ impl KuraSeed {
         }
         drop(previous_world);
         drop(current_world);
-        world
-            .privacy_consensus_policy
-            .view()
-            .get()
-            .validate_at_committed_height(committed_height)
-            .map_err(|error| json::Error::InvalidField {
-                field: "state.world.privacy_consensus_policy".to_owned(),
-                message: error.to_string(),
-            })?;
-        validate_resource_policy_versions(&world, committed_height, &self.execution_budget)?;
-        validate_sccp_policy_versions(&world, &self.execution_budget)?;
-        crate::privacy_state::validate_privacy_protocol_policies_at_committed_height_v1(
-            &world.privacy_protocol_policies.view(),
-            committed_height,
-        )
-        .map_err(|message| json::Error::InvalidField {
-            field: "state.world.privacy_protocol_policies".to_owned(),
-            message: message.to_string(),
-        })?;
-        let (mut restored_nexus, _, _, _, _) =
-            nexus_from_snapshot_runtime(snapshot_nexus_runtime, &block_hashes, replay_nexus)?;
-        let world_catalog = runtime_catalog_from_world(&world.view()).map_err(|error| {
-            json::Error::InvalidField {
-                field: "nexus_runtime.blocks".to_owned(),
-                message: error.to_string(),
-            }
-        })?;
-        if world_catalog.as_ref().is_some_and(|catalog| {
-            catalog.baseline_manifests_hash
-                != Hash::prehashed(self.lane_manifests.baseline_consensus_policy_digest())
-        }) {
-            return Err((json::Error::InvalidField {
-                field: "state.lane_manifests".to_owned(),
-                message: "manifest baseline differs from canonical World catalog".to_owned(),
-            })
-            .into());
-        }
-        // Owner policy commits to physical identity and fault tolerance, but deliberately
-        // omits operator-facing descriptions. The protected runtime catalog instead binds the
-        // *complete* configured baseline, descriptions included. Reconstructing that baseline
-        // from owner policy loses those bytes and makes a valid post-catalog snapshot impossible
-        // to restart. Strict startup supplies the validated static configuration; use its exact
-        // baseline and authenticate it against the committed catalog below. The config-free
-        // decoder can still reconstruct snapshots with no runtime catalog.
-        restored_nexus.configured_dataspace_catalog = match replay_nexus {
-            Some(configured) => configured.configured_dataspace_catalog.clone(),
-            None if world_catalog.is_some() => return Err((json::Error::InvalidField {
-                field: "nexus_runtime.blocks.owner_policy".to_owned(),
-                message: "committed runtime catalog requires the complete configured dataspace baseline at snapshot restore".to_owned(),
-            }).into()),
-            None => restored_nexus.dataspace_catalog.clone(),
-        };
-        let reconstructed_dataspaces = runtime_catalog_dataspaces(
-            &restored_nexus.configured_dataspace_catalog,
-            world_catalog.as_ref(),
-        )
-        .map_err(|error| json::Error::InvalidField {
-            field: "nexus_runtime.blocks.owner_policy".to_owned(),
-            message: error.to_string(),
-        })?;
-        let retained_physical_policy =
-            SnapshotNexusOwnerPolicy::from_nexus(&restored_nexus).dataspaces;
-        restored_nexus.dataspace_catalog = reconstructed_dataspaces;
-        if SnapshotNexusOwnerPolicy::from_nexus(&restored_nexus).dataspaces
-            != retained_physical_policy
-        {
-            return Err((json::Error::InvalidField {
-                field: "nexus_runtime.blocks.owner_policy".to_owned(),
-                message: "physical ownership differs from canonical World catalog".to_owned(),
-            })
-            .into());
-        }
-        let runtime_predecessor = canonical_runtime.predecessor_view();
-        // Every real carrier appends its height-bound sample, even when no
-        // lifecycle policy changes. Therefore a positive-height runtime cannot
-        // be a no-op Cell publication: replacement requires its actual H-1
-        // record, not a reconstruction from the current policy or sample tail.
-        if committed_height > 0 && runtime_predecessor.get().is_none() {
-            return Err((json::Error::InvalidField {
-                field: "nexus_runtime.revert".to_owned(),
-                message: "committed runtime must retain its predecessor record".to_owned(),
-            })
-            .into());
-        }
-        if let Some(previous) = runtime_predecessor.get() {
-            let predecessor_len = block_hashes.hash_count().checked_sub(1).ok_or_else(|| {
-                json::Error::InvalidField {
-                    field: "nexus_runtime.revert".to_owned(),
-                    message: "height-zero runtime cannot retain predecessor undo".to_owned(),
-                }
-            })?;
-            let (mut prior_nexus, _, _, _, _) = nexus_from_snapshot_runtime(
-                previous.clone(),
-                &block_hashes[..predecessor_len],
-                replay_nexus,
-            )?;
-            let prior_world = world.try_block_and_revert(&self.execution_budget)?;
-            let prior_catalog = runtime_catalog_from_world(&prior_world).map_err(|error| {
-                json::Error::InvalidField {
-                    field: "nexus_runtime.revert.owner_policy".to_owned(),
-                    message: error.to_string(),
-                }
-            })?;
-            prior_nexus.dataspace_catalog = runtime_catalog_dataspaces(
-                &restored_nexus.configured_dataspace_catalog,
-                prior_catalog.as_ref(),
-            )
-            .map_err(|error| json::Error::InvalidField {
-                field: "nexus_runtime.revert.owner_policy".to_owned(),
-                message: error.to_string(),
-            })?;
-            if SnapshotNexusOwnerPolicy::from_nexus(&prior_nexus).dataspaces
-                != previous.owner_policy.dataspaces
-            {
-                return Err((json::Error::InvalidField {
-                    field: "nexus_runtime.revert.owner_policy".to_owned(),
-                    message: "predecessor physical ownership differs from reverted World catalog"
-                        .to_owned(),
-                })
-                .into());
-            }
-        }
-        drop(runtime_predecessor);
+        let DecodedServices {
+            restored_nexus,
+            transactions,
+            commit_topology,
+            prev_commit_topology,
+        } = DecodedServices::decode(
+            map,
+            &mut world,
+            &block_hashes,
+            &canonical_runtime,
+            StoragePolicy {
+                execution: &self.execution_budget,
+                membership: self.kura.transaction_history_budget(),
+                lane_manifests: Some(&self.lane_manifests),
+                nexus: replay_nexus,
+            },
+        )?;
         let nexus_runtime_restored_from_snapshot = true;
-        let transactions = map
-            .remove("transactions")
-            .ok_or_else(|| json::Error::missing_field("transactions"))?
-            .decode_transactions(self.kura.transaction_history_budget())?;
-        let commit_topology = take_topology_cell(&mut map, "commit_topology")?;
-        let prev_commit_topology = take_topology_cell(&mut map, "prev_commit_topology")?;
-
-        reject_unknown(&map, "state")?;
-        super::contract_subject_restore::rebuild(&mut world).map_err(|message| {
-            json::Error::InvalidField {
-                field: "contract_subject_bindings".into(),
-                message,
-            }
-        })?;
-        world
-            .validate_quantity_ledger_invariants()
-            .map_err(|error| {
-                error.map_rejection(|message| json::Error::InvalidField {
-                    field: "state.world.numeric_ledgers".to_owned(),
-                    message,
-                })
-            })?;
         // Refuse World-only authority before State construction can recover durable journals.
         // A local export signature authenticates bytes, not the omitted State-level fields.
         // Only empty history needs no certified complete-State successor.
@@ -2228,6 +2006,320 @@ impl KuraSeed {
         Ok(state)
     }
 }
+
+// A private, untrusted storage image. No Kura, authenticated tip or State is
+// constructed here. Strict restoration alone checks certified progress between
+// the two decoding stages, then binds the result to the keyed successor.
+struct DecodedStorage {
+    keyed_state: bool,
+    ivm_runtime: IVM,
+    chain_id: ChainId,
+    world: World,
+    block_hashes: Vec<HashOf<BlockHeader>>,
+    committed_height: u64,
+    network_id: NetworkId,
+    canonical_runtime: Cell<SnapshotNexusRuntime>,
+}
+
+impl DecodedStorage {
+    fn decode<'a>(
+        mut map: SnapshotJsonMap<'a>,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<(Self, SnapshotJsonMap<'a>), StateRestoreError> {
+        map.require_source_order(STATE_SNAPSHOT_FIELDS, "state")?;
+        let world_value = map
+            .remove("world")
+            .ok_or_else(|| json::Error::missing_field("world"))?;
+        let mut world_map =
+            world_value.into_object("world", canonical_world_field_order(), budget)?;
+        let keyed_state = world_map.omit_uninstalled_world_members()?;
+        world_map.require_source_order(canonical_world_field_order(), "world")?;
+        if !world_map.contains_key("contract_subject_bindings") {
+            return Err((json::Error::missing_field("world.contract_subject_bindings")).into());
+        }
+        let ivm_runtime = IVM::try_new(0).map_err(StateRestoreError::VmInitialization)?;
+        let ivm_seed = IvmSeed {
+            ivm: &ivm_runtime,
+            _marker: PhantomData,
+        };
+        // Apply the same profile admission rule as live execution using the
+        // signed State envelope. No node-local setting can enable test profiles.
+        let chain_id: ChainId = take_required(&mut map, "chain_id")?;
+        let mut world = parse_world_for_chain(budget, world_map, &ivm_seed, Some(&chain_id))?;
+        world.public_lane_validators =
+            take_required::<snapshot_storage::SnapshotStorage>(&mut map, "public_lane_validators")?
+                .decode(
+                    "public_lane_validators",
+                    public_lane_validator_record_matches_key,
+                )?;
+        world.public_lane_stake_shares = take_required::<snapshot_storage::SnapshotStorage>(
+            &mut map,
+            "public_lane_stake_shares",
+        )?
+        .decode(
+            "public_lane_stake_shares",
+            public_lane_stake_share_matches_key,
+        )?;
+        world.public_lane_stake_custody = take_required::<snapshot_storage::SnapshotStorage>(
+            &mut map,
+            "public_lane_stake_custody",
+        )?
+        .decode(
+            "public_lane_stake_custody",
+            |_: &(LaneId, AccountId), value: &(AssetId, Quantity)| !value.1.is_zero(),
+        )?;
+        world.public_lane_stake_reserves = take_required::<snapshot_storage::SnapshotStorage>(
+            &mut map,
+            "public_lane_stake_reserves",
+        )?
+        .decode(
+            "public_lane_stake_reserves",
+            |_: &AssetId, value: &Quantity| !value.is_zero(),
+        )?;
+        let block_hashes: Vec<HashOf<BlockHeader>> = take_required(&mut map, "block_hashes")?;
+        let committed_height =
+            u64::try_from(block_hashes.hash_count()).map_err(|_| json::Error::InvalidField {
+                field: "state.block_hashes".to_owned(),
+                message: "committed height does not fit u64".to_owned(),
+            })?;
+        validate_staking_versions(&world, committed_height, budget)?;
+
+        world.space_directory_manifests = take_required::<snapshot_storage::SnapshotStorage>(
+            &mut map,
+            "space_directory_manifests",
+        )?
+        .decode(
+            "space_directory_manifests",
+            snapshot_storage::manifest_set_matches_key,
+        )?;
+        snapshot_service_state::SnapshotServiceState {
+            capacity_fee_ledger: take_required(&mut map, "capacity_fee_ledger")?,
+            capacity_disputes: take_required(&mut map, "capacity_disputes")?,
+            provider_credit_ledger: take_required(&mut map, "provider_credit_ledger")?,
+            sorafs_pricing: take_required(&mut map, "sorafs_pricing")?,
+            soradns_directory_records: take_required(&mut map, "soradns_directory_records")?,
+            soradns_directory_pending: take_required(&mut map, "soradns_directory_pending")?,
+            soradns_directory_history: take_required(&mut map, "soradns_directory_history")?,
+            soradns_directory_prev_of: take_required(&mut map, "soradns_directory_prev_of")?,
+            soradns_directory_revocations: take_required(
+                &mut map,
+                "soradns_directory_revocations",
+            )?,
+            soradns_release_signers: take_required(&mut map, "soradns_release_signers")?,
+            soradns_directory_latest: take_required(&mut map, "soradns_directory_latest")?,
+            soradns_rotation_policy: take_required(&mut map, "soradns_rotation_policy")?,
+            soradns_last_publish_ms: take_required(&mut map, "soradns_last_publish_ms")?,
+            soradns_history_len: take_required(&mut map, "soradns_history_len")?,
+        }
+        .restore(&mut world)?;
+        let network_id = restore_sccp_at_height(&mut map, &mut world, budget, committed_height)?;
+        let canonical_runtime: Cell<SnapshotNexusRuntime> =
+            take_required(&mut map, "nexus_runtime")?;
+        Ok((
+            Self {
+                keyed_state,
+                ivm_runtime,
+                chain_id,
+                world,
+                block_hashes,
+                committed_height,
+                network_id,
+                canonical_runtime,
+            },
+            map,
+        ))
+    }
+}
+
+struct StoragePolicy<'a> {
+    execution: &'a iroha_allocation::AllocationBudget,
+    membership: iroha_allocation::AllocationBudget,
+    lane_manifests: Option<&'a LaneManifestRegistryHandle>,
+    nexus: Option<&'a iroha_config::parameters::actual::Nexus>,
+}
+
+struct DecodedServices {
+    restored_nexus: iroha_config::parameters::actual::Nexus,
+    transactions: TransactionsStorage,
+    commit_topology: Cell<Vec<PeerId>>,
+    prev_commit_topology: Cell<Vec<PeerId>>,
+}
+
+impl DecodedServices {
+    fn decode(
+        mut map: SnapshotJsonMap<'_>,
+        world: &mut World,
+        block_hashes: &[HashOf<BlockHeader>],
+        canonical_runtime: &Cell<SnapshotNexusRuntime>,
+        policy: StoragePolicy<'_>,
+    ) -> Result<Self, StateRestoreError> {
+        let committed_height =
+            u64::try_from(block_hashes.len()).map_err(|_| json::Error::InvalidField {
+                field: "state.block_hashes".into(),
+                message: "committed height does not fit u64".into(),
+            })?;
+        world
+            .privacy_consensus_policy
+            .view()
+            .get()
+            .validate_at_committed_height(committed_height)
+            .map_err(|error| json::Error::InvalidField {
+                field: "state.world.privacy_consensus_policy".to_owned(),
+                message: error.to_string(),
+            })?;
+        validate_resource_policy_versions(world, committed_height, policy.execution)?;
+        validate_sccp_policy_versions(world, policy.execution)?;
+        crate::privacy_state::validate_privacy_protocol_policies_at_committed_height_v1(
+            &world.privacy_protocol_policies.view(),
+            committed_height,
+        )
+        .map_err(|message| json::Error::InvalidField {
+            field: "state.world.privacy_protocol_policies".to_owned(),
+            message: message.to_string(),
+        })?;
+        let (mut restored_nexus, _, _, _, _) = nexus_from_snapshot_runtime(
+            canonical_runtime.view().get().clone(),
+            block_hashes,
+            policy.nexus,
+        )?;
+        let world_catalog = runtime_catalog_from_world(&world.view()).map_err(|error| {
+            json::Error::InvalidField {
+                field: "nexus_runtime.blocks".to_owned(),
+                message: error.to_string(),
+            }
+        })?;
+        if world_catalog.as_ref().is_some_and(|catalog| {
+            policy.lane_manifests.is_none_or(|manifests| {
+                catalog.baseline_manifests_hash
+                    != Hash::prehashed(manifests.baseline_consensus_policy_digest())
+            })
+        }) {
+            return Err((json::Error::InvalidField {
+                field: "state.lane_manifests".to_owned(),
+                message: "manifest baseline differs from canonical World catalog".to_owned(),
+            })
+            .into());
+        }
+        // Owner policy commits to physical identity and fault tolerance, but deliberately
+        // omits operator-facing descriptions. The protected runtime catalog instead binds the
+        // *complete* configured baseline, descriptions included. Reconstructing that baseline
+        // from owner policy loses those bytes and makes a valid post-catalog snapshot impossible
+        // to restart. Strict startup supplies the validated static configuration; use its exact
+        // baseline and authenticate it against the committed catalog below. The config-free
+        // decoder can still reconstruct snapshots with no runtime catalog.
+        restored_nexus.configured_dataspace_catalog = match policy.nexus {
+            Some(configured) => configured.configured_dataspace_catalog.clone(),
+            None if world_catalog.is_some() => return Err((json::Error::InvalidField {
+                field: "nexus_runtime.blocks.owner_policy".to_owned(),
+                message: "committed runtime catalog requires the complete configured dataspace baseline at snapshot restore".to_owned(),
+            }).into()),
+            None => restored_nexus.dataspace_catalog.clone(),
+        };
+        let reconstructed_dataspaces = runtime_catalog_dataspaces(
+            &restored_nexus.configured_dataspace_catalog,
+            world_catalog.as_ref(),
+        )
+        .map_err(|error| json::Error::InvalidField {
+            field: "nexus_runtime.blocks.owner_policy".to_owned(),
+            message: error.to_string(),
+        })?;
+        let retained_physical_policy =
+            SnapshotNexusOwnerPolicy::from_nexus(&restored_nexus).dataspaces;
+        restored_nexus.dataspace_catalog = reconstructed_dataspaces;
+        if SnapshotNexusOwnerPolicy::from_nexus(&restored_nexus).dataspaces
+            != retained_physical_policy
+        {
+            return Err((json::Error::InvalidField {
+                field: "nexus_runtime.blocks.owner_policy".to_owned(),
+                message: "physical ownership differs from canonical World catalog".to_owned(),
+            })
+            .into());
+        }
+        let runtime_predecessor = canonical_runtime.predecessor_view();
+        // Every real carrier appends its height-bound sample, even when no
+        // lifecycle policy changes. Therefore a positive-height runtime cannot
+        // be a no-op Cell publication: replacement requires its actual H-1
+        // record, not a reconstruction from the current policy or sample tail.
+        if committed_height > 0 && runtime_predecessor.get().is_none() {
+            return Err((json::Error::InvalidField {
+                field: "nexus_runtime.revert".to_owned(),
+                message: "committed runtime must retain its predecessor record".to_owned(),
+            })
+            .into());
+        }
+        if let Some(previous) = runtime_predecessor.get() {
+            let predecessor_len = block_hashes.hash_count().checked_sub(1).ok_or_else(|| {
+                json::Error::InvalidField {
+                    field: "nexus_runtime.revert".to_owned(),
+                    message: "height-zero runtime cannot retain predecessor undo".to_owned(),
+                }
+            })?;
+            let (mut prior_nexus, _, _, _, _) = nexus_from_snapshot_runtime(
+                previous.clone(),
+                &block_hashes[..predecessor_len],
+                policy.nexus,
+            )?;
+            let prior_world = world.try_block_and_revert(policy.execution)?;
+            let prior_catalog = runtime_catalog_from_world(&prior_world).map_err(|error| {
+                json::Error::InvalidField {
+                    field: "nexus_runtime.revert.owner_policy".to_owned(),
+                    message: error.to_string(),
+                }
+            })?;
+            prior_nexus.dataspace_catalog = runtime_catalog_dataspaces(
+                &restored_nexus.configured_dataspace_catalog,
+                prior_catalog.as_ref(),
+            )
+            .map_err(|error| json::Error::InvalidField {
+                field: "nexus_runtime.revert.owner_policy".to_owned(),
+                message: error.to_string(),
+            })?;
+            if SnapshotNexusOwnerPolicy::from_nexus(&prior_nexus).dataspaces
+                != previous.owner_policy.dataspaces
+            {
+                return Err((json::Error::InvalidField {
+                    field: "nexus_runtime.revert.owner_policy".to_owned(),
+                    message: "predecessor physical ownership differs from reverted World catalog"
+                        .to_owned(),
+                })
+                .into());
+            }
+        }
+        drop(runtime_predecessor);
+        let transactions = map
+            .remove("transactions")
+            .ok_or_else(|| json::Error::missing_field("transactions"))?
+            .decode_transactions(policy.membership)?;
+        let commit_topology = take_topology_cell(&mut map, "commit_topology")?;
+        let prev_commit_topology = take_topology_cell(&mut map, "prev_commit_topology")?;
+
+        reject_unknown(&map, "state")?;
+        super::contract_subject_restore::rebuild(world).map_err(|message| {
+            json::Error::InvalidField {
+                field: "contract_subject_bindings".into(),
+                message,
+            }
+        })?;
+        world
+            .validate_quantity_ledger_invariants()
+            .map_err(|error| {
+                error.map_rejection(|message| json::Error::InvalidField {
+                    field: "state.world.numeric_ledgers".to_owned(),
+                    message,
+                })
+            })?;
+        Ok(Self {
+            restored_nexus,
+            transactions,
+            commit_topology,
+            prev_commit_topology,
+        })
+    }
+}
+
+#[path = "taira_successor/cold/reader.rs"]
+pub(super) mod taira_cold;
+
 /// Exercise exact durable Fast boundary admission without constructing native State.
 #[cfg(test)]
 pub fn emergency_fast_block_hashes_for_testing(
@@ -2982,7 +3074,7 @@ where
 {
     map.remove(key)
         .ok_or_else(|| json::Error::missing_field(key))?
-        .decode_canonical_value()
+        .decode_with(iroha_world_tables::decode_canonical)
         .map_err(|error| {
             crate::execution_attempt::json_decode_attempt_error(error, |error| {
                 json::Error::InvalidField {
@@ -2994,6 +3086,26 @@ where
         })
 }
 
+// The enclosing map still owns field order, omission and missing-field errors.
+// Only ordinary model-backed tables use the concrete current/undo decoders.
+fn take_required_table<T: iroha_world_tables::RestoreTable>(
+    map: &mut SnapshotJsonMap<'_>,
+    key: &str,
+) -> Result<T, json::Error> {
+    map.remove(key)
+        .ok_or_else(|| json::Error::missing_field(key))?
+        .decode_field_with(key, T::decode_table)
+}
+
+fn take_optional_table<T: iroha_world_tables::RestoreTable>(
+    map: &mut SnapshotJsonMap<'_>,
+    key: &str,
+) -> Result<Option<T>, json::Error> {
+    map.remove(key)
+        .map(|value| value.decode_field_with(key, T::decode_table))
+        .transpose()
+}
+
 fn take_required<T>(map: &mut SnapshotJsonMap<'_>, key: &str) -> Result<T, json::Error>
 where
     T: JsonDeserialize + JsonSerialize,
@@ -3003,19 +3115,11 @@ where
         .ok_or_else(|| json::Error::missing_field(key))?;
     value.decode_canonical(key)
 }
-fn take_optional<T>(map: &mut SnapshotJsonMap<'_>, key: &str) -> Result<Option<T>, json::Error>
-where
-    T: JsonDeserialize + JsonSerialize,
-{
-    map.remove(key)
-        .map(|value| value.decode_canonical(key))
-        .transpose()
-}
 fn take_musubi_namespace_bindings(
     map: &mut SnapshotJsonMap<'_>,
 ) -> Result<Storage<MusubiNamespaceV1, MusubiNamespaceBindingV1>, json::Error> {
     let bindings: Storage<MusubiNamespaceV1, MusubiNamespaceBindingV1> =
-        take_required(map, "musubi_namespace_bindings")?;
+        take_required_table(map, "musubi_namespace_bindings")?;
     for (namespace, binding) in bindings.view().iter() {
         if namespace != &binding.namespace {
             return Err(json::Error::InvalidField {
@@ -3039,7 +3143,7 @@ fn take_musubi_domain_ownership_generations(
     map: &mut SnapshotJsonMap<'_>,
 ) -> Result<Storage<DomainId, u64>, json::Error> {
     let generations: Storage<DomainId, u64> =
-        take_required(map, "musubi_domain_ownership_generations")?;
+        take_required_table(map, "musubi_domain_ownership_generations")?;
     for (domain, generation) in generations.view().iter() {
         if *generation < 2 {
             return Err(json::Error::InvalidField {
@@ -3056,7 +3160,7 @@ fn take_musubi_pin_outbox_high_waters(
     map: &mut SnapshotJsonMap<'_>,
 ) -> Result<Storage<AccountId, MusubiPinOutboxHighWaterV1>, json::Error> {
     let records: Storage<AccountId, MusubiPinOutboxHighWaterV1> =
-        take_required(map, "musubi_pin_outbox_high_waters")?;
+        take_required_table(map, "musubi_pin_outbox_high_waters")?;
     for (authority, record) in records.view().iter() {
         record
             .validate()
@@ -3424,7 +3528,7 @@ pub(super) fn validate_ram_lfe_program_policies(
 fn take_ram_lfe_program_policies(
     map: &mut SnapshotJsonMap<'_>,
 ) -> Result<Storage<RamLfeProgramId, RamLfeProgramPolicy>, json::Error> {
-    take_required(map, "ram_lfe_program_policies")
+    take_required_table(map, "ram_lfe_program_policies")
 }
 fn take_parameters_cell(
     map: &mut SnapshotJsonMap<'_>,

@@ -44,7 +44,7 @@ function fixture({ winners = [0, 2], amounts = ["0.02", "0", "0.01"], signer = i
     payer: "authority", chargeLimits: [{ kind: "nexus", assetDefinitionId: asset, maxAmount: "0.25" }],
   };
   const creationTimeMs = Date.now();
-  const instruction = () => buildGameInstructionV1("SettleGameSessionV1", settlement);
+  const instruction = () => buildGameInstructionV1("SettleStockSessionV1", settlement);
   const payload = overrides => buildBrowserInstructionTransactionPayload({
     ...signer, instructions: [instruction()], creationTimeMs, ttlMs: 120_000, feePayment, ...overrides,
   });
@@ -78,7 +78,7 @@ function fixture({ winners = [0, 2], amounts = ["0.02", "0", "0.01"], signer = i
       assert.equal(review.signatureAlgorithm, "ml-dsa");
       assert.equal(review.maxFee, pins.maxFee);
       assert.ok(Object.isFrozen(review));
-      if (review.operation === "SettleGameSessionV1") {
+      if (review.operation === "SettleStockSessionV1") {
         assert.ok(Object.isFrozen(review.entrants) && Object.isFrozen(review.entrants[0]));
       } else {
         assert.equal(review.operation, "ClaimGamePayoutV1");

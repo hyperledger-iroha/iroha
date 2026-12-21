@@ -506,17 +506,10 @@ fn impl_transparent_into_schema(
     quote! {
         impl #impl_generics iroha_schema::IntoSchema for #name #ty_generics #where_clause {
             fn update_schema_map(map: &mut iroha_schema::MetaMap) {
-                if !map.contains_key::<Self>() {
-                    if !map.contains_key::<#transparent_type>() {
-                        <#transparent_type as iroha_schema::IntoSchema>::update_schema_map(map);
-                    }
-                    if let Some(schema) = map.get::<#transparent_type>() {
-                        map.insert::<Self>(schema.clone());
-                    }
-                }
+                map.register_transparent::<Self, #transparent_type>();
             }
             fn type_name() -> String {
-               <#transparent_type as iroha_schema::IntoSchema>::type_name()
+                <#transparent_type as iroha_schema::IntoSchema>::type_name()
             }
         }
     }

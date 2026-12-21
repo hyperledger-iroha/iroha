@@ -14,14 +14,14 @@ use std::{
     },
 };
 
-use iroha::{
+use iroha_allocation::AllocationBudget;
+use iroha_payment::{
     client::{
         NativePaymentError, NativePaymentRecovery, NativePaymentReturnRecovery,
         VerifiedPaymentReceipt, VerifiedPaymentReturn,
     },
     workflow::WorkflowProgressV1,
 };
-use iroha_allocation::AllocationBudget;
 use tokio::sync::watch;
 
 /// Closed native result owners share only local wait/cancellation custody.
@@ -213,7 +213,8 @@ mod tests {
             }
         }
         let pool = AllocationBudget::new(4096);
-        let bytes = iroha::workflow::WorkflowBytes::copy_from(&[7; 256], 256, &pool).unwrap();
+        let bytes =
+            iroha_payment::workflow::WorkflowBytes::copy_from(&[7; 256], 256, &pool).unwrap();
         let original_charge = pool.reserved_bytes();
         assert!(original_charge >= 256);
         let future: PaymentFuture = Box::pin(async move {
@@ -278,7 +279,8 @@ mod tests {
     #[test]
     fn second_native_result_type_preserves_exact_owner_without_erasure_or_copy() {
         let pool = AllocationBudget::new(4096);
-        let bytes = iroha::workflow::WorkflowBytes::copy_from(&[23; 128], 128, &pool).unwrap();
+        let bytes =
+            iroha_payment::workflow::WorkflowBytes::copy_from(&[23; 128], 128, &pool).unwrap();
         let pointer = bytes.as_ref().as_ptr();
         let charged = pool.reserved_bytes();
         let budget = WaitBudget::new(NonZeroUsize::new(1).unwrap());

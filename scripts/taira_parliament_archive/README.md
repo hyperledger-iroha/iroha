@@ -91,7 +91,7 @@ python3.11 -IB scripts/taira_parliament_archive/check_successor.py \
   --parent "$ORIGINAL_22412" --head "$ORIGINAL_22413" \
   --following "$ORIGINAL_22414" --following "$ORIGINAL_22415" \
   --following "$ORIGINAL_22416" --following "$ORIGINAL_22417" --test
-cargo build --locked -p iroha_adoption_import --bin taira-replay-parliament
+cargo build --locked -p iroha_adoption_import --features adoption-tools --bin taira-replay-parliament
 python3.11 -IB scripts/taira_parliament_archive/check_import.py \
   "$PWD/target/debug/taira-replay-parliament" "$EVIDENCE" "$DIR_22412" \
   "$DIR_22413" "$DIR_22414" "$DIR_22415" "$POLICY_22416" "$TON_22416"

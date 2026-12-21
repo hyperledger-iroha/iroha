@@ -16,7 +16,7 @@ use iroha_data_model::{
     isi::{
         InstructionBox, Mint, Register,
         game::{
-            CommitStockCheckpointV1, JoinGameSessionV1, SettleGameSessionV1, StartGameSessionV1,
+            CommitStockCheckpointV1, JoinGameSessionV1, SettleStockSessionV1, StartGameSessionV1,
         },
     },
     nexus::FeeDebitSource,
@@ -338,7 +338,11 @@ async fn settle(directory: &PrivateDirectory, pq: bool) {
     let (proof, result) = derive_stock_settlement_v1(&source).unwrap();
     assert_eq!(result.winner_slots, [0]);
     assert_eq!(result.terminal_tick, 2520);
-    let settlement = SettleGameSessionV1::new(session_id, proof, result.clone());
+    let settlement = SettleStockSessionV1 {
+        session_id,
+        proof,
+        outcome: result.clone(),
+    };
     let settled = race.apply(&relay, settlement.into()).await;
     assert_eq!(settled.phase, GamePhaseV1::Settled);
     assert_eq!(settled.result, Some(result));
@@ -360,30 +364,50 @@ async fn settle(directory: &PrivateDirectory, pq: bool) {
     race.export(directory);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn funded_stock_settles_by_an_independent_payer_on_certified_mldsa_state() {
+// The certified-chain fixture keeps a complete epoch and both session layouts alive
+// across awaits. Give its debug test future a dedicated stack, as in migration_tests.
+fn run_paid<F: std::future::Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(test());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn funded_stock_settles_by_an_independent_payer_on_certified_mldsa_state() {
+    run_paid(|| funded(false));
+}
+
+#[test]
+fn funded_pq_beacon_stock_crosses_a_native_boundary() {
+    run_paid(|| funded(true));
+}
+
+async fn funded(pq: bool) {
     let temporary = tempfile::tempdir().unwrap();
     let directory = PrivateDirectory::open_or_create(temporary.path().join("gate")).unwrap();
-    settle(&directory, false).await;
+    settle(&directory, pq).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn funded_pq_beacon_stock_crosses_a_native_boundary() {
-    let temporary = tempfile::tempdir().unwrap();
-    let directory = PrivateDirectory::open_or_create(temporary.path().join("gate")).unwrap();
-    settle(&directory, true).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[test]
 #[ignore = "pass a fresh absolute STOCK_KEYED_GATE_DIR below this workspace's target directory"]
-async fn export_paid_stock_gate() {
-    export_gate(false).await;
+fn export_paid_stock_gate() {
+    run_paid(|| export_gate(false));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[test]
 #[ignore = "pass a fresh absolute STOCK_KEYED_GATE_DIR below this workspace's target directory"]
-async fn export_paid_pq_beacon_stock_gate() {
-    export_gate(true).await;
+fn export_paid_pq_beacon_stock_gate() {
+    run_paid(|| export_gate(true));
 }
 
 async fn export_gate(pq: bool) {

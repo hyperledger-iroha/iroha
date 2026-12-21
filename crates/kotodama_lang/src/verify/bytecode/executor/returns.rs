@@ -51,20 +51,8 @@ impl Executor<'_, '_> {
             return None;
         }
         let code = &self.image.code;
-        let Op::Branch {
-            target: Some(left), ..
-        } = *code.get(at)?
-        else {
-            return None;
-        };
-        let Op::Jump {
-            link: 0,
-            target: Some(right),
-        } = *code.get(at + 1)?
-        else {
-            return None;
-        };
-        if left != at + 2 || right <= left || right - at > 512 {
+        let (left, right) = super::forward_arms(code, at)?;
+        if right - at > 512 {
             return None;
         }
         // A multi-result helper can compute two related updates with
@@ -119,16 +107,22 @@ impl Executor<'_, '_> {
         })
     }
 
-    fn short_leave(&self, pc: usize) -> bool {
+    /// Which edge leaves the loop? C10 can put the exit on either
+    /// side of the branch. True means taken, false means fallthrough.
+    fn short_leave(&self, pc: usize) -> Option<bool> {
         if !self.machine.repeated_calls {
-            return false;
+            return None;
         }
         let code = &self.image.code;
-        if let Some(Op::Branch {
+        let Op::Branch {
             target: Some(t), ..
-        }) = code.get(pc)
-        {
-            for op in code.get(*t..).unwrap_or_default().iter().take(16) {
+        } = *code.get(pc)?
+        else {
+            return None;
+        };
+        [true, false].into_iter().find(|&taken| {
+            let start = if taken { t } else { pc + 1 };
+            for op in code.get(start..).unwrap_or_default().iter().take(16) {
                 match op {
                     Op::Jump {
                         link: 0,
@@ -138,8 +132,8 @@ impl Executor<'_, '_> {
                     _ => {}
                 }
             }
-        }
-        false
+            false
+        })
     }
 
     /// Find a nearby common continuation, including out-of-line arms.
@@ -303,8 +297,9 @@ impl Executor<'_, '_> {
                 .filter(|end| {
                     path.frames.len() == 1
                         || (self.machine.track_rows
-                            && *end == point + 4
-                            && matches!(self.image.code.get(*end), Some(Op::Branch { .. })))
+                            && super::row_guard_meeting(&self.image.code, point, *end))
+                        || matches!(self.image.code.get(point),
+                            Some(Op::Branch { target: Some(n), .. }) if n == end)
                         || matches!(self.image.code.get(point + 1),
                             Some(Op::Jump { link: 0, target: Some(n) }) if n == end)
                 })
@@ -510,7 +505,7 @@ impl Executor<'_, '_> {
                         || self.machine.join_breaks
                         || self.machine.join_effects)
                         && let Op::Branch { op, lhs, rhs, .. } = op
-                        && (self.error_stub(at + 1) || leaves)
+                        && (self.error_stub(at + 1) || leaves.is_some())
                     {
                         arm.get(lhs).ok()?;
                         arm.get(rhs).ok()?;
@@ -520,7 +515,11 @@ impl Executor<'_, '_> {
                         } else {
                             (no, formula)
                         };
-                        let (stay, other) = if leaves { (other, stay) } else { (stay, other) };
+                        let (stay, other) = if leaves == Some(true) {
+                            (other, stay)
+                        } else {
+                            (stay, other)
+                        };
                         let mut alternate = arm.clone();
                         alternate.assume_fork(other);
                         attempt.alternates.push(alternate);
@@ -541,7 +540,12 @@ impl Executor<'_, '_> {
                         )
                     {
                         *arm = joined;
-                    } else if let Some(joined) = self.join_store(arm, formula, attempt.steps) {
+                    } else if let Some(joined) = self.join_store_to(
+                        arm,
+                        formula,
+                        attempt.steps,
+                        end.filter(|_| arm.frames.len() == height),
+                    ) {
                         *arm = joined;
                     } else if self.segments()
                         && matches!(op, Op::Syscall(syscalls::SYSCALL_STATE_GET))

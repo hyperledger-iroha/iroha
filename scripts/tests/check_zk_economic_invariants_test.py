@@ -236,6 +236,17 @@ class Shape(Base):
 
 
 class Operations(Base):
+    def test_stock_settlement_uses_its_own_wire_and_the_same_bounded_custody(self) -> None:
+        stock = "game::SettleStockSessionV1"
+        settlement = effect(MATRIX, "race.game_settlement")
+        self.assertEqual(settlement["operation"], "game::SettleGameSessionV1")
+        self.assertEqual(settlement["also_operations"], [stock])
+        self.assertEqual(MATRIX["operations"][stock], {"value_bearing": True, "effects": [settlement["id"]]})
+        self.assertEqual(settlement["authorized_issuance_source"]["kind"], "session_custody")
+        self.assertEqual(invariant(MATRIX, settlement["id"], "bounded_custody")["status"], "enforced")
+        matrix = edited(lambda m: effect(m, settlement["id"])["also_operations"].remove(stock))
+        self.assert_fails(run("check_operations", matrix), f"operation {stock}: a value-bearing operation has no effect row")
+
     def test_padded_pool_activation_issues_commitments_but_rotation_only_changes_policy(self) -> None:
         activation = "private_settlement::ActivatePaddedPrivateSettlementPoolV1"
         rotation = MATRIX["operations"]["private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1"]

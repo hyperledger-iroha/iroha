@@ -312,11 +312,11 @@ delta = []
             );
         }
         // C and JNI cannot open a Rust client or run a payment worker directly.
-        // Only the mobile payment owner links the SDK and manages its runtime.
+        // Only the mobile payment owner links the shared workflow engine and manages its runtime.
         assert!(
             !names
                 .iter()
-                .any(|name| matches!(name.as_str(), "iroha" | "tokio")),
+                .any(|name| matches!(name.as_str(), "iroha" | "iroha_payment" | "tokio")),
             "payment clients and runtimes belong to iroha_mobile_payment: {names:?}"
         );
     }

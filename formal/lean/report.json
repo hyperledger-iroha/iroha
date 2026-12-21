@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 466,
-  "covered": 466
+  "registered": 467,
+  "covered": 467
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3814,
+  "proved": 3819,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -14352,7 +14352,6 @@
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(in crate::smartcontracts::isi) fn operator_refund(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn unbond_liability_release_height(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::pub(crate) fn ensure_canonical_pending_unbond(",
-    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn persist_share(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn prune_zero_custody_exited_validators(",
     "crates/iroha_core/src/smartcontracts/isi/staking_effects.rs::pub(super) fn verify_transfer_plan(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_staking_unbond_transfer(",
@@ -18225,9 +18224,11 @@
   {
    "name": "iroha.instruction.v1::game::SettleGameSessionV1",
    "kind": "Game",
-   "model": "Iroha.Isi.Game.settle",
+   "model": "Iroha.Isi.Game.settleGameSession",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for SettleGameSessionV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn settle_session",
+    "crates/iroha_core_privacy/src/execution_proofs/registry.rs::pub fn verify_game_proof_for_history_v1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_statement",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_authority",
     "crates/iroha_data_model/src/game.rs::pub fn validate_for_manifest",
@@ -18239,9 +18240,6 @@
     "crates/iroha_data_model/src/game.rs::pub fn from_replay_session",
     "crates/iroha_data_model/src/game.rs::fn from_admission_parts",
     "crates/iroha_data_model/src/game.rs::pub fn game_winner_amounts_v1",
-    "crates/iroha_data_model/src/game/stock.rs::pub fn stock_source_commitment_v1",
-    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn derive_stock_settlement_v1",
-    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn verify_stock_settlement_v1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn payout(",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn winner_amounts",
     "crates/iroha_core/src/smartcontracts/isi/game_items.rs::pub(super) fn prepare_item_payouts",
@@ -18249,10 +18247,10 @@
    ],
    "obligations": [
     {
-     "id": "Iroha.Isi.Game.settle_ok",
+     "id": "Iroha.Isi.Game.settleGameSession_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {p : Iroha.Isi.Game.Proof} {o : Iroha.Isi.Game.Outcome}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)} {u : Unit},\n  (Iroha.Isi.Game.settle ctx id p o).run w = Except.ok (u, w') ↔\n    ∃ s t m,\n      w.fam.sessions id = some s ∧\n        Iroha.Isi.Game.Passed (Iroha.Isi.Game.settleGuards ctx w.fam w.ledger s p o) ∧\n          Iroha.Isi.Game.PaidOut ctx s (Iroha.Isi.Game.settleRecipients s o) o.winners.isEmpty\n              { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Game.withReceipt ctx w.fam p } t m ∧\n            Iroha.Isi.Game.Savable ctx (Iroha.Isi.Game.withReleases m.fam s o.winners)\n                (Iroha.Isi.Game.settledSession ctx t p o) ∧\n              w' =\n                { ledger := m.ledger, authz := m.authz,\n                  fam :=\n                    Iroha.Isi.Game.stored (Iroha.Isi.Game.withReleases m.fam s o.winners)\n                      (Iroha.Isi.Game.sealed ctx (Iroha.Isi.Game.settledSession ctx t p o)) }",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {p : Iroha.Isi.Game.Proof} {o : Iroha.Isi.Game.Outcome}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)} {u : Unit},\n  (Iroha.Isi.Game.settleGameSession ctx id p o).run w = Except.ok (u, w') ↔\n    Iroha.Isi.Game.Settled ctx Iroha.Isi.Game.SessionRoute.game id p o w w'",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -18262,10 +18260,10 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Game.settle_within",
+     "id": "Iroha.Isi.Game.settleGameSession_within",
      "kind": "effects",
      "status": "proved",
-     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (id : Nat) (p : Iroha.Isi.Game.Proof) (o : Iroha.Isi.Game.Outcome),\n  Iroha.Prog.Within Iroha.Isi.Game.custodyEffects (Iroha.Isi.Game.settle ctx id p o)",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (id : Nat) (p : Iroha.Isi.Game.Proof) (o : Iroha.Isi.Game.Outcome),\n  Iroha.Prog.Within Iroha.Isi.Game.custodyEffects (Iroha.Isi.Game.settleGameSession ctx id p o)",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -18275,23 +18273,10 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Game.settle_authority",
+     "id": "Iroha.Isi.Game.settleGameSession_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {p : Iroha.Isi.Game.Proof} {o : Iroha.Isi.Game.Outcome}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.settle ctx id p o).run w = Except.ok ((), w') →\n    ∃ s,\n      w.fam.sessions id = some s ∧\n        (s.phase = Iroha.Isi.Game.Phase.proof ∨\n            s.phase = Iroha.Isi.Game.Phase.commit ∨ s.phase = Iroha.Isi.Game.Phase.reveal) ∧\n          p.statement.session = s.id ∧\n            p.statement.network = s.network ∧\n              p.statement.dispute = s.disputeRoot ∧\n                p.statement.roster = s.rosterHash ∧\n                  p.statement.outcome = ctx.crypto.outcomeHash s.network o ∧\n                    Iroha.Isi.Game.verifiedHistory ctx.crypto s p o = true",
-     "location": null,
-     "axioms": [
-      "Quot.sound",
-      "propext"
-     ],
-     "counterexample": null,
-     "detail": null
-    },
-    {
-     "id": "Iroha.Isi.Game.settle_stock",
-     "kind": "authority",
-     "status": "proved",
-     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {p : Iroha.Isi.Game.Proof} {o : Iroha.Isi.Game.Outcome}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.settle ctx id p o).run w = Except.ok ((), w') →\n    ∀ {s : Iroha.Isi.Game.Session},\n      w.fam.sessions id = some s →\n        s.profile = ctx.crypto.stockProfile →\n          ctx.crypto.stockWallet ctx.relayer = true ∧ s.pending = none ∧ ctx.crypto.verifyStockReplay p s o = true",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {p : Iroha.Isi.Game.Proof} {o : Iroha.Isi.Game.Outcome}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.settleGameSession ctx id p o).run w = Except.ok ((), w') →\n    ∃ s,\n      w.fam.sessions id = some s ∧\n        s.profile ≠ ctx.crypto.stockProfile ∧\n          Iroha.Isi.Game.BoundStatement ctx s p o ∧\n            ctx.crypto.verifyHistory p s.manifest o (Iroha.Isi.Game.historyOf s) = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -18304,7 +18289,7 @@
      "id": "Iroha.Isi.Game.settle_entry_asset",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (asset : Option Iroha.AssetDefId) (id : Nat) (p : Iroha.Isi.Game.Proof)\n  (o : Iroha.Isi.Game.Outcome) (w : Iroha.World (Iroha.Isi.Game.State A)),\n  (Iroha.Isi.Game.settle\n          { height := ctx.height, network := ctx.network, crypto := ctx.crypto, kernel := ctx.kernel,\n            relayer := ctx.relayer,\n            policy :=\n              have __src := ctx.policy;\n              { asset := asset, stock := __src.stock } }\n          id p o).run\n      w =\n    (Iroha.Isi.Game.settle ctx id p o).run w",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (asset : Option Iroha.AssetDefId) (id : Nat) (p : Iroha.Isi.Game.Proof)\n  (o : Iroha.Isi.Game.Outcome) (w : Iroha.World (Iroha.Isi.Game.State A)),\n  (Iroha.Isi.Game.settleGameSession\n          { height := ctx.height, network := ctx.network, crypto := ctx.crypto, kernel := ctx.kernel,\n            relayer := ctx.relayer,\n            policy :=\n              have __src := ctx.policy;\n              { asset := asset, stock := __src.stock } }\n          id p o).run\n      w =\n    (Iroha.Isi.Game.settleGameSession ctx id p o).run w",
      "location": null,
      "axioms": [
       "propext"
@@ -18313,22 +18298,10 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Game.settle_through_restriction",
-     "kind": "authority",
-     "status": "proved",
-     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (id : Nat) (p : Iroha.Isi.Game.Proof) (o : Iroha.Isi.Game.Outcome)\n  (w : Iroha.World (Iroha.Isi.Game.State A)),\n  (Iroha.Isi.Game.settle\n          { height := ctx.height, network := ctx.network, crypto := ctx.crypto, kernel := ctx.kernel,\n            relayer := ctx.relayer,\n            policy := { asset := ctx.policy.asset, stock := Iroha.Isi.Game.StockAccess.restricted } }\n          id p o).run\n      w =\n    (Iroha.Isi.Game.settle\n          { height := ctx.height, network := ctx.network, crypto := ctx.crypto, kernel := ctx.kernel,\n            relayer := ctx.relayer,\n            policy := { asset := ctx.policy.asset, stock := Iroha.Isi.Game.StockAccess.admitting } }\n          id p o).run\n      w",
-     "location": null,
-     "axioms": [
-      "propext"
-     ],
-     "counterexample": null,
-     "detail": null
-    },
-    {
-     "id": "Iroha.Isi.Game.settle_conserves",
+     "id": "Iroha.Isi.Game.settleGameSession_conserves",
      "kind": "conservation",
      "status": "proved",
-     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {p : Iroha.Isi.Game.Proof} {o : Iroha.Isi.Game.Outcome}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.settle ctx id p o).run w = Except.ok ((), w') → w'.ledger.supply = w.ledger.supply",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {p : Iroha.Isi.Game.Proof} {o : Iroha.Isi.Game.Outcome}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.settleGameSession ctx id p o).run w = Except.ok ((), w') → w'.ledger.supply = w.ledger.supply",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -18342,7 +18315,129 @@
      "id": "Iroha.Isi.Witness.Game.settle_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Game.settle Iroha.Isi.Witness.Game.ctx 3 Iroha.Isi.Witness.Game.theProof\n        Iroha.Isi.Witness.Game.outcome).succeeds\n    Iroha.Isi.Witness.Game.proving =\n  true",
+     "title": "(Iroha.Isi.Game.settleGameSession Iroha.Isi.Witness.Game.ctx 3 Iroha.Isi.Witness.Game.theProof\n        Iroha.Isi.Witness.Game.outcome).succeeds\n    Iroha.Isi.Witness.Game.proving =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.instruction.v1::game::SettleStockSessionV1",
+   "kind": "Game",
+   "model": "Iroha.Isi.Game.settleStockSession",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for SettleStockSessionV1",
+    "crates/iroha_core/src/runtime/obligations.rs::pub fn step(",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn settle_session",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::pub(super) fn get(st",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn replay_selected",
+    "crates/iroha_core/src/runtime/stock_replay.rs::pub fn selected(",
+    "crates/iroha_data_model/src/game/stock.rs::pub fn stock_source_commitment_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn derive_stock_settlement_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn verify_stock_settlement_v1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_statement",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_authority",
+    "crates/iroha_data_model/src/game.rs::pub fn validate_for_manifest",
+    "crates/iroha_data_model/src/game.rs::fn validate_for_algorithm",
+    "crates/iroha_data_model/src/game.rs::pub fn gameplay_algorithm",
+    "crates/iroha_data_model/src/game.rs::pub fn game_custody_account_v1",
+    "crates/iroha_data_model/src/game.rs::pub fn replay_game_dispute_root_v1",
+    "crates/iroha_data_model/src/game.rs::fn dispute_root(",
+    "crates/iroha_data_model/src/game.rs::pub fn from_replay_session",
+    "crates/iroha_data_model/src/game.rs::fn from_admission_parts",
+    "crates/iroha_data_model/src/game.rs::pub fn game_winner_amounts_v1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn payout(",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn winner_amounts",
+    "crates/iroha_core/src/smartcontracts/isi/game_items.rs::pub(super) fn prepare_item_payouts",
+    "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(in crate::smartcontracts::isi) fn prepare_nft_releases_v1"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Game.settleStockSession_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {p : Iroha.Isi.Game.Proof} {o : Iroha.Isi.Game.Outcome}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)} {u : Unit},\n  (Iroha.Isi.Game.settleStockSession ctx id p o).run w = Except.ok (u, w') ↔\n    Iroha.Isi.Game.Settled ctx Iroha.Isi.Game.SessionRoute.stock id p o w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.settleStockSession_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (id : Nat) (p : Iroha.Isi.Game.Proof) (o : Iroha.Isi.Game.Outcome),\n  Iroha.Prog.Within Iroha.Isi.Game.custodyEffects (Iroha.Isi.Game.settleStockSession ctx id p o)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.settleStockSession_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {p : Iroha.Isi.Game.Proof} {o : Iroha.Isi.Game.Outcome}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.settleStockSession ctx id p o).run w = Except.ok ((), w') →\n    ∃ s,\n      w.fam.sessions id = some s ∧\n        ctx.policy.stock ≠ Iroha.Isi.Game.StockAccess.dormant ∧\n          s.profile = ctx.crypto.stockProfile ∧\n            ctx.crypto.stockWallet ctx.relayer = true ∧\n              Iroha.Isi.Game.BoundStatement ctx s p o ∧ s.pending = none ∧ ctx.crypto.verifyStockReplay p s o = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.settleStockSession_entry_asset",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (asset : Option Iroha.AssetDefId) (id : Nat) (p : Iroha.Isi.Game.Proof)\n  (o : Iroha.Isi.Game.Outcome) (w : Iroha.World (Iroha.Isi.Game.State A)),\n  (Iroha.Isi.Game.settleStockSession\n          { height := ctx.height, network := ctx.network, crypto := ctx.crypto, kernel := ctx.kernel,\n            relayer := ctx.relayer,\n            policy :=\n              have __src := ctx.policy;\n              { asset := asset, stock := __src.stock } }\n          id p o).run\n      w =\n    (Iroha.Isi.Game.settleStockSession ctx id p o).run w",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.settle_through_restriction",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (id : Nat) (p : Iroha.Isi.Game.Proof) (o : Iroha.Isi.Game.Outcome)\n  (w : Iroha.World (Iroha.Isi.Game.State A)),\n  (Iroha.Isi.Game.settleStockSession\n          { height := ctx.height, network := ctx.network, crypto := ctx.crypto, kernel := ctx.kernel,\n            relayer := ctx.relayer,\n            policy := { asset := ctx.policy.asset, stock := Iroha.Isi.Game.StockAccess.restricted } }\n          id p o).run\n      w =\n    (Iroha.Isi.Game.settleStockSession\n          { height := ctx.height, network := ctx.network, crypto := ctx.crypto, kernel := ctx.kernel,\n            relayer := ctx.relayer,\n            policy := { asset := ctx.policy.asset, stock := Iroha.Isi.Game.StockAccess.admitting } }\n          id p o).run\n      w",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.settleStockSession_conserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {p : Iroha.Isi.Game.Proof} {o : Iroha.Isi.Game.Outcome}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.settleStockSession ctx id p o).run w = Except.ok ((), w') → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.Game.stock_settlement_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Game.settleStockSession Iroha.Isi.Witness.Game.restrictedStockCtx 3 Iroha.Isi.Witness.Game.stockProof\n        Iroha.Isi.Witness.Game.stockOutcome).succeeds\n    Iroha.Isi.Witness.Game.stockProving =\n  true",
      "location": null,
      "axioms": [
       "propext"

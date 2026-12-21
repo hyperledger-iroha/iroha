@@ -229,6 +229,15 @@ def production_library_events():
             for name in ("iroha_core", "iroha_core_zk", "iroha_core_privacy", "iroha_torii")]
 
 
+def shipping_binary_features(binary):
+    if binary in {"iroha3d", "iroha3d_taira", "taira_bootle_lantern_broker",
+                  "sorafs_governance_dag", "sorafs_external_software_signer"}:
+        return ["default", "external-software-signer-bin", "telegram-alerts", "profiling-endpoint"]
+    if binary in {"iroha-taira-connect", "attachment_sanitizer"}:
+        return ["default", "taira-connect-bin", "zk-proof-tags"]
+    return ["default"]
+
+
 def isolate_shipping_fixture(case, *, keep_network_prerequisites=False):
     """Keep unrelated orchestration fixtures focused on their selected harnesses."""
     if not keep_network_prerequisites:
@@ -795,6 +804,11 @@ class BeaconGateTests(unittest.TestCase):
                 "state::tests::public_lane_staking_roundtrip_through_state_json",
                 "state::stake_reserves::tests::restored_lots_obey_both_cut_heights_and_the_original_pending_window",
                 "state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block",
+                "state::validator_committee::tests::committee_progress_authenticates_every_seat_and_rejects_cross_attempt_proofs",
+                "state::validator_committee::tests::committee_bls_consent_and_beacon_readiness_reject_network_generation_replay",
+                "state::validator_committee::tests::committee_pending_transcript_cannot_activate_or_escape_its_attempt_cutoff",
+                "state::validator_committee::tests::generation::committee_bootstrap_rejects_genuine_dkg_from_another_generation",
+                "state::validator_committee::tests::generation::committee_restore_rejects_genuine_dkg_from_another_generation",
                 "sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats",
                 "sumeragi::lanes::custody::tests::stake_compaction_uses_last_retained_cut_of_original_registration",
                 "validation_fee_rewards::exposure::historical_operator_payment_changes_start_a_new_cohort",
@@ -802,6 +816,7 @@ class BeaconGateTests(unittest.TestCase):
                 "validation_fee_rewards::reconciliation::tests::restore_accepts_claim_before_same_block_recovery_but_rejects_a_later_claim",
                 "validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_reward_stake_uses_eligible_principal_and_original_nomination_lots",
                 "validation_fee::tests::runtime_wrapper_tests::reward_tests::staking_fee_tests::staking_principal_and_distinct_retail_payment_enforce_signed_payer_bounds",
+                "validation_fee::tests::runtime_wrapper_tests::reward_tests::staking_fee_tests::retail_nomination_rejects_stale_included_quote_and_replays_paid_overage",
                 "validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_production_conversion_replays_two_validators_and_both_nominator_claims",
                 "state::deserialize::reward_service_clock_reconciles_activation_and_retired_policy_cuts",
                 "state::deserialize::unclaimed_reward_owner_is_bound_to_both_snapshot_heights",
@@ -819,6 +834,8 @@ class BeaconGateTests(unittest.TestCase):
             ),
             "primitives-quantity": ("numeric::quantity_accumulator::tests::xor_basis_points_use_currency_precision_and_preserve_refused_inputs",),
         }
+        for stage in gate.CORE_VALIDATOR_STAKING_STAGES:
+            self.assertEqual(gate.CORE_STARTUP_STAGES.count(stage), 1)
         for scope in gate.QUALIFICATION_SCOPES:
             stages = gate.qualification_stages(scope)
             for harness, required in controls.items():
@@ -2556,8 +2573,16 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                 "sora_network::tests::localnet_runtime_bundle_separates_ledger_and_http_operator_custody",
                 "sora_network::tests::generated_nexus_localnet_serves_xor_faucet_from_client_signer",
                 "sora_network::tests::canonical_taira_generation_binds_four_runtime_signers_to_validator_peers",
+                "sora_network::tests::parent_admission_is_enabled_for_taira_and_disposable_global_roots",
+                "sora_network::tests::canonical_taira_seated_genesis_stays_within_bootstrap_network_inputs",
+                "sora_network::private_beacon_launch_tests::private_beacon_state_rejects_serving_roots_and_linked_candidate_storage",
             ),
             "cli": (
+                "taira_public_reset::executor_model::tests::every_guest_release_binary_is_mandatory_and_shared",
+                "taira_public_reset::history::tests::sealed_validator_artifacts_are_historical_proof_only",
+                "taira_dataspace_deploy::runtime_update::tests::runtime_transition_requires_every_ordered_release_artifact",
+                "taira_public_reset::host::dispatcher_transition::prepare::topology::tests::candidate_binaries_map_the_complete_import_to_the_validator_release",
+                "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_requires_every_release_binary_in_order_from_its_package",
                 "taira_public_reset::validator_config::tests::materialization_projects_split_torii_bind_without_changing_p2p_or_signer_custody",
                 "taira_public_reset::validator_config::tests::materialization_rejects_invalid_torii_listener_and_port_drift",
                 "taira_public_reset::validator_config::tests::materialization_torii_bind_argument_requires_canonical_ip_and_nonzero_port",
@@ -4539,6 +4564,7 @@ class EarlyReleaseCheckTests(unittest.TestCase):
             (True, {"iroha3d", "iroha", "iroha3d_taira", "kagami"}),
         ):
             events = [{"reason": "compiler-artifact", "target": {"name": name, "kind": ["bin"]},
+                       "features": ["default"] if focused else shipping_binary_features(name),
                        "profile": {"test": False}, "executable": "/warm/" + name}
                       for name in sorted(expected_names)]
             child = MagicMock()
@@ -4560,7 +4586,9 @@ class EarlyReleaseCheckTests(unittest.TestCase):
             self.assertEqual(built_names, expected_names)
             self.assertEqual(len(records), len(expected_names))
             self.assertEqual("-p" in command and "sorafs_node" in command, not focused)
-            self.assertEqual("irohad/external-software-signer-bin" in command, not focused)
+            self.assertEqual("--features" in command, not focused)
+            if not focused:
+                self.assertEqual(command[command.index("--features") + 1], ",".join(gate.SHIPPING_FEATURES))
 
     def test_beacon_fixture_broker_has_a_separate_explicit_feature_build(self):
         event = {"reason": "compiler-artifact", "target": {"name": "iroha_test_runtime_provider_broker", "kind": ["bin"]},
@@ -5728,7 +5756,22 @@ class ShippingMetadataCheckTests(unittest.TestCase):
         return json.dumps({"reason": "compiler-artifact", "target": {
             "name": gate.HARNESS_TARGETS[name][1], "kind": [kind]},
             "profile": {"test": test}, "executable": None,
+            "features": shipping_binary_features(gate.HARNESS_TARGETS[name][1]),
             "filenames": ["/warm/production.rmeta"]}) + "\n"
+
+    def test_shipping_metadata_detects_omitted_features_even_with_all_binaries(self):
+        for name, features in (("taira-launcher", ["default", "external-software-signer-bin"]),
+                               ("taira-connect", ["default"]), ("attachment-sanitizer", None),
+                               ("sorafs-signer", "external-software-signer-bin")):
+            events = {key: json.loads(self.artifact(key)) for key in self.shipping}
+            events[name]["features"] = features
+            lines = "".join(json.dumps(event) + "\n" for event in events.values())
+            with self.subTest(name=name), \
+                 patch.object(gate, "shipping_harnesses", return_value=self.shipping), \
+                 patch.object(gate.subprocess, "Popen", return_value=self.process(lines)), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 self.assertRaisesRegex(gate.CheckError, "features for " + gate.HARNESS_TARGETS[name][1]):
+                gate.check_shipping_binaries(Path("/frozen"), self.env, ())
 
     def test_shipping_metadata_uses_authoritative_binaries_and_warm_custody(self):
         root = SCRIPT.parent.parent
@@ -5747,7 +5790,9 @@ class ShippingMetadataCheckTests(unittest.TestCase):
             "--bin", "iroha3d_taira", "--bin", "iroha", "--bin", "sorafs-node", "--bin", "kagami",
             "--bin", "attachment_sanitizer", "--bin", "iroha-taira-connect",
             "--bin", "taira_bootle_lantern_broker", "--bin", "sorafs_governance_dag",
-            "--bin", "sorafs_external_software_signer", "--features", "irohad/external-software-signer-bin",
+            "--bin", "sorafs_external_software_signer", "--features",
+            "irohad/external-software-signer-bin,iroha_torii/taira-connect-bin,"
+            "iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint",
             "--message-format=json-render-diagnostics",
         ])
         for forbidden in ("--profile", "--tests", "--test", "--lib", "--all-targets",

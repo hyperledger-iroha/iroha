@@ -130,6 +130,14 @@ fn examples() -> Vec<(&'static str, Value)> {
                 ("outcome", game("GameOutcomeV1")),
             ]),
         ),
+        (
+            "SettleStockSessionV1",
+            object([
+                ("session_id", session.clone()),
+                ("proof", proof.clone()),
+                ("outcome", game("GameOutcomeV1")),
+            ]),
+        ),
         ("ExpireGameSessionV1", object([("session_id", session)])),
         ("ClaimGamePayoutV1", game("ClaimGamePayoutV1")),
         ("StakeGameItemV1", game("StakeGameItemV1")),
@@ -190,9 +198,9 @@ fn rejects_envelope(input: &Value) {
 }
 
 #[test]
-fn all_fifteen_game_instructions_roundtrip_native_frames_and_archives() {
+fn all_sixteen_game_instructions_roundtrip_native_frames_and_archives() {
     let examples = examples();
-    assert_eq!(examples.len(), 15);
+    assert_eq!(examples.len(), 16);
     for (name, payload) in examples {
         assert_roundtrip(&object([(name, payload)]));
     }
@@ -471,14 +479,16 @@ fn empty_execution_proof_is_rejected_before_encode_and_after_native_decode() {
     }
     .into();
     let session_id = proof.statement.session_id;
-    let outcome = json::from_value(game("GameOutcomeV1")).unwrap();
+    let outcome: GameOutcomeV1 = json::from_value(game("GameOutcomeV1")).unwrap();
+    let stock: InstructionBox =
+        SettleStockSessionV1::new(session_id, proof.clone(), outcome.clone()).into();
     let settle: InstructionBox = SettleGameSessionV1 {
         session_id,
         proof,
         outcome,
     }
     .into();
-    for instruction in [verify, settle] {
+    for instruction in [verify, settle, stock] {
         let error = to_json(&instruction).expect("game variant").unwrap_err();
         assert!(error.to_string().contains("proof_bytes must not be empty"));
         for decoded in [

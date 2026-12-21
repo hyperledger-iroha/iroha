@@ -409,7 +409,20 @@ impl Transaction for WsvLedger<'_, '_, '_> {
         wallet: &Digest,
         request: &Digest,
     ) -> Result<Option<Issuance>> {
-        self.read(&storage::issuance_key(*scheme, *wallet, *request))
+        let key = storage::issuance_key(*scheme, *wallet, *request);
+        // Only the original transaction at the original height can retry a
+        // Load. An adopted request precedes every executable native height.
+        // No execution path may replay it or replace its permanent marker.
+        if self
+            .state
+            .world
+            .kagemusha_wallet_ledger
+            .get(&super::adopted::key(&key))
+            .is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        self.read(&key)
     }
     fn payout(
         &self,

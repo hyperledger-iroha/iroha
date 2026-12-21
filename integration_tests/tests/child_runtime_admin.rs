@@ -532,6 +532,14 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
     let cancelled = draft(&network, RESTRICTED_READ, cancel_height, 0x41)?;
     ensure!(cancelled.predecessor == original && cancelled.successor != original);
     let successor = cancelled.successor;
+    let multisig = draft(&network, MULTISIG_REGISTRATION, cancel_height, 0x41)?;
+    ensure!(multisig.predecessor == original && multisig.successor != original);
+    ensure!(multisig.successor != successor);
+    // Neither draft may change the active selection or schedule a change.
+    for peer in network.validators() {
+        let view = harness::runtime_view(peer)?;
+        ensure!(view.selection_id_hex == original.to_string() && view.records.is_empty());
+    }
     let cancelled_id = cancelled.id()?;
     let schedule = certificate(
         &network,
@@ -615,6 +623,7 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
             wires.push(binding.wire_id.as_str());
         }
     }
+    wires.sort_unstable();
     ensure!(
         wires
             == [

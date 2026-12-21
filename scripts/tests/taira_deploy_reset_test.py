@@ -1,0 +1,475 @@
+"""Fresh genesis orchestration with isolated local units and simulated native CLI reports."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import taira_deploy_genesis as generator
+import taira_deploy_reset as reset
+import taira_retry as native
+from taira_constants import GENESIS_HASH, NETWORK_ID
+
+
+def put(path, value, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    data = value if isinstance(value, bytes) else json.dumps(value).encode()
+    path.write_bytes(data)
+    path.chmod(mode)
+    return hashlib.sha256(data).hexdigest()
+
+
+class ResetTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        for name, value in dict(RUNTIME=root, SERVICE=root / "srv", STATE=root / "state",
+                                GUARDS=root / "state/guards", UNITS=root / "units",
+                                PROC=root / "proc", OWNER=os.geteuid()).items():
+            self.enterContext(patch.object(reset, name, value))
+        # The real native receipt reader requires uid 0 on the deployment host.
+        read = native.public_record
+        def local(path, *args, **kwargs):
+            if kwargs.get("owner") == 0:
+                kwargs["owner"] = os.geteuid()
+            return read(path, *args, **kwargs)
+        self.enterContext(patch.object(native, "public_record", side_effect=local))
+        reset.UNITS.mkdir()
+        self.custody = root / "authority"
+        self.output = root / "run"
+        self.output.mkdir(mode=0o700)
+        self.commit = "a" * 40
+        self.bins = root / f"release-import-{self.commit}-{'b' * 64}/artifacts/bin"
+        self.manifest = self.output / "source-manifest.json"
+        self.genesis = {
+            "network_id": "checked-network", "genesis_hash": "new-genesis",
+            "qualification_scope": "full_inrou", "public_inputs": str(self.output / "public-inputs"),
+            "validator_clients_file": str(self.output / "clients/validator-clients.json"),
+            "faucet_policy": str(self.output / "clients/faucet-policy.json"),
+            "validator_clients": [str(self.output / f"clients/{i}") for i in range(4)],
+            "validator_configs": [str(self.output / f"config/{i}") for i in range(4)],
+            "runtime_client": str(self.output / "clients/runtime"),
+            "operator_key": str(self.output / "operator.key"),
+            "onboarding_token": str(self.output / "network/runtime/onboarding.token"),
+            "inrou_stage": str(self.output / "inrou-stage"), "initial_units": [],
+        }
+        put(self.output / "public-inputs/public-inputs.json",
+            dict(network_id="checked-network", genesis_hash="new-genesis", canary_public_key="key",
+                 canary_onboarding_request={"permissions": []}), 0o644)
+        put(Path(self.genesis["validator_clients_file"]),
+            [dict(slug=slug, probe_origin=f"http://127.0.0.1:{8080+i}/")
+             for i, slug in enumerate(reset.ROLES)])
+        put(Path(self.genesis["faucet_policy"]), {"amount": "25"})
+        for name in ("known_hosts", "owner-signing-key", "id_ed25519"):
+            put(self.custody / name, b"private-test-placeholder")
+        put(self.custody / "taira.conf", b"provisioned public include", 0o640)
+        trusted = put(self.custody / "trusted-public-key.json", {"public_key": "operator"})
+        guest = dict(endpoint={"user": "root"}, custody_root=str(reset.GUARDS),
+                     dispatcher_path="/usr/local/libexec/iroha-taira-public-reset-v1",
+                     dispatcher_sha256="c" * 64, platform={"kvm_api_version": 12})
+        edge = dict(endpoint={"user": "edge"}, custody_root="/home/edge/custody",
+                    owner_home="/home/edge", guard_sha256="d" * 64, platform={"kvm_api_version": 0})
+        for i, slug in enumerate(reset.ROLES):
+            service, state = reset.SERVICE / slug, reset.STATE / slug
+            service.mkdir(mode=0o755, parents=True)
+            state.mkdir(mode=0o700, parents=True)
+            digest = put(reset.GUARDS / slug / "guard.json", dict(
+                schema="iroha.taira.public-reset.host-guard.v1", host_slug=slug, service_root=str(service),
+                state_root=str(state), dispatcher_path=guest["dispatcher_path"],
+                dispatcher_sha256=guest["dispatcher_sha256"], trusted_key_sha256=trusted,
+                upload_parent=str(service / ".public-reset-upload-v1")))
+            if not i:
+                guest["guard_sha256"] = digest
+            unit = self.output / "units-initial" / f"iroha3d-{slug}.service"
+            put(unit, f"public unit {slug}".encode(), 0o644)
+            self.genesis["initial_units"].append(str(unit))
+        put(self.custody / "native-edge-capability.json", dict(
+            schema="iroha.taira.public-reset.native-edge-capability.v1",
+            captured_hosts=dict(provider="ovh", validator_guest=guest, native_edge=edge),
+            incumbent=dict(claims=dict(next_genesis_hash="prior-genesis", release={"commit": "old"},
+                owned_publication=dict(publication=dict(file={"path": "/edge/include.conf"}))))))
+        self.commands = []
+        self.failure = None
+        self.reloads = 0
+        self.busy = None
+        self.deployment = None
+        self.enterContext(patch.object(generator, "prepare_beacon", side_effect=self.beacon))
+        self.enterContext(patch.object(native, "run_native", side_effect=self.command))
+        self.enterContext(patch.object(native, "authorize_native", side_effect=self.authorize))
+        self.enterContext(patch.object(subprocess, "run", side_effect=self.systemctl))
+
+    def systemctl(self, args, **kwargs):
+        self.assertEqual(args[0], reset.SYSTEMCTL)
+        if args[1] == "daemon-reload":
+            self.reloads += 1
+            return
+        self.assertEqual(args[1], "show")
+        path = reset.UNITS / args[-1]
+        active = self.busy == path.name
+        state = dict(LoadState="loaded" if path.exists() else "not-found",
+                     FragmentPath=str(path) if path.exists() else "", DropInPaths="",
+                     ActiveState="active" if active else "inactive", SubState="dead",
+                     MainPID="0", ControlPID="0", Job="", ControlGroup="")
+        return subprocess.CompletedProcess(args, 0 if path.exists() else 4,
+                                           stdout="".join(f"{k}={v}\n" for k, v in state.items()))
+
+    def beacon(self, output, bins, intent):
+        self.assertEqual((output, bins), (self.output, self.bins))
+        self.intent = json.loads(intent.read_text())
+        return dict(beacon_inputs=str(output / "beacon-inputs.json"),
+                    beacon_units=[str(output / f"beacon-{i}") for i in range(4)])
+
+    def authorize(self, cli, assembly, local, plan, log):
+        self.assertEqual(local, self.local)
+        self.assertEqual(plan["signing_key"], self.custody / "owner-signing-key")
+        if self.deployment is None:
+            self.assertFalse(any(reset.UNITS.iterdir()))
+        else:
+            self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
+            if self.failure == "drift":
+                first = self.intent["validators"][0]["initial_state"]["value"]
+                put(Path(first["artifacts"][1]["path"]), b"changed")
+        self.commands.append("authorize")
+        put(assembly / "authorization.json", {"owner": "signed"})
+
+    def command(self, args, directory, *, phase, **kwargs):
+        self.commands.append(phase)
+        self.assertEqual(args[:4], [self.bins / "iroha", "taira", "public-reset", phase])
+        self.assertNotIn(str(self.custody / "owner-signing-key"), list(map(str, args)))
+        if phase == "assemble":
+            self.local = args[6:-2]
+            self.assembled = copy.deepcopy(self.intent)
+            self.assembled.update(next_genesis_hash="new-genesis", operator_public_key="ed0120" + "A"*64,
+                                  inrou_stage_tree_sha256="1"*64, inrou_canary={"stage_tree_sha256": "1"*64})
+            self.assembled["revision"]["commit"] = self.commit
+            for row in self.assembled["validators"]:
+                artifact = row["artifacts"][-1]
+                digest = hashlib.sha256(Path(artifact["local_path"]).read_bytes()).hexdigest()
+                row["systemd_unit_sha256"] = artifact["sha256"] = digest
+            if self.failure == "occupied":
+                self.assembled["validators"][1]["initial_state"]["state"] = "admitted_release"
+            if self.failure == "vacant":
+                self.assembled["validators"][1]["initial_state"] = {"state": "vacant", "value": None}
+            self.sha = put(args[-1], self.assembled)
+        elif phase == "preflight":
+            self.assertEqual(len(list(reset.UNITS.iterdir())), 4)
+            self.assertNotIn("--onboarding-token", args)
+            put(directory / "stdout", dict(schema="iroha.taira.public-reset.report.v1",
+                command=phase, status="ok", qualification_scope="full_inrou",
+                deployment_id=self.intent["deployment_id"], revision=self.commit,
+                inventory_sha256=self.sha, authorization_sha256="f"*64))
+            if self.failure == "replaced":
+                path = next(reset.UNITS.iterdir())
+                replacement = self.output / "foreign"
+                put(replacement, b"foreign", 0o644)
+                replacement.replace(path)
+                raise RuntimeError("preflight failed")
+        elif phase == "apply":
+            self.assertTrue((self.output / "apply-started.json").is_file())
+            self.assertIn("--inrou-stage-dir", args)
+            self.assertNotIn("--beacon-inputs", args)
+            if self.failure != "missing":
+                receipt = dict(schema="iroha.taira.public-reset.journal.v1",
+                    deployment_id=self.intent["deployment_id"], qualification_scope="full_inrou",
+                    inventory_sha256=self.sha, authorization_sha256="f"*64,
+                    authorization_nonce=self.intent["authorization_nonce"], status="completed",
+                    phase="completed", next_step=14, recovery_intent=None,
+                    touched_validators=list(reset.ROLES), edge_touched=True, edge_rollback_complete=False,
+                    rollback_next_validator=0, failure_summary="", rollback_failures=[])
+                journal = reset.RUNTIME / "journal-v1"
+                put(journal / "completed" / ("f"*64 + ".json"), receipt)
+                put(journal / "deployment-proven" / ("f"*64 + ".json"),
+                    dict(receipt, status="sealing", phase="seal", next_step=12))
+        if phase == self.failure:
+            raise RuntimeError(f"{phase} failed")
+
+    def deploy(self, apply=True):
+        return reset.deploy_reset(self.output, self.bins, self.commit, self.genesis,
+                                  self.manifest, self.custody, apply=apply, deployment=self.deployment)
+
+    def occupied(self, *, updated=False, version="v2"):
+        """Materialize the observed and routine-update predecessor layouts."""
+        cap = self.custody / "native-edge-capability.json"
+        capability = json.loads(cap.read_text())
+        capability["incumbent"]["claims"]["next_genesis_hash"] = GENESIS_HASH
+        put(cap, capability)
+        config = "1" * 40
+        commit = "2" * 40 if updated else config
+        attempt = "update-" + "3" * 32
+        update_bin = reset.RUNTIME / f"release-{commit}-{attempt}/bin/iroha3d_taira"
+        name = "beacon.toml" if version == "v2" else "config.toml"
+        journal = ("storage/blocks/canonical/blocks.hashes" if version == "v2"
+                   else "storage/kura/blocks/canonical/blocks.hashes")
+        deployment = self.deployment = dict(
+            schema=f"taira.runtime-deployment.{version}", config_release=config,
+            provider="ovh", runtime_root=str(reset.RUNTIME), roles=list(reset.ROLES),
+            state_root=str(reset.STATE), config_root=str(reset.SERVICE), network_id=NETWORK_ID,
+            ports=[8080, 8081, 8082, 8083], replay_floor=17, public_origin="https://taira.sora.org")
+        if version == "v2":
+            deployment.update(config_filename=name, kura_hash_journal=journal)
+        daemons, units, self.processes = {}, [], {}
+        binary = b"x" * 1_000_001
+        for i, slug in enumerate(reset.ROLES):
+            root = reset.SERVICE / slug
+            release = root / "releases" / config
+            (root / "current").symlink_to(release)
+            daemon = update_bin if updated else release / "bin/iroha3d_taira"
+            command = str(daemon if updated else root / "current/bin/iroha3d_taira")
+            digest = put(daemon, binary, 0o755)
+            daemons[slug] = dict(sha256=digest, size=len(binary), command=command, resolved=str(daemon))
+            put(release / "config" / name, b"private-test-placeholder")
+            put(release / "genesis/genesis.json", b"old-wire", 0o644)
+            put(release / "genesis/genesis.sha256", (GENESIS_HASH + "\n").encode(), 0o644)
+            put(reset.STATE / slug / journal, b"old ledger")
+            cmd = [command, "--config", str(root / "current/config" / name), "--sora"]
+            unit = reset.UNITS / f"iroha3d-{slug}.service"
+            body = "ExecStart=/usr/bin/python3 -c " + json.dumps("cmd = " + repr(cmd))
+            units.append(dict(role=slug, after_sha256=put(unit, body.encode(), 0o644)))
+            pid = str(1000+i)
+            self.processes[unit.name] = dict(ActiveState="active", SubState="running",
+                                             ControlPID="0", MainPID=pid)
+            if not updated and i == 0:
+                cmd.append("--sumeragi-assert-fresh-key")
+            put(reset.PROC / pid / "cmdline", ("\0".join(cmd) + "\0").encode())
+            (reset.PROC / pid / "exe").symlink_to(daemon)
+        if updated:
+            artifacts = [dict(name=name, package=package, sha256=digest, size=len(binary))
+                         for name, package in reset.guest.UPDATE_BINARIES]
+            plan = dict(schema=f"taira.daemon-update.plan.{version}", operation=attempt, commit=commit,
+                        deployment=deployment, network_id=NETWORK_ID, artifacts=artifacts, units=units,
+                        guest_sha256=digest, runner_sha256=digest, renderer_sha256=digest,
+                        capacity_sha256=digest, retained_predecessor={}, secret_contents_read=False,
+                        transaction_submission=False, python_transaction_submission=False)
+            self.receipt = reset.RUNTIME / attempt / "result.json"
+            pin = put(self.receipt.parent / "intent.json", plan)
+            done = dict(schema=f"taira.daemon-update.result.{version}", commit=commit, network_id=NETWORK_ID,
+                        runtime_update_complete=True, state_preserved=True)
+            put(self.receipt, done)
+            deployment["current"] = dict(attempt_name=attempt,
+                daemon=str(update_bin), commit=commit, plan_schema=plan["schema"],
+                result_schema=done["schema"], local_plan_sha256=pin)
+            if version == "v2":
+                deployment["current"]["kind"] = "completed-update"
+        else:
+            deployment["current"] = dict(kind="observed-installation", commit=config, daemons=daemons)
+        self.installed_units = {p: p.read_bytes() for p in reset.UNITS.iterdir()}
+        self.enterContext(patch.object(reset.guest, "systemd", side_effect=self.processes.__getitem__))
+        self.enterContext(patch.object(reset.guest, "native_digest",
+            side_effect=lambda path: hashlib.sha256(path.read_bytes()).hexdigest()))
+        self.probe = self.enterContext(patch.object(reset.guest, "public_identity"))
+        for name in ("NETWORK", "ROLES", "PORTS"):
+            self.enterContext(patch.object(reset.guest, name, None, create=True))
+
+    def test_observed_running_predecessor_is_signed_and_handled_only_by_native_apply(self):
+        self.occupied()
+        report = self.deploy()
+        self.assertTrue(report["completed"])
+        self.assertEqual(report["previous_network_id"], NETWORK_ID)
+        self.assertEqual(self.intent["previous_genesis_hash"], GENESIS_HASH)
+        self.assertEqual(self.reloads, 0)
+        self.assertEqual(self.probe.call_count, 8)
+        self.assertNotIn("private-test-placeholder", json.dumps(self.intent))
+        for i, row in enumerate(self.intent["validators"]):
+            self.assertEqual(row["initial_state"]["state"], "admitted_release")
+            prior = row["initial_state"]["value"]
+            self.assertEqual(prior["service_state"], {"state": "running", "value": None})
+            self.assertEqual([a["role"] for a in prior["artifacts"]],
+                             ["iroha3d", "config", "genesis", "genesis_hash", "validator_unit"])
+            self.assertEqual([a["mode"] for a in prior["artifacts"]], [0o755, 0o600, 0o644, 0o644, 0o644])
+            self.assertEqual(len(prior["argv"]), 5 if not i else 4)
+            self.assertEqual(prior["argv"][0], str(reset.SERVICE / row["slug"] / "current/bin/iroha3d_taira"))
+            self.assertTrue(prior["artifacts"][1]["path"].endswith("/config/beacon.toml"))
+
+    def test_updated_daemon_keeps_distinct_configuration_and_unit_provenance(self):
+        self.occupied(updated=True)
+        self.failure = "preflight"
+        with self.assertRaisesRegex(RuntimeError, "preflight failed"):
+            self.deploy()
+        self.assertEqual(self.reloads, 0)
+        self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
+        for row in self.intent["validators"]:
+            prior = row["initial_state"]["value"]
+            self.assertEqual(prior["commit"], "1" * 40)
+            self.assertEqual(prior["argv"][0], self.deployment["current"]["daemon"])
+            self.assertEqual([a["source_commit"] for a in prior["artifacts"]],
+                             ["2" * 40, "1" * 40, "1" * 40, "1" * 40, "2" * 40])
+            ledger = Path(row["state_root"]) / self.deployment["kura_hash_journal"]
+            self.assertEqual(ledger.read_bytes(), b"old ledger")
+
+    def test_occupied_refuses_mismatched_network_or_incomplete_routine_update(self):
+        self.occupied(updated=True)
+        cap = self.custody / "native-edge-capability.json"
+        raw = cap.read_bytes()
+        put(cap, raw.replace(GENESIS_HASH.encode(), b"1" * 64))
+        with self.assertRaisesRegex(RuntimeError, "captured Taira"):
+            self.deploy()
+        put(cap, raw)
+        put(self.receipt, dict(json.loads(self.receipt.read_text()), state_preserved=False))
+        with self.assertRaisesRegex(RuntimeError, "completed update"):
+            self.deploy()
+        self.assertFalse(self.commands)
+
+    def test_existing_v1_completed_update_uses_its_canonical_paths(self):
+        self.occupied(updated=True, version="v1")
+        self.assertTrue(self.deploy()["completed"])
+        for row in self.intent["validators"]:
+            prior = row["initial_state"]["value"]
+            self.assertTrue(prior["artifacts"][1]["path"].endswith("/config/config.toml"))
+            self.assertTrue(prior["argv"][2].endswith("/current/config/config.toml"))
+        self.assertNotIn("config_filename", self.deployment)
+
+    def test_occupied_never_downgrades_a_stopped_or_changed_seat_to_vacant(self):
+        self.occupied()
+        state = next(iter(self.processes.values()))
+        state["ActiveState"] = "failed"
+        with self.assertRaisesRegex(RuntimeError, "running predecessor"):
+            self.deploy()
+        state["ActiveState"] = "active"
+        put(reset.PROC / "1000/cmdline", b"unrelated\0")
+        with self.assertRaisesRegex(RuntimeError, "running command"):
+            self.deploy()
+        self.assertFalse(self.commands)
+
+    def test_occupied_requires_exact_prior_genesis_and_an_unused_candidate_release(self):
+        self.occupied()
+        service = reset.SERVICE / reset.ROLES[-1]
+        target = service / "releases" / self.commit
+        target.mkdir()
+        with self.assertRaisesRegex(RuntimeError, "distinct unoccupied"):
+            self.deploy()
+        target.rmdir()
+        genesis = service / "releases" / self.deployment["config_release"] / "genesis"
+        put(genesis / "genesis.json", b"different wire", 0o644)
+        with self.assertRaisesRegex(RuntimeError, "genesis bytes differ"):
+            self.deploy()
+        put(genesis / "genesis.sha256", b"1" * 64 + b"\n", 0o644)
+        with self.assertRaisesRegex(RuntimeError, "installed release differs"):
+            self.deploy()
+        self.assertFalse(self.commands)
+
+    def test_updated_receipt_and_role_digests_are_pinned_before_signing(self):
+        self.occupied(updated=True)
+        unit = next(iter(self.installed_units))
+        put(unit, self.installed_units[unit] + b"\n", 0o644)
+        with self.assertRaisesRegex(RuntimeError, "installed release differs"):
+            self.deploy()
+        put(unit, self.installed_units[unit], 0o644)
+        plan = self.receipt.parent / "intent.json"
+        put(plan, plan.read_bytes() + b"\n")
+        with self.assertRaisesRegex(RuntimeError, "digest differs"):
+            self.deploy()
+        self.assertFalse(self.commands)
+
+    def test_occupied_cannot_be_signed_as_vacant(self):
+        self.occupied()
+        self.failure = "vacant"
+        with self.assertRaisesRegex(RuntimeError, "validator bindings"):
+            self.deploy()
+        self.assertEqual(self.commands, ["assemble"])
+
+    def test_changed_predecessor_after_authorization_aborts_before_preflight(self):
+        self.occupied()
+        self.failure = "drift"
+        with self.assertRaisesRegex(RuntimeError, "predecessor or custody changed"):
+            self.deploy()
+        self.assertEqual(self.commands, ["assemble", "authorize"])
+
+    def test_first_install_assembles_all_artifacts_and_requires_native_proof(self):
+        report = self.deploy()
+        self.assertTrue(report["completed"])
+        self.assertEqual(report["network_id"], "checked-network")
+        self.assertEqual(self.commands, ["assemble", "authorize", "preflight", "apply"])
+        self.assertEqual(self.reloads, 1)
+        self.assertEqual(self.intent["qualification_scope"], "full_inrou")
+        self.assertEqual(self.intent["fee_intent"],
+                         dict(payer="authority", sponsor_program=None, sponsor_program_revision=None))
+        self.assertRegex(self.intent["authorization_nonce"], "^[0-9a-f]{32}$")
+        self.assertEqual(self.intent["previous_genesis_hash"], "prior-genesis")
+        self.assertEqual(self.intent["edge"]["initial_state"]["state"], "admitted_release")
+        # Native execution_lifetime_for_host_identities budgets one physical validator host.
+        installs = (len(self.intent["validators"][0]["artifacts"]) + 3) * 4 + 2
+        counts = dict(install=installs, stop=4, reset=4, preseed=2, start=4, edge=10,
+                      convergence=6, canary=37, restart=4, cleanup=5, rollback=5)
+        budget = sum(self.intent["timeouts"][name + "_secs"] * count
+                     for name, count in counts.items())
+        self.assertLessEqual(budget + 900 + 300, 12 * 3600)
+        for row in self.intent["validators"]:
+            self.assertEqual(row["initial_state"], {"state": "vacant", "value": None})
+            self.assertEqual([a["role"] for a in row["artifacts"]],
+                [*native.BINARY_ROLES, "config", "genesis", "genesis_hash", "validator_unit"])
+            self.assertEqual([a["local_path"] for a in row["artifacts"][:9]],
+                             [str(self.bins / name) for name in native.BINARY_ROLES.values()])
+        self.assertNotIn("private-test-placeholder", json.dumps(self.intent))
+
+    def test_preview_never_signs_or_provisions(self):
+        self.assertFalse(self.deploy(False)["completed"])
+        self.assertEqual(self.commands, ["assemble"])
+        self.assertFalse(any(reset.UNITS.iterdir()))
+        self.assertIn("--beacon-validator-unit", self.local)
+        self.assertIn("--inrou-stage-dir", self.local)
+
+    def test_guard_drift_credentials_and_occupied_targets_fail_before_assembly(self):
+        slug = reset.ROLES[-1]
+        for path in (reset.STATE / slug / "blocks", reset.SERVICE / slug / "current",
+                     reset.SERVICE / slug / "releases" / "prior"):
+            path.parent.mkdir(exist_ok=True)
+            path.symlink_to("missing")
+            with self.subTest(path=path), self.assertRaises(RuntimeError):
+                self.deploy()
+            path.unlink()
+        (self.custody / "owner-signing-key").chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, "unsafe deployment"):
+            self.deploy()
+        (self.custody / "owner-signing-key").chmod(0o600)
+        put(reset.GUARDS / slug / "guard.json", {})
+        with self.assertRaisesRegex(RuntimeError, "guard"):
+            self.deploy()
+        self.assertFalse(self.commands)
+
+    def test_occupied_native_assembly_fails_before_signing(self):
+        self.failure = "occupied"
+        with self.assertRaisesRegex(RuntimeError, "validator bindings"):
+            self.deploy()
+        self.assertEqual(self.commands, ["assemble"])
+
+    def test_failed_preflight_removes_only_new_inactive_units(self):
+        self.failure = "preflight"
+        with self.assertRaisesRegex(RuntimeError, "preflight failed"):
+            self.deploy()
+        self.assertFalse(any(reset.UNITS.iterdir()))
+        self.assertEqual(self.reloads, 2)
+        self.assertNotIn("apply", self.commands)
+
+    def test_concurrently_replaced_unit_is_never_removed_on_failure(self):
+        self.failure = "replaced"
+        with self.assertRaisesRegex(RuntimeError, "could not safely remove"):
+            self.deploy()
+        self.assertEqual([p.read_bytes() for p in reset.UNITS.iterdir()], [b"foreign"])
+
+    def test_active_unit_blocks_all_new_fragments(self):
+        self.busy = "iroha3d-taira-validator-4.service"
+        with self.assertRaisesRegex(RuntimeError, "active"):
+            self.deploy()
+        self.assertFalse(any(reset.UNITS.iterdir()))
+        self.assertEqual(self.reloads, 0)
+
+    def test_apply_without_terminal_receipt_leaves_native_recovery_intact(self):
+        self.failure = "missing"
+        with self.assertRaisesRegex(RuntimeError, "completed receipt is missing"):
+            self.deploy()
+        self.assertTrue((self.output / "apply-started.json").exists())
+        self.assertEqual(len(list(reset.UNITS.iterdir())), 4)
+        self.assertEqual(self.reloads, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

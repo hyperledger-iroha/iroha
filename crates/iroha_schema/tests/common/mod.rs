@@ -1,6 +1,6 @@
 //! Strict schema-golden assertions shared by integration tests.
 #![allow(dead_code)]
-use iroha_schema::{IntoSchema, MetaMap, MetaMapEntry};
+use iroha_schema::{IntoSchema, MetaMap};
 use norito::json::Value;
 use std::any::TypeId;
 pub struct ExpectedEntry(TypeId, &'static str, &'static str);
@@ -18,11 +18,6 @@ fn fixture(case: &str, schema: &MetaMap) {
     let actual = norito::json::to_value(schema).expect("serialize schema");
     assert_eq!(&actual, expected, "schema golden `{case}`");
 }
-fn lookup(schema: &MetaMap, rust_type: TypeId) -> Option<&MetaMapEntry> {
-    schema
-        .iter()
-        .find_map(|(key, value)| (*key == rust_type).then_some(value))
-}
 fn identities(case: &str, schema: &MetaMap, expected: &[ExpectedEntry]) {
     assert_eq!(schema.iter().count(), expected.len(), "{case} count");
     for (index, ExpectedEntry(rust_type, id, name)) in expected.iter().enumerate() {
@@ -30,7 +25,8 @@ fn identities(case: &str, schema: &MetaMap, expected: &[ExpectedEntry]) {
             !expected[..index].iter().any(|entry| entry.0 == *rust_type),
             "duplicate expected TypeId `{case}`"
         );
-        let actual = lookup(schema, *rust_type)
+        let actual = schema
+            .get_entry(*rust_type)
             .unwrap_or_else(|| panic!("missing expected TypeId `{case}`"));
         assert_eq!(actual.type_id, *id, "type id `{case}`");
         assert_eq!(actual.type_name, *name, "type name `{case}`");
@@ -47,7 +43,8 @@ pub fn assert_schema_map(case: &str, schema: &MetaMap, expected: &[ExpectedEntry
 }
 pub fn assert_root_schema<T: IntoSchema>(case: &str, id: &str, name: &str) {
     let schema = T::schema();
-    let root = lookup(&schema, TypeId::of::<T>())
+    let root = schema
+        .get_entry(TypeId::of::<T>())
         .unwrap_or_else(|| panic!("missing root TypeId `{case}`"));
     assert_eq!(root.type_id, id, "root type id `{case}`");
     assert_eq!(root.type_name, name, "root type name `{case}`");

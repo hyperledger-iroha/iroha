@@ -28,6 +28,19 @@ def test_regenerates(gate, sumeragi_reducer_mir):
     assert gate.program(sumeragi_reducer_mir) == gate.OUTPUT.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize(("header", "operand", "frame"), [
+    ("::signer(_1: &Core)", "Option::<Me>::filter::<", "signer"),
+    ("::my_index(_1: &Core)", "const ZeroSized: ", "myIndex"),
+    ("::report(_1: &mut Core", "as Iterator>::filter::<", "report"),
+])
+def test_frame_rejects_foreign_closure(gate, sumeragi_reducer_mir, header, operand, frame):
+    """A closure at the same line and column in a different module has a different owner."""
+    owner = operand + "{closure@crates/iroha_sumeragi/src/machine/"
+    mutated = replace_in_item(sumeragi_reducer_mir, header, owner + "mod.rs:", owner + "votes.rs:")
+    with pytest.raises(gate.Unsupported, match=rf"{frame} bb\d+ frame projection"):
+        gate.project_frames(mutated)
+
+
 @pytest.mark.parametrize(("header", "old", "new"), [
     # Treat an already occupied slot as free. This would overwrite custody.
     ("::pool_insert(_1: &mut Core", "0: bb3, otherwise: bb19", "0: bb3, otherwise: bb3"),

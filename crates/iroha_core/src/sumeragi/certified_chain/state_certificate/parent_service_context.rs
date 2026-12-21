@@ -1,11 +1,9 @@
-//! Private metadata borrowed from native receipts, sealed portable ancestry or the verified Taira archive edge.
+//! Private metadata borrowed from authenticated native, portable or Taira ancestry.
 
 use super::*;
-use iroha_data_model::sumeragi_finality::{
-    PortableCertifiedBlockV1, taira_history::TairaSourceAnchorV1,
-};
+use iroha_data_model::sumeragi_finality::PortableCertifiedBlockV1;
 
-/// A verified predecessor supplies links, schedule and beacon, without granting body custody.
+/// Only authenticated ancestry can lend this metadata. It grants no body custody.
 pub(super) trait ParentServiceBlock {
     fn height(&self) -> u64;
     fn block_hash(&self) -> HashOf<IrohaHeader>;
@@ -14,51 +12,19 @@ pub(super) trait ParentServiceBlock {
     fn header(&self) -> Option<&BlockHeader>;
     fn iroha_header(&self) -> IrohaHeader;
     fn root_scope(&self) -> SumeragiRootScope;
+    fn active_result(&self) -> bool;
     fn commitment(&self) -> &ExecutionResultCommitment;
     fn block_time_ms(&self) -> u64 {
         u64::try_from(self.iroha_header().creation_time().as_millis()).unwrap_or(u64::MAX)
     }
 }
-/// Only a native receipt or sealed portable decision can be the current service target.
-/// An archived Taira predecessor never supplies the proposed service certificate.
-pub(super) trait ParentServiceCurrent: ParentServiceBlock {
-    fn active_result(&self) -> bool;
-}
+/// Only a native receipt or a sealed portable decision can be the current
+/// service target of a proposal. Archive checks only borrow the shared verifier.
+pub(super) trait ParentServiceCurrent: ParentServiceBlock {}
 
-impl ParentServiceBlock for TairaSourceAnchorV1 {
-    fn height(&self) -> u64 {
-        TairaSourceAnchorV1::height(self)
-    }
-    fn block_hash(&self) -> HashOf<IrohaHeader> {
-        TairaSourceAnchorV1::block_hash(self)
-    }
-    fn core_hash(&self) -> Hash32 {
-        Hash32(TairaSourceAnchorV1::core_hash(self))
-    }
-    fn result(&self) -> Hash32 {
-        Hash32(TairaSourceAnchorV1::result(self))
-    }
-    fn header(&self) -> Option<&BlockHeader> {
-        // Only threshold-beacon archive edges are admitted. Their authenticated
-        // pulse comes from the result commitment, without a current header.
-        None
-    }
-    fn iroha_header(&self) -> IrohaHeader {
-        TairaSourceAnchorV1::header(self)
-    }
-    fn root_scope(&self) -> SumeragiRootScope {
-        SumeragiRootScope::Global
-    }
-    fn commitment(&self) -> &ExecutionResultCommitment {
-        TairaSourceAnchorV1::commitment(self)
-    }
-}
+impl ParentServiceCurrent for CommittedBlock {}
+impl ParentServiceCurrent for PortableCertifiedBlockV1 {}
 
-impl ParentServiceCurrent for CommittedBlock {
-    fn active_result(&self) -> bool {
-        self.certified_result().header().is_active()
-    }
-}
 impl ParentServiceBlock for CommittedBlock {
     fn height(&self) -> u64 {
         CommittedBlock::height(self)
@@ -81,13 +47,11 @@ impl ParentServiceBlock for CommittedBlock {
     fn root_scope(&self) -> SumeragiRootScope {
         CommittedBlock::root_scope(self)
     }
-    fn commitment(&self) -> &ExecutionResultCommitment {
-        CommittedBlock::commitment(self)
-    }
-}
-impl ParentServiceCurrent for PortableCertifiedBlockV1 {
     fn active_result(&self) -> bool {
         self.certified_result().header().is_active()
+    }
+    fn commitment(&self) -> &ExecutionResultCommitment {
+        CommittedBlock::commitment(self)
     }
 }
 impl ParentServiceBlock for PortableCertifiedBlockV1 {
@@ -112,6 +76,9 @@ impl ParentServiceBlock for PortableCertifiedBlockV1 {
     fn root_scope(&self) -> SumeragiRootScope {
         PortableCertifiedBlockV1::root_scope(self)
     }
+    fn active_result(&self) -> bool {
+        self.certified_result().header().is_active()
+    }
     fn commitment(&self) -> &ExecutionResultCommitment {
         self.certified_result().commitment()
     }
@@ -119,7 +86,7 @@ impl ParentServiceBlock for PortableCertifiedBlockV1 {
 
 pub(super) fn parent_service_authority<'a>(
     predecessor: &'a dyn ParentServiceBlock,
-    parent: &dyn ParentServiceCurrent,
+    parent: &dyn ParentServiceBlock,
     budget: &iroha_allocation::AllocationBudget,
 ) -> Result<FundedExecutionAuthority<'a>, VerificationReadError> {
     let height = parent.height();
@@ -153,7 +120,7 @@ pub(super) fn parent_service_authority<'a>(
 }
 
 pub(super) fn verify_service_boundary(
-    current: &dyn ParentServiceCurrent,
+    current: &dyn ParentServiceBlock,
     predecessor: &dyn ParentServiceBlock,
     authority: AuthorityRef<'_>,
 ) -> Result<(), ChainReadError> {

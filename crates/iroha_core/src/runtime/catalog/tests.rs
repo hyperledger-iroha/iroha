@@ -707,7 +707,7 @@ mod addition_tests {
                 .stock
                 .owners
                 .values()
-                .flat_map(|binding| [binding.interface, binding.implementation]),
+                .flat_map(AdditionDefinitions::definitions),
         );
         expected.extend(catalog.stock.replacements.values().copied());
         let actual = catalog.definitions.keys().copied().collect::<BTreeSet<_>>();

@@ -55,4 +55,3 @@ if __name__ == "__main__":
         main()
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"Historical authority verification refused ({type(error).__name__})")
-

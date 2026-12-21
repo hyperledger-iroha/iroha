@@ -1,8 +1,13 @@
 //! Authenticate a complete native fee accounting window against independent checkpoints.
 //! Inputs are canonical Norito artifacts with exact SHA-256 pins. The returned
-//! projection contains finality-authenticated native records. Signed staking claims
-//! and replay can be checked using the same certified blocks. Provider independence
+//! projection contains finality-authenticated native records. Signed staking payments,
+//! claims and replay can be checked using the same certified blocks. Provider independence
 //! and capacity assumptions remain external.
+#[path = "validation_fee_rewards_evidence_verify/funding.rs"]
+mod funding;
+#[path = "validation_fee_rewards_evidence_verify/staking_fees.rs"]
+mod staking_fees;
+
 use iroha_core::validation_fee_rewards::claim_evidence::SignedClaims;
 use iroha_data_model::{
     account::AccountId,
@@ -24,9 +29,13 @@ use std::{
 };
 const STAKING_CLAIMS_CHECK: &str = "staking_validator_and_two_nominator_claims";
 const STAKING_REPLAY_CHECK: &str = "signed_staking_claims_and_rejected_replay";
-const MAX_PROOF_BYTES: u64 = 128 * 1024 * 1024;
+const STAKING_FUNDING_CHECK: &str = "staking_conversion_from_enacted_fee_collections";
+const STAKING_FEES_CHECK: &str = "signed_staking_bond_with_distinct_paid_validation_fee";
+const STAKING_BURNS_CHECK: &str = "staking_claims_and_replay_authority_xor_burns";
+const MAX_PROOF_BYTES: u64 =
+    iroha_core::query::native_receipts::MAX_FEE_EVIDENCE_WINDOW_BYTES as u64;
 const MAX_ANCHOR_BYTES: u64 =
-    iroha_data_model::sumeragi_finality::MAX_FINALITY_CHECKPOINT_BYTES as u64 + 64 * 1024;
+    iroha_core::query::native_receipts::MAX_FEE_EVIDENCE_ANCHOR_BYTES as u64;
 const MAX_CONTRACT_BYTES: u64 = 16 * 1024 * 1024;
 #[derive(JsonSerialize)]
 struct BlockProjection {
@@ -180,6 +189,7 @@ fn require_staking_claims(
     blocks: &[BlockProjection],
     release: Option<ConversionCode>,
     signed: Option<&SignedClaims>,
+    funded: Option<&BTreeSet<u64>>,
 ) -> Result<(), String> {
     type Group<'a> = (u64, &'a AccountId);
     #[derive(Default)]
@@ -254,6 +264,7 @@ fn require_staking_claims(
             // Policy revisions may change code without changing custody. A
             // closing artifact pin must also cover the funding conversion.
             if let FeeEvidencePayloadV1::RewardAllocation(allocation) = &record.payload
+                && funded.is_none_or(|sequences| sequences.contains(&allocation.sequence))
                 && release.is_none_or(|code| {
                     block
                         .registry
@@ -289,6 +300,11 @@ fn require_staking_claims(
                 " with direct signed payments and a rejected replay of one of those plans",
             );
         }
+        if funded.is_some() {
+            message.push_str(
+                " funded by observed post-enactment collections with authority-paid XOR burns",
+            );
+        }
         Err(message)
     }
 }
@@ -298,15 +314,19 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
     let mut options = BTreeMap::new();
     let mut staking_claims = false;
     let mut staking_replay = false;
+    let mut staking_funding = false;
+    let mut staking_fees = false;
     while let Some(key) = arguments.next() {
         if key == "--help" {
             return Ok(
-                "validation_fee_rewards_evidence_verify --proof ABS.nrt --proof-sha256 HEX --trust-anchor ABS.nrt --trust-anchor-sha256 HEX --network-id GENESIS_HASH\nOptional --require-staking-claims requires one new conversion with paid claims by a validator and two distinct nominators of that validator.\nOptional --require-staking-replay also requires those direct signed claims and a later rejected resubmission of one still-valid paid plan. It implies --require-staking-claims.\nOptional release binding requires all four --pool-artifact ABS.to --pool-sha256 HEX --wrapper-artifact ABS.to --wrapper-sha256 HEX flags. These artifacts must match the finalized closing policy and, with either staking flag, the qualifying funding conversion.\nBoth proof artifacts use canonical native Norito. Obtain the opening and closing checkpoints independently. Never derive trust inputs from the unverified proof.".into()
+                "validation_fee_rewards_evidence_verify --proof ABS.nrt --proof-sha256 HEX --trust-anchor ABS.nrt --trust-anchor-sha256 HEX --network-id GENESIS_HASH\nOptional --require-staking-fees independently requires a successful signed bond and direct payments in the same transaction with a capped authority-paid XOR burn and a positive validation fee in the active policy's distinct asset. The price may already be active at opening.\nOptional --require-staking-claims requires one new conversion with paid claims by a validator and two distinct nominators of that validator.\nOptional --require-staking-replay also requires those direct signed claims and a later rejected resubmission of one still-valid paid plan. It implies --require-staking-claims.\nOptional --require-staking-funding implies --require-staking-replay and requires actual authority-paid XOR burns on the qualifying claims and retry. Include pricing enactment after opening, the notice interval, fee collection for the earning month and its funded conversion.\nOptional release binding requires all four --pool-artifact ABS.to --pool-sha256 HEX --wrapper-artifact ABS.to --wrapper-sha256 HEX flags. These artifacts must match the finalized closing policy and, when requiring claims, the qualifying funding conversion.\nBoth proof artifacts use canonical native Norito. Obtain the opening and closing checkpoints independently. Never derive trust inputs from the unverified proof.".into()
             );
         }
         let flag = match key.as_str() {
+            "--require-staking-fees" => Some(&mut staking_fees),
             "--require-staking-claims" => Some(&mut staking_claims),
             "--require-staking-replay" => Some(&mut staking_replay),
+            "--require-staking-funding" => Some(&mut staking_funding),
             _ => None,
         };
         if let Some(flag) = flag {
@@ -364,8 +384,15 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
         .any(|key| options.contains_key(*key));
     let mut closing_context_id_hex = String::new();
     let mut registry_snapshot_hash_hex = String::new();
-    let mut signed = staking_replay.then(SignedClaims::default);
-    if verify_contracts || staking_replay {
+    staking_replay |= staking_funding;
+    let mut funding = staking_funding.then(funding::Funding::default);
+    let mut signed = if staking_funding {
+        Some(SignedClaims::with_authority_fees())
+    } else {
+        staking_replay.then(SignedClaims::default)
+    };
+    let mut paid_bond = false;
+    if verify_contracts || staking_replay || staking_fees {
         let checkpoint = &anchor.opening_checkpoint;
         let mut verifier =
             iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier::from_trusted_checkpoint(
@@ -381,6 +408,15 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
                 verifier.verify(&block.finality)
             }
             .map_err(|error| error.to_string())?;
+            if index > 0 && staking_fees && !paid_bond {
+                paid_bond =
+                    staking_fees::qualifies(block, &authenticated_evidence, &anchor.network_id)?;
+            }
+            if index > 0
+                && let Some(funding) = &mut funding
+            {
+                funding.observe(block, &authenticated_evidence, &anchor)?;
+            }
             if index > 0
                 && let Some(claims) = &mut signed
             {
@@ -392,6 +428,9 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
             }
             closing_context_id_hex = hex::encode(authenticated_evidence.context_id().as_ref());
         }
+    }
+    if staking_fees && !paid_bond {
+        return Err("missing a successful signed staking bond with an authority-paid XOR burn and a distinct paid validation fee in the same transaction".into());
     }
     let (verified_contract_artifacts, release) = if verify_contracts {
         let closing = proof
@@ -444,6 +483,10 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
     } else {
         (None, None)
     };
+    let funded = funding.map(|evidence| evidence.conversions);
+    if funded.as_ref().is_some_and(BTreeSet::is_empty) {
+        return Err("no conversion funded by verified collections after observed pricing enactment and notice".into());
+    }
     let projection = Projection {
         version: 1,
         network_id: network.clone(),
@@ -475,11 +518,23 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
     .into_iter()
     .map(|name| (name.to_owned(), true))
     .collect();
+    if paid_bond {
+        checks.insert(STAKING_FEES_CHECK.into(), true);
+    }
     if staking_claims || staking_replay {
-        require_staking_claims(&projection.blocks, release, signed.as_ref())?;
+        require_staking_claims(
+            &projection.blocks,
+            release,
+            signed.as_ref(),
+            funded.as_ref(),
+        )?;
         checks.insert(STAKING_CLAIMS_CHECK.into(), true);
         if staking_replay {
             checks.insert(STAKING_REPLAY_CHECK.into(), true);
+        }
+        if staking_funding {
+            checks.insert(STAKING_FUNDING_CHECK.into(), true);
+            checks.insert(STAKING_BURNS_CHECK.into(), true);
         }
     }
     let result = Verified {
@@ -598,7 +653,7 @@ mod tests {
         verify(&paged, &checkpoint, true).expect("both archive pages fund all three full claims");
         // A later independently verified checkpoint still authenticates the
         // recovered claim but omits the actual conversion.
-        let (suffix, later) = fixture::after_conversion(proof, anchor);
+        let (suffix, later) = fixture::advance_opening(proof, anchor);
         let ordinary = verify(&suffix, &later, false).unwrap();
         assert!(!ordinary.contains(STAKING_CLAIMS_CHECK));
         assert!(
@@ -670,32 +725,32 @@ mod tests {
                 .payout_policies
                 .entries[0]
                 .payout_binding = binding;
-            require_staking_claims(&candidate, None, None).unwrap();
+            require_staking_claims(&candidate, None, None, None).unwrap();
             assert_eq!(
-                require_staking_claims(&candidate, release, None).is_ok(),
+                require_staking_claims(&candidate, release, None, None).is_ok(),
                 change == 2
             );
         }
         window[1].registry = None;
-        assert!(require_staking_claims(&window, release, None).is_err());
+        assert!(require_staking_claims(&window, release, None, None).is_err());
     }
 
     #[test]
     fn staking_coverage_requires_new_conversion_and_all_three_paid_beneficiaries() {
         let mut window = staking_window();
-        require_staking_claims(&window, None, None).unwrap();
+        require_staking_claims(&window, None, None, None).unwrap();
         assert!(
-            require_staking_claims(&window[1..], None, None).is_err(),
+            require_staking_claims(&window[1..], None, None, None).is_err(),
             "opening funding"
         );
         assert!(
-            require_staking_claims(&window[..3], None, None).is_err(),
+            require_staking_claims(&window[..3], None, None, None).is_err(),
             "unpaid shares"
         );
         for index in 0..3 {
             let removed = window[3].records.remove(index);
             assert!(
-                require_staking_claims(&window, None, None).is_err(),
+                require_staking_claims(&window, None, None, None).is_err(),
                 "missing role {index}"
             );
             window[3].records.insert(index, removed);
@@ -711,7 +766,7 @@ mod tests {
             payload: FeeEvidencePayloadV1::RewardAllocationSource(allocation),
         });
         assert!(
-            require_staking_claims(&window, None, None).is_err(),
+            require_staking_claims(&window, None, None, None).is_err(),
             "reattached source"
         );
     }
@@ -722,11 +777,11 @@ mod tests {
         let page = window[2].records.pop().unwrap();
         // The entitlement executes before claims even if its key sorts later.
         window[3].records.push(page.clone());
-        require_staking_claims(&window, None, None).unwrap();
+        require_staking_claims(&window, None, None, None).unwrap();
         window[3].records.pop();
         window[1].records.push(page.clone());
         assert!(
-            require_staking_claims(&window, None, None).is_err(),
+            require_staking_claims(&window, None, None, None).is_err(),
             "conversion cannot fund its own earlier page"
         );
         window[1].records.pop();
@@ -738,7 +793,7 @@ mod tests {
         credit.allocation_sequence += 1;
         window[2].records.push(older);
         assert!(
-            require_staking_claims(&window, None, None).is_err(),
+            require_staking_claims(&window, None, None, None).is_err(),
             "claim ignores other credits"
         );
         for record in &mut window[3].records {
@@ -747,7 +802,7 @@ mod tests {
             };
             claim.xor_minor *= 2;
         }
-        require_staking_claims(&window, None, None).unwrap();
+        require_staking_claims(&window, None, None, None).unwrap();
     }
 
     #[test]
@@ -783,7 +838,7 @@ mod tests {
             record.payload = RewardEntitlement(other);
             window[2].records.push(record);
             assert!(
-                require_staking_claims(&window, None, None).is_err(),
+                require_staking_claims(&window, None, None, None).is_err(),
                 "changed share {change}"
             );
         }
@@ -791,7 +846,12 @@ mod tests {
 
     #[test]
     fn staking_claim_flag_cannot_substitute_for_the_pinned_native_proof() {
-        for flag in ["--require-staking-claims", "--require-staking-replay"] {
+        for flag in [
+            "--require-staking-fees",
+            "--require-staking-claims",
+            "--require-staking-replay",
+            "--require-staking-funding",
+        ] {
             assert_eq!(
                 run([flag.to_owned()]).unwrap_err(),
                 "missing --proof-sha256"

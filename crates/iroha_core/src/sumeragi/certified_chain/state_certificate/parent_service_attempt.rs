@@ -867,7 +867,8 @@ mod taira_tests {
         assert_eq!(source.core_hash().0, anchor.core_hash());
         assert_eq!(source.result().0, anchor.result());
         assert_eq!(source.root_scope(), SumeragiRootScope::Global);
-        assert!(source.header().is_none());
+        assert!(std::ptr::eq(source.header().unwrap(), anchor.core_header()));
+        assert_eq!(source.active_result(), anchor.active_result());
         assert!(std::ptr::eq(source.commitment(), anchor.commitment()));
         assert_eq!(
             ParentBeacon::from_checked(source.commitment(), source.header()),

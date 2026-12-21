@@ -551,6 +551,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn inline_storage_schemas_preserve_type_ids_and_registered_metadata() {
+        use iroha_schema::Metadata;
+
+        type Strings = SmallVec<[ConstString; 2]>;
+        let mut map = Strings::schema();
+        assert_eq!(Strings::id(), "Vec<ConstString>");
+        assert_eq!(Strings::type_name(), "Vec<String>");
+        let vector = map.get::<Vec<ConstString>>().expect("underlying vector");
+        assert_eq!(map.get::<Strings>(), Some(vector));
+        assert_eq!(map.get::<ConstString>(), Some(&Metadata::String));
+        assert_eq!(map.get::<String>(), Some(&Metadata::String));
+
+        // An explicit override applies to new wrappers only.
+        map.insert::<String>(Metadata::Bool);
+        SmallStr::update_schema_map(&mut map);
+        ConstString::update_schema_map(&mut map);
+        assert_eq!(map.get::<SmallStr>(), Some(&Metadata::Bool));
+        assert_eq!(map.get::<ConstString>(), Some(&Metadata::String));
+    }
+
     // Encoding and decoding a `SmallVec` should produce an identical vector.
     #[test]
     fn smallvec_encode_decode_round_trip() {
@@ -896,14 +917,7 @@ mod small_vector {
         }
         #[inline]
         fn update_schema_map(map: &mut iroha_schema::MetaMap) {
-            if !map.contains_key::<Self>() {
-                if !map.contains_key::<Vec<A::Item>>() {
-                    Vec::<A::Item>::update_schema_map(map);
-                }
-                if let Some(schema) = map.get::<Vec<A::Item>>() {
-                    map.insert::<Self>(schema.clone());
-                }
-            }
+            map.register_transparent::<Self, Vec<A::Item>>();
         }
     }
     impl<A: smallvec::Array> Extend<A::Item> for SmallVec<A> {

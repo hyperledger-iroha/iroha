@@ -11,6 +11,10 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from test_taira_release_check_shipping import (
+    NATIVE_BINARIES, SHIPPING, assert_shipping_flags, shipping_features,
+)
+
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/taira_release_check.py"
 SPEC = importlib.util.spec_from_file_location("taira_release_check_shipping_codegen", SCRIPT)
@@ -19,12 +23,8 @@ SPEC.loader.exec_module(gate)
 
 
 class ShippingCodegenEvidenceTests(unittest.TestCase):
-    shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami", "attachment-sanitizer",
-                "taira-connect", "taira-broker", "sorafs-governance", "sorafs-signer")
-    # The network harness also needs the standard daemon alongside the release.
-    binaries = ("iroha3d", "iroha", "iroha3d_taira", "sorafs-node", "kagami",
-                "attachment_sanitizer", "iroha-taira-connect", "taira_bootle_lantern_broker",
-                "sorafs_governance_dag", "sorafs_external_software_signer")
+    shipping = SHIPPING
+    binaries = tuple(NATIVE_BINARIES)
 
     @staticmethod
     def library(name, features, *, test=False):
@@ -35,13 +35,13 @@ class ShippingCodegenEvidenceTests(unittest.TestCase):
     def binary(name):
         return {"reason": "compiler-artifact", "target": {"name": name, "kind": ["bin"]},
                 "profile": {"test": False}, "executable": "/warm/" + name,
-                "features": ["default"]}
+                "features": shipping_features(NATIVE_BINARIES[name])}
 
     def events(self):
-        return [self.library("iroha_core", ["default", "json"]),
+        return [self.library("iroha_core", ["default", "json", "zk-proof-tags"]),
                 self.library("iroha_core_zk", ["default", "zk-preverify"]),
                 self.library("iroha_core_privacy", ["default"]),
-                self.library("iroha_torii", ["default", "app_api"]),
+                self.library("iroha_torii", shipping_features("iroha_torii")),
                 *(self.binary(name) for name in self.binaries)]
 
     def build(self, events, *, settlement_route_control=False):
@@ -66,11 +66,26 @@ class ShippingCodegenEvidenceTests(unittest.TestCase):
         command = cargo.call_args.args[0]
         self.assertEqual(command[command.index("--manifest-path") - 1], "build")
         self.assertNotIn("check", command)
-        self.assertEqual([command[index + 1] for index, arg in enumerate(command) if arg == "--features"],
-                         ["irohad/external-software-signer-bin"])
+        assert_shipping_flags(self, command)
         self.assertEqual(tuple(command[index + 1] for index, arg in enumerate(command) if arg == "--bin"),
                          self.binaries)
+        self.assertEqual([command[index + 1] for index, arg in enumerate(command) if arg == "-p"],
+                         list(dict.fromkeys(NATIVE_BINARIES.values())))
         self.assertEqual(cargo.call_args.kwargs["pass_fds"], (77,))
+
+    def test_shipping_executables_must_report_their_requested_features(self):
+        for name, feature in (("iroha3d_taira", "profiling-endpoint"),
+                              ("iroha3d_taira", "telegram-alerts"),
+                              ("sorafs_external_software_signer", "external-software-signer-bin"),
+                              ("iroha-taira-connect", "taira-connect-bin"),
+                              ("iroha-taira-connect", "zk-proof-tags")):
+            events = self.events()
+            event = next(event for event in events if event["target"]["name"] == name)
+            self.assertIn(feature, event["features"])
+            event["features"] = [value for value in event["features"] if value != feature]
+            with self.subTest(name=name, feature=feature), \
+                 self.assertRaisesRegex(gate.CheckError, f"required features for {name}: {feature}"):
+                self.build(events)
 
     def test_missing_library_evidence_fails_before_artifact_publication(self):
         for missing in gate.PRODUCTION_LIBRARY_FORBIDDEN_FEATURES:
@@ -122,18 +137,21 @@ class ShippingCodegenEvidenceTests(unittest.TestCase):
         next(event for event in events if event["target"]["name"] == "iroha_core")["profile"]["test"] = True
         with self.assertRaisesRegex(gate.CheckError, "non-production library profile"):
             self.build(events)
-        for missing in self.binaries:
-            events = [event for event in self.events() if event["target"]["name"] != missing]
-            with self.subTest(missing=missing), \
+        for binary in self.binaries:
+            events = [event for event in self.events() if event["target"]["name"] != binary]
+            with self.subTest(binary=binary), \
                  self.assertRaisesRegex(gate.CheckError, "every required executable artifact"):
                 self.build(events)
 
     def test_explicit_settlement_route_control_fixture_build_is_not_default_shipping_evidence(self):
         event = self.binary("iroha3d")
+        event["features"] = ["default", "daemon", "test-network-private-settlement-route-control"]
         _, shipping, cargo, isolate = self.build([event], settlement_route_control=True)
         shipping.assert_not_called()
         isolate.assert_called_once()
-        self.assertIn("--features", cargo.call_args.args[0])
+        command = cargo.call_args.args[0]
+        self.assertEqual([command[i + 1] for i, arg in enumerate(command) if arg == "--features"],
+                         ["irohad/test-network-private-settlement-route-control"])
 
 
 if __name__ == "__main__":

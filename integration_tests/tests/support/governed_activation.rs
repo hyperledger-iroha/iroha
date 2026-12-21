@@ -224,18 +224,39 @@ pub fn draft_on_every_validator(
     effective_height: u64,
     qualification: [u8; 32],
 ) -> Result<DraftedChangeSet> {
+    draft_step_on_every_validator(network, addition, None, effective_height, qualification)
+}
+
+/// Require the same universal-root checks on release additions and migration steps.
+///
+/// # Errors
+/// A node refuses the draft or disagrees about the change, network or predecessor.
+pub fn draft_step_on_every_validator(
+    network: &Network,
+    addition: &str,
+    migration_step: Option<&str>,
+    effective_height: u64,
+    qualification: [u8; 32],
+) -> Result<DraftedChangeSet> {
     let mut agreed: Option<DraftedChangeSet> = None;
+    let digest = hex::encode(qualification);
     for peer in network.validators() {
         let committed = runtime_view(peer)?.selection_id_hex;
-        let draft = peer
-            .client()
-            .client()
-            .post_runtime_draft_upgrade_json(
+        let client = peer.client();
+        let draft = match migration_step {
+            Some(step) => client.client().post_runtime_draft_migration_json(
                 addition,
+                step,
                 effective_height,
-                &hex::encode(qualification),
-            )
-            .wrap_err_with(|| format!("a validator refused to draft {addition}"))?;
+                &digest,
+            ),
+            None => {
+                client
+                    .client()
+                    .post_runtime_draft_upgrade_json(addition, effective_height, &digest)
+            }
+        }
+        .wrap_err_with(|| format!("a validator refused to draft {addition}"))?;
         let change_set: ChangeSetV1 = json::from_value(draft["change_set"].clone())
             .wrap_err("decode the drafted change set")?;
         let id = change_set

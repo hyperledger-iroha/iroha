@@ -10,23 +10,23 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use iroha_crypto::Hash;
-use iroha_version::codec::DecodeVersioned as _;
+use iroha_payment::client::workflow_ledger::{
+    binding_for, signed_hash, signed_step, verified_identity_of,
+};
+pub(super) use iroha_payment::client::workflow_ledger::{
+    decode_signed, decode_unsigned, signing_failure,
+};
 
 use super::{
     AccountClient, HashOf, PipelineTransactionStatusResponse, PreflightFailure, PreparedDispatch,
-    PreparedTransactionPayload, SignedTransaction, TransactionFinalityFailure, TransactionPayload,
+    PreparedTransactionPayload, SignedTransaction, TransactionFinalityFailure,
     TxConfirmationStatus, validate_global_pipeline_status_response,
 };
-use crate::{
-    Error as SdkError, TransactionSigningError,
-    account_address::AccountAddress,
-    workflow::{
-        CommittedOutcome, DispatchOutcome, SignedStepTransaction, StepFailure, SystemWorkflowClock,
-        TransactionIdentityV1, WorkflowAccount, WorkflowBindingV1, WorkflowEngine, WorkflowError,
-        WorkflowErrorCode, WorkflowFuture, WorkflowHandle, WorkflowKindV1, WorkflowLedger,
-        WorkflowRequest, WorkflowStage, WorkflowStorage, authority_binding_text,
-    },
+use crate::workflow::{
+    CommittedOutcome, DispatchOutcome, SignedStepTransaction, StepFailure, SystemWorkflowClock,
+    TransactionIdentityV1, WorkflowAccount, WorkflowBindingV1, WorkflowEngine, WorkflowError,
+    WorkflowErrorCode, WorkflowFuture, WorkflowHandle, WorkflowKindV1, WorkflowLedger,
+    WorkflowRequest, WorkflowStorage,
 };
 
 /// Account context and ledger of durable workflows, bound to one [`AccountClient`].
@@ -36,7 +36,7 @@ use crate::{
 /// [`SignedTransaction`].
 #[derive(Clone, Debug)]
 pub struct AccountWorkflowContext {
-    account: AccountClient,
+    pub(super) account: AccountClient,
     binding: WorkflowBindingV1,
 }
 
@@ -53,91 +53,9 @@ impl AccountWorkflowContext {
     /// `InvalidInput` when the authority has no canonical address payload. Nothing
     /// is created in that case and no other text is bound instead.
     pub fn new(account: AccountClient) -> Result<Self, WorkflowError> {
-        let address = AccountAddress::from_account_id(account.authority())
-            .and_then(|address| address.canonical_bytes())
-            .map_err(|error| {
-                WorkflowError::new(
-                    WorkflowErrorCode::InvalidInput,
-                    WorkflowStage::Plan,
-                    format!("the account authority has no canonical address payload: {error}"),
-                )
-            })?;
-        let binding = WorkflowBindingV1 {
-            network: account.network_id().to_string(),
-            authority: authority_binding_text(&address),
-        };
+        let binding = binding_for(account.network_id(), account.authority())?;
         Ok(Self { account, binding })
     }
-}
-
-fn identity_of(transaction: &SignedTransaction) -> TransactionIdentityV1 {
-    TransactionIdentityV1 {
-        signed_transaction_hash: *Hash::from(transaction.hash()).as_ref(),
-        entrypoint_hash: *Hash::from(transaction.hash_as_entrypoint()).as_ref(),
-    }
-}
-
-fn signed_hash(identity: &TransactionIdentityV1) -> HashOf<SignedTransaction> {
-    HashOf::from_untyped_unchecked(Hash::prehashed(identity.signed_transaction_hash))
-}
-
-pub(super) fn decode_signed(signed_transaction: &[u8]) -> Result<SignedTransaction, StepFailure> {
-    let non_canonical = || {
-        StepFailure::new(
-            WorkflowErrorCode::NonCanonicalEncoding,
-            "bytes are not one canonical versioned signed transaction",
-        )
-    };
-    let transaction =
-        SignedTransaction::decode_all_versioned(signed_transaction).map_err(|error| {
-            if error.is_local_resource_refusal() {
-                StepFailure::new(
-                    WorkflowErrorCode::LocalResourceUnavailable,
-                    "the original signed-transaction read could not finish within local resources",
-                )
-            } else {
-                non_canonical()
-            }
-        })?;
-    // The canonical reader already compares the exact fallible V1 encoding.
-    Ok(transaction)
-}
-
-pub(super) fn decode_unsigned(unsigned_payload: &[u8]) -> Result<TransactionPayload, StepFailure> {
-    norito::core::classify_decode_attempt(|| norito::decode_canonical(unsigned_payload)).map_err(
-        |error| match error.kind() {
-            norito::core::DecodeAttemptErrorKind::Allocator
-            | norito::core::DecodeAttemptErrorKind::EnclosingLimit => StepFailure::new(
-                WorkflowErrorCode::LocalResourceUnavailable,
-                "the original unsigned-payload decoder could not finish within local resources",
-            ),
-            norito::core::DecodeAttemptErrorKind::Invalid => StepFailure::new(
-                WorkflowErrorCode::NonCanonicalEncoding,
-                format!("unsigned payload is not a canonical transaction payload: {error}"),
-            ),
-        },
-    )
-}
-
-pub(super) fn signing_failure(error: &SdkError) -> StepFailure {
-    let code = match error {
-        SdkError::TransactionSigning(
-            TransactionSigningError::NetworkMismatch { .. }
-            | TransactionSigningError::AuthorityMismatch { .. }
-            | TransactionSigningError::KeyMismatch { .. },
-        ) => WorkflowErrorCode::BindingMismatch,
-        // TODO: Sign workflow steps of a multisignature authority through the external
-        // threshold-signing form of the prepared operation once S.1 provides it.
-        SdkError::TransactionSigning(
-            TransactionSigningError::DirectSigningUnavailable { .. }
-            | TransactionSigningError::AuthorityNotDirect { .. },
-        ) => WorkflowErrorCode::UnsupportedOperation,
-        SdkError::TransactionSigning(TransactionSigningError::InvalidPayload { .. }) => {
-            WorkflowErrorCode::InvalidInput
-        }
-        _ => WorkflowErrorCode::LocalResourceUnavailable,
-    };
-    StepFailure::new(code, error.to_string())
 }
 
 /// Classify one exact global status response with the canonical finality rules.
@@ -198,29 +116,12 @@ impl WorkflowAccount for AccountWorkflowContext {
                 .account
                 .sign_transaction(payload)
                 .map_err(|error| signing_failure(&error))?;
-            Ok(SignedStepTransaction {
-                signed_transaction: norito::core::classify_decode_attempt(|| {
-                    transaction.encode_wire_v1()
-                })
-                .map_err(|error| {
-                    let code = match error.kind() {
-                        norito::core::DecodeAttemptErrorKind::Allocator
-                        | norito::core::DecodeAttemptErrorKind::EnclosingLimit => {
-                            WorkflowErrorCode::LocalResourceUnavailable
-                        }
-                        norito::core::DecodeAttemptErrorKind::Invalid => {
-                            WorkflowErrorCode::InvalidInput
-                        }
-                    };
-                    StepFailure::new(code, format!("signed transaction encoding failed: {error}"))
-                })?,
-                identity: identity_of(&transaction),
-            })
+            signed_step(&transaction)
         })
     }
 
     fn identify(&self, signed_transaction: &[u8]) -> Result<TransactionIdentityV1, StepFailure> {
-        decode_signed(signed_transaction).map(|transaction| identity_of(&transaction))
+        decode_signed(signed_transaction).and_then(|transaction| verified_identity_of(&transaction))
     }
 }
 
@@ -250,7 +151,7 @@ impl WorkflowLedger for AccountWorkflowContext {
             };
             let request = self
                 .account
-                .dispatch_prepared_transaction_payload(&payload)
+                .dispatch_prepared_transaction_payload(&payload, Some(identity))
                 .await
                 .map_err(|(cause, report)| {
                     StepFailure::new(

@@ -21,6 +21,16 @@ impl Executor<'_, '_> {
         yes: FormulaId,
         steps: &mut usize,
     ) -> Option<Path> {
+        self.join_store_to(path, yes, steps, None)
+    }
+
+    pub(super) fn join_store_to(
+        &mut self,
+        path: &Path,
+        yes: FormulaId,
+        steps: &mut usize,
+        meeting: Option<usize>,
+    ) -> Option<Path> {
         let mut budget = Budget {
             steps,
             remaining: 400,
@@ -28,30 +38,44 @@ impl Executor<'_, '_> {
         let code = &self.image.code;
         match code.get(path.at)? {
             Op::Branch { .. } => {
-                // A single guarded arm can update both directions of an
-                // index. Try the jump around the complete group. Each arm
-                // must reach that instruction with compatible frames.
+                // A direct branch or a branch over a jump can skip
+                // both directions of an index update. Execute both
+                // paths up to the proposed end with full frame checks.
                 if self.machine.join_exits
-                    && let Some(Op::Jump {
-                        link: 0,
-                        target: Some(end),
-                    }) = code.get(path.at + 1)
-                    && *end > path.at + 2
-                    && *end < code.len()
-                    && *end - path.at <= STORE_WINDOW
-                    && code[path.at + 2..*end]
+                    && let Some((start, end)) = super::forward_arms(code, path.at)
+                    && end - path.at <= STORE_WINDOW
+                    && code[start..end]
                         .iter()
                         .filter(|op| matches!(op, Op::Syscall(syscalls::SYSCALL_STATE_SET)))
                         .nth(1)
                         .is_some()
-                    && let Some(joined) = self.join_at(path, yes, *end, &mut budget, 0)
-                {
-                    return Some(joined);
-                }
-                if let Some(end) = self.next_guard(path.at, code.len())
                     && let Some(joined) = self.join_at(path, yes, end, &mut budget, 0)
                 {
                     return Some(joined);
+                }
+                // A selector may feed a numeric comparison before the
+                // next branch. Merge its literal values before evaluating
+                // that comparison, as on the source side. Otherwise the
+                // first iteration can simplify the comparison on each
+                // arm while later iterations test a merged integer.
+                if self.machine.join_effects
+                    && self.machine.repeated_calls
+                    && super::literal_selector(code, path.at)
+                    && let Some((left, _)) = super::forward_arms(code, path.at)
+                    && let Some(joined) = self.join_at(path, yes, left + 1, &mut budget, 0)
+                {
+                    return Some(joined);
+                }
+                if let Some(guard) = self.next_guard(path.at, code.len()) {
+                    // A nested selector can spill its result immediately
+                    // before the enclosing arms meet. Joining at the next
+                    // guard would step past the enclosing continuation.
+                    let end = meeting
+                        .filter(|&at| path.at < at && at < guard)
+                        .unwrap_or(guard);
+                    if let Some(joined) = self.join_at(path, yes, end, &mut budget, 0) {
+                        return Some(joined);
+                    }
                 }
             }
             Op::Syscall(syscalls::SYSCALL_STATE_GET) => {}
@@ -130,8 +154,10 @@ impl Executor<'_, '_> {
         // the instruction tests for zero. Keep all arm-specific facts guarded.
         let skips_arm = self.machine.join_exits
             && matches!(self.image.code[path.at], Op::Branch { rhs: 0, .. })
-            && matches!(self.image.code.get(path.at + 1),
-                Some(Op::Jump { link: 0, target: Some(target) }) if *target == end);
+            && (matches!(self.image.code.get(path.at + 1),
+                Some(Op::Jump { link: 0, target: Some(target) }) if *target == end)
+                || matches!(self.image.code[path.at],
+                    Op::Branch { op: super::control::BEQ, target: Some(target), .. } if target == end));
         let flip = self.segments()
             || skips_arm
             || matches!(self.machine.arena.formula(yes), FormulaNode::Not(_));

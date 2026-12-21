@@ -193,9 +193,22 @@ def test_critical_order_and_drop_lifetimes_are_preserved():
 def test_source_pin_checks_current_reviewed_code_and_refuses_missing_scope(tmp_path):
     inventory = MODULE.source_inventory()
     assert inventory["aggregate_sha256"] == MODULE.REVIEWED_SOURCE_SHA256
-    assert len(inventory["files"]) == 85
+    assert len(inventory["files"]) == 86
+    assert "crates/iroha_zkp_vole/src/field/accel.rs" in inventory["files"]
     with pytest.raises(ValueError, match="source drift"):
         MODULE.source_inventory(tmp_path)
+
+
+def test_accelerated_field_drift_invalidates_arena_trace(monkeypatch):
+    read = Path.read_bytes
+    accel = MODULE.ROOT / "crates/iroha_zkp_vole/src/field/accel.rs"
+
+    def changed(path):
+        return read(path) + (b"\n" if path == accel else b"")
+
+    monkeypatch.setattr(Path, "read_bytes", changed)
+    with pytest.raises(ValueError, match="source drift"):
+        MODULE.source_inventory()
 
 
 def test_rustdoc_extraction_omits_line_numbers_but_preserves_code():

@@ -177,13 +177,11 @@ fn policy_jury_body(
         }),
     }
 }
-fn registry(binding: &ValidationFeeTreasuryPayoutBindingV1) -> ValidationFeePolicyRegistryV1 {
-    let proposal_operator = account(7);
-    let proposal =
-        ProposalKind::ValidationFeePayoutLifecycle(ValidationFeePayoutLifecycleProposal {
-            proposal_operator: proposal_operator.clone(),
-            payout_binding: binding.clone(),
-        });
+pub(super) fn authorization(
+    proposal_operator: AccountId,
+    proposal: &ProposalKind,
+    enacted_at_height: u64,
+) -> ValidationFeeParliamentAuthorizationV1 {
     let proposal_fingerprint = proposal.fingerprint();
     let proposal_content_id = ProposalContentId::new(proposal_fingerprint);
     let governance_attempt_id = GovernanceAttemptId::derive_v1(proposal_content_id, 0);
@@ -200,16 +198,30 @@ fn registry(binding: &ValidationFeeTreasuryPayoutBindingV1) -> ValidationFeePoli
         expected_head: GovernanceExpectedHeadV1::Absent(GovernanceExpectedHeadAbsentV1 {
             subject_id: [45; 32],
         }),
-        enact_at_height: 15,
+        enact_at_height: enacted_at_height,
     };
     governance_certificate.validate().unwrap();
-    let authorization = ValidationFeeParliamentAuthorizationV1 {
+    ValidationFeeParliamentAuthorizationV1 {
         proposal_operator,
         proposal_fingerprint,
         governance_certificate_id: GovernanceCertificateId::derive_v1(&governance_certificate),
         governance_certificate,
-        enacted_at_height: 15,
-    };
+        enacted_at_height,
+    }
+}
+
+pub(super) fn registry(
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+    enacted_at_height: u64,
+) -> ValidationFeePolicyRegistryV1 {
+    let proposal_operator = account(7);
+    let proposal =
+        ProposalKind::ValidationFeePayoutLifecycle(ValidationFeePayoutLifecycleProposal {
+            proposal_operator: proposal_operator.clone(),
+            payout_binding: binding.clone(),
+        });
+    let authorization = authorization(proposal_operator, &proposal, enacted_at_height);
+    let proposal_fingerprint = authorization.proposal_fingerprint;
     let registry = ValidationFeePolicyRegistryV1 {
         history: None,
         registered_policies: vec![],
@@ -237,7 +249,7 @@ pub(super) fn record(
         payload,
     }
 }
-fn custody(
+pub(super) fn custody(
     binding: &ValidationFeeTreasuryPayoutBindingV1,
     height: u64,
     state: ValidationFeeRewardsState,
@@ -563,8 +575,12 @@ fn siblings(writes: &[ExecKv], key: &[u8]) -> Vec<Hash> {
     result
 }
 pub(super) fn prefix() -> NativeFinalityFixture {
+    prefix_at(15)
+}
+
+pub(super) fn prefix_at(height: u64) -> NativeFinalityFixture {
     let mut fixture = NativeFinalityFixture::start("automatic-reward-evidence");
-    while fixture.latest().height() < 15 {
+    while fixture.latest().height() < height {
         let block = fixture.block_with_submitted_work(fixture.next_header());
         fixture.certify(block);
     }
@@ -585,17 +601,29 @@ pub(super) fn prove(
 
 /// Certify caller-selected signed work and synthetic results against the supplied policy.
 pub(super) fn prove_with_blocks(
-    mut fixture: NativeFinalityFixture,
+    fixture: NativeFinalityFixture,
     records: Vec<Vec<FeeEvidenceRecordV1>>,
     binding: &ValidationFeeTreasuryPayoutBindingV1,
+    build: impl FnMut(&NativeFinalityFixture, BlockHeader) -> SignedBlock,
+) -> (FeeEvidenceWindowProofV1, FeeEvidenceTrustAnchorV1) {
+    let registry = registry(binding, 15);
+    let history = records
+        .into_iter()
+        .enumerate()
+        .map(|(index, records)| (NOW + index as u64, registry.clone(), records));
+    prove_history(fixture, history, build)
+}
+
+/// Certify the original policy and records at each synthetic ledger timestamp.
+pub(super) fn prove_history(
+    mut fixture: NativeFinalityFixture,
+    history: impl IntoIterator<Item = (u64, ValidationFeePolicyRegistryV1, Vec<FeeEvidenceRecordV1>)>,
     mut build: impl FnMut(&NativeFinalityFixture, BlockHeader) -> SignedBlock,
 ) -> (FeeEvidenceWindowProofV1, FeeEvidenceTrustAnchorV1) {
-    let registry = registry(binding);
     let mut blocks = Vec::new();
     let mut checkpoint = None;
-    for (index, mut records) in records.into_iter().enumerate() {
-        let height = 16 + index as u64;
-        let at_ms = NOW + index as u64;
+    for (at_ms, registry, mut records) in history {
+        let height = fixture.latest().height() + 1;
         records.push(record(
             height,
             "native_fee_registry_v1".parse().unwrap(),
@@ -673,8 +701,8 @@ pub(super) fn prove_with_blocks(
     };
     (FeeEvidenceWindowProofV1 { version: 1, blocks }, anchor)
 }
-/// Repin a valid suffix after the conversion, before the automatic accrual.
-pub(super) fn after_conversion(
+/// Advance the independent checkpoint by one certified block and repin the suffix.
+pub(super) fn advance_opening(
     proof: &FeeEvidenceWindowProofV1,
     anchor: &FeeEvidenceTrustAnchorV1,
 ) -> (FeeEvidenceWindowProofV1, FeeEvidenceTrustAnchorV1) {

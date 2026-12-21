@@ -438,14 +438,22 @@ ACCEL_FEATURES_PY
 )"
 provenance_features="$features"
 provenance_binaries=()
-requires_external_signer_feature=0
 for binary in "${binary_inventory[@]}"; do
+  required_feature=""
   case "$binary" in
-    iroha3d|iroha3d_taira|iroha3d_pq|sorafs_governance_dag)
+    iroha3d|iroha3d_taira|sorafs_governance_dag)
       package="irohad"
       ;;
-    iroha|iroha-stock)
+    iroha3d_pq)
+      package="irohad"
+      required_feature="irohad/pq-launcher-bin"
+      ;;
+    iroha)
       package="iroha_cli"
+      ;;
+    iroha-stock)
+      package="iroha_cli"
+      required_feature="iroha_cli/stock-operator-bin"
       ;;
     kagami)
       package="iroha_kagami"
@@ -455,22 +463,18 @@ for binary in "${binary_inventory[@]}"; do
       ;;
     sorafs_external_software_signer)
       package="irohad"
-      requires_external_signer_feature=1
+      required_feature="irohad/external-software-signer-bin"
       ;;
     *)
       printf 'unsupported provenance package mapping for binary: %s\n' "$binary" >&2
       exit 1
       ;;
   esac
+  if [[ -n "$required_feature" && ",$provenance_features," != *",$required_feature,"* ]]; then
+    provenance_features+="${provenance_features:+,}$required_feature"
+  fi
   provenance_binaries+=(--binary "$binary=$package")
 done
-if (( requires_external_signer_feature )); then
-  if [[ -n "$provenance_features" ]]; then
-    provenance_features+=",irohad/external-software-signer-bin"
-  else
-    provenance_features="irohad/external-software-signer-bin"
-  fi
-fi
 prebuilt_snapshot="$temp_root/prebuilt-bin"
 prebuilt_provenance_sha256="$(
   "${release_python[@]}" "$repo_root/scripts/verify_release_prebuilt_provenance.py" \

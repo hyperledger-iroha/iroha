@@ -20,6 +20,8 @@ mod entry;
 mod operator;
 #[path = "stock/pricing.rs"]
 mod pricing;
+#[path = "stock/selection.rs"]
+mod selection;
 use pricing::Pricing;
 #[path = "stock/quote.rs"]
 mod quote;
@@ -1138,6 +1140,7 @@ async fn publish_terminal_priced(
     drivers: [KeyPair; 2],
     pricing: Pricing,
 ) -> Result<(ReplayGameSessionV1, SignedTransaction)> {
+    selection::check(network).await?;
     let clients = [
         client(&network.peers()[0], &drivers[0])?,
         client(&network.peers()[0], &drivers[1])?,
@@ -1321,7 +1324,7 @@ async fn settle(
             outcome: &outcome,
             position,
             approval_frame: &approval_frame,
-            instruction: SettleGameSessionV1::new(session_id, proof, outcome.clone()).into(),
+            instruction: SettleStockSessionV1::new(session_id, proof, outcome.clone()).into(),
             action: StockActionV1::Settle,
         },
     ))

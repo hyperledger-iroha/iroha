@@ -2262,6 +2262,7 @@ def cargo_build_command(
         "--target",
         target_triple,
     ]
+    command.extend(["--features", ",".join(cargo_artifact.TAIRA_NODE_FEATURES)])
     for name, package in cargo_artifact.DEVNET_BINARIES.items():
         command.extend(["-p", package, "--bin", name])
     return command

@@ -364,10 +364,13 @@ tab.
 
 ## Taira deployment
 
-For a history-compatible release, use the [Taira updater](./docs/source/taira_release.md#updating-an-initialized-testnet).
-`--plan-only` previews the change offline and `--deploy` stages, verifies
-and installs every release binary. Check the [current cutover status](./status.md)
-before updating. A fresh network uses the [signed reset workflow](./configs/soranexus/taira/README.md).
+Run `make deploy-taira` from a clean, signed `optimizations` checkout on a
+[provisioned controller](./docs/source/taira_release.md#deploy-taira). It builds
+and verifies all nine programs, discovers the four validators and generates the
+deployment records. Compatible updates keep the ledger. If all four validators
+confirm incompatible history, the command automatically launches a new signed
+testnet and retains the old signed transactions, including BPNG, in a private
+archive. Verified empty seats also get fresh genesis.
 
 For a disposable four-validator Taira rehearsal, use a native x86_64 Linux
 host with KVM API 12 and the required locked Inrou identities. As uid 0,

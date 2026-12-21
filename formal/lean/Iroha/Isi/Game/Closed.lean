@@ -92,7 +92,7 @@ theorem step_final {w v : World (State A)} (h : Step c net k w v) {i : Nat} {o :
   | deadline h who _ id hr =>
     obtain ⟨s, t, _, _, _, hv, rfl⟩ := advanceDeadline_ok.1 hr
     exact stored_final hv ho hc
-  | settle h who _ id p oc hr =>
+  | settle h who _ _ id p oc hr =>
     obtain ⟨s, t, m, _, _, hp, hv, rfl⟩ := settle_ok.1 hr
     refine stored_final hv ?_ hc
     show m.fam.sessions i = some o

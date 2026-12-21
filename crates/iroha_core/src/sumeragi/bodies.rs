@@ -538,6 +538,7 @@ impl BodyStore for FileBodyStore {
         }
         iroha_fs::durable_commit(
             || {
+                let mut parent_synced = false;
                 self.custody.directory.visit_entries(|name| {
                     self.custody.revalidate()?;
                     let Some(h) = parse_height(&name.to_string_lossy()) else {
@@ -555,11 +556,23 @@ impl BodyStore for FileBodyStore {
                         Ok(())
                     })?;
                     self.custody.revalidate()?;
-                    directory.remove_empty()
+                    // remove_empty syncs this exact retained parent after unlink. Each
+                    // later height removal does the same under the operation lock.
+                    directory.remove_empty()?;
+                    parent_synced = true;
+                    Ok(())
                 })?;
                 self.faults.before(FsStep::SyncDir, &self.dir)?;
                 self.custody.revalidate()?;
-                self.custody.directory.sync()
+                if !parent_synced {
+                    // Even an empty scan may be retrying an unlink whose parent sync
+                    // failed. Never carry success across calls or infer it from absence.
+                    #[cfg(test)]
+                    tests::PRUNE_PARENT_REPAIRS.set(tests::PRUNE_PARENT_REPAIRS.get() + 1);
+                    self.custody.directory.sync()?;
+                }
+                // The enclosing commit still flushes every ordered removal before success.
+                Ok(())
             },
             |error| error,
         )?;

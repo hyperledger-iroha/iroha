@@ -1,11 +1,10 @@
 # Sumeragi Taira reset runbook
 
-**Scope** — A separately authorized fresh network only. The
-[account ID cutover](../account_id_commitment.md#92-owner-decision-and-taira)
-requires preserving commissioned Taira's signed genesis, NPoS elections,
-historical signatures and complete ledger. Do not reset that deployment or
-use a new genesis to recover it. Follow the
-[retained-ledger requirements](../../docs/source/taira_release.md#updating-an-initialized-testnet).
+**Scope** — A fresh network with signed reset authorization. To continue
+commissioned Taira's ledger across the account ID cutover, preserve the
+original signed genesis, NPoS elections, signatures and history through a
+[governed handoff](../../docs/source/taira_release.md#offline-handoff-for-the-original-network).
+A replacement genesis creates a separate network.
 
 Operator obligations of Sumeragi for a Taira reset: a fresh genesis with the current consensus
 parameters, the validators' consensus keys and their safety-record provenance
@@ -36,6 +35,12 @@ different release's CLI.
 
 Check the target network identity before applying the authorization. Never
 repeat a completed reset.
+
+For [Taira](../account_id_commitment.md#92-owner-decision-and-taira),
+[`make deploy-taira`](../../docs/source/taira_release.md#deploy-taira) preserves
+compatible networks. Matching native evidence from all four validators starts
+a signed replacement on incompatibility. The reset retains the old ledger for
+BPNG transaction recovery. An inconclusive check leaves the network untouched.
 
 ## 1. Deployment policy and optional fault diagnostics
 

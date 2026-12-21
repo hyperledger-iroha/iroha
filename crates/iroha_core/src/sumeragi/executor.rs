@@ -2320,6 +2320,7 @@ impl<'s> Worker<'s> {
                 &original_view,
                 proposal,
                 inputs.as_ref(),
+                pool.as_deref(),
             ) {
                 Ok(()) => {}
                 Err(super::certified_chain::ParentServiceError::Invalid(reason)) => {

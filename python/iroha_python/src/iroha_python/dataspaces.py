@@ -11,7 +11,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 from urllib.parse import urlsplit
 
 __all__ = [
@@ -134,13 +134,17 @@ def validate_lane_alias(alias: str) -> str:
     return _artifact_name(_identifier(alias, "lane_alias"), "lane_alias")
 
 
-def _artifact_names(manifest: str, catalog: str, summary: str) -> Dict[str, str]:
+def _artifact_names(
+    manifest: str, catalog: str, summary: str, capability: Optional[str] = None
+) -> Dict[str, str]:
     names = {
         "manifest": _artifact_name(manifest, "manifest_name"),
         "catalog": _artifact_name(catalog, "catalog_name"),
-        "summary": _artifact_name(summary, "summary_name"),
     }
-    if len({unicodedata.normalize("NFC", name).casefold() for name in names.values()}) != 3:
+    if capability is not None:
+        names["capability"] = _artifact_name(capability, "capability_name")
+    names["summary"] = _artifact_name(summary, "summary_name")
+    if len({unicodedata.normalize("NFC", name).casefold() for name in names.values()}) != len(names):
         raise ValueError("artifact file names must be distinct")
     return names
 
@@ -483,10 +487,18 @@ def write_dataspace_plan(
     output_dir: str | Path,
     *,
     force: bool = False,
+    capability: Optional[tuple[str, Callable[[Path], None]]] = None,
 ) -> Dict[str, Path]:
-    """Stage all three files, replace regular files only, and publish the summary last."""
+    """Stage the plan and optional capability together and publish the summary last.
 
-    names = _artifact_names(plan.manifest_name, plan.catalog_name, plan.summary_name)
+    The capability pair supplies a file name and an encoder that writes the
+    separate Space Directory payload to the supplied temporary path.
+    """
+
+    names = _artifact_names(
+        plan.manifest_name, plan.catalog_name, plan.summary_name,
+        capability[0] if capability is not None else None,
+    )
     base = Path(output_dir).expanduser().absolute()
     # macOS temporary directories normally start with /var or /tmp.
     if sys.platform == "darwin" and len(base.parts) > 2 and base.parts[1] in {"var", "tmp"}:
@@ -515,6 +527,12 @@ def write_dataspace_plan(
         stage = Path(staging)
         (stage / "manifest").write_bytes(_json_bytes(plan.manifest))
         (stage / "catalog").write_bytes(plan.catalog_snippet.encode("utf-8"))
+        if capability is not None:
+            encoded = stage / "capability"
+            capability[1](encoded)
+            info = encoded.lstat()
+            if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                raise ValueError("Space Directory encoder produced no regular, nonempty payload")
         (stage / "summary").write_bytes(_json_bytes(plan.summary))
 
         # Withdraw a previous summary first. Exclusive links cannot truncate an

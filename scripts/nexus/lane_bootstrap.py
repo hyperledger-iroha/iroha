@@ -4,6 +4,7 @@
 import argparse
 import json
 import runpy
+import subprocess
 import sys
 from pathlib import Path
 
@@ -129,13 +130,21 @@ def parse_args(argv):
     parser.add_argument("--telemetry-contact", help="Contact email/handle stored in metadata.contact")
     parser.add_argument("--telemetry-channel", help="Pager/Slack handle stored in metadata.channel")
     parser.add_argument("--telemetry-runbook", help="Runbook URL stored in metadata.runbook")
-    parser.add_argument("--output-dir", type=Path, default=Path.cwd(), help="Directory for all three files")
+    parser.add_argument(
+        "--encode-space-directory", type=Path, metavar="CAPABILITY_JSON",
+        help="Encode a separate AssetPermissionManifest for this data space using cargo xtask",
+    )
+    parser.add_argument("--space-directory-out", help="Encoded capability file name in the output directory")
+    parser.add_argument("--cargo-bin", default="cargo", help="Cargo executable for Space Directory encoding")
+    parser.add_argument("--output-dir", type=Path, default=Path.cwd(), help="Directory for all output files")
     parser.add_argument("--manifest-out", help="Manifest file name in the output directory")
     parser.add_argument("--catalog-out", help="Catalog snippet file name in the output directory")
     parser.add_argument("--summary-out", help="Summary file name in the output directory")
     parser.add_argument("--force", action="store_true", help="Replace existing output files")
     parser.add_argument("--dry-run", action="store_true", help="Preview the plan without writing files")
     args = parser.parse_args(argv)
+    if args.space_directory_out is not None and args.encode_space_directory is None:
+        parser.error("--space-directory-out requires --encode-space-directory CAPABILITY_JSON")
     if args.allow_runtime_upgrades and not args.runtime_upgrade_metadata_key:
         parser.error("--runtime-upgrade-metadata-key is required when enabling runtime upgrades")
     if not args.allow_runtime_upgrades and (
@@ -146,11 +155,11 @@ def parse_args(argv):
 
 
 def unique_fields(pairs):
-    """Keep repeated JSON binding fields from silently replacing an identity."""
+    """Reject repeated JSON fields before interpreting identity or data space bindings."""
     fields = {}
     for key, value in pairs:
         if key in fields:
-            raise ValueError(f"duplicate validator field {key!r}")
+            raise ValueError(f"duplicate JSON field {key!r}")
         fields[key] = value
     return fields
 
@@ -220,23 +229,60 @@ def plan_inputs(args, planner):
     )
 
 
+def capability_encoder(args, plan, planner):
+    """Bind the separate Space Directory input to the planned data space before encoding."""
+    source = args.encode_space_directory.expanduser().resolve()
+    payload = source.read_bytes()
+    capability = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_fields)
+    bound_id = capability.get("dataspace") if isinstance(capability, dict) else None
+    if type(bound_id) is not int or bound_id != plan.summary["dataspace_id"]:
+        raise ValueError(f"expected an AssetPermissionManifest for data space {plan.summary['dataspace_id']}")
+    name = args.space_directory_out
+    if name is None:
+        name = f"{plan.slug}.manifest.to"
+    planner["_artifact_names"](plan.manifest_name, plan.catalog_name, plan.summary_name, name)
+    destination = args.output_dir.expanduser().resolve() / name
+    command = [args.cargo_bin, "xtask", "space-directory", "encode", "--json"]
+    action = {"command": [*command, str(source), "--out", str(destination)], "executed": False}
+    plan.summary["space_directory_encode"] = action
+    plan.summary["space_directory_manifest_to"] = str(destination)
+
+    def encode(staged):
+        # Cargo may spend time building xtask. Encode the exact bytes checked above.
+        captured = staged.with_name("capability.json")
+        with captured.open("xb") as stream:
+            stream.write(payload)
+        subprocess.run([*command, str(captured), "--out", str(staged)], check=True)
+        action["executed"] = True
+
+    return name, encode
+
+
 def main(argv=None):
-    """Render a preview or write the three offline inputs."""
+    """Preview or stage the entire set of offline files together."""
     args = parse_args(argv)
     planner = runpy.run_path(str(PLANNER))
     plan = planner["plan_dataspace"](plan_inputs(args, planner))
+    names = [plan.manifest_name, plan.catalog_name, plan.summary_name]
+    capability = None
+    if args.encode_space_directory is not None:
+        capability = capability_encoder(args, plan, planner)
+        names.append(capability[0])
+    for label, source in (("validator", args.validators_file), ("capability", args.encode_space_directory)):
+        if source is None:
+            continue
+        for name in names:
+            destination = args.output_dir.expanduser() / name
+            if destination.exists() and destination.samefile(source.expanduser()):
+                raise ValueError(f"output would replace the {label} input file")
     if args.dry_run:
         print(json.dumps(plan.summary, indent=2, sort_keys=True))
         print("\n# Catalog snippet\n")
         print(plan.catalog_snippet)
         return
-    if args.validators_file is not None:
-        source = args.validators_file.resolve()
-        for name in (plan.manifest_name, plan.catalog_name, plan.summary_name):
-            destination = args.output_dir.expanduser() / name
-            if destination.exists() and destination.samefile(source):
-                raise ValueError("output would replace the validator input file")
-    outputs = planner["write_dataspace_plan"](plan, args.output_dir, force=args.force)
+    outputs = planner["write_dataspace_plan"](
+        plan, args.output_dir, force=args.force, capability=capability,
+    )
     for kind, path in outputs.items():
         print(f"[nexus] {kind} written to {path}")
 
@@ -244,5 +290,5 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         sys.exit(f"error: {exc}")

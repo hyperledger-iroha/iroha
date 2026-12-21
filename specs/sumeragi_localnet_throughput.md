@@ -196,6 +196,14 @@ retain the full scan, including ballot, exemption and newest keepalive
 selection. Expiry, replay, byte budgets and committed input policies
 still govern selection. Shared handles carry the selected inputs through
 lease capture. The owning block builder copies the accepted inputs.
+Torii checks the incoming count and minimum retained bytes against the
+ordinary queue. Once the resident ledger is installed, these checks and
+ordinary watch updates can use its counters without walking the FIFO.
+Rich status, telemetry and enabled diagnostic snapshots still read age.
+The precheck grants no capacity. Enqueue initializes or checks the ledger
+and admits the exact resident charge under one writer lock, then unlocks
+before publishing the watch. Ballot capacity remains separate.
+
 Transaction gossip can select 500 queue entries per poll. Kagami and the
 payment harness take both transfer profiles' settings from
 `benchmark_paid_transfer_gossip`. It fits the five batches of a short block
@@ -745,6 +753,16 @@ A different inventory or active meter repeats bundle verification. A dense
 sealed projection still compares all current data space bindings and the
 transaction-set hash on every access. The independent proof checks remain.
 
+Before checking the original proposal commitments, the parent service can
+prepare external entrypoint hashes on the execution pool. This requires
+at least 128 plain transfers, a complete gate over those exact objects,
+an unmetered codec root and at least two workers. Any merged entry,
+attachment, metadata, foreign or missing gate decision disables this pass.
+The caller installs each group of at most 512 identities only after the
+workers finish and the caller checks the codec, registry and chain
+discriminant again. The ordinary ordered commitment and certificate
+checks still run.
+
 After reserving the output plan, State can start the ordered transaction-set
 digest on the pipeline pool alongside ordered execution. This requires an
 exclusive checked proposal with at least 256 plain external transfers and
@@ -952,6 +970,15 @@ including standalone fee burns. It inspects at most 768 history positions
 across both passes and computes at most 1,024 commitment pairs. A second
 miss leaves the rest of the window to ordinary execution.
 
+Only after observing the final history entry does the scan resolve each
+payer's three balance positions. An intervening fee burn can shift earlier
+positions. The ready prefix and worker suffix share one charged table of
+keys, amounts and authorization digests. Each prediction carries its own
+context, table index and four pairs of before and after quantities.
+Workers borrow the unchanged fields from the table to encode both effects.
+If the table cannot be funded, the caller computes the live commitments
+without predictions.
+
 Workers compute canonical effect frames and ordered commitment prefixes
 from these values. With at least 32 positions and an available parallel
 pool, State starts with the first sixteenth of the window rounded up.
@@ -1120,6 +1147,17 @@ the new canonical name and removal of the staging name. A competing name
 requires exact verification of the existing record. Other Unix targets
 use a hard link followed by durable stage removal. Replay can finish an
 interrupted publication from the original certified bytes.
+
+For a packed context the writer and readback check share one digest of the
+immutable original. Each shared piece supplies one digest for both file
+names. The verifier still reads and compares the stored bytes through EOF.
+
+Pruning a stored proposal body removes each retired height directory under
+the custody lock. Its removal orders the unlink by syncing the retained
+parent. The last successful removal covers that call's parent barrier.
+A scan without a removal syncs the parent even if a previous attempt
+already unlinked the name. The namespace rechecks and final durable commit
+still precede success.
 
 An immutable Kura carrier supplies one block hash for its unmetered
 index construction. Only first occurrences update reverse height sets.

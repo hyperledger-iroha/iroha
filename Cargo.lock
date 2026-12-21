@@ -4186,6 +4186,7 @@ dependencies = [
  "iroha_measurement",
  "iroha_model_base",
  "iroha_parliament_ballot",
+ "iroha_payment",
  "iroha_primitives",
  "iroha_sccp",
  "iroha_service_model",
@@ -4226,11 +4227,15 @@ dependencies = [
 name = "iroha_adoption_import"
 version = "2.0.0-rc.2.0"
 dependencies = [
+ "base64 0.23.1",
  "hex",
  "iroha_claim_issuer",
+ "iroha_core",
+ "iroha_core_privacy",
  "iroha_crypto",
  "iroha_data_model",
  "iroha_fs",
+ "iroha_model_base",
  "iroha_primitives",
  "iroha_sccp",
  "iroha_sumeragi",
@@ -4506,6 +4511,7 @@ dependencies = [
  "iroha_test_samples",
  "iroha_torii_shared",
  "iroha_version",
+ "iroha_world_tables",
  "iroha_zkp_halo2",
  "ivm",
  "ivm_abi",
@@ -5150,11 +5156,11 @@ name = "iroha_mobile_payment"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "hex",
- "iroha",
  "iroha_allocation",
  "iroha_crypto",
  "iroha_data_model",
  "iroha_model_base",
+ "iroha_payment",
  "iroha_primitives",
  "norito",
  "tempfile",
@@ -5330,6 +5336,38 @@ dependencies = [
  "rayon",
  "sha2 0.11.1",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "iroha_payment"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "eyre",
+ "hex",
+ "http",
+ "iroha_allocation",
+ "iroha_crypto",
+ "iroha_data_model",
+ "iroha_fs",
+ "iroha_model_base",
+ "iroha_primitives",
+ "iroha_service_model",
+ "iroha_test_samples",
+ "iroha_torii_shared",
+ "iroha_version",
+ "norito",
+ "rand 0.10.3",
+ "reqwest",
+ "rustix 1.1.6",
+ "sorafs_manifest",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "webpki-root-certs",
  "zeroize",
 ]
 
@@ -5912,6 +5950,18 @@ dependencies = [
  "toml",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "iroha_world_tables"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "iroha_crypto",
+ "iroha_data_model",
+ "iroha_model_base",
+ "iroha_primitives",
+ "mv",
+ "norito",
 ]
 
 [[package]]

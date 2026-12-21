@@ -33,6 +33,15 @@ Stay read-only until the user explicitly asks to mutate live state. Treat
 authorization headers as runtime-only secrets; never persist them in tracked
 files or committed documentation.
 
+## Public deployment
+
+For an explicitly authorized rollout use [`make deploy-taira`](../../docs/source/taira_release.md#deploy-taira)
+on the provisioned controller. It retains a compatible ledger and automatically
+creates new signed genesis after four matching native incompatibility reports.
+Verify the BPNG archive receipt after replacement. The prior transactions stay
+bound to their original network. Timeouts and incomplete checks never authorize
+a reset.
+
 ## Disposable deployment
 
 The public OVH host uses `x86_64-unknown-linux-gnu` release artifacts. The

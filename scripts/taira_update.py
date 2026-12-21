@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Install completed Taira artifacts while preserving the current ledger and custody.
 
+Use handoff --help for the separate offline four-validator migration workflow.
 Use --plan-only for an offline preview or --deploy to stage the complete
 signed-source build and update all four validators. The phased workflow uses
 --prepare-artifacts followed by --apply-prepared with the same operation ID.
 No secret files are read. Failed attempts are never overwritten.
-An explicit --failed-start-chain authenticates every failed startup since the
-completed deployment. Unchanged binaries can be retried in a fresh operation.
+For staging and installation, use the same independently pinned --expected-signer
+as preparation. Use --failed-start-chain only with --plan-only for offline review.
+Exit 42 reports a confirmed incompatibility before any service stop.
+Only make deploy-taira handles the signed replacement and BPNG archive.
 The OVH validator and unprivileged edge accounts must pin the same host. Storage admission runs
 before transfers and again before apply; no cleanup or alternate route is inferred.
 --bind-edge-route authors a new local deployment record from an explicit
@@ -41,9 +44,13 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-GUEST_OPERATION_TIMEOUT_SECONDS = COHORT_MAX_TIMEOUT_SECONDS + 60 * 60 + MAX_FAILED_START_ATTEMPTS * 4 * 20
+# Four sequential original-Taira replays precede the cohort restart deadline.
+GUEST_OPERATION_TIMEOUT_SECONDS = 5 * COHORT_MAX_TIMEOUT_SECONDS + 60 * 60 + MAX_FAILED_START_ATTEMPTS * 4 * 20
 GUEST_PROGRESS_SECONDS = 30
 UPDATE_NAMES = tuple(name for name, _ in UPDATE_BINARIES)
+# This is a diagnostic outcome for the Taira deployment controller. The
+# standalone updater never changes genesis and never reports this as success.
+INCOMPATIBLE_EXIT = 42
 
 
 def need(value, reason):
@@ -52,7 +59,7 @@ def need(value, reason):
 
 
 def guest_progress(output, started, status, **fields):
-    """Report only phase, elapsed time and the owner-private evidence path."""
+    """Report progress and the private log path without exposing command output."""
     value = {'phase':'guest-apply', 'status':status,
              'elapsed_seconds':round(time.monotonic() - started, 3),
              'private_log':str(output), **fields}
@@ -192,6 +199,39 @@ def bind_edge_route(args):
     write_new(args.output, (json.dumps(value, sort_keys=True) + '\n').encode())
     print(json.dumps({'deployment': str(args.output), 'source_sha256': sha(raw),
                       'host_contacted': False, 'runtime_mutated': False}))
+
+
+def signed_preparation_tree(commit, signer):
+    """Keep updater modules outside the release controller's restricted interpreter."""
+    code = """
+import sys
+from pathlib import Path
+root = Path.cwd()
+sys.path.insert(0, str(root / 'scripts'))
+import taira_release
+print(taira_release.verify_signed_source(root, sys.argv[1], sys.argv[2]))
+"""
+    need(isinstance(commit, str) and re.fullmatch('[0-9a-f]{40}', commit)
+         and isinstance(signer, str), 'expected exact source and signer')
+    result = subprocess.run([sys.executable, '-IBS', '-c', code, commit, signer],
+                            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=120, check=False)
+    need(result.returncode == 0 and re.fullmatch(rb'[0-9a-f]{40}\n', result.stdout),
+         'signed preparation verification failed; check the commit, key and controller sources')
+    return result.stdout.decode('ascii').strip()
+
+
+def check_release_input(build, deployment, signer, *, installing):
+    """Bind the prepared tree to the independent preparation key before host contact."""
+    if installing:
+        # The current CLI maintenance_scope rejects legacy plans after stop_all.
+        # Refuse them here, before even staging a release on the host.
+        need(deployment['schema'] == 'taira.runtime-deployment.v2',
+             'native stopped-owner maintenance requires a v2 deployment; review v1 history offline')
+    need(signer and signer == build.get('signer_fingerprint'),
+         'use the independently selected --expected-signer from signed preparation')
+    tree = signed_preparation_tree(build['commit'], signer)
+    need(tree == build.get('tree'), 'prepared tree differs from the signed source')
 
 
 def validate_build(build, commit):
@@ -471,13 +511,21 @@ def prepare_artifacts(args, deployment, build_raw):
     argv = retry.validate_ovh_guest(deployment['guest_ssh'])
     args.output.mkdir(mode=0o700)
     write_new(args.output / 'artifact-preparation.json', (json.dumps(plan, sort_keys=True) + '\n').encode())
+    started = time.monotonic()
     admission = admit_storage(plan, 'prepare', args.output)
     for index, (artifact, path) in enumerate(retained):
-        remote = transfer_code(artifact['name'], index == 0, plan, admission)
-        with path.open('rb') as source, (args.output / (artifact['name'] + '-transfer.stderr')).open('xb') as error:
-            result = subprocess.run(artifact_transfer_argv(argv, remote), stdin=source,
-                stdout=subprocess.DEVNULL, stderr=error, timeout=300)
-        need(result.returncode == 0, 'native artifact preparation failed; retain partial release for inspection')
+        name = artifact['name']
+        remote = transfer_code(name, index == 0, plan, admission)
+        log = args.output / (name + '-transfer.stderr')
+        guest_progress(args.output, started, 'uploading', phase='artifact-transfer',
+                       artifact=name, index=index + 1, total=len(retained))
+        with path.open('rb') as source, log.open('xb') as error:
+            try:
+                result = subprocess.run(artifact_transfer_argv(argv, remote), stdin=source,
+                    stdout=subprocess.DEVNULL, stderr=error, timeout=300)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f'{name} transfer timed out. Inspect {log} before retrying') from None
+        need(result.returncode == 0, f'{name} transfer failed. Inspect {log} before retrying')
         write_new(args.output / (artifact['name'] + '-transfer.json'),
             json.dumps({'exit_code': 0, 'name': artifact['name'], 'size': artifact['size']}).encode())
     return verify_prepared_remote(plan, argv, args.output)
@@ -489,6 +537,7 @@ def apply_plan(args, *, stage=False):
     plan = retry.decode(raw)
     reject_retired_worker_plan(plan)
     validate_update_plan_shape(plan)
+    need(plan['schema'] == 'taira.daemon-update.plan.v2', 'only v2 update plans can be applied')
     validate_deployment(plan['deployment'])
     build_raw = read_public(Path(plan['build_result_path']))
     need(sha(build_raw) == plan['build_result_sha256'], 'bound preparation result changed')
@@ -500,17 +549,6 @@ def apply_plan(args, *, stage=False):
     renderer = Path(plan.get('retained_renderer_path', ROOT / 'scripts/taira_validator_unit.py'))
     need(sha(read_public(renderer)) == plan['renderer_sha256'],
          'reviewed custody renderer changed')
-    if 'failed_start' in plan:
-        current = plan['deployment']['current']
-        prior = retry.decode(retry.public_record(current['local_plan'], current['local_plan_sha256']))
-        guest = module(HERE / 'taira_update_guest.py', 'runtime_update_recovery_validation')
-        reference = {key: value for key, value in plan['failed_start'].items() if key != 'installed'}
-        rebound = make_plan(retry.decode(build_raw), plan['deployment'], prior, guest,
-                            plan['operation'], reference,
-                            retained_renderer=plan.get('retained_renderer_path'))
-        need(rebound['failed_start'] == plan['failed_start'] and rebound['units'] == plan['units']
-             and rebound['retained_predecessor'] == plan['retained_predecessor'],
-             'failed-start recovery plan differs from its public inputs')
     need(args.output.is_absolute() and args.output.parent.resolve() == args.output.parent
          and not args.output.exists(), 'fresh absolute local output required')
     argv = retry.validate_ovh_guest(plan['deployment']['guest_ssh'])
@@ -546,7 +584,13 @@ def apply_plan(args, *, stage=False):
         guest_progress(args.output, started, 'failed', exit_code=process.returncode)
     need(process.returncode == 0, 'guest update failed; inspect owner-private attempt '
          + str(args.output) + ', never blindly reapply')
-    result = json.loads(read_public(args.output / 'stdout.json'))
+    result = retry.decode(read_public(args.output / 'stdout.json'))
+    if result.get('schema') == 'taira.replay-decision.v1':
+        from taira_update_guest import validate_incompatible_decision
+        validate_incompatible_decision(result, plan)
+        print('Candidate cannot replay the installed history. Validators are unchanged. '
+              f'Replay evidence in {args.output}', file=sys.stderr)
+        raise SystemExit(INCOMPATIBLE_EXIT)
     need(result.get('runtime_update_complete') is True and result.get('commit') == plan['commit']
          and result.get('network_id') == plan['network_id']
          and result.get('canary_applied_verified') is False, 'guest result differs')
@@ -575,9 +619,14 @@ def observe_installation(args, deployment):
 
 
 def main():
+    if sys.argv[1:2] == ['handoff']:
+        from taira_update_handoff import main as handoff
+        return handoff(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--deployment', type=Path, required=True)
     parser.add_argument('--prepared-result', type=Path)
+    parser.add_argument('--expected-signer',
+                        help='independent preparation signing fingerprint for staging and installation')
     parser.add_argument('--retained-renderer', type=Path,
                         help='explicit public renderer source matching the unchanged deployment and predecessor digest pins')
     parser.add_argument('--output', type=Path, required=True)
@@ -597,7 +646,7 @@ def main():
     parser.add_argument('--installed-observation', type=Path,
                         help='actual maintained first-adoption observation; never a prior update receipt')
     parser.add_argument('--failed-start-chain', type=Path,
-                        help='ordered digest-bound failed attempts since the last completed deployment')
+                        help='review ordered, digest-bound failed attempts offline with --plan-only')
     parser.add_argument('--bind-edge-route', action='store_true',
                         help='author a fresh local deployment record with the pinned OVH edge route; no SSH')
     parser.add_argument('--edge-route', type=Path,
@@ -613,14 +662,17 @@ def main():
     need(args.expect_plan_sha256 is None or ((args.deploy or args.apply_prepared)
          and args.operation is not None and re.fullmatch('[0-9a-f]{64}', args.expect_plan_sha256)),
          'a preview digest requires its --operation and --deploy or --apply-prepared')
+    need(args.expected_signer is None or args.prepared_result is not None,
+         'the source signer applies only to a prepared release')
+    need(args.failed_start_chain is None or args.plan_only,
+         '--failed-start-chain is only available for offline review with --plan-only')
     if args.bind_edge_route:
         need(args.edge_route is not None
              and args.prepared_result is None and args.operation is None
-             and args.installed_observation is None
-             and args.failed_start_chain is None and args.retained_renderer is None,
+             and args.installed_observation is None and args.retained_renderer is None,
              'edge authoring requires only deployment, edge-route and fresh output')
     elif args.observe_installation:
-        need(args.prepared_result is None and args.operation is None and args.failed_start_chain is None
+        need(args.prepared_result is None and args.operation is None
              and args.installed_observation is None and args.edge_route is None
              and args.retained_renderer is None,
              'initial observation is a separate read-only command')
@@ -653,6 +705,9 @@ def main():
              and stat.S_IMODE(info.st_mode) == 0o600, 'invalid local deployment lock')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         build_raw = read_public(args.prepared_result)
+        if not args.plan_only or args.expected_signer is not None:
+            check_release_input(retry.decode(build_raw), deployment, args.expected_signer,
+                                installing=not args.plan_only)
         if args.prepare_artifacts:
             report = prepare_artifacts(args, deployment, build_raw)
             print(json.dumps(report))
@@ -691,5 +746,8 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except subprocess.SubprocessError as error:
+        # A subprocess exception can contain the complete SSH command.
+        raise SystemExit(f'Taira update failed ({type(error).__name__}). Inspect the private attempt before retrying') from None
     except (RuntimeError, OSError, ValueError) as error:
         raise SystemExit(f'Taira update failed: {error}') from None

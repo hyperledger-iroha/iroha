@@ -18,7 +18,7 @@ KOTODAMA_MANIFEST = (
 )
 ISO_MANIFEST = ROOT / "crates/ivm/src/assets/iso20022_schema_v1/manifest.json"
 REGISTRY_PROVIDER_SHA256 = (
-    "ff216f7024037b7024afe1cd51bfed20fdb56a150cc0f8eb577cbf62d3bf41c9"
+    "be61f2608d65361e7dd43ca95d1c19e76833e0f106269a6bd93587fdb7b71502"
 )
 
 
@@ -445,7 +445,7 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             len(rows),
             inventory.count("built_in_wire_id!(") + inventory.count("governance_wire_id!("),
         )
-        self.assertEqual(len(rows), 465)
+        self.assertEqual(len(rows), 467)
         self.assertEqual(len({row[1] for row in rows}), len(rows))
         self.assertEqual(len({row[3] for row in rows}), len(rows))
         self.assertEqual(
@@ -454,7 +454,7 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
                 "register_slice": 374,
                 "register": 36,
                 "register_tolerant": 48,
-                "register_slice_tolerant": 7,
+                "register_slice_tolerant": 9,
             },
         )
         self.assertIn(
@@ -524,6 +524,10 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
              "register_tolerant", "iroha.private_settlement.activate_padded_pool.v1"),
             ("base", "crate::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1",
              "register_tolerant", "iroha.private_settlement.rotate_padded_pool_policy.v1"),
+            ("base", "game::CommitStockCheckpointV1",
+             "register_slice_tolerant", "iroha.instruction.v1::game::CommitStockCheckpointV1"),
+            ("base", "game::SettleStockSessionV1",
+             "register_slice_tolerant", "iroha.instruction.v1::game::SettleStockSessionV1"),
         }
         self.assertTrue(additions.issubset(rows))
         preceding = "".join("\t".join(row) + "\n" for row in rows if row not in additions)

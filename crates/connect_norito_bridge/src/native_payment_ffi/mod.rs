@@ -1,4 +1,4 @@
-//! C marshalling for native payment handles. The payment owner holds every SDK capability.
+//! C marshalling for native payment handles. The mobile payment owner holds all workflow capabilities.
 use iroha_mobile_payment::*;
 use libc::{c_int, c_ulong};
 use zeroize::Zeroizing;

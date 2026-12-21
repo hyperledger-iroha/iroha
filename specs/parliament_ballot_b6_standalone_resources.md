@@ -1,7 +1,7 @@
 # Standalone ballot resource model
 
 The [checker](../scripts/check_parliament_ballot_resource_accounting.py) binds
-these formulas to 75 Rust source files and six manifests/toolchain/lock files.
+these formulas to [86 Rust source files and six build inputs](../docs/validation/parliament_ballot_resource_bindings_20261221/README.md).
 It fails if that reviewed source set changes. This is a conditional requested
 allocation ceiling and a separated arithmetic/hash/loop inventory for the
 standalone implementation. It is **not complete verifier work, a production
@@ -36,9 +36,9 @@ its length is valid. Therefore caller-owned inputs are excluded; the optional
 record column below adds **exactly** a canonical record's length, assuming that
 is its complete backing allocation. It does not bound arbitrary callers.
 
-The checked allocation policy is Rust 1.93.1 commit
-`01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf`. Its
-[RawVec growth](https://github.com/rust-lang/rust/blob/01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf/library/alloc/src/raw_vec/mod.rs)
+The checked allocation policy is Rust 1.99.1 commit
+`58cf8f9c35b355199727627d07ae34a4e2846d67`. Its
+[RawVec growth](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/raw_vec/mod.rs)
 uses the larger of twice the old capacity, the required length and its small
 minimum; its stored capacity follows the request. Six relevant alloc sources
 were checked byte-for-byte against this toolchain's installed rustdoc HTML;
@@ -72,6 +72,11 @@ receipt executes no target code and establishes no provider stack bound.
 | Comparator vote | 500 | 6,150,911 | 6,373,569 |
 | Comparator vote | 1,000 | 6,278,911 | 6,565,569 |
 
+The charged worker decodes the statement inline. The separate timing
+example retains a boxed statement and starts with the record already live.
+The [measured heap comparison](../docs/validation/parliament_ballot_resource_bindings_20261221/charged-peaks.json)
+accounts for both differences before comparing their peaks.
+
 These are conditional source-model bounds, not measured RSS. Candidate peaks
 at transposition; comparator peaks during BAVC reconstruction. The JSON
 explicitly includes BAVC's return offset/hidden-index copies; seed storage and
@@ -85,9 +90,12 @@ temporaries are summed conservatively. Large phases are never summed together.
 Let `l` denote witness bits, `C` total constraints, `R` revealed leaves, and
 `S` list entries. Full GF(2^256) multiplication, `mul_u64`, `mul_bit`, and
 GF(2^256)-by-GF(2^768) leaf multiplication are separate units. Each leaf also
-performs one affine GF(2^256) multiplication. Full products invoke 16
-`clmul64` calls, scalar products four, and extended leaf products 48; these
-are call counts, not equal-cost CPU operations.
+performs one affine GF(2^256) multiplication. Full products use 16 carry-less
+word products, scalar products four and extended leaf products 48.
+`clmul64_calls_upper_bound` counts these logical products. The portable path
+uses `clmul64`. With `accel`, supported CPUs use PMULL or PCLMULQDQ.
+The shared limb schedule and reduction keep the counts and results identical.
+CPU detection, instruction costs and scheduling delays are outside this count.
 
 The relation's addition-degree alignment is included. Registration emits
 75,136 products, 192,044 alignment products and 36,736 constraints. Vote emits
@@ -141,7 +149,8 @@ The separate [front-end charge worksheet](../scripts/parliament_ballot_frontend_
 and [receipt](../docs/validation/parliament_ballot_b6/frontend_accounting.json)
 add named logical bytes and checks for test-record parsing, bounded field/list
 copies, frame writes, profile CRT serialization and explicit public-buffer
-initialization. They use the same 81-file source pin. The 12 focused tests use
+initialization. The current worksheet and model share the 92-file source pin.
+The linked receipt is historical. The focused tests use
 independent frame bytes, fixture CRT digests and decoder traces, including
 oversized fields and a declared-size mismatch after list allocation. A per-`S`
 bound applies to actual list length, never the untrusted declared size; arbitrary
@@ -152,17 +161,17 @@ effects remain outside this additional subset.
 
 ## Remaining certificate terms
 
-Complete production framing, authenticated shared-context mapping, admission
-work stamps and their checks remain required qualification work. Design section
-12.2 permits their engineering alongside B6; binding production activation
-remains disabled. A process/64 MiB workspace bound
+The [V1 accounting extension](../docs/validation/parliament_ballot_resource_bindings_20261221/README.md)
+checks the envelope and shared context, work stamp, signature and transaction
+framing, logical verification schedule and conditional allocator placement.
+Binding activation remains disabled. A complete 64 MiB workspace bound
 also needs target-specific stack/provider scratch, compiler spill/copy effects,
 allocator overhead, failure behavior and concurrency scope. Constant-time and
 secret erasure need independent implementation review; verifier inputs are
 public, and resource ceilings do not establish prover leakage properties.
 This model changes no Rust protocol implementation or activation gate.
 
-A later unrelated root-lock edit now trips the source pin in the live checkout.
+An unrelated root-lock edit invalidated the earlier source pin.
 The [provenance and frozen lock](../docs/validation/parliament_ballot_b6/post-qualification-lock-change.json)
 preserve the reviewed source. The [isolated reconstruction](../docs/validation/parliament_ballot_b6/frozen-accounting-recheck.json)
 reproduces all three accounting reports byte for byte and passes 38 tests plus

@@ -5863,7 +5863,9 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertIn("-p iroha_torii --bin attachment_sanitizer", rendered)
         self.assertNotIn("external-software-signer-bin", rendered)
         self.assertIn("--locked", command)
-        self.assertNotIn("--features", command)
+        self.assertEqual(command[command.index("--features") + 1].split(","), [
+            "iroha_torii/zk-proof-tags", "irohad/telegram-alerts", "irohad/profiling-endpoint",
+        ])
 
         for retired in ("--no-build", "--bin-dir"):
             with contextlib.redirect_stderr(io.StringIO()):
@@ -6467,11 +6469,17 @@ class TairaDevnetTests(unittest.TestCase):
             {
                 "check_taira_initial_executor.py",
                 "check_taira_replay.py",  # Offline comparison of operator-collected reports.
+                "deploy_taira.py",
                 "refresh_taira_nevo_fixtures.py",
                 "render_taira_edge_nginx_conf.py",
                 "taira_cargo_artifact.py",
                 "taira_cargo_cache.py",
                 "taira_constants.py",
+                "taira_deploy_build.py",
+                "taira_deploy_genesis.py",
+                "taira_deploy_history.py",
+                "taira_deploy_host.py",
+                "taira_deploy_reset.py",
                 "taira_devnet.py",
                 "taira_disk_capacity.py",
                 "taira_nginx_logrotate.py",
@@ -6492,6 +6500,7 @@ class TairaDevnetTests(unittest.TestCase):
                 "taira_source_observation.py",
                 "taira_update.py",
                 "taira_update_guest.py",
+                "taira_update_handoff.py",
                 "taira_validator_unit.py",
                 "update_taira_privacy_rollout_pins.py",
             },
@@ -6499,7 +6508,13 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertEqual(
             names(REPO_ROOT / "scripts" / "tests"),
             {
+                "deploy_taira_test.py",
                 "render_taira_edge_nginx_conf_test.py",
+                "taira_deploy_build_test.py",
+                "taira_deploy_genesis_test.py",
+                "taira_deploy_history_test.py",
+                "taira_deploy_replay_test.py",
+                "taira_deploy_reset_test.py",
                 "taira_devnet_test.py",
                 "taira_disk_capacity_test.py",
                 "taira_inrou_canary_identity_source_test.py",

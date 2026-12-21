@@ -1,4 +1,70 @@
-# Local Taira release preparation
+# Deploy Taira
+
+```sh
+make deploy-taira
+```
+
+Use a clean, signed `optimizations` checkout, Python 3.11+, Git, the pinned
+Rust toolchain, cached Cargo dependencies, Zig and cargo-zigbuild. The first
+run asks you to check the commit signer and tool digests against trusted
+copies. The controller remembers them, the SSH paths and network identity in
+`~/.iroha/taira-deploy` (mode 0700). Keep the directory for recovery.
+Builds resume by commit. Each attempt has its own private logs and generated
+records. You do not need to create deployment JSON.
+
+On first use the [OVH routes](taira_retry.md#ovh-ssh-routes) select the first
+available identity in the controller directory (`ovh_ed25519`), then
+`~/.ssh/ovh_ed25519`, then `~/.ssh/id_ed25519`. The command
+checks the public host key in the controller's `ovh_known_hosts` or, on
+initial setup, `~/.ssh/known_hosts` against the provisioning fingerprint.
+The defaults are edge user `taira` and Torii ports 8080–8083. For different paths or accounts, run
+`python3 scripts/deploy_taira.py --help` and supply the overrides once.
+SSH-signed releases use `~/.ssh/id_ed25519.pub` by default for transfer.
+`python3 scripts/deploy_taira.py --plan-only` prints the local build scope
+without contacting hosts or validating the installation.
+
+The BPNG installation uses `taira-public-catalog8-validator-*` units with
+separate state and storage roots. These units indicate occupied validators
+even when the native directories are absent. First commissioning requires
+an owner-authorized transition to the native reset guards.
+
+- **Compatible release.** The controller discovers the four running validators,
+  builds all nine executables and [checks replay](#updating-an-initialized-testnet)
+  on private copies before stopping services. A compatible update retains the
+  ledger. Repeating an installed release verifies all programs and readiness.
+- **Incompatible ledger.** When all four native checks agree on the same
+  incompatibility, the controller automatically starts a new Taira network
+  with a new NetworkId and fresh genesis. The signed reset binds the actual
+  occupied releases. The native coordinator moves each stopped state into
+  `/var/lib/taira/.public-reset-control-v1/<role>/rollback/<nonce>/state`.
+  The controller checks the original journal prefixes and the final archived
+  tips before replacing its saved NetworkId. Its private attempt contains
+  `bpng-archive.json` with both network identities, the prior daemon commit,
+  the relative Kura journal path and each validator's archived state path.
+  Keep those directories. BPNG data space `8648377547929788715` can participate
+  in cross-space transactions, so the archive retains the original signed
+  blocks across all data spaces. It records bodies already omitted at a
+  checkpoint. The new ledger starts without the old balances or transactions.
+  The command never resubmits old payments.
+- **Fresh genesis.** Both an incompatible installation and four verified
+  vacant seats use the [signed reset](../../configs/soranexus/taira/README.md#public-reset).
+  The controller runs Kagami and the signed CLI to generate genesis, validator
+  keys, clients, beacon inputs, units, inventory and authorization for
+  `full_inrou`. The host needs its existing reset guards, KVM and Inrou assets,
+  and a root-only `/private/runtime/taira-public-reset/authority/` containing
+  `id_ed25519`, `known_hosts`, `owner-signing-key`, `trusted-public-key.json`,
+  the release owner's approved `native-edge-capability.json` and `taira.conf`.
+  The command cannot grant itself edge authority or create the owner's keys.
+
+Missing inputs, a failed configuration check, unreadable history, a timeout
+or disagreement between validators stop deployment. None authorizes a reset.
+The archive stays on the OVH host. Use independent backup storage if it must
+survive loss of that host.
+
+An interrupted apply retains its journal. Reconcile the reported attempt before
+retrying. Separate service credentials and governance decisions still apply.
+
+## Local Taira release preparation
 
 Build the [nine Linux executables](taira_release_transfer.md) together and
 capture read-only copies with `scripts/taira_release.py prepare`. Every release
@@ -280,7 +346,11 @@ The commands enforce separate lane ownership: mutable
 development checks cannot use a captured release lane, and authenticated
 preparation cannot use the routine development lane. Preparation uses the
 release profile and six jobs for the full inventory. Cargo uses package defaults
-plus `irohad/external-software-signer-bin` for the signer executable. Preparation selects the Rust toolchain from the captured
+plus `iroha_torii/zk-proof-tags`, `irohad/telegram-alerts` and
+`irohad/profiling-endpoint`. The release explicitly selects
+`iroha_torii/taira-connect-bin` for the standalone Connect relay and
+`irohad/external-software-signer-bin` for the signer executable.
+Preparation selects the Rust toolchain from the captured
 `rust-toolchain.toml`, then runs Cargo from `/` with the captured manifest and
 `.cargo/config.toml` explicitly selected. A persistent config-free Cargo home
 under the project target reuses the existing registry and Git caches. Ancestor
@@ -451,9 +521,10 @@ the native deployment workflow below.
 
 ## Preparing validator configuration for a public reset
 
-This section applies only to a separately authorized fresh network. Never
-use it to recover, upgrade or replace commissioned Taira. Follow the
-[retained-ledger requirements](#updating-an-initialized-testnet) instead.
+These steps apply only to an authorized fresh network. The
+[deployment controller](#deploy-taira) can create one after all four
+validators confirm the same replay incompatibility. To recover or upgrade
+the original ledger, follow the [retained-ledger requirements](#updating-an-initialized-testnet).
 
 Generate the fresh four-validator Taira bundle with the same-revision native Kagami
 on the approved Linux validator host. Keep its private output outside Git at the
@@ -678,17 +749,60 @@ restart before using the validator as an update predecessor.
 completed `x86_64-unknown-linux-gnu` preparation. Its [OVH deployment
 record](taira_disk_capacity.md#routine-updater-binding-and-admission) binds
 the [OVH login and sudo roles](taira_retry.md#ovh-ssh-routes) on a single host,
-the network, retained directories and
-completed predecessor receipts. Keep that record outside Git. Use this procedure
-only when the new daemon can replay the installed history. See the
-[account ID cutover](../../status.md) before selecting a candidate.
+the network, retained directories and either the initial observation or
+completed predecessor receipts. Keep the v2 record outside Git.
 
-From the `optimizations` checkout, supply an existing deployment record, the
+The updater checks each ledger copy before stopping services. If all four
+validators confirm the same incompatibility, it leaves the installation
+running and exits with status 42. Only `make deploy-taira` proceeds to a
+signed replacement after rechecking the receipt, release, configuration
+and ledger identities. See the [Taira deployment decision](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
+
+Each validator runs the candidate's `--check-replay` on an isolated copy.
+The four reports must agree on the same history boundary that forbids
+required genesis replay, the same certified execution divergence, or the
+same missing definition or host profile in the original Taira selection.
+Original Taira replay needs its commissioned history and foundation
+checkpoint. A missing archive or an unreadable snapshot cannot establish
+incompatibility. The command leaves the services running in those cases.
+
+### Offline handoff for the original network
+
+Continuing the original ledger across the [account ID cutover](../../status.md#deployment-state)
+requires a governed transition. [Check the archived decisions](stock_replay.md#check-the-original-taira-archive)
+and verify the [handoff](sumeragi_pq_archive.md#offline-monetary-migration-check)
+separately. These checks cannot issue signatures, change services or authorize
+the first two current-format decisions.
+
+Run `python3 scripts/taira_update.py handoff --help` to list the offline commands.
+Use absolute paths and the same independently pinned native verifier throughout.
+Copy a hard-linked Cargo binary into a private directory as a regular single-link
+file and verify its approved digest. Each command takes `--verifier`,
+`--verifier-sha256`, `--archive`, `--height`, `--block`, `--result` and
+`--receipts`. Use the phase's `--help` for the additional inputs.
+
+1. Run `stage` to reproduce the source inventory. Preserve the original foundation at 5,527.
+2. Run `prepare` independently on each validator with the two certified successors,
+   local evidence and an independent readback from restored storage.
+3. Once the authorized signing process has produced four signatures over
+   identical statements, pass them to `assemble` in the source finalizing committee's order.
+4. Run `verify` on each validator against its own originals. Retain the local results.
+
+### Lower-level updater and recovery
+
+Set `APPROVED_SIGNER_FINGERPRINT` to the independently approved key fingerprint
+used for preparation. The controller passes this pin automatically. The updater
+checks the signed commit and matches its tree to the preparation result before
+contacting a host for staging or installation. Supply `--expected-signer` with
+`--plan-only` to perform the same check offline.
+
+From the `optimizations` checkout, supply the v2 deployment record, the
 completed [preparation](#local-taira-release-preparation) result and a new output
 directory under a mode 0700 parent. One command stages and verifies the entire
 release, checks capacity again, then applies it to the four validators.
 
     python3 scripts/taira_update.py --deploy \
+      --expected-signer "$APPROVED_SIGNER_FINGERPRINT" \
       --deployment /absolute/owner-private/taira/deployment.json \
       --prepared-result /absolute/completed-preparation/result.json \
       --output /absolute/owner-private/taira/update-output
@@ -718,6 +832,8 @@ authenticated authority. Helpers that run as separate services still need their
 own configuration, permissions and credentials. See the
 [Taira deployment notes](../../configs/soranexus/taira/README.md#update-an-existing-testnet).
 
+During transfer, stderr identifies each executable and its position in the
+release. On failure, inspect the named transfer log before retrying.
 During guest apply, it reports the phase, elapsed time and owner-private attempt
 path to stderr at start and every 30 seconds. A failed or timed-out child reports
 that path without printing captured stderr; submission has one bounded timeout.
@@ -764,8 +880,12 @@ there is no automatic rollback to earlier execution rules after candidate start.
 A successful update emits `next-deployment.json` for the next invocation. Confirm
 an application transaction as state-resolved Applied after installation.
 
-For an update that installed all four units and failed after starting the new
-daemon, retain the last completed deployment record and pass
+A v2 failure after startup requires explicit reconciliation. Preserve the
+last completed deployment and all attempts. The native maintenance command
+requires a v2 plan without a failed start. The updater rejects incompatible
+live requests before transfer or shutdown.
+
+To inspect historical v1 attempts offline use `--plan-only` with
 `--failed-start-chain /absolute/owner-private/taira/failed-chain.json`.
 Use schema `taira.failed-start-chain.v1` with an `attempts` array ordered oldest
 to newest. Each entry contains its exact `operation`, a `plan` reference, and
@@ -780,16 +900,10 @@ and a 32 MiB aggregate read budget. Each intent must authenticate the exact earl
 prefix. Installed unit bytes follow the immediately preceding attempt; accepted
 health remains the unchanged completed baseline. Every ancestor must have all
 four units installed and a recorded startup failure, with no completion or
-rollback marker. The guest checks every retained Kura prefix before its normal
-stop/checkpoint/start verification. Partial observations remain diagnostic.
-
-Retry the same retained `--prepared-result` after an infrastructure failure; a
-new operation does not require Cargo or a source change. Any reused source commit
-must retain the exact daemon and CLI package, size, and digest throughout the
-chain. A rebuilt binary with a different identity under that commit is rejected.
-Every retry uses fresh staging and evidence, preserves the latest authenticated
-snapshot and Kura prefix, and repeats all four-validator health checks. It never
-promotes a failed attempt to completed health or automatically restarts old code.
+rollback marker. Partial observations remain diagnostic. A historical
+review cannot promote a failed attempt to completed health. After a transfer
+failure before installation, reuse the same retained preparation with a fresh
+operation. Preserve the original executable digests and all attempt records.
 
 Probe failures identify the validator, endpoint and native exit code. Process
 observations include PID, invocation and restart count so an unavailable listener

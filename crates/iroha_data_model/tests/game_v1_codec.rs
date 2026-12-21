@@ -238,6 +238,32 @@ fn every_generic_game_instruction_roundtrips_through_the_native_registry() {
     let checkpoint: SignedGameCheckpointV1 = value(&fixtures, "SignedGameCheckpointV1");
     let proof: ExecutionProofEnvelopeV1 = value(&fixtures, "ExecutionProofEnvelopeV1");
     let signature = Signature::from_bytes(&[17; 64]);
+    let outcome: GameOutcomeV1 = value(&fixtures, "GameOutcomeV1");
+    let generic = SettleGameSessionV1::new(session_id, proof.clone(), outcome.clone());
+    let stock = SettleStockSessionV1::new(session_id, proof.clone(), outcome);
+    // The field bytes are deliberately identical. The registry ID, never a
+    // claimed proof profile, decides which instruction and gas schedule apply.
+    {
+        use norito::core::DecodeFromSlice;
+
+        let (mut bytes, flags) = norito::codec::encode_with_header_flags(&generic);
+        assert_eq!(
+            norito::codec::encode_with_header_flags(&stock),
+            (bytes.clone(), flags)
+        );
+        let _guard = norito::core::DecodeFlagsGuard::enter(flags);
+        assert_eq!(
+            SettleGameSessionV1::decode_from_slice(&bytes).unwrap(),
+            (generic.clone(), bytes.len())
+        );
+        assert_eq!(
+            SettleStockSessionV1::decode_from_slice(&bytes).unwrap(),
+            (stock.clone(), bytes.len())
+        );
+        bytes.push(0);
+        assert!(SettleGameSessionV1::decode_from_slice(&bytes).is_err());
+        assert!(SettleStockSessionV1::decode_from_slice(&bytes).is_err());
+    }
     let cases: Vec<(&str, InstructionBox)> = vec![
         (
             "OpenGameSessionV1",
@@ -321,11 +347,8 @@ fn every_generic_game_instruction_roundtrips_through_the_native_registry() {
             "AdvanceGameDeadlineV1",
             AdvanceGameDeadlineV1::new(session_id).into(),
         ),
-        (
-            "SettleGameSessionV1",
-            SettleGameSessionV1::new(session_id, proof.clone(), value(&fixtures, "GameOutcomeV1"))
-                .into(),
-        ),
+        ("SettleGameSessionV1", generic.into()),
+        ("SettleStockSessionV1", stock.into()),
         (
             "ExpireGameSessionV1",
             ExpireGameSessionV1::new(session_id).into(),

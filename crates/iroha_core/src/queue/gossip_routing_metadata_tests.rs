@@ -228,6 +228,7 @@ fn gossip_skips_an_unavailable_ordinary_route_without_blocking_later_input() {
         .push(second, state.view())
         .expect("enqueue second input");
     let batch = queue.gossip_batch_inner(
+        &GossipList::ALL,
         1,
         |_, _| GossipEntryState::Pending,
         |hash, _| {
@@ -246,6 +247,7 @@ fn gossip_skips_an_unavailable_ordinary_route_without_blocking_later_input() {
     assert!(queue.contains_entrypoint_hash(first_hash));
     assert!(!queue.accepted_work_validation_faulted());
     let retried = queue.gossip_batch_inner(
+        &GossipList::ALL,
         1,
         |_, _| GossipEntryState::Pending,
         |_, _| Ok(Some(RoutingPlan::single(RoutingDecision::default()))),
@@ -259,6 +261,7 @@ fn gossip_skips_an_unavailable_ordinary_route_without_blocking_later_input() {
     queue.requeue_gossip_hashes([first_hash, second_hash]);
     assert!(queue.gossip_batch(0, &state.view()).is_empty());
     let batch = queue.gossip_batch_inner(
+        &GossipList::ALL,
         2,
         |_, _| GossipEntryState::Pending,
         |hash, _| {

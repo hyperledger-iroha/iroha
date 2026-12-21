@@ -2,7 +2,7 @@
 //! A publisher can be an untrusted cache of publicly verifiable artifacts.
 use super::{
     CommittedTransaction, Hash, HashOf, NetworkId, PublicKey, ReplayGameSessionV1,
-    SettleGameSessionV1, Signature, StockMembershipV1, StockStatePolicyV1, StockTrustV1,
+    SettleStockSessionV1, Signature, StockMembershipV1, StockStatePolicyV1, StockTrustV1,
     SumeragiFinalityProof, SumeragiPqVerifierV1, TransactionEntrypoint, VerifiedStockReadV1,
     VerifiedSumeragiBlock,
 };
@@ -90,7 +90,7 @@ pub struct StockSourceV1 {
     block: VerifiedSumeragiBlock,
     trust_profile: super::StockTrustProfileV1,
     last_witness_height: u64,
-    settlement: Option<SettleGameSessionV1>,
+    settlement: Option<SettleStockSessionV1>,
 }
 
 impl StockFinalityPolicyV1 {

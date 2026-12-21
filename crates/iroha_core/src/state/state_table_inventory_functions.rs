@@ -152,6 +152,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/query/native_receipts.rs",
+        "fee_evidence_window_proof_bounded",
+        1,
+        UseOwner::Roots(&["execution_witness_roots", "fee_evidence_record_root"]),
+    ),
+    function(
+        "crates/iroha_core/src/query/native_receipts.rs",
         "game_partition_export_proof",
         1,
         UseOwner::Roots(&["execution_witness_roots"]),
@@ -1487,7 +1493,19 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/state/keyed_state/recovery.rs",
+        "verify_cold_publication",
+        1,
+        UseOwner::Roots(&["keyed_state_root"]),
+    ),
+    function(
+        "crates/iroha_core/src/state/keyed_state/recovery.rs",
         "verify_replayed_state_commitment",
+        1,
+        UseOwner::Roots(&["keyed_state_root", "world_state_root"]),
+    ),
+    function(
+        "crates/iroha_core/src/state/keyed_state/recovery.rs",
+        "verify_taira_candidate_roots",
         1,
         UseOwner::Roots(&["keyed_state_root", "world_state_root"]),
     ),
@@ -1607,6 +1625,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "taira_replay_membership",
         1,
         UseOwner::Other(Use::Record, TAIRA_REPLAY_ENTRIES),
+    ),
+    function(
+        "crates/iroha_core/src/state/taira_successor.rs",
+        "capture",
+        1,
+        UseOwner::Roots(&["world_state_root"]),
     ),
     function(
         "crates/iroha_core/src/state/world_projection.rs",

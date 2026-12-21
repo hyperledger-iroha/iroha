@@ -18,7 +18,7 @@ export {
 } from "./game-resources.js";
 import type { GameResourceReservationClauseV1, GameResourceReturnPolicyV1, GameResourceReservationRecordV1 } from "./game-resources.js";
 import type { NativeAccountIdentity, NetworkId } from './index.js';
-export type GameInstructionNameV1 = 'OpenGameSessionV1' | 'JoinGameSessionV1' | 'StartGameSessionV1' | 'CommitGameCheckpointV1' | 'ChallengeGameSessionV1' | 'CommitGameInputsV1' | 'RevealGameInputsV1' | 'AdvanceGameDeadlineV1' | 'SettleGameSessionV1' | 'ExpireGameSessionV1' | 'ClaimGamePayoutV1' | 'StakeGameItemV1' | 'RegisterExecutionProofProfileV1' | 'VerifyExecutionProofV1' | 'CommitStockCheckpointV1';
+export type GameInstructionNameV1 = 'OpenGameSessionV1' | 'JoinGameSessionV1' | 'StartGameSessionV1' | 'CommitGameCheckpointV1' | 'ChallengeGameSessionV1' | 'CommitGameInputsV1' | 'RevealGameInputsV1' | 'AdvanceGameDeadlineV1' | 'SettleGameSessionV1' | 'ExpireGameSessionV1' | 'ClaimGamePayoutV1' | 'StakeGameItemV1' | 'RegisterExecutionProofProfileV1' | 'VerifyExecutionProofV1' | 'CommitStockCheckpointV1' | 'SettleStockSessionV1';
 export type GameAccessV1 = { kind: 'public'; public_key: null } | { kind: 'invite'; public_key: string };
 export type GamePayoutPolicyV1 = { kind: 'no_payout' | 'equal_winners_or_refund'; value: null };
 export interface GameManifestV1 { version: 1; application_id: string; profile_id: string; application_parameters: number[]; min_participants: number; max_participants: number; batch_ticks: number; max_ticks: number; max_input_bytes: number; max_participant_data_bytes: number; access: GameAccessV1; payout_policy: GamePayoutPolicyV1 }

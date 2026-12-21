@@ -112,8 +112,8 @@ impl ActivationWitness {
             .next()
             .is_some_and(|service| service.reference_closure == closure)
             && lifecycle.next().is_none();
-        // Pin every wire, interface and owner, including auxiliary groups that share
-        // a services profile. Hash the fixed Norito payload directly into the writer.
+        // Pin every wire, interface and owner. A Stock cutover replaces the native
+        // bundle and adds a separate replay owner under the same services profile.
         let bindings = iroha_crypto::HashOf::try_new(&self.selection.bindings).map_err(refusal)?;
         let supported_owners = lifecycle_binding_owners(&self.selection).is_some_and(|owners| {
             owners.lifecycle == implementation_id
@@ -419,10 +419,13 @@ mod tests {
         assert!(error.to_string().contains("services"), "{error}");
     }
 
-    /// `selection` after the release's activation of the anonymous Parliament family, as the
-    /// Taira bootstrap certificate schedules it.
+    /// Pin the compiled services, implementation and complete binding hash across
+    /// both activation orders and all stages of the Stock storage migration.
     #[test]
     fn lifecycle_supported_pairs_match_actual_catalog_and_both_activation_orders() {
+        use iroha_core::runtime::{catalog::MigrationStep, stock_replay::MIGRATION};
+        use iroha_data_model::runtime::STOCK_REPLAY_WIRE_IDS;
+
         pyo3::Python::initialize();
         let catalog = iroha_core::runtime::release_catalog().unwrap();
         let [time_then_ironwood, ironwood_then_time] = merged_selections_for_testing();
@@ -477,6 +480,88 @@ mod tests {
             assert!(crossed.selected_identity().is_err());
             selections.extend([registration, lifecycle, contract, both, all]);
         }
+        // Include every kernel composition in the same order as the catalog generator.
+        // Staging leaves all bindings unchanged. Cutover replaces the owners together,
+        // and retiring the source table leaves the new binding identity intact.
+        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+            Hash::new(b"SDK Stock lifecycle selection"),
+        ));
+        let migrate = |root: &RootSelectionV1| {
+            let mut selected = root.clone();
+            let mut cutover = None;
+            for (height, step) in [
+                (21, MigrationStep::Start),
+                (22, MigrationStep::CutOver),
+                (23, MigrationStep::Retire),
+            ] {
+                selected = catalog
+                    .migration_step(
+                        MIGRATION,
+                        step,
+                        &selected,
+                        &catalog.definitions,
+                        network,
+                        height,
+                        [0x73; 32],
+                    )
+                    .unwrap()
+                    .apply(&selected, &catalog.definitions)
+                    .unwrap()
+                    .selection;
+                let owners = lifecycle_binding_owners(&selected).unwrap();
+                let witness = witness_for_selection(selected.clone());
+                assert_eq!(witness.selected_identity().unwrap(), selected.id().unwrap());
+                if step == MigrationStep::Start {
+                    assert_eq!(pair(&selected), pair(root));
+                    assert!(owners.stock.is_none());
+                    continue;
+                }
+                let stock = owners.stock.unwrap();
+                assert_ne!(owners.lifecycle, stock);
+                if let Some(first) = cutover {
+                    assert_eq!(pair(&selected), first);
+                } else {
+                    cutover = Some(pair(&selected));
+                    for wire in STOCK_REPLAY_WIRE_IDS {
+                        let mut partial = witness_for_selection(selected.clone());
+                        partial
+                            .selection
+                            .bindings
+                            .retain(|binding| binding.wire_id != wire);
+                        assert!(lifecycle_binding_owners(&partial.selection).is_none());
+                        assert!(partial.selected_identity().is_err());
+                    }
+                    // Preserve both owners while swapping the two distinct Stock
+                    // interfaces. The complete binding hash must refuse it.
+                    let mut crossed = witness;
+                    let mut replay = crossed.selection.bindings.iter_mut().filter(|binding| {
+                        STOCK_REPLAY_WIRE_IDS.contains(&binding.wire_id.as_str())
+                    });
+                    let checkpoint = replay.next().unwrap();
+                    let settlement = replay.next().unwrap();
+                    assert_ne!(checkpoint.interface, settlement.interface);
+                    std::mem::swap(&mut checkpoint.interface, &mut settlement.interface);
+                    assert_eq!(lifecycle_binding_owners(&crossed.selection), Some(owners));
+                    assert!(crossed.selected_identity().is_err());
+                }
+            }
+            selected
+        };
+        let mut stock: Vec<_> = selections
+            .iter()
+            .filter(|selection| {
+                lifecycle_binding_owners(selection)
+                    .unwrap()
+                    .kernel
+                    .is_some()
+            })
+            .map(migrate)
+            .collect();
+        let spartan_kernel = [4, 5]
+            .map(|index| activate_for_testing("iroha.runtime.lifecycle.v1", &selections[index]));
+        stock.extend(spartan_kernel.iter().map(migrate));
+        selections.extend(stock);
+        selections.extend(spartan_kernel);
         assert_eq!(
             SUPPORTED_LIFECYCLE_PAIRS,
             selections.iter().map(pair).collect::<Vec<_>>()

@@ -48,15 +48,18 @@ class CrossImageInventoryTests(unittest.TestCase):
     def test_native_staging_reads_the_cargo_profile_output_directory(self):
         source = (ROOT / "Dockerfile").read_text()
         start = source.index("cargo_target_profile_dir=")
-        selection = source[start:source.index("set -- cargo ", start)]
+        selection = source[start:source.index("for bin in ${build_bins}", start)]
         for profile, directory in PROFILE_DIRECTORIES:
-            with self.subTest(profile=profile):
-                result = subprocess.run(
-                    ["sh", "-eu", "-c", selection + 'echo "$cargo_target_profile_dir"'],
-                    env={"PROFILE": profile}, text=True, capture_output=True,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), directory)
+            for config in ("single", "taira"):
+                with self.subTest(profile=profile, config=config):
+                    result = subprocess.run(
+                        ["sh", "-eu", "-c", selection + 'echo "$cargo_target_profile_dir"'],
+                        env={"PROFILE": profile, "CONFIG_PROFILE": config, "CARGOFLAGS": "",
+                             "FEATURES": "external-software-signer-bin"},
+                        text=True, capture_output=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), directory)
 
     @unittest.skipUnless(shutil.which("sh"), "requires sh")
     def test_cross_staging_reads_the_cargo_profile_output_directory(self):

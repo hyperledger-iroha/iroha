@@ -1705,6 +1705,10 @@
           {
             "path": "integration_tests/tests/native_game_sessions/stock.rs",
             "role": "test"
+          },
+          {
+            "path": "integration_tests/tests/taira_keyed_state_campaign/parliament/stock.rs",
+            "role": "test"
           }
         ]
       }

@@ -12,40 +12,37 @@ not present the local harness below as a public-network join procedure.
 
 ## Update an existing testnet
 
-**Keep the commissioned Taira network on its deployed release** until the
-[governed transition](../../../specs/account_id_commitment.md#92-owner-decision-and-taira)
-preserves its original genesis, elections, signatures and complete ledger.
-The [current candidate](../../../status.md) cannot restart that chain.
-A binary update assumes compatible retained state. Neither a fresh network
-nor a reset can qualify an upgrade.
-
-**Check history compatibility first.** The updater preserves the existing
-ledger, signing custody, genesis and committed catalog. The account ID cutover
-requires governed successor definitions, reconciled obligations and
-[independent replay on all four restored stores](../../../docs/source/sumeragi_pq_archive.md#check-the-handoff-and-the-four-restored-stores).
-The binary updater cannot perform this transition.
-
-If the checkout's validator launcher has changed, use
-`--retained-renderer /absolute/path/to/installed/taira_validator_unit.py`
-when previewing or applying an update. Supply the exact public source used
-to generate the installed units. Omit it during `--prepare-artifacts`. A
-binary update preserves the installed launcher and its recovery behavior.
-
-For a compatible candidate, [prepare the signed Linux release](../../../docs/source/taira_release.md)
-and run this from the `optimizations` checkout with a fresh output path under a
-private directory (mode 0700).
+The [Taira deployment decision](../../../specs/account_id_commitment.md#92-owner-decision-and-taira)
+allows this command to **start a new testnet** if all four validators confirm
+the same replay incompatibility.
 
 ```sh
-python3 scripts/taira_update.py --deploy \
-  --deployment /absolute/private/taira/deployment.json \
-  --prepared-result /absolute/private/build/result.json \
-  --output /absolute/private/taira/update-output
+make deploy-taira
 ```
 
-The updater stages and verifies [all nine executables](../../../docs/source/taira_release_transfer.md)
-before changing validator services. Replace `--deploy` with `--plan-only` and
-use a new file path to preview without SSH. See [update and recovery](../../../docs/source/taira_release.md#updating-an-initialized-testnet)
-for the first installation observation, pinning a preview or splitting staging and apply.
+The [controller](../../../docs/source/taira_release.md#deploy-taira) discovers the
+installation, builds the complete signed Linux release and generates the deployment,
+observation and transfer records. It verifies all nine executables and checks
+replay on private ledger copies before stopping validators. Repeating an
+installed release verifies it. Compatible releases retain the existing chain.
+
+The controller generates a signed `full_inrou` genesis for a new testnet,
+including a provisioned empty installation. On replacement it archives the
+original signed history for BPNG recovery. Existing payments and balances
+stay on the old network. Probe errors, missing history and mixed results
+stop deployment.
+
+To keep the original network, use the [lower-level updater](../../../docs/source/taira_release.md#lower-level-updater-and-recovery)
+with the same `--expected-signer` used for preparation. It stops before
+changing services if replay fails. Continuing that ledger across the account
+change requires a separately governed [handoff](../../../docs/source/taira_release.md#offline-handoff-for-the-original-network).
+
+If the checkout's validator launcher has changed, pass
+`--retained-renderer /absolute/path/to/installed/taira_validator_unit.py`
+when previewing or applying a lower-level update. Supply the exact public
+source used to generate the installed units. Omit it during
+`--prepare-artifacts`. A binary update preserves the installed launcher
+and its recovery behavior.
 
 ## Feature coverage on a fresh network
 
@@ -61,6 +58,9 @@ scope explicitly omits the guest workload.
   or matching keys under each peer's `torii/zk_prover/keys`. Attachment
   processing requires the adjacent `attachment_sanitizer` and working Linux
   `bwrap` isolation.
+- Public and rehearsal builds include proof-tag queries, operator-authenticated
+  profiling and Telegram alerts. Alerts require a telemetry profile that permits
+  developer outputs, a bot key and a chat ID in operator custody.
 - Configure the Connect relay, Bootle/Lantern broker and SoraFS signer with
   their own operator inputs. Installing the programs does not create service
   credentials, grant issuer authority or register storage providers. See

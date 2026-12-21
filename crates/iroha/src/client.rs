@@ -56,13 +56,6 @@ mod runtime_governance_client_auth;
 pub mod sccp;
 pub use nexus::Nexus;
 mod native_payment;
-mod native_worker;
-pub use native_worker::{
-    NativeWorkerCommand, NativeWorkerCommandDrain, NativeWorkerError, native_worker_command_scope,
-    run_native_worker,
-};
-mod payment_inbox;
-mod payment_return;
 mod state_rows;
 pub mod status;
 #[cfg(test)]
@@ -70,23 +63,25 @@ mod status_http_tests;
 pub(crate) mod subscriptions;
 mod taira_affine;
 mod taira_bfv;
+use iroha_payment::transaction_dispatch_error::{
+    self, SIGNED_TRANSACTION_HASH_HEADER, TRANSACTION_DISPATCH_OUTCOME_UNKNOWN_ENVELOPE_CODE,
+    TRANSACTION_DISPATCH_OUTCOME_UNKNOWN_REJECT_CODE, TRANSACTION_ENTRYPOINT_HASH_HEADER,
+    TRANSACTION_SUBMISSION_RESPONSE_MAX_BYTES, TransactionDispatchOutcomeUnknownIdentity,
+};
 pub use taira_bfv::TairaBfvExecution;
-mod transaction_dispatch_error;
 mod transaction_wait;
 mod validator_committee;
-mod verified_payment;
-pub use native_payment::{
+pub use iroha_payment::client::{
     FileNativePaymentFinality, MAX_NATIVE_PAYMENT_FINALITY_BYTES, NativePaymentError,
-    NativePaymentFinalityStorageError, NativePaymentObservationError, NativePaymentOperation,
-    NativePaymentRecovery, NativePaymentRequest, NativePaymentRunOptions, NativePaymentSession,
-    NativePaymentSettlement,
-};
-pub use payment_inbox::{PaymentCreditEntry, PaymentCreditStatus, PaymentInbox, PaymentInboxError};
-pub use payment_return::{
-    NativePaymentFullReturnRequest, NativePaymentPartialReturnLink,
-    NativePaymentPartialReturnRequest, NativePaymentReturnLink, NativePaymentReturnOperation,
-    NativePaymentReturnRecovery, NativePaymentReturnRequest, NativePaymentReturnSettlement,
-    VerifiedPaymentReturn,
+    NativePaymentFinalityStorageError, NativePaymentFullReturnRequest,
+    NativePaymentObservationError, NativePaymentOperation, NativePaymentPartialReturnLink,
+    NativePaymentPartialReturnRequest, NativePaymentRecovery, NativePaymentRequest,
+    NativePaymentReturnLink, NativePaymentReturnOperation, NativePaymentReturnRecovery,
+    NativePaymentReturnRequest, NativePaymentReturnSettlement, NativePaymentRunOptions,
+    NativePaymentSession, NativePaymentSettlement, NativeWorkerCommand, NativeWorkerCommandDrain,
+    NativeWorkerError, PaymentCreditEntry, PaymentCreditStatus, PaymentInbox, PaymentInboxError,
+    PaymentReceiptVerificationError, VerifiedPaymentReceipt, VerifiedPaymentReturn,
+    native_worker_command_scope, run_native_worker,
 };
 pub use private_settlement::{
     FilePrivateSettlementFinality, MAX_PRIVATE_SETTLEMENT_FINALITY_BYTES,
@@ -100,7 +95,6 @@ pub use private_settlement::{
     VerifiedPrivateSettlementReceipt, validate_private_settlement_committee_endpoints_v1,
 };
 pub use transaction_wait::TransactionFinalityFailure;
-pub use verified_payment::{PaymentReceiptVerificationError, VerifiedPaymentReceipt};
 #[cfg(test)]
 mod confirmation_poll_tests;
 #[cfg(test)]
@@ -142,7 +136,7 @@ pub use iroha_data_model::governance::types::MAX_PARLIAMENT_ATTEMPT_STATE_BYTES_
 #[cfg(test)]
 use iroha_data_model::query::error::QueryExecutionFail;
 use iroha_data_model::{
-    DATA_MODEL_VERSION, ValidationFail,
+    ValidationFail,
     account::{AccountAddress, MultisigPolicy},
     alias::AliasIndex,
     alias_setup::{
@@ -261,6 +255,22 @@ pub struct PrivateSettlementTestNetworkStateEvidenceResponseV1 {
     /// Exact public-map count vector.
     pub counts: PrivateSettlementTestNetworkStateCountsV1,
 }
+#[cfg(test)]
+use iroha_data_model::DATA_MODEL_VERSION;
+pub(crate) use iroha_payment::compatibility::DataModelCompatibility;
+#[cfg(test)]
+use iroha_payment::compatibility::{APPLICATION_JSON_UTF8, signed_transaction_schema_hash_hex};
+use iroha_payment::compatibility::{
+    CompatibilityRequirement, Incompatible, NODE_CAPABILITIES_RESPONSE_MAX_BYTES,
+    evaluate_node_compatibility,
+};
+pub use iroha_payment::compatibility::{
+    DataModelCompatibilityError, TransactionSchemaCompatibilityError,
+};
+use iroha_payment::query::status::{
+    PIPELINE_TRANSACTION_STATUS_RESPONSE_MAX_BYTES, tx_confirmation_status_from_pipeline_response,
+    validate_pipeline_status_absence, validate_pipeline_status_response,
+};
 use iroha_service_model::soranet::{AnonymityPolicy, RolloutPhase};
 #[cfg(test)]
 use iroha_torii_shared::PipelineTransactionDetailsResponse;
@@ -299,11 +309,7 @@ use norito::{
     to_bytes,
 };
 use sha2::{Digest as _, Sha256};
-use sorafs_manifest::{
-    alias_cache::{decode_alias_proof_untrusted_signers, unix_now_secs},
-    pdp::PdpCommitmentV1,
-    repair::RepairTicketId,
-};
+use sorafs_manifest::{pdp::PdpCommitmentV1, repair::RepairTicketId};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::{self, Write as _},
@@ -319,19 +325,9 @@ use std::{
 use thiserror::Error;
 use url::Url;
 const APPLICATION_JSON: &str = "application/json";
-const APPLICATION_JSON_UTF8: &str = "application/json; charset=utf-8";
-const PIPELINE_TRANSACTION_STATUS_RESPONSE_MAX_BYTES: usize = 64 * 1024;
-const NODE_CAPABILITIES_RESPONSE_MAX_BYTES: usize = 256 * 1024;
 const SORACLOUD_STATUS_RESPONSE_MAX_BYTES: usize = 8 * 1024 * 1024;
-const TRANSACTION_SUBMISSION_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const ACCOUNT_ONBOARDING_CURRENT_STATE_RESPONSE_MAX_BYTES: usize =
     iroha_torii_shared::ACCOUNT_ONBOARDING_CURRENT_STATE_RESPONSE_MAX_BYTES;
-const TRANSACTION_ENTRYPOINT_HASH_HEADER: &str = "x-iroha-entrypoint-hash";
-const SIGNED_TRANSACTION_HASH_HEADER: &str = "x-iroha-signed-transaction-hash";
-const TRANSACTION_DISPATCH_OUTCOME_UNKNOWN_REJECT_CODE: &str =
-    "transaction_dispatch_outcome_unknown";
-const TRANSACTION_DISPATCH_OUTCOME_UNKNOWN_ENVELOPE_CODE: &str =
-    "transaction_dispatch_outcome_unknown";
 const FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const FEE_QUOTE_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const PRIVACY_CAPABILITIES_RESPONSE_MAX_BYTES: usize = 256 * 1024;
@@ -347,7 +343,7 @@ const CONTRACT_CODE_ARTIFACT_BASE64_MAX_BYTES: usize =
 const CONTRACT_CODE_ARTIFACT_RESPONSE_MAX_BYTES: usize =
     CONTRACT_CODE_ARTIFACT_BASE64_MAX_BYTES + 1024;
 const ZK_VK_DRAFT_MAX_TRANSACTION_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
-const ACCEPT_NORITO_PREFERRED: &str = "application/x-norito, application/json;q=0.8";
+use iroha_payment::media::ACCEPT_NORITO_PREFERRED;
 const ACCEPT_JSON_PREFERRED: &str = "application/json, application/x-norito;q=0.8";
 /// Required lifetime for native `SoraFS` moderation transactions.
 pub const SORAFS_MODERATION_TRANSACTION_TTL: Duration = Duration::from_mins(5);
@@ -3615,8 +3611,11 @@ pub struct MultisigResponse {
     pub signing_message_b64: Option<String>,
 }
 const DEFAULT_MAX_QUEUED_DURATION: Duration = Duration::from_secs(60);
+#[cfg(test)]
 const HEADER_SORA_PROOF: &str = "sora-proof";
+#[cfg(test)]
 const HEADER_SORA_NAME: &str = "sora-name";
+#[cfg(test)]
 const HEADER_SORA_PROOF_STATUS: &str = "sora-proof-status";
 /// `Result` with [`QueryError`] as an error
 pub type QueryResult<T> = core::result::Result<T, QueryError>;
@@ -6377,89 +6376,6 @@ fn require_exact_lower_hex32_literal(literal: &str, context: &str) -> Result<Str
     }
     Ok(literal.to_owned())
 }
-fn parse_optional_string(value: Option<&JsonValue>, context: &str) -> Result<Option<String>> {
-    match value {
-        Some(JsonValue::String(text)) => Ok(Some(text.to_owned())),
-        Some(JsonValue::Null) | None => Ok(None),
-        Some(other) => Err(eyre!(
-            "{context} must be a string when present (got {other:?})"
-        )),
-    }
-}
-fn signed_transaction_schema_hash_hex() -> String {
-    hex::encode(norito::schema::identity::frame_hash::<SignedTransaction>())
-}
-fn parse_signed_transaction_schema_hash_hex(
-    capabilities: &JsonValue,
-) -> core::result::Result<String, TransactionSchemaCompatibilityError> {
-    let expected = signed_transaction_schema_hash_hex();
-    let field = "node capabilities signed_transaction_schema_hash_hex";
-    let advertised = match parse_optional_string(
-        capabilities.get("signed_transaction_schema_hash_hex"),
-        field,
-    ) {
-        Ok(Some(value)) => value,
-        Ok(None) => {
-            return Err(TransactionSchemaCompatibilityError::Missing { expected });
-        }
-        Err(err) => {
-            return Err(TransactionSchemaCompatibilityError::Invalid {
-                expected,
-                actual: None,
-                details: err.to_string(),
-            });
-        }
-    };
-    if advertised.len() != 32 {
-        return Err(TransactionSchemaCompatibilityError::Invalid {
-            expected,
-            actual: Some(advertised),
-            details: "signed_transaction_schema_hash_hex must be 32 lowercase hex chars"
-                .to_string(),
-        });
-    }
-    if !advertised.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(TransactionSchemaCompatibilityError::Invalid {
-            expected,
-            actual: Some(advertised),
-            details: "signed_transaction_schema_hash_hex must contain only hex digits".to_string(),
-        });
-    }
-    if advertised.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        return Err(TransactionSchemaCompatibilityError::Invalid {
-            expected,
-            actual: Some(advertised),
-            details: "signed_transaction_schema_hash_hex must be lowercase hex".to_string(),
-        });
-    }
-    if advertised == expected {
-        Ok(advertised)
-    } else {
-        Err(TransactionSchemaCompatibilityError::Mismatch {
-            expected,
-            actual: advertised,
-        })
-    }
-}
-fn parse_optional_u64(value: Option<&JsonValue>, context: &str) -> Result<Option<u64>> {
-    match value {
-        Some(JsonValue::Null) | None => Ok(None),
-        Some(other) => parse_u64(other, context).map(Some),
-    }
-}
-fn parse_u64(value: &JsonValue, context: &str) -> Result<u64> {
-    match value {
-        JsonValue::Number(number) => number
-            .as_u64()
-            .ok_or_else(|| eyre!("{context} must be a non-negative integer")),
-        JsonValue::String(text) => text
-            .parse::<u64>()
-            .wrap_err_with(|| format!("{context} must be a non-negative integer string")),
-        other => Err(eyre!(
-            "{context} must be a non-negative integer (got {other:?})"
-        )),
-    }
-}
 fn parse_manifest(value: &JsonValue, context: &str) -> Result<AssetPermissionManifest> {
     norito::json::from_value(value.clone())
         .wrap_err_with(|| format!("{context} must be a valid AssetPermissionManifest"))
@@ -6594,64 +6510,6 @@ impl SorafsReserveCommandRoute {
         }
     }
 }
-/// Errors raised when the Torii node's data model version is incompatible.
-#[derive(Debug, Error, Clone)]
-pub enum DataModelCompatibilityError {
-    /// Node capabilities did not include `data_model_version`.
-    #[error("Torii node did not advertise data_model_version; expected {expected}")]
-    Missing {
-        /// The client data model version.
-        expected: u32,
-    },
-    /// Node data model version does not match the client's.
-    #[error("Torii node data_model_version {actual} does not match client version {expected}")]
-    Mismatch {
-        /// The client data model version.
-        expected: u32,
-        /// The node data model version.
-        actual: u32,
-    },
-    /// Node data model version payload could not be parsed.
-    #[error("Torii node data_model_version is invalid ({details}); expected {expected}")]
-    Invalid {
-        /// The client data model version.
-        expected: u32,
-        /// Details about the invalid payload.
-        details: String,
-    },
-}
-/// Errors raised when the Torii node's signed-transaction schema hash is incompatible.
-#[derive(Debug, Error, Clone)]
-pub enum TransactionSchemaCompatibilityError {
-    /// Node capabilities did not include `signed_transaction_schema_hash_hex`.
-    #[error("Torii node did not advertise signed_transaction_schema_hash_hex; expected {expected}")]
-    Missing {
-        /// The client `SignedTransaction` schema hash.
-        expected: String,
-    },
-    /// Node signed transaction schema hash does not match the client's.
-    #[error(
-        "Torii node signed_transaction_schema_hash_hex {actual} does not match client schema {expected}"
-    )]
-    Mismatch {
-        /// The client `SignedTransaction` schema hash.
-        expected: String,
-        /// The node `SignedTransaction` schema hash.
-        actual: String,
-    },
-    /// Node signed transaction schema hash payload could not be parsed.
-    #[error(
-        "Torii node signed_transaction_schema_hash_hex is invalid ({details}); expected {expected}"
-    )]
-    Invalid {
-        /// The client `SignedTransaction` schema hash.
-        expected: String,
-        /// The node-advertised value when present.
-        actual: Option<String>,
-        /// Details about the invalid payload.
-        details: String,
-    },
-}
 /// Transient failure while fetching the node capability document.
 ///
 /// This error is shared by callers waiting on the same context-local probe. It
@@ -6693,19 +6551,6 @@ impl CapabilityProbeError {
     pub fn is_timeout(&self) -> bool {
         self.timed_out
     }
-}
-
-/// Cached compatibility state for the Torii node.
-#[derive(Debug, Clone)]
-pub(crate) enum DataModelCompatibility {
-    /// Compatibility check has not been performed yet.
-    Unchecked,
-    /// Node data model version and signed transaction schema hash both match the client.
-    SubmitCompatible,
-    /// Node data model version is incompatible.
-    Incompatible(DataModelCompatibilityError),
-    /// Node signed transaction schema hash is incompatible for submissions.
-    SchemaIncompatible(TransactionSchemaCompatibilityError),
 }
 
 pub(crate) struct CompatibilityProbeCoordinator {
@@ -6770,59 +6615,6 @@ impl CompatibilityProbeCoordinator {
     }
 }
 
-#[derive(Clone, Copy)]
-enum CompatibilityRequirement {
-    DataModel,
-    Submission,
-}
-
-fn evaluate_node_compatibility(capabilities: &norito::json::Value) -> DataModelCompatibility {
-    let version = match parse_optional_u64(
-        capabilities.get("data_model_version"),
-        "node capabilities data_model_version",
-    ) {
-        Ok(None) => {
-            return DataModelCompatibility::Incompatible(DataModelCompatibilityError::Missing {
-                expected: DATA_MODEL_VERSION,
-            });
-        }
-        Ok(Some(raw)) => match u32::try_from(raw) {
-            Ok(value) if value > 0 => value,
-            Ok(_) => {
-                return DataModelCompatibility::Incompatible(
-                    DataModelCompatibilityError::Invalid {
-                        expected: DATA_MODEL_VERSION,
-                        details: "data_model_version must be >= 1".to_owned(),
-                    },
-                );
-            }
-            Err(_) => {
-                return DataModelCompatibility::Incompatible(
-                    DataModelCompatibilityError::Invalid {
-                        expected: DATA_MODEL_VERSION,
-                        details: format!("data_model_version {raw} is out of range"),
-                    },
-                );
-            }
-        },
-        Err(error) => {
-            return DataModelCompatibility::Incompatible(DataModelCompatibilityError::Invalid {
-                expected: DATA_MODEL_VERSION,
-                details: error.to_string(),
-            });
-        }
-    };
-    if version != DATA_MODEL_VERSION {
-        return DataModelCompatibility::Incompatible(DataModelCompatibilityError::Mismatch {
-            expected: DATA_MODEL_VERSION,
-            actual: version,
-        });
-    }
-    match parse_signed_transaction_schema_hash_hex(capabilities) {
-        Ok(_) => DataModelCompatibility::SubmitCompatible,
-        Err(error) => DataModelCompatibility::SchemaIncompatible(error),
-    }
-}
 /// Closed evidence kinds exposed as DATA by the first-release audit API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SumeragiEvidenceKind {
@@ -7194,35 +6986,7 @@ fn validate_sumeragi_evidence_page(
     }
     Ok(())
 }
-fn exact_single_response_header_value<'a>(
-    response: &'a Response<Vec<u8>>,
-    name: &'static str,
-) -> Result<&'a ::http::HeaderValue> {
-    let mut values = response.headers().get_all(name).iter();
-    let value = values
-        .next()
-        .ok_or_else(|| eyre!("response omitted `{name}`"))?;
-    if values.next().is_some() {
-        return Err(eyre!("response duplicated `{name}`"));
-    }
-    Ok(value)
-}
-
-fn exact_single_response_header<'a>(
-    response: &'a Response<Vec<u8>>,
-    name: &'static str,
-) -> Result<&'a str> {
-    exact_single_response_header_value(response, name)?
-        .to_str()
-        .wrap_err_with(|| format!("response `{name}` is not canonical ASCII"))
-}
-
-fn exact_single_response_header_bytes<'a>(
-    response: &'a Response<Vec<u8>>,
-    name: &'static str,
-) -> Result<&'a [u8]> {
-    Ok(exact_single_response_header_value(response, name)?.as_bytes())
-}
+use iroha_payment::media::{exact_single_response_header, exact_single_response_header_bytes};
 
 fn reject_explicit_null_fee_sponsor_program_optionals(body: &[u8]) -> Result<()> {
     let value: JsonValue = norito::json::from_slice(body)
@@ -7240,34 +7004,6 @@ fn reject_explicit_null_fee_sponsor_program_optionals(body: &[u8]) -> Result<()>
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TransactionDispatchOutcomeUnknownIdentity {
-    entrypoint_hash: HashOf<TransactionEntrypoint>,
-    signed_transaction_hash: HashOf<SignedTransaction>,
-}
-impl TransactionDispatchOutcomeUnknownIdentity {
-    fn for_transaction(transaction: &SignedTransaction) -> Self {
-        Self {
-            entrypoint_hash: transaction.hash_as_entrypoint(),
-            signed_transaction_hash: transaction.hash(),
-        }
-    }
-
-    fn for_prepared_payload(payload: &PreparedTransactionPayload) -> Result<Self> {
-        let transaction = SignedTransaction::decode_all_versioned(payload.as_bytes())
-            .wrap_err("prepared transaction payload is not a versioned SignedTransaction")?;
-        // decode_all_versioned already validates the exact fallible canonical wire.
-        transaction.try_hash_as_entrypoint().map_err(|error| {
-            iroha_data_model::transaction::signed::EncodeRefusal::classify(&error)
-        })?;
-        if transaction.hash() != payload.hash() {
-            return Err(eyre!(
-                "prepared transaction payload bytes and hash are not canonical"
-            ));
-        }
-        Ok(Self::for_transaction(&transaction))
-    }
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TransactionDispatchOutcomeUnknownContext {
     identity: TransactionDispatchOutcomeUnknownIdentity,
@@ -7385,7 +7121,7 @@ impl TransactionResponseHandler {
                     return Ok(
                         TransactionSubmissionDisposition::TransactionDispatchOutcomeUnknown(
                             TransactionDispatchOutcomeUnknownContext::with_diagnostic(
-                                expected.clone(),
+                                *expected,
                                 format!(
                                     "Torii claimed transaction dispatch outcome-unknown with invalid evidence: {reason}"
                                 ),
@@ -7529,113 +7265,13 @@ impl Client {
             || (media_type_lower.starts_with("application/") && media_type_lower.ends_with("+json"))
     }
     fn is_exact_json_content_type(content_type: &str) -> bool {
-        Self::is_exact_json_content_type_bytes(content_type.as_bytes())
+        iroha_payment::media::is_exact_json_content_type(content_type)
     }
     fn is_exact_json_content_type_bytes(bytes: &[u8]) -> bool {
-        fn skip_ows(bytes: &[u8], index: &mut usize) {
-            while bytes
-                .get(*index)
-                .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-            {
-                *index += 1;
-            }
-        }
-        fn is_token(byte: u8) -> bool {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        }
-        fn is_quoted_text(byte: u8) -> bool {
-            byte == b'\t' || matches!(byte, 0x20..=0x21 | 0x23..=0x5b | 0x5d..=0x7e | 0x80..=0xff)
-        }
-        fn is_quoted_pair(byte: u8) -> bool {
-            byte == b'\t' || matches!(byte, 0x20..=0x7e | 0x80..=0xff)
-        }
-
-        if bytes.contains(&b',') {
-            return false;
-        }
-        let mut index = 0;
-        skip_ows(bytes, &mut index);
-        let expected = APPLICATION_JSON.as_bytes();
-        let Some(media_type) = bytes.get(index..index.saturating_add(expected.len())) else {
-            return false;
-        };
-        if !media_type.eq_ignore_ascii_case(expected) {
-            return false;
-        }
-        index += expected.len();
-        skip_ows(bytes, &mut index);
-        while index < bytes.len() {
-            if bytes[index] != b';' {
-                return false;
-            }
-            index += 1;
-            skip_ows(bytes, &mut index);
-            let name_start = index;
-            while bytes.get(index).is_some_and(|byte| is_token(*byte)) {
-                index += 1;
-            }
-            if index == name_start || bytes.get(index) != Some(&b'=') {
-                return false;
-            }
-            index += 1;
-            match bytes.get(index) {
-                Some(b'"') => {
-                    index += 1;
-                    let mut closed = false;
-                    while let Some(&byte) = bytes.get(index) {
-                        if byte == b'"' {
-                            index += 1;
-                            closed = true;
-                            break;
-                        }
-                        if byte == b'\\' {
-                            index += 1;
-                            if !bytes.get(index).is_some_and(|byte| is_quoted_pair(*byte)) {
-                                return false;
-                            }
-                        } else if !is_quoted_text(byte) {
-                            return false;
-                        }
-                        index += 1;
-                    }
-                    if !closed {
-                        return false;
-                    }
-                }
-                Some(&byte) if is_token(byte) => {
-                    while bytes.get(index).is_some_and(|byte| is_token(*byte)) {
-                        index += 1;
-                    }
-                }
-                _ => return false,
-            }
-            skip_ows(bytes, &mut index);
-        }
-        true
+        iroha_payment::media::is_exact_json_content_type_bytes(bytes)
     }
     fn is_norito_content_type(content_type: &str) -> bool {
-        content_type
-            .split(';')
-            .next()
-            .map(str::trim)
-            .is_some_and(|media_type| media_type.eq_ignore_ascii_case(APPLICATION_NORITO))
+        iroha_payment::media::is_norito_content_type(content_type)
     }
     fn parse_typed_json_ok_response<T>(
         response: &Response<Vec<u8>>,
@@ -12537,6 +12173,13 @@ mod evidence_http_tests {
             let (result, _) = captured_pipeline_status(0x23, response, true);
             let error = result.expect_err("Applied requires a positive block height");
             assert!(error.to_string().contains("block height"), "{error:#}");
+            assert!(matches!(
+                error.downcast_ref::<crate::Error>(),
+                Some(crate::Error::ResponseBinding {
+                    operation: "pipeline.transaction_status",
+                    field: "status.block_height",
+                })
+            ));
         }
     }
     #[test]
@@ -13996,27 +13639,10 @@ impl From<ResponseReport> for eyre::Report {
         report.0
     }
 }
-/// Transaction pipeline/confirmation status resolved from Torii.
-#[derive(Debug, Clone, PartialEq, Eq, JsonSerialize)]
-#[norito(tag = "kind", content = "content")]
-pub enum TxConfirmationStatus {
-    /// Transaction is still queued locally.
-    Queued,
-    /// Transaction was approved for a block, optionally with the block height.
-    Approved(Option<NonZeroU64>),
-    /// Transaction reached Kura persistence.
-    Committed,
-    /// Transaction was applied successfully.
-    Applied,
-    /// Transaction was rejected, optionally with a structured rejection reason.
-    Rejected(Option<TransactionRejectionReason>),
-    /// Transaction expired before execution.
-    Expired,
-}
-/// Default timeout used by the explicit transaction-wait helper.
-pub const DEFAULT_TRANSACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Default poll interval used by the explicit transaction-wait helper.
-pub const DEFAULT_TRANSACTION_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub use iroha_payment::client::{
+    DEFAULT_TRANSACTION_WAIT_POLL_INTERVAL, DEFAULT_TRANSACTION_WAIT_TIMEOUT,
+};
+pub use iroha_payment::query::status::TxConfirmationStatus;
 /// Timing options for a state-resolved `Applied` wait; the called method selects its scope.
 #[derive(Debug, Clone, Copy)]
 pub struct TransactionWaitOptions {
@@ -14231,7 +13857,7 @@ fn transaction_dispatch_outcome_unknown_ambiguity_report(
         cause = cause.wrap_err(diagnostic.clone());
     }
     TransactionDispatchOutcomeUnknownError {
-        identity: context.identity.clone(),
+        identity: context.identity,
         cause,
     }
     .into()
@@ -14316,9 +13942,9 @@ fn transaction_post_dispatch_disposition(
     Ok(
         TransactionSubmissionDisposition::TransactionDispatchOutcomeUnknown(
             TransactionDispatchOutcomeUnknownContext::with_diagnostic(
-                identity.clone(),
+                *identity,
                 format!(
-                    "transaction transaction transport became indeterminate during or after dispatch: {error:#}"
+                    "transaction transport became indeterminate during or after dispatch: {error:#}"
                 ),
             ),
         ),
@@ -14416,58 +14042,7 @@ pub struct Client {
     /// Default response wire-format preference for negotiated Torii endpoints.
     pub(crate) wire_format_preference: WireFormatPreference,
 }
-/// Failure to bind an immutable authority context to a client configuration.
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
-pub enum AuthorityContextError {
-    /// A default HTTP header name is not syntactically valid.
-    #[error("client configuration contains an invalid HTTP header name")]
-    InvalidHeaderName,
-    /// A default HTTP header value is not syntactically valid.
-    #[error("client configuration contains an invalid value for HTTP header `{name}`")]
-    InvalidHeaderValue {
-        /// Validated header name; values are never included in diagnostics.
-        name: String,
-    },
-    /// Case-equivalent header names would create ambiguous HTTP credentials.
-    #[error("client configuration repeats HTTP header `{name}`")]
-    DuplicateHeader {
-        /// Canonical lowercase header name.
-        name: String,
-    },
-    /// Zero is not a valid address-formatting discriminant.
-    #[error("account address discriminant must be nonzero")]
-    InvalidAddressDiscriminant,
-    /// Torii endpoints must use HTTP or HTTPS.
-    #[error("Torii endpoint scheme `{scheme}` is not supported")]
-    UnsupportedEndpointScheme {
-        /// Rejected URL scheme.
-        scheme: String,
-    },
-    /// The Torii endpoint omitted its network host.
-    #[error("Torii endpoint must include a host")]
-    MissingEndpointHost,
-    /// User information in a URL could escape the SDK's explicit authentication boundary.
-    #[error("Torii endpoint must not contain embedded credentials")]
-    EmbeddedEndpointCredentials,
-    /// Query and fragment components do not belong in a reusable API base URL.
-    #[error("Torii endpoint must not contain a query or fragment")]
-    EndpointHasQueryOrFragment,
-    /// The selected local HTTP transport policy rejects this endpoint.
-    #[error(
-        "direct_loopback HTTP policy requires cleartext localhost, 127/8, or ::1 without URL credentials or fragments"
-    )]
-    DirectLoopbackEndpoint,
-    /// The configured signing key must control the configured account.
-    #[error("account authority does not match the configured signing key")]
-    AccountSigningKeyMismatch,
-    /// A multisignature account context must be bound by one of its members.
-    #[error("configured signing key is not a member of the account multisignature policy")]
-    AccountSigningKeyNotMultisigMember,
-    /// The configured multisig policy is missing for a multisig account, present for a
-    /// single-key account, or does not bind the account.
-    #[error("configured multisignature policy does not bind the account authority")]
-    AccountMultisigPolicyMismatch,
-}
+pub use iroha_payment::client::AuthorityContextError;
 
 /// Local signing capability of an immutable account context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15221,67 +14796,17 @@ impl Client {
         Ok(headers)
     }
     fn enforce_alias_policy(&self, response: &Response<Vec<u8>>) -> Result<()> {
-        if response.status() != StatusCode::OK {
-            return Ok(());
-        }
-        let headers = response.headers();
-        let proof_header = match headers.get(HEADER_SORA_PROOF) {
-            Some(value) => value,
-            None => return Ok(()),
-        };
-        let proof_b64 = proof_header
-            .to_str()
-            .wrap_err("Sora-Proof header must contain valid ASCII")?;
-        let proof_bytes = base64::engine::general_purpose::STANDARD
-            .decode(proof_b64.as_bytes())
-            .wrap_err("failed to decode Sora-Proof header as base64")?;
-        let bundle = decode_alias_proof_untrusted_signers(&proof_bytes)
-            .wrap_err("invalid alias proof bundle in Sora-Proof header")?;
-        let evaluation = self.alias_cache_policy.evaluate(&bundle, unix_now_secs());
-        if evaluation.state.is_servable() {
-            return Ok(());
-        }
-        let alias_label = headers
-            .get(HEADER_SORA_NAME)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("<unknown>");
-        let status_header = headers
-            .get(HEADER_SORA_PROOF_STATUS)
-            .and_then(|value| value.to_str().ok());
-        let status_label = evaluation.status_label();
-        let status_hint = status_header
-            .map(|hdr| format!("; header reported {hdr}"))
-            .unwrap_or_default();
-        Err(eyre!(
-            "alias proof for `{alias_label}` rejected: state {status_label}{status_hint} (age {} seconds)",
-            evaluation.age.as_secs()
-        ))
+        iroha_payment::media::enforce_alias_policy(response, &self.alias_cache_policy)
     }
     fn cached_compatibility_result(
         &self,
         requirement: CompatibilityRequirement,
     ) -> Option<Result<()>> {
-        let outcome = self
-            .data_model_compatibility
+        self.data_model_compatibility
             .lock()
             .expect("data model compatibility lock")
-            .clone();
-        match (requirement, outcome) {
-            (_, DataModelCompatibility::Unchecked) => None,
-            (
-                CompatibilityRequirement::DataModel,
-                DataModelCompatibility::SubmitCompatible
-                | DataModelCompatibility::SchemaIncompatible(_),
-            )
-            | (CompatibilityRequirement::Submission, DataModelCompatibility::SubmitCompatible) => {
-                Some(Ok(()))
-            }
-            (_, DataModelCompatibility::Incompatible(error)) => Some(Err(error.into())),
-            (
-                CompatibilityRequirement::Submission,
-                DataModelCompatibility::SchemaIncompatible(error),
-            ) => Some(Err(error.into())),
-        }
+            .check(requirement)
+            .map(|result| result.map_err(Incompatible::into_report))
     }
 
     fn completed_compatibility_result(
@@ -15497,28 +15022,6 @@ impl AccountClient {
             .map_err(SdkError::from)
     }
 
-    fn ensure_transaction_signing_domain(
-        &self,
-        payload: &TransactionPayload,
-    ) -> core::result::Result<(), TransactionSigningError> {
-        let client = self.client();
-        let expected_domain =
-            iroha_data_model::transaction::TransactionDomain::Network(client.network_id);
-        if payload.domain != expected_domain {
-            return Err(TransactionSigningError::NetworkMismatch {
-                expected: client.network_id,
-                actual: payload.domain,
-            });
-        }
-        if payload.authority != client.account {
-            return Err(TransactionSigningError::AuthorityMismatch {
-                expected: client.account.clone(),
-                actual: payload.authority.clone(),
-            });
-        }
-        Ok(())
-    }
-
     /// Sign one exact transaction payload with this immutable account context.
     ///
     /// Proof attachments are retained because they are part of the consumed
@@ -15535,35 +15038,13 @@ impl AccountClient {
     ) -> crate::Result<SignedTransaction> {
         self.ensure_direct_signing_capability()
             .map_err(SdkError::from)?;
-        self.ensure_transaction_signing_domain(&payload)
-            .map_err(SdkError::from)?;
         let client = self.client();
-        // The context key must be the authority's single key
-        // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
-        // section 6.2).
-        if let Err(error) = payload
-            .authority
-            .bind_signer_key(client.key_pair.public_key())
-        {
-            let not_direct = || TransactionSigningError::AuthorityNotDirect {
-                authority: payload.authority.clone(),
-            };
-            if let iroha_data_model::account::SignerKeyError::NotSingleKey(_) = error {
-                return Err(not_direct().into());
-            }
-            // An ID does not yield its key: name the authority the key does
-            // not commit to.
-            return Err(TransactionSigningError::KeyMismatch {
-                expected: payload.authority.clone(),
-                actual: client.key_pair.public_key().clone(),
-            }
-            .into());
-        }
-        TransactionBuilder::from_payload(payload)
-            .map_err(|source| TransactionSigningError::InvalidPayload { source })?
-            .try_sign(client.key_pair.private_key())
-            .map_err(|source| TransactionSigningError::Signature { source })
-            .map_err(SdkError::from)
+        iroha_payment::client::sign::sign_transaction(
+            client.network_id,
+            &client.account,
+            &client.key_pair,
+            payload,
+        )
     }
 
     fn ensure_fee_quote_domain(&self, payload: &TransactionPayload) -> Result<()> {
@@ -16149,7 +15630,7 @@ impl AccountClient {
         payload: &PreparedTransactionPayload,
     ) -> Result<HashOf<SignedTransaction>> {
         let send = self
-            .dispatch_prepared_transaction_payload(payload)
+            .dispatch_prepared_transaction_payload(payload, None)
             .await
             .map_err(|(_, report)| report)?;
         match send.await {
@@ -16172,6 +15653,7 @@ impl AccountClient {
     pub(crate) async fn dispatch_prepared_transaction_payload(
         &self,
         payload: &PreparedTransactionPayload,
+        journal: Option<&crate::workflow::TransactionIdentityV1>,
     ) -> Result<
         impl std::future::Future<Output = PreparedDispatch> + Send + use<>,
         (PreflightFailure, eyre::Report),
@@ -16198,22 +15680,39 @@ impl AccountClient {
                 report,
             ));
         }
-        let expected = TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(payload)
-            .map_err(|report| {
-                let local =
-                    report.chain().any(|cause| {
-                        cause.downcast_ref::<iroha_version::error::Error>()
-                        .is_some_and(iroha_version::error::Error::is_local_resource_refusal)
-                    || cause.downcast_ref::<iroha_data_model::transaction::signed::EncodeRefusal>()
+        let expected = TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(
+            payload.as_bytes(),
+            payload.hash(),
+        )
+        .map_err(|report| {
+            let local = report.chain().any(|cause| {
+                cause
+                    .downcast_ref::<iroha_version::error::Error>()
+                    .is_some_and(iroha_version::error::Error::is_local_resource_refusal)
+                    || cause
+                        .downcast_ref::<iroha_data_model::transaction::signed::EncodeRefusal>()
                         .is_some_and(|refusal| refusal.is_local())
-                    });
-                let cause = if local {
-                    PreflightFailure::LocalResourceRefusal
-                } else {
-                    PreflightFailure::NonCanonicalPayload
-                };
-                (cause, report)
-            })?;
+            });
+            let cause = if local {
+                PreflightFailure::LocalResourceRefusal
+            } else {
+                PreflightFailure::NonCanonicalPayload
+            };
+            (cause, report)
+        })?;
+        // Compare both original byte arrays. Converting a journal digest to a typed
+        // hash alone can normalize its marker bit and hide a changed identity.
+        if let Some(identity) = journal
+            && (identity.signed_transaction_hash
+                != *Hash::from(expected.signed_transaction_hash).as_ref()
+                || identity.entrypoint_hash != *Hash::from(expected.entrypoint_hash).as_ref())
+        {
+            return Err((
+                PreflightFailure::NonCanonicalPayload,
+                eyre!("workflow identity differs from the signed transaction"),
+            ));
+        }
+        let alias_policy = client.alias_cache_policy.clone();
         let hash = payload.hash();
         let request = match client.prepare_transaction_payload_request(payload).build() {
             Ok(request) => request,
@@ -16223,7 +15722,10 @@ impl AccountClient {
         };
         Ok(async move {
             tracing::trace!(%hash, "Submitting prepared transaction payload");
-            let response = match request.send().await {
+            let response = match request.send().await.and_then(|response| {
+                iroha_payment::media::enforce_alias_policy(&response, &alias_policy)?;
+                Ok(response)
+            }) {
                 Ok(response) => response,
                 Err(error) => {
                     // The request left the client: a transport failure never proves non-admission.
@@ -16687,31 +16189,7 @@ impl Client {
                 Ok(Some(payload))
             }
             StatusCode::NOT_FOUND => {
-                let content_type = exact_single_response_header(resp, "content-type")
-                    .wrap_err("invalid pipeline status absence Content-Type")?;
-                if !Self::is_exact_json_content_type(content_type) {
-                    return Err(eyre!("pipeline status absence requires application/json"));
-                }
-                if resp.body().len()
-                    > iroha_torii_shared::PIPELINE_TRANSACTION_STATUS_NOT_FOUND_MAX_BYTES
-                {
-                    return Err(eyre!("pipeline status absence exceeds its bound"));
-                }
-                let envelope: iroha_torii_shared::ErrorEnvelope =
-                    norito::json::from_slice(resp.body())
-                        .wrap_err("failed to decode pipeline status absence ErrorEnvelope")?;
-                if envelope.code() != iroha_torii_shared::PIPELINE_TRANSACTION_STATUS_NOT_FOUND_CODE
-                    || !envelope
-                        .details
-                        .as_ref()
-                        .and_then(|details| details.pipeline_transaction_status_not_found.as_ref())
-                        .is_some_and(|absence| absence.matches(&hash, scope.unwrap_or("global")))
-                {
-                    return Err(eyre!(
-                        "pipeline status HTTP 404 code `{}` does not establish absence for the exact requested hash and scope",
-                        envelope.code()
-                    ));
-                }
+                validate_pipeline_status_absence(resp, hash, scope.unwrap_or("global"))?;
                 Ok(None)
             }
             StatusCode::TOO_MANY_REQUESTS => Err(transaction_wait::backpressure_response(resp)),
@@ -21602,15 +21080,7 @@ impl Client {
 
     fn decode_node_capabilities_response(resp: &Response<Vec<u8>>) -> Result<norito::json::Value> {
         Self::ensure_response_status(resp, StatusCode::OK, "Failed to get node capabilities", " ")?;
-        let content_type = exact_single_response_header(resp, "content-type")?;
-        if !content_type.eq_ignore_ascii_case(APPLICATION_JSON)
-            && !content_type.eq_ignore_ascii_case(APPLICATION_JSON_UTF8)
-        {
-            return Err(eyre!(
-                "node capabilities response must contain canonical JSON; received `{content_type}`"
-            ));
-        }
-        norito::json::from_slice(resp.body()).wrap_err("failed to decode node capabilities JSON")
+        iroha_payment::compatibility::decode_capabilities_body(resp)
     }
     /// GET `/v1/privacy/capabilities`.
     ///
@@ -22307,85 +21777,6 @@ pub(crate) fn profiled_rejection_from_transaction_details(
             eyre!("transaction-details response contains a successful transaction result")
         })
 }
-fn tx_confirmation_status_from_pipeline_response(
-    payload: &PipelineTransactionStatusResponse,
-) -> Option<TxConfirmationStatus> {
-    tx_confirmation_status_from_kind(
-        &payload.status.kind,
-        None,
-        payload.status.block_height.and_then(NonZeroU64::new),
-    )
-}
-fn tx_confirmation_status_from_kind(
-    kind: &str,
-    rejection: Option<TransactionRejectionReason>,
-    block_height: Option<NonZeroU64>,
-) -> Option<TxConfirmationStatus> {
-    match kind {
-        "Queued" => Some(TxConfirmationStatus::Queued),
-        "Approved" => Some(TxConfirmationStatus::Approved(block_height)),
-        "Committed" => Some(TxConfirmationStatus::Committed),
-        "Applied" => Some(TxConfirmationStatus::Applied),
-        "Rejected" => Some(TxConfirmationStatus::Rejected(rejection)),
-        "Expired" => Some(TxConfirmationStatus::Expired),
-        _ => None,
-    }
-}
-fn is_canonical_signed_transaction_hash_text(value: &str) -> bool {
-    value.len() == crate::crypto::Hash::LENGTH * 2
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        && value.as_bytes().last().is_some_and(|byte| {
-            matches!(byte, b'1' | b'3' | b'5' | b'7' | b'9' | b'b' | b'd' | b'f')
-        })
-}
-fn validate_pipeline_status_response(
-    payload: &PipelineTransactionStatusResponse,
-    expected_hash: HashOf<SignedTransaction>,
-    expected_scope: &str,
-) -> Result<TxConfirmationStatus> {
-    let expected_hash = expected_hash.to_string();
-    if !is_canonical_signed_transaction_hash_text(&payload.hash) {
-        return Err(eyre!(
-            "pipeline status hash must be exactly 64 lowercase hexadecimal digits with the Iroha hash marker set"
-        ));
-    }
-    if payload.hash != expected_hash {
-        return Err(crate::error::Error::ResponseBinding {
-            operation: "pipeline.transaction_status",
-            field: "hash",
-        }
-        .into());
-    }
-    if payload.scope != expected_scope {
-        return Err(eyre!(
-            "pipeline status response scope must be exactly `{expected_scope}`, got `{}`",
-            payload.scope,
-        ));
-    }
-    if !matches!(payload.resolved_from.as_str(), "cache" | "queue" | "state") {
-        return Err(eyre!(
-            "pipeline status response resolved_from must be exactly cache|queue|state, got `{}`",
-            payload.resolved_from
-        ));
-    }
-    let status = tx_confirmation_status_from_pipeline_response(payload).ok_or_else(|| {
-        eyre!(
-            "unsupported pipeline status kind `{}` for transaction {expected_hash}",
-            payload.status.kind
-        )
-    })?;
-    if status == TxConfirmationStatus::Applied
-        && payload.resolved_from == "state"
-        && !matches!(payload.status.block_height, Some(1..))
-    {
-        return Err(eyre!(
-            "state-resolved Applied requires a positive block height for transaction {expected_hash}"
-        ));
-    }
-    Ok(status)
-}
 fn validate_global_pipeline_status_response(
     payload: &PipelineTransactionStatusResponse,
     expected_hash: HashOf<SignedTransaction>,
@@ -23036,7 +22427,7 @@ mod tx_hash_tests {
         let hash: HashOf<SignedTransaction> =
             HashOf::from_untyped_unchecked(Hash::prehashed([5_u8; Hash::LENGTH]));
         let identity = outcome_unknown_identity(0x35);
-        let context = super::TransactionDispatchOutcomeUnknownContext::exact(identity.clone());
+        let context = super::TransactionDispatchOutcomeUnknownContext::exact(identity);
         let err = super::Client::resolve_global_status_fallback(
             || Ok(None),
             hash,
@@ -23113,7 +22504,7 @@ mod tx_hash_tests {
         };
 
         let identity = outcome_unknown_identity(0x37);
-        let context = super::TransactionDispatchOutcomeUnknownContext::exact(identity.clone());
+        let context = super::TransactionDispatchOutcomeUnknownContext::exact(identity);
         let expected_entrypoint_hash = identity.entrypoint_hash.to_string();
         let expected_signed_transaction_hash = identity.signed_transaction_hash.to_string();
         let outcome_unknown = Arc::new(OnceLock::new());
@@ -24425,7 +23816,7 @@ mod tests {
         },
         expected_prepared_transaction_metadata, eyre, faucet_claim_hash, fmt, join_torii_url,
         join_torii_url_with_path_segments, mk_response, parse_canonical_i105_account_id,
-        parse_canonical_validation_fee_u64, parse_prepared_submit_response, parse_u64,
+        parse_canonical_validation_fee_u64, parse_prepared_submit_response,
         sccp_route_governance_proposal_kind, signed_transaction_schema_hash_hex, status,
         test_network_id, to_bytes, torii_routes, transaction_batch_outcomes,
         tx_rejection_to_report, validate_account_faucet_claim,
@@ -33141,13 +32532,11 @@ mod tests {
                 .get_node_capabilities_json()
                 .expect("node capabilities should decode");
             assert_eq!(
-                parse_u64(
-                    capabilities
-                        .get("data_model_version")
-                        .expect("node capabilities must include data_model_version"),
-                    "node capabilities data_model_version",
-                )
-                .expect("data model version field"),
+                capabilities
+                    .get("data_model_version")
+                    .expect("node capabilities must include data_model_version")
+                    .as_u64()
+                    .expect("data model version field"),
                 u64::from(DATA_MODEL_VERSION)
             );
         });
@@ -37599,7 +36988,7 @@ mod response_report {
             let response = outcome_unknown_response(&identity, &envelope, content_type);
             assert_eq!(
                 transaction_dispatch_error::classify(&response, &identity),
-                Ok(Some(identity.clone()))
+                Ok(Some(identity))
             );
         }
     }

@@ -105,6 +105,7 @@ impl HotPathFixture {
             gossip_resend_ticks: NonZeroU32::new(1).unwrap(),
             gossip_tick: 0,
             gossip_deferred: vec![Vec::new()],
+            forwarded: Vec::new(),
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
             last_drop_count: tx_gossip_relay_drop_count(),

@@ -94,20 +94,20 @@ structure StockCheckpointArgs where
   frontier : Option Frontier
   deriving DecidableEq
 
-/-- The decoder supplies the wire identity. The committed block context supplies the selection. -/
-inductive CheckpointRoute where
+/-- Checkpoint and settlement wires select the route. The committed root selects the release. -/
+inductive SessionRoute where
   | game
   | stock
   deriving DecidableEq
 
-def CheckpointRoute.accepts (route : CheckpointRoute) (ctx : Ctx A) (s : Session) : Bool :=
+def SessionRoute.accepts (route : SessionRoute) (ctx : Ctx A) (s : Session) : Bool :=
   match route with
   | .game => decide (s.profile ≠ ctx.crypto.stockProfile)
   | .stock => ctx.policy.stock != .dormant && decide (s.profile = ctx.crypto.stockProfile)
 
 /-- Shared transition input after decoding exactly one wire. -/
 structure CheckpointArgs extends StockCheckpointArgs where
-  route : CheckpointRoute
+  route : SessionRoute
   deriving DecidableEq
 
 def GameCheckpointArgs.dispatch (a : GameCheckpointArgs) : CheckpointArgs :=
@@ -267,7 +267,7 @@ theorem commitGameCheckpoint_authority {ctx : Ctx A} {a : GameCheckpointArgs}
       ctx.crypto.joint s.profile s.players a.sigs (ctx.crypto.checkpointHash s.network a.body) = true := by
   obtain ⟨s, hs, he, ht, hj⟩ := commitCheckpoint_authority (ctx := ctx) (a := a.dispatch) h
   have hp : s.profile ≠ ctx.crypto.stockProfile := by
-    simpa [GameCheckpointArgs.dispatch, CheckpointRoute.accepts] using
+    simpa [GameCheckpointArgs.dispatch, SessionRoute.accepts] using
       commitCheckpoint_route (ctx := ctx) (a := a.dispatch) h hs
   refine ⟨s, hs, hp, he, ht, ?_⟩
   simpa [GameCheckpointArgs.dispatch, checkpointMessage, hp] using hj
@@ -325,7 +325,7 @@ theorem commitStockCheckpoint_selected {ctx : Ctx A} {a : StockCheckpointArgs}
       a.checkpoint.replay.isEmpty = false ∧ a.checkpoint.replay.length ≤ 524288 ∧
       ctx.crypto.validStockPrefix s a.checkpoint.body a.checkpoint.replay = true := by
   have hp : ctx.policy.stock ≠ .dormant ∧ s.profile = ctx.crypto.stockProfile := by
-    simpa [StockCheckpointArgs.dispatch, CheckpointRoute.accepts, Bool.and_eq_true, bne_iff_ne] using
+    simpa [StockCheckpointArgs.dispatch, SessionRoute.accepts, Bool.and_eq_true, bne_iff_ne] using
       commitCheckpoint_route (ctx := ctx) (a := a.dispatch) h hs
   exact ⟨hp.1, hp.2, commitCheckpoint_stock (ctx := ctx) (a := a.dispatch) h hs hp.2⟩
 

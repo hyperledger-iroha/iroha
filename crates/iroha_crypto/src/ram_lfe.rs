@@ -1429,6 +1429,10 @@ fn evaluate_bfv_programmed_inner(
     let output_bytes =
         execute_hidden_program(&execution, program, &inputs, &mut state, trace.as_mut())?;
     let (opaque_id, receipt_hash) = taira_bfv_output_hashes(commitment, &output_bytes)?;
+    // Publish the completed trace only after the entire response has succeeded.
+    if let Some(destination) = trace_output {
+        *destination = trace;
+    }
     Ok(EvalResponse {
         output: output_bytes,
         opaque_id,

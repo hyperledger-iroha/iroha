@@ -55,9 +55,9 @@ revalidates that exact interpreter for every supervised helper invocation.
 
 Use the exact `iroha` executable in a successful maintained release import. The
 import includes `preparation/{result,request,checks,capture}.json`, all mode0400,
-bound into its ten-payload request and completed transfer. Preparation, compiled
-source identity, all four transferred binaries, source receipt and completed
-transfer must join. Six-payload imports do not satisfy this command.
+bound into its fifteen-payload request and completed transfer. Preparation,
+compiled source identity, all nine transferred binaries, source receipt and
+completed transfer must join.
 
 If the incumbent nginx publication predates this owner protocol, adopt it before
 preparing the native edge. The independently selected release owner authorizes

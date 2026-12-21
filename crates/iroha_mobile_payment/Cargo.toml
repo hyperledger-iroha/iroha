@@ -11,17 +11,17 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-iroha = { workspace = true }
+iroha_payment = { workspace = true, features = ["mobile"] }
 iroha_allocation = { workspace = true }
-iroha_crypto = { workspace = true }
-iroha_data_model = { workspace = true, features = ["application-model"] }
+iroha_crypto = { workspace = true, default-features = false, features = ["node-crypto"] }
+iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
 iroha_model_base = { workspace = true }
-norito = { workspace = true, features = ["node-codec"] }
+norito = { workspace = true, default-features = false, features = ["node-codec"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
 
 [dev-dependencies]
 hex = "0.4"
-iroha_data_model = { workspace = true, features = ["test-fixtures", "transparent_api"] }
+iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
 iroha_primitives = { workspace = true }
 tempfile = { workspace = true }

@@ -10297,47 +10297,16 @@ pub fn reject_ingress_if_queue_capacity_saturated(
     state: &CoreState,
     incoming_tx_count: usize,
 ) -> Result<()> {
-    if incoming_tx_count == 0 {
+    let Some(incoming) = std::num::NonZeroUsize::new(incoming_tx_count) else {
         return Ok(());
-    }
-    reject_emergency_fast_transaction_ingress(state)?;
-    let pressure = {
-        let block_time = state.sumeragi_block_cadence();
-        queue.refresh_pressure_budget_from_block_time(block_time)
     };
-    let count_room = pressure
-        .capacity
-        .get()
-        .saturating_sub(pressure.tracked_tx_count);
-    let incoming_retained_floor =
-        Queue::retained_byte_cost_floor_for_transactions(incoming_tx_count);
-    let saturated_by_count = pressure.saturated_by_count || incoming_tx_count > count_room;
-    let saturated_by_bytes = pressure.saturated_by_bytes
-        || pressure
-            .retained_bytes
-            .saturating_add(incoming_retained_floor)
-            > pressure.max_retained_bytes.get();
-    if !saturated_by_count && !saturated_by_bytes {
-        return Ok(());
-    }
-    iroha_logger::debug!(
-        incoming_tx_count,
-        queued = pressure.queued_tx_count,
-        tracked = pressure.tracked_tx_count,
-        capacity = pressure.capacity.get(),
-        retained_bytes = pressure.retained_bytes,
-        max_retained_bytes = pressure.max_retained_bytes.get(),
-        saturated_by_count,
-        saturated_by_bytes,
-        "rejecting transaction ingress before admission because queue capacity is saturated"
-    );
-    Err(Error::PushIntoQueue {
-        source: Box::new(queue::Error::Full),
-        backpressure: queue::BackpressureState::Saturated {
-            queued: pressure.queued_tx_count,
-            capacity: pressure.capacity,
-        },
-    })
+    reject_emergency_fast_transaction_ingress(state)?;
+    queue
+        .check_ingress_capacity(state.sumeragi_block_cadence(), incoming)
+        .map_err(|backpressure| Error::PushIntoQueue {
+            source: Box::new(queue::Error::Full),
+            backpressure,
+        })
 }
 fn reject_emergency_fast_transaction_ingress(state: &CoreState) -> Result<()> {
     if state.emergency_fast_startup_enabled() {
@@ -10425,10 +10394,15 @@ fn note_ingress_queue_pressure(
     state: &CoreState,
     accepted_tx: &iroha_core::tx::AcceptedTransaction<'static>,
 ) {
-    let pressure = {
-        let block_time = state.sumeragi_block_cadence();
-        queue.refresh_pressure_budget_from_block_time(block_time)
-    };
+    use iroha_logger::prelude::tracing;
+
+    queue.refresh_pressure_budget(state.sumeragi_block_cadence());
+    // The age read takes the admission FIFO lock. No admission decision
+    // consumes it, so only a subscriber to this diagnostic needs that read.
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    let pressure = queue.pressure_snapshot();
     if pressure.saturated_by_age {
         iroha_logger::debug!(
             tx_hash = %accepted_tx.hash_as_entrypoint(),

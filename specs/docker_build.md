@@ -84,12 +84,30 @@ The repository-root `Dockerfile` selects a daemon and sample files through
   at `/config/config.toml`. The public files under
   `/opt/iroha/configs/soranexus/taira` include a template.
 
-The build always uses the tracked workspace lockfile with `cargo --locked`.
+The build uses the tracked workspace lockfile with `cargo --locked`.
+`CONFIG_PROFILE=taira` includes the nine executables in
+`scripts/taira_release.py`, including the Connect relay, attachment sanitizer
+and Bootle/Lantern broker. `BINARIES` can add executables to this profile.
+The image starts `iroha3d_taira`, which adds fixed-descriptor signer custody
+to the daemon. Packaging a helper does not provision its credentials or start
+an independent service.
+
+Only the Taira Docker source build selects the standalone relay through
+`iroha_torii/taira-connect-bin`. The in-node Connect service remains part
+of Torii's default `node-api`. The Taira image also adds
+`iroha_torii/zk-proof-tags`, `irohad/telegram-alerts` and
+`irohad/profiling-endpoint` to the default software signer.
+Proof tag queries keep Torii's access and rate controls.
+Telegram delivery requires explicit runtime settings and a Developer or
+Full telemetry profile. The CPU profiler at `/debug/pprof/profile` requires
+an operator signature.
+
 Keep the default `external-software-signer-bin` feature and signer binary.
-The runtime image installs and checks the broker executable from that binary.
-For a local Taira image, set the two approved Debian-based image references
-with `@sha256` digests. Build from a clean checkout so the archived source and
-both revision arguments match.
+The runtime image installs and checks the runtime provider broker from that
+binary. For a Linux x86_64 build, set the two approved Debian-based image
+references with `@sha256` digests. The runtime base must provide a package
+source with the required QEMU lifecycle support. Build from a clean checkout
+so the archived source and both revision arguments match.
 
 ```bash
 (
@@ -98,7 +116,7 @@ both revision arguments match.
     --builder "${IROHA_RUST_BUILDER_IMAGE:?set the pinned builder image}" \
     --runtime "${IROHA_RUNTIME_IMAGE:?set the pinned runtime image}"
   revision=$(git rev-parse --verify 'HEAD^{commit}')
-  git archive --format=tar "$revision" | docker buildx build --load \
+  git archive --format=tar "$revision" | docker buildx build --load --platform linux/amd64 \
     --build-arg "IROHA_RUST_BUILDER_IMAGE=$IROHA_RUST_BUILDER_IMAGE" \
     --build-arg "IROHA_RUNTIME_IMAGE=$IROHA_RUNTIME_IMAGE" \
     --build-arg "IROHA_GIT_COMMIT_HASH=$revision" \
@@ -142,10 +160,11 @@ instance before starting the replacement. Use paths inside the container and
 set the independently approved `expected_hash` in the config's `[genesis]`
 section. The entrypoint sets `genesis.file` in the runtime copy to the mounted
 signed block and passes the complete manifest with `--genesis-manifest-json`.
+Add any other mounts and host resources required by the validator configuration.
 
 ```bash
 : "${TAIRA_RUNTIME_DIR:?set the prepared validator directory}"
-docker run --rm \
+docker run --rm --platform linux/amd64 \
   --mount "type=bind,src=$TAIRA_RUNTIME_DIR/storage,dst=/storage" \
   --mount "type=bind,src=$TAIRA_RUNTIME_DIR/config.toml,dst=/config/config.toml,readonly" \
   --mount "type=bind,src=$TAIRA_RUNTIME_DIR/genesis.json,dst=/config/genesis.json,readonly" \
@@ -202,8 +221,8 @@ qualifying that deployment.
 ## Build memory and time
 
 The root `Dockerfile` builds the daemon its `CONFIG_PROFILE` starts (`iroha3d`
-for `single` and `nexus`, `iroha3d_taira` for `taira`) plus every binary
-`BINARIES` names, in one Cargo invocation with the `deploy` profile, so each
+for `single` and `nexus`, `iroha3d_taira` for `taira`), its profile tools and
+every executable `BINARIES` names in one Cargo invocation with the `deploy` profile, so each
 crate compiles once. Both daemons link the whole node, so an image links only
 one of them unless `BINARIES` names the other. The profile uses ThinLTO. The
 largest compiler processes are the daemon's ThinLTO link and `iroha_core`

@@ -65,8 +65,9 @@ Purpose
     `SUMERAGI_CORE_MUTATION`;
     `--daemon` selects the daemon unit-test owner and `SUMERAGI_DAEMON_MUTATION`.
     `--model` selects DataModel unit tests in the test profile and its separate `SUMERAGI_MODEL_MUTATION`.
-    `--sdk` and `--deploy` select their own unit-test crates in the test profile, with
-    `SUMERAGI_SDK_MUTATION` and `SUMERAGI_DEPLOY_MUTATION`.
+    `--sdk` (public reads) and `--payment` (durable workflows) select separate
+    owning libtests in the test profile. Each accepts only its registered
+    `SUMERAGI_SDK_MUTATION` ids. `--deploy` uses `SUMERAGI_DEPLOY_MUTATION`.
     `--torii` selects Torii canonical-outcome custody unit tests in the test profile
     with `SUMERAGI_TORII_MUTATION`.
     `--norito` selects canonical decode-origin and JSON resource unit tests in the test profile
@@ -2855,6 +2856,36 @@ CORE_MUTATIONS = [
       causes=(ExpectedFailure("a prepared gossip frame cannot borrow a replacement admission",
           "crates/iroha_core/src/gossiper.rs"),)),
 
+    m("HC1023", "Queue gossip: schedule a new admission behind due resends",
+      ["gossiper::tests::queue_admission_joins_the_fresh_gossip_list"],
+      causes=(ExpectedFailure("a new admission waits for its first forward in the fresh list",
+          "crates/iroha_core/src/gossiper/fresh_forward_tests.rs"),)),
+
+    m("HC1024", "Fresh gossip: hold a forwarded admission in the slot the next tick releases",
+      ["gossiper::tests::forwarded_admission_waits_a_full_resend_horizon"],
+      causes=(ExpectedFailure("a forwarded admission waits a full resend horizon before its first resend",
+          "crates/iroha_core/src/gossiper/fresh_forward_tests.rs"),)),
+
+    m("HC1025", "Queue admission: leave fresh admissions for the next gossip tick",
+      ["gossiper::tests::queue_admission_wakes_the_gossiper"],
+      causes=(ExpectedFailure("an admission must wake the gossiper",
+          "crates/iroha_core/src/gossiper/fresh_forward_tests.rs"),)),
+
+    m("HC1026", "Fresh gossip: forward fresh admissions through relay back-pressure",
+      ["gossiper::tests::forward_pass_holds_fresh_admissions_under_relay_backpressure"],
+      causes=(ExpectedFailure("relay back-pressure holds fresh admissions for the periodic tick",
+          "crates/iroha_core/src/gossiper/fresh_forward_tests.rs"),)),
+
+    m("HC1027", "Fresh gossip: let every admission postpone an armed forward deadline",
+      ["gossiper::worker::tests::a_stream_of_admissions_cannot_postpone_an_armed_forward"],
+      causes=(ExpectedFailure("a stream of admissions cannot postpone an armed forward",
+          "crates/iroha_core/src/gossiper/worker/tests.rs"),)),
+
+    m("HC1028", "Fresh gossip: offer due resends in a forward pass between ticks",
+      ["gossiper::tests::forward_pass_leaves_due_resends_to_the_tick"],
+      causes=(ExpectedFailure("a forward pass leaves due resends to the periodic tick",
+          "crates/iroha_core/src/gossiper/fresh_forward_tests.rs"),)),
+
     m("HC843", "Restricted gossip: accept a valid prefix of a frame spanning multiple routes",
       ["gossiper::tests::gossip_accepts_restricted_route_match"],
       causes=(ExpectedFailure("restricted batches must reject a foreign or incomplete route before admitting any prefix",
@@ -3591,6 +3622,18 @@ DAEMON_MUTATIONS = [
       ["amx_relay::expiry::tests::retired_expiry_cannot_pin_the_only_slot_after_restart"],
       causes=(ExpectedFailure("retired expiry must release its local scan for the first pending request",
           "crates/irohad/src/amx_relay/expiry.rs"),)),
+    m("DAMX106", "AMX relay: Keep authority blocked until the local signed carrier finishes",
+      ["amx_relay::ledger::handoff_recovery_tests::independent_handoff_advances_authority_without_retiring_absent_local_carrier"],
+      causes=(ExpectedFailure("the authenticated handoff must unblock later ordinary delivery",
+          "crates/irohad/src/amx_relay/handoff_recovery_tests.rs"),)),
+    m("DAMX107", "AMX relay: Wait forever for an overreported destination height",
+      ["amx_relay::ledger::handoff_recovery_tests::corrected_handoff_tip_resumes_at_verified_idle_prefix"],
+      causes=(ExpectedFailure("a corrected idle tip must resume the ordinary workflow at the authenticated prefix",
+          "crates/irohad/src/amx_relay/handoff_recovery_tests.rs"),)),
+    m("DAMX108", "AMX relay: Spend every proof read on new destination heights",
+      ["amx_relay::ledger::handoff_recovery_tests::one_read_growing_handoff_recovers_exact_rejected_carrier_across_restart"],
+      causes=(ExpectedFailure("a growing handoff must give the exact signed carrier a proof turn",
+          "crates/irohad/src/amx_relay/handoff_recovery_tests.rs"),)),
     m("HC488", "AMX fresh admission: reset a refused finite admission round after every source sweep",
       ["amx_relay::admission::tests::completed_early_source_cannot_starve_later_pending_admission",
        "amx_relay::admission::tests::same_height_original_ordinals_receive_fair_admission"],
@@ -3687,10 +3730,13 @@ SDK_MUTATIONS = [
     m("SDK1", "Public Norito reads: accept missing or foreign response media",
       ["http::public::tests::public_norito_reads_refuse_missing_foreign_media_and_elapsed_requests",
        "http::public::tests::public_norito_reads_select_only_fixed_media_and_retain_original_public_policies"]),
+]
+
+PAYMENT_MUTATIONS = [
     m("SDK2", "AMX workflow: spend a dispatch on a refused retransmission preflight",
       ["workflow::engine_tests::preflight_refusal_preserves_earlier_ambiguous_dispatch"],
       causes=(ExpectedFailure("preflight refusal consumed a dispatch without a send",
-          "crates/iroha/src/workflow/engine_tests.rs"),)),
+          "crates/iroha_payment/src/workflow/engine_tests.rs"),)),
 ]
 
 DEPLOY_MUTATIONS = [
@@ -3839,6 +3885,8 @@ def package_options(args):
         return "iroha_torii", "mutation-testing", "SUMERAGI_TORII_MUTATION"
     if getattr(args, "sdk", False):
         return "iroha", "mutation-testing", "SUMERAGI_SDK_MUTATION"
+    if getattr(args, "payment", False):
+        return "iroha_payment", "mutation-testing", "SUMERAGI_SDK_MUTATION"
     if getattr(args, "deploy", False):
         return "iroha_deploy", "mutation-testing", "SUMERAGI_DEPLOY_MUTATION"
     if getattr(args, "model", False):
@@ -4156,7 +4204,7 @@ def cargo_build_options(args):
     """Keep the same owning package, feature set and named profile in every phase."""
     crate, features, _ = package_options(args)
     profile = ("test" if any(getattr(args, owner, False) for owner in
-                           ("model", "sdk", "deploy", "torii", "norito", "p2p")) else
+                           ("model", "sdk", "payment", "deploy", "torii", "norito", "p2p")) else
                (getattr(args, "core_profile", None) or "test") if getattr(args, "core", False) else None)
     profile_options = ["--profile", profile] if profile else ["--release"]
     return ["cargo", "test", "--locked", "-p", crate, *profile_options,
@@ -4444,8 +4492,8 @@ def build(args, target_dir, mutation, log_path):
                 custody={"build": custody})
 
 
-def has_switch(mid, *, core=False, daemon=False, model=False, sdk=False, deploy=False, torii=False, norito=False, p2p=False):
-    if sum((core, daemon, model, sdk, deploy, torii, norito, p2p)) > 1:
+def has_switch(mid, *, core=False, daemon=False, model=False, sdk=False, payment=False, deploy=False, torii=False, norito=False, p2p=False):
+    if sum((core, daemon, model, sdk, payment, deploy, torii, norito, p2p)) > 1:
         raise ValueError("a mutation has exactly one implementation owner")
     if p2p:
         cfg, source = "sumeragi_p2p_mutation", REPO / "crates" / "iroha_p2p" / "src"
@@ -4455,6 +4503,8 @@ def has_switch(mid, *, core=False, daemon=False, model=False, sdk=False, deploy=
         cfg, source = "sumeragi_torii_mutation", REPO / "crates" / "iroha_torii" / "src"
     elif sdk:
         cfg, source = "sumeragi_sdk_mutation", REPO / "crates" / "iroha" / "src"
+    elif payment:
+        cfg, source = "sumeragi_sdk_mutation", REPO / "crates" / "iroha_payment" / "src"
     elif deploy:
         cfg, source = "sumeragi_deploy_mutation", REPO / "crates" / "iroha_deploy" / "src"
     elif model:
@@ -4509,6 +4559,8 @@ def evaluate(args, target_dir, mu):
         present = has_switch(mu.id, torii=True)
     elif getattr(args, "sdk", False):
         present = has_switch(mu.id, sdk=True)
+    elif getattr(args, "payment", False):
+        present = has_switch(mu.id, payment=True)
     elif getattr(args, "deploy", False):
         present = has_switch(mu.id, deploy=True)
     elif getattr(args, "model", False):
@@ -4607,6 +4659,8 @@ def main():
                        help="qualify registered DataModel resource-custody rules with Model unit tests in the test profile")
     owner.add_argument("--sdk", action="store_true",
                        help="qualify registered SDK public-read rules with owning unit tests in the test profile")
+    owner.add_argument("--payment", action="store_true",
+                       help="qualify durable payment workflow rules with iroha_payment unit tests in the test profile")
     owner.add_argument("--deploy", action="store_true",
                        help="qualify registered Deploy managed-bootstrap custody rules with owning unit tests in the test profile")
     owner.add_argument("--torii", action="store_true",
@@ -4623,7 +4677,7 @@ def main():
     parser.add_argument("--seeds", type=int, default=200,
                         help="SUMERAGI_SIM_SEEDS for the scenarios (default 200)")
     parser.add_argument("--target-dir", type=Path,
-                        help="dedicated target root (default: target/sumeragi-mutants; --core: target/sumeragi-core-mutants; --daemon: target/sumeragi-daemon-mutants; --model: target/sumeragi-model-mutants; --sdk: target/sumeragi-sdk-mutants; --deploy: target/sumeragi-deploy-mutants; --torii: target/sumeragi-torii-mutants; --norito: target/sumeragi-norito-mutants; --p2p: target/sumeragi-p2p-mutants)")
+                        help="dedicated target root (default: target/sumeragi-mutants or target/sumeragi-<owner>-mutants for a selected owner)")
     parser.add_argument("--skip-baseline", action="store_true",
                         help="do not run the unmutated build")
     parser.add_argument("--strict", action="store_true",
@@ -4650,6 +4704,7 @@ def main():
                 "sumeragi-norito-mutants" if args.norito else
                 "sumeragi-torii-mutants" if args.torii else
                 "sumeragi-sdk-mutants" if args.sdk else
+                "sumeragi-payment-mutants" if args.payment else
                 "sumeragi-deploy-mutants" if args.deploy else
                 "sumeragi-model-mutants" if args.model else
                 "sumeragi-daemon-mutants" if args.daemon else
@@ -4658,7 +4713,8 @@ def main():
     args.target_dir = args.target_dir.resolve()
     if args.core_profile is not None and not args.core:
         parser.error("--core-profile requires --core; protocol and daemon qualification use release")
-    table = (P2P_MUTATIONS if args.p2p else NORITO_MUTATIONS if args.norito else TORII_MUTATIONS if args.torii else SDK_MUTATIONS if args.sdk else DEPLOY_MUTATIONS if args.deploy else
+    table = (P2P_MUTATIONS if args.p2p else NORITO_MUTATIONS if args.norito else TORII_MUTATIONS if args.torii else SDK_MUTATIONS if args.sdk else
+             PAYMENT_MUTATIONS if args.payment else DEPLOY_MUTATIONS if args.deploy else
              MODEL_MUTATIONS if args.model else DAEMON_MUTATIONS if args.daemon else
              CORE_MUTATIONS if args.core else MUTATIONS)
     by_id = index_mutations(table)
@@ -4799,7 +4855,7 @@ def main():
         "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "command": sys.argv,
         "package": package_options(args)[0],
-        "profile": ("test" if args.model or args.sdk or args.deploy or args.torii or args.norito or args.p2p else
+        "profile": ("test" if args.model or args.sdk or args.payment or args.deploy or args.torii or args.norito or args.p2p else
                     (args.core_profile or "test") if args.core else "release"),
         "seeds": None if args.fast else args.seeds,
         "fast": args.fast,

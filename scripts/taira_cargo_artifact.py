@@ -24,6 +24,14 @@ else:
     import release_artifact_contract as contract
 
 
+# Shared public testnet and rehearsal node features. The shipping build also
+# requests its dedicated signer binary. Test fault injection stays separate.
+TAIRA_NODE_FEATURES = (
+    "iroha_torii/zk-proof-tags",
+    "irohad/telegram-alerts",
+    "irohad/profiling-endpoint",
+)
+
 # Build, capture and retained evidence must cover the same executables. Torii
 # launches the sanitizer beside its daemon without a separate CLI invocation.
 DEVNET_BINARIES = {

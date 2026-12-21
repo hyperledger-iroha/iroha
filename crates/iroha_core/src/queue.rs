@@ -8,7 +8,7 @@ mod anonymous_ballots;
 mod payload_leases;
 mod pending_order;
 mod sumeragi_wake;
-use pending_order::{PendingOrderEntry, PendingOrderIndex};
+use pending_order::{GossipList, PendingOrderEntry, PendingOrderIndex};
 pub(crate) use sumeragi_wake::SumeragiQueueRegistration;
 use sumeragi_wake::SumeragiQueueReservation;
 use sumeragi_wake::SumeragiQueueWake;
@@ -135,7 +135,7 @@ use std::{
 };
 use thiserror::Error;
 use tokio::{
-    sync::watch,
+    sync::{Notify, watch},
     time::{MissedTickBehavior, interval},
 };
 pub(crate) mod policy_route;
@@ -555,6 +555,9 @@ pub struct Queue {
     pressure_age_budget_ms: AtomicU64,
     /// Optional wake handle for the Sumeragi worker when new transactions are enqueued.
     sumeragi_wake: parking_lot::Mutex<Option<SumeragiQueueWake>>,
+    /// Wakes the transaction gossiper when admissions join the fresh gossip list. One stored
+    /// permit coalesces every admission published while the gossiper is busy.
+    fresh_gossip_wake: Arc<Notify>,
     sumeragi_start_ticket: AtomicU64,
     /// Observe the actual native worker's completed EMPTY answer, never a timer or hint.
     #[cfg(test)]
@@ -3566,6 +3569,7 @@ impl Queue {
                 backpressure_tx,
                 pressure_age_budget_ms: AtomicU64::new(Self::default_pressure_age_budget_ms()),
                 sumeragi_wake: parking_lot::Mutex::new(None),
+                fresh_gossip_wake: Arc::new(Notify::new()),
                 sumeragi_start_ticket: AtomicU64::new(0),
                 #[cfg(test)]
                 empty_native_payloads: AtomicUsize::new(0),
@@ -4295,8 +4299,38 @@ impl Queue {
         self.pending_order.lock().gossip_len() != 0
     }
 
-    /// Sample up to `n` transactions from one message-sized window of scheduled admissions.
+    /// Number of admissions waiting for their first offer to peers.
+    pub(crate) fn fresh_gossip_len(&self) -> usize {
+        self.pending_order.lock().fresh_gossip_len()
+    }
+
+    /// The gossiper's admission wake: notified after admissions join the fresh gossip list.
+    pub(crate) fn fresh_gossip_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.fresh_gossip_wake)
+    }
+
+    /// Sample up to `n` transactions from one message-sized window of scheduled admissions,
+    /// fresh admissions before due resends.
     pub fn gossip_batch(&self, n: u32, state_view: &StateView) -> Vec<GossipBatchEntry> {
+        self.gossip_batch_from(&GossipList::ALL, n, state_view)
+    }
+
+    /// Sample up to `n` admissions not yet offered to any peer, leaving due resends to the
+    /// periodic tick.
+    pub(crate) fn fresh_gossip_batch(
+        &self,
+        n: u32,
+        state_view: &StateView,
+    ) -> Vec<GossipBatchEntry> {
+        self.gossip_batch_from(&[GossipList::Fresh], n, state_view)
+    }
+
+    fn gossip_batch_from(
+        &self,
+        lists: &[GossipList],
+        n: u32,
+        state_view: &StateView,
+    ) -> Vec<GossipBatchEntry> {
         if self.admission_faulted() {
             return Vec::new();
         }
@@ -4305,6 +4339,7 @@ impl Queue {
         #[cfg(not(feature = "telemetry"))]
         let backpressure_telemetry: Option<&StateTelemetry> = None;
         self.gossip_batch_inner(
+            lists,
             n,
             |hash, tracked| {
                 if self.is_expired(tracked.as_accepted()) {
@@ -4334,6 +4369,7 @@ impl Queue {
     /// copied. Committed inputs met by the sample are retired in one cleanup pass.
     fn gossip_batch_inner<F, R>(
         &self,
+        lists: &[GossipList],
         n: u32,
         mut entry_state: F,
         mut resolve_immutable_routing: R,
@@ -4355,7 +4391,10 @@ impl Queue {
             return Vec::new();
         }
         let mut slots = [0; WINDOW];
-        let window = self.pending_order.lock().gossip_window(&mut slots);
+        let window = self
+            .pending_order
+            .lock()
+            .gossip_window_of(lists, &mut slots);
         let mut batch = Vec::with_capacity(window.len().min(n as usize));
         let mut committed = Vec::new();
         for &incarnation in window {
@@ -4827,6 +4866,15 @@ impl Queue {
         let mut pending = self.pending_order.lock();
         for incarnation in admissions {
             pending.schedule_gossip(incarnation);
+        }
+    }
+
+    /// Return admissions a forward pass could not fit in its frame to the fresh list, so
+    /// they still leave before the next tick. Retired admissions are ignored.
+    pub(crate) fn requeue_fresh_gossip_admissions(&self, admissions: Vec<u64>) {
+        let mut pending = self.pending_order.lock();
+        for incarnation in admissions {
+            pending.schedule_fresh_gossip(incarnation);
         }
     }
 
@@ -5573,18 +5621,19 @@ impl Queue {
                     pending_teu,
                 } = admission;
                 let plain_transfer = plain_transfer(checked.as_accepted().entrypoint());
-                let ledger = {
-                    let _initialization = self.push_remove_lock.lock();
-                    if let Err(err) = self.check_startup_admission() {
-                        return Err(Self::refused(err, checked));
-                    }
-                    match self.resident_ledger(budget) {
-                        Ok(ledger) => ledger,
-                        Err(err) => return Err(Self::refused(err, checked)),
-                    }
+                // Initialization and admission use the same writer. Declare the moved
+                // guard after the mutation so even on unwind it unlocks before the
+                // last resident change republishes the watch.
+                let writer = self.push_remove_lock.lock();
+                if let Err(err) = self.check_startup_admission() {
+                    return Err(Self::refused(err, checked));
+                }
+                let ledger = match self.resident_ledger(budget) {
+                    Ok(ledger) => ledger,
+                    Err(err) => return Err(Self::refused(err, checked)),
                 };
                 let _resident_mutation = ledger.mutation();
-                let _guard = self.push_remove_lock.lock();
+                let _guard = writer;
                 if let Err(err) = self.check_startup_admission() {
                     return Err(Self::refused(err, checked));
                 }
@@ -5713,9 +5762,14 @@ impl Queue {
         }
         #[cfg(not(feature = "telemetry"))]
         let _ = (telemetry, teu_backlog);
-        self.pending_order
-            .lock()
-            .schedule_gossip(notification.incarnation);
+        {
+            let mut pending = self.pending_order.lock();
+            if cfg!(all(test, sumeragi_core_mutation = "HC1023")) {
+                pending.schedule_gossip(notification.incarnation);
+            } else {
+                pending.schedule_fresh_gossip(notification.incarnation);
+            }
+        }
         if let Some(hash) = notification.signed_transaction_hash {
             let _ = self.events_sender.send(
                 TransactionEvent {
@@ -5739,6 +5793,10 @@ impl Queue {
             len = self.queued_len(),
             "Transaction queue length after admission"
         );
+        // Fresh admissions leave at once instead of waiting for the next gossip tick.
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1025")) {
+            self.fresh_gossip_wake.notify_one();
+        }
         self.wake_sumeragi();
     }
     /// Push transaction into queue.
@@ -6079,6 +6137,20 @@ impl Queue {
         };
         Self::duration_to_millis(self.time_source.get_unix_time()).saturating_sub(enqueued_at_ms)
     }
+    /// Count and minimum byte pressure for a nonempty ordinary submission.
+    /// One more input tests the same limits as the coarse watch.
+    fn ordinary_capacity_saturation(
+        &self,
+        tracked: usize,
+        retained_bytes: u64,
+        incoming: NonZeroUsize,
+    ) -> (bool, bool) {
+        let count = self.admission_faulted()
+            || incoming.get() > self.capacity.get().saturating_sub(tracked);
+        let byte_floor = Self::retained_byte_cost_floor_for_transactions(incoming.get());
+        let bytes = retained_bytes.saturating_add(byte_floor) > self.max_retained_bytes.get();
+        (count, bytes)
+    }
     /// The ordinary queue's pressure, from the resident ledger's ordinary counters. The
     /// ballot partition has its own count and byte budget: no ballot is in these counts.
     fn ordinary_pressure_snapshot(&self) -> QueuePressureSnapshot {
@@ -6087,11 +6159,8 @@ impl Queue {
         let retained_bytes = self.ordinary_retained_bytes();
         let max_retained_bytes = self.max_retained_bytes;
         let oldest_queued_tx_age_ms = self.oldest_queued_tx_age_ms();
-        // An inconsistent original admission index remains unavailable until recovery.
-        let saturated_by_count =
-            self.admission_faulted() || tracked_tx_count >= self.capacity.get();
-        let saturated_by_bytes =
-            retained_bytes.saturating_add(TX_RETAINED_OVERHEAD_BYTES) > max_retained_bytes.get();
+        let (saturated_by_count, saturated_by_bytes) =
+            self.ordinary_capacity_saturation(tracked_tx_count, retained_bytes, NonZeroUsize::MIN);
         let age_budget_ms = self.pressure_age_budget_ms.load(Ordering::Relaxed);
         let saturated_by_age =
             queued_tx_count > 0 && oldest_queued_tx_age_ms >= age_budget_ms && age_budget_ms > 0;
@@ -6108,10 +6177,16 @@ impl Queue {
         }
     }
     fn refresh_backpressure_state(&self, telemetry: Option<&StateTelemetry>) -> BackpressureState {
-        let snapshot = self.ordinary_pressure_snapshot();
+        // An installed ledger samples its own atomic counters under the watch
+        // fence. Only telemetry or a cold queue needs the richer snapshot.
+        // Retain the second ledger observation after a concurrent first push.
+        let snapshot = (telemetry.is_some() || self.resident_accounting.get().is_none())
+            .then(|| self.ordinary_pressure_snapshot());
         let state = self.resident_accounting.get().map_or_else(
             || {
-                let state = snapshot.into_backpressure();
+                let state = snapshot
+                    .expect("an installed resident ledger is never removed")
+                    .into_backpressure();
                 let _ = self.backpressure_tx.send_if_modified(|current| {
                     if *current == state {
                         false
@@ -6130,7 +6205,7 @@ impl Queue {
             },
         );
         #[cfg(feature = "telemetry")]
-        if let Some(tel) = telemetry {
+        if let (Some(tel), Some(snapshot)) = (telemetry, snapshot) {
             crate::telemetry::record_state_tx_queue_backpressure(
                 tel,
                 (snapshot.queued_tx_count as u64, self.capacity.get() as u64),
@@ -6143,8 +6218,6 @@ impl Queue {
                 snapshot.oldest_queued_tx_age_ms,
             );
         }
-        #[cfg(not(feature = "telemetry"))]
-        let _ = telemetry;
         state
     }
     /// Remove up to `expired_cull_batch` expired inputs, earliest deadline first.
@@ -6547,6 +6620,14 @@ impl Queue {
     pub fn pressure_snapshot(&self) -> QueuePressureSnapshot {
         self.ordinary_pressure_snapshot()
     }
+    /// Refresh the age threshold and the count/byte watch without requesting
+    /// an age measurement. A subsequent rich snapshot uses this threshold.
+    pub fn refresh_pressure_budget(&self, block_time: Duration) {
+        let budget_ms = Self::pressure_age_budget_ms_from_block_time(block_time);
+        self.pressure_age_budget_ms
+            .store(budget_ms, Ordering::Relaxed);
+        self.refresh_backpressure_state(None);
+    }
     /// Refresh the queue age budget from the effective block time and return
     /// the latest pressure snapshot.
     #[must_use]
@@ -6554,11 +6635,46 @@ impl Queue {
         &self,
         block_time: Duration,
     ) -> QueuePressureSnapshot {
-        let budget_ms = Self::pressure_age_budget_ms_from_block_time(block_time);
-        self.pressure_age_budget_ms
-            .store(budget_ms, Ordering::Relaxed);
-        self.refresh_backpressure_state(None);
+        self.refresh_pressure_budget(block_time);
         self.pressure_snapshot()
+    }
+    /// Refresh the same age budget and watch as a full pressure observation, then
+    /// check ordinary admission using only count and byte counters. Age is a
+    /// diagnostic and does not require locking or scanning the FIFO here.
+    /// Actual admission still charges the complete input under the queue writer.
+    ///
+    /// # Errors
+    /// Returns the saturated state when the incoming floor exceeds capacity
+    /// or the admission index is faulted.
+    pub fn check_ingress_capacity(
+        &self,
+        block_time: Duration,
+        incoming: NonZeroUsize,
+    ) -> Result<(), BackpressureState> {
+        self.refresh_pressure_budget(block_time);
+        let tracked = self.ordinary_active_len();
+        let queued = self.ordinary_queued_len();
+        let retained_bytes = self.ordinary_retained_bytes();
+        let (saturated_by_count, saturated_by_bytes) =
+            self.ordinary_capacity_saturation(tracked, retained_bytes, incoming);
+        if !saturated_by_count && !saturated_by_bytes {
+            return Ok(());
+        }
+        iroha_logger::debug!(
+            incoming_tx_count = incoming.get(),
+            queued,
+            tracked,
+            capacity = self.capacity.get(),
+            retained_bytes,
+            max_retained_bytes = self.max_retained_bytes.get(),
+            saturated_by_count,
+            saturated_by_bytes,
+            "rejecting transaction ingress before admission because queue capacity is saturated"
+        );
+        Err(BackpressureState::Saturated {
+            queued,
+            capacity: self.capacity,
+        })
     }
     /// Set the age budget used by queue pressure snapshots in tests.
     #[cfg(any(test, feature = "iroha-core-tests"))]

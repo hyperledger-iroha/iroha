@@ -255,9 +255,15 @@ def test_native_workflow_checks_cli_library_tests_and_validates_serial_selection
         "grep -Fx 'host: x86_64-pc-windows-msvc'"
     ) < producer.index("python -m pytest")
     sdk = workflow.split("- name: Execute the actual Rust SDK", 1)[1].split("- name:", 1)[0]
-    assert 'sdk_suite(windows=sys.platform == "win32")' in sdk
-    assert "--lib -- " + " ".join(runner.sdk_suite(windows=True).filters) in sdk
-    assert 'tee target/platform-workflow/sdk.log' in sdk
+    assert 'for suite in sdk_suites(windows=sys.platform == "win32"):' in sdk
+    assert 'Path("target/platform-workflow") / f"{suite.package}.log"' in sdk
+    commands = " ".join(sdk.replace("\\", "").split())
+    for suite in runner.sdk_suites(windows=True):
+        assert f'- "crates/{suite.package}/**"' in workflow.split("  workflow_dispatch:", 1)[0]
+        assert (
+            f"cargo test --locked -p {suite.package} --lib -- {' '.join(suite.filters)} "
+            f"--test-threads=1 --format=pretty --color=never 2>&1 | tee target/platform-workflow/{suite.package}.log"
+        ) in commands
     assert "verify_result(suite," in sdk
     for step in (gas, sdk):
         assert "--test-threads=1 --format=pretty --color=never" in step
@@ -285,7 +291,10 @@ def test_gas_policy_requires_the_isolated_parent_and_all_three_actual_cases():
 
 
 def sdk_selection(prefix, *, windows):
-    suite = runner.sdk_suite(windows=windows)
+    suite, = (
+        owner for owner in runner.sdk_suites(windows=windows)
+        if any(prefix.startswith(selection) for selection in owner.filters)
+    )
     minimum = {key: count for key, count in suite.minimum.items() if key.startswith(prefix)}
     return runner.Suite(suite.package, (prefix,), minimum=minimum)
 
@@ -315,11 +324,15 @@ def test_storage_requires_both_windows_custody_controls_only_on_windows():
 
 
 def test_sdk_group_runs_the_workflow_beyond_storage_and_engine():
-    workflow, = (suite for suite in runner.GROUPS["sdk"] if suite.package == "iroha")
-    assert workflow.filters == ("workflow::", "config::private_key_file::tests::")
-    assert workflow.minimum["config::private_key_file::tests::canonical_private_key_loads_on_every_native_platform"] == 1
-    assert workflow.minimum["config::private_key_file::tests::native_key_parse_errors_never_echo_key_material"] == 1
-    assert workflow == runner.sdk_suite(windows=True)
+    keys, workflow = runner.sdk_suites(windows=True)
+    assert runner.GROUPS["sdk"][:2] == (keys, workflow)
+    assert keys.package == "iroha"
+    assert keys.filters == ("config::private_key_file::tests::",)
+    assert keys.minimum["config::private_key_file::tests::canonical_private_key_loads_on_every_native_platform"] == 1
+    assert keys.minimum["config::private_key_file::tests::native_key_parse_errors_never_echo_key_material"] == 1
+    assert not keys.include_ignored and not keys.allowed_ignores
+    assert workflow.package == "iroha_payment"
+    assert workflow.filters == ("workflow::",)
     assert workflow.minimum["workflow::journal_tests::"] == 16
     assert workflow.minimum["workflow::scenario_tests::"] == 2
     assert not workflow.include_ignored
@@ -327,6 +340,21 @@ def test_sdk_group_runs_the_workflow_beyond_storage_and_engine():
         "workflow::journal_tests::regenerate_canonical_byte_vectors",
         "workflow::scenario_tests::regenerate_state_machine",
     }
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_sdk_suites_require_independent_transcripts(windows):
+    keys, workflow = runner.sdk_suites(windows=windows)
+    key_log = passing_transcript(list(keys.minimum))
+    cases = [f"{prefix}case_{i}" for prefix, count in workflow.minimum.items() for i in range(count)]
+    workflow_log = passing_transcript(cases)
+    assert runner.verify_result(keys, key_log) == len(keys.minimum)
+    assert runner.verify_result(workflow, workflow_log) == len(cases)
+    for suite, other in ((keys, workflow_log), (workflow, key_log)):
+        with pytest.raises(ValueError, match="missing required passes"):
+            runner.verify_result(suite, other)
+        with pytest.raises(ValueError, match="expected one successful libtest run"):
+            runner.verify_result(suite, key_log + workflow_log)
 
 
 def test_sdk_key_controls_require_both_unix_reader_tests_only_on_unix():

@@ -139,33 +139,25 @@ impl CampaignPolicy {
     }
 }
 
-pub(super) fn commit_and_draft(
-    fixture: &Fixture,
-    parliament: &ChangeSetV1,
-) -> Result<(CampaignPolicy, ChangeSetV1)> {
-    commit_and_draft_for(fixture, parliament, 9)
+/// Reserve full capacity for one attempt at a time with the ordinary
+/// verification budget and stamp.
+pub(super) fn upgrade_policy() -> Result<CampaignPolicy> {
+    let mut policy = CampaignPolicy::for_epoch(8)?;
+    policy.lifecycle.lifecycle.invitation_window_ms = 5 * MINUTE;
+    for sizing in &mut policy.lifecycle.body_sizes {
+        sizing.target_seats = 3;
+    }
+    policy.ballot.max_nonterminal_attempts = 1;
+    policy.ballot.casting_window_ms = 12 * MINUTE;
+    policy.lifecycle.validate()?;
+    policy.ballot.validate(SECOND)?;
+    Ok(policy)
 }
 
-pub(super) fn commit_and_draft_for(
-    fixture: &Fixture,
-    parliament: &ChangeSetV1,
-    policy_seats: u16,
-) -> Result<(CampaignPolicy, ChangeSetV1)> {
+/// Use an ordinary signed parameter transaction and require exact four-seat readback.
+pub(super) fn commit(fixture: &Fixture, policy: &CampaignPolicy) -> Result<u64> {
     let network = &fixture.network;
     let client = network.client();
-    let params = client.client().get_parameters()?;
-    ensure!(
-        params.sumeragi().block_cadence_ms.get() == SECOND,
-        "one-second cadence required"
-    );
-    let mut policy = CampaignPolicy::for_epoch(params.sumeragi().epoch_length_blocks.get())?;
-    policy
-        .lifecycle
-        .body_sizes
-        .iter_mut()
-        .find(|b| b.body == ParliamentBody::PolicyJury)
-        .ok_or_else(|| eyre!("missing Policy Jury sizing"))?
-        .target_seats = policy_seats;
     let notices = RuntimeUpgradePolicyV1 {
         support_window_blocks: std::num::NonZeroU64::MIN,
         activation: policy.notice,
@@ -196,6 +188,37 @@ pub(super) fn commit_and_draft_for(
             );
         }
     }
+    Ok(head)
+}
+
+pub(super) fn commit_and_draft(
+    fixture: &Fixture,
+    parliament: &ChangeSetV1,
+) -> Result<(CampaignPolicy, ChangeSetV1)> {
+    commit_and_draft_for(fixture, parliament, 9)
+}
+
+pub(super) fn commit_and_draft_for(
+    fixture: &Fixture,
+    parliament: &ChangeSetV1,
+    policy_seats: u16,
+) -> Result<(CampaignPolicy, ChangeSetV1)> {
+    let network = &fixture.network;
+    let client = network.client();
+    let params = client.client().get_parameters()?;
+    ensure!(
+        params.sumeragi().block_cadence_ms.get() == SECOND,
+        "one-second cadence required"
+    );
+    let mut policy = CampaignPolicy::for_epoch(params.sumeragi().epoch_length_blocks.get())?;
+    policy
+        .lifecycle
+        .body_sizes
+        .iter_mut()
+        .find(|b| b.body == ParliamentBody::PolicyJury)
+        .ok_or_else(|| eyre!("missing Policy Jury sizing"))?
+        .target_seats = policy_seats;
+    let head = commit(fixture, &policy)?;
     let active = selection(&network.peers()[0])?;
     ensure!(
         active.id()? == parliament.successor,
@@ -244,6 +267,22 @@ pub(super) fn commit_and_draft_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sequential_upgrades_reserve_the_full_ballot_capacity() {
+        let p = upgrade_policy().unwrap();
+        assert!(
+            p.lifecycle
+                .body_sizes
+                .iter()
+                .all(|s| s.target_seats == 3 && s.alternate_cap == 0)
+        );
+        let capacity = p.ballot.validate(SECOND).unwrap();
+        assert_eq!(p.ballot.stamp_difficulty_bits, 28);
+        assert_eq!(capacity.ballots_per_block, 2);
+        assert_eq!((capacity.capacity, capacity.required), (1438, 1000));
+        assert!(p.ballot.validate(1440).is_err());
+    }
 
     #[test]
     fn both_profiles_leave_room_after_the_next_native_pulse() {

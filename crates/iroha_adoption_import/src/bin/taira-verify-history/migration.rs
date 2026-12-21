@@ -1,21 +1,41 @@
 //! Offline one-time migration checks. Files are inputs from the local operator,
 //! never trust roots supplied by a party collecting signatures.
-use super::{File, Hash, OpenOptions, Path, Read, Result, Write, digest, proof};
+#[cfg(feature = "native-successor")]
+#[path = "migration/commission.rs"]
+mod commission;
+#[path = "migration/producer.rs"]
+mod producer;
+#[path = "readback.rs"]
+mod readback;
+// Exercise signed change-set and undo checks in the lightweight verifier tests too.
+#[cfg(all(test, not(feature = "native-successor")))]
+#[path = "migration/producer/native/runtime.rs"]
+mod runtime;
+use super::{
+    File, Hash, OpenOptions, Path, Read, Result, SumeragiFinalityProof, Write, digest, proof,
+};
+use iroha_adoption_import::genesis_stakes::{
+    BondedPrincipalV1, GenesisSelfStakeV1, reconcile_genesis_stakes, stage_genesis_stakes,
+};
+use iroha_adoption_import::issued_assets::migration::{IssueMigration, MigratedIssueV1};
 use iroha_adoption_import::retained_history::RetainedHistory;
-use iroha_crypto::{Algorithm, Signature};
+use iroha_adoption_import::retained_history::producer::{OriginalBuilder, OriginalStore};
+use iroha_adoption_import::transition_consensus::TransitionConsensus;
+use iroha_crypto::{HashOf, Signature};
 use iroha_data_model::sumeragi_finality::taira_history::{
-    TairaHistoryV1,
+    TairaHistoryV1, TairaSourceAnchorV1,
     migration::{
         FOUNDATION_HEIGHT, TairaMigrationCertificateV1, TairaMigrationEvidenceV1,
         TairaMigrationPlanV1,
     },
 };
+use iroha_data_model::{
+    account::AccountId, parameter::system::ConsensusMode, permission::Permission,
+    sumeragi_finality::pq::TAIRA_CHAIN_ID_V1,
+};
 use iroha_fs::PrivateDirectory;
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest, Sha256};
 use std::io::BufReader;
-
-#[path = "readback.rs"]
-mod readback;
 
 const HISTORY_LIMIT: usize = 64 << 20;
 
@@ -24,6 +44,34 @@ pub(super) fn directory(dir: &Path) -> Result<()> {
         return Err("expected complete proof directory".into());
     }
     Ok(())
+}
+
+fn check_complete(inputs: &PrivateDirectory) -> Result<()> {
+    if inputs.read_optional("INCOMPLETE", 1)?.is_some() {
+        return Err("incomplete handoff inputs".into());
+    }
+    inputs.revalidate()?;
+    Ok(())
+}
+
+pub(super) fn destination<'a>(
+    output: &'a Path,
+    sources: &[&Path],
+) -> Result<(PrivateDirectory, &'a std::ffi::OsStr)> {
+    let name = output.file_name().ok_or("expected a new output name")?;
+    let parent = output.parent().ok_or("missing output parent")?;
+    let parent = PrivateDirectory::open(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })?;
+    let root = parent.path().canonicalize()?;
+    for source in sources {
+        if root.starts_with(source.canonicalize()?) {
+            return Err("handoff output must be separate from inputs".into());
+        }
+    }
+    Ok((parent, name))
 }
 
 fn regular(path: &Path, limit: usize) -> Result<File> {
@@ -61,8 +109,11 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 struct Source {
+    originals: Option<OriginalStore>,
+    consensus: TransitionConsensus,
+    tip: SumeragiFinalityProof,
     before_last: TairaHistoryV1,
-    tip: super::SumeragiFinalityProof,
+    anchor: TairaSourceAnchorV1,
     inventory: RetainedHistory,
 }
 
@@ -72,7 +123,8 @@ fn authenticate(
     block: [u8; 32],
     result: [u8; 32],
     table: &Path,
-    inspect: &mut dyn FnMut(&super::SumeragiFinalityProof) -> Result<()>,
+    retain: bool,
+    mut readback: Option<&mut readback::Scan>,
 ) -> Result<Source> {
     directory(root)?;
     if last < 2 || last.checked_add(2).is_none() {
@@ -83,10 +135,20 @@ fn authenticate(
         return Err("wrong source block".into());
     }
     let inventory = RetainedHistory::read(BufReader::new(regular(table, HISTORY_LIMIT)?), last)?;
-    // Inspect the same objects accepted by the contiguous audit. Reopening
-    // files by name afterwards would lose their binding to this verification.
     let genesis = proof(root, 1)?;
     let mut audit = inventory.audit(&genesis)?;
+    let mut originals = retain.then(OriginalBuilder::default);
+    // Inspect exactly the proofs accepted by the contiguous audit. Reopening
+    // files after the walk would lose the binding to those verified bytes.
+    let mut inspect = |proof: &SumeragiFinalityProof| -> Result<()> {
+        if let Some(store) = &mut originals {
+            store.push(&inventory, proof)?;
+        }
+        if let Some(scan) = &mut readback {
+            scan.collect(proof)?;
+        }
+        Ok(())
+    };
     inspect(&genesis)?;
     drop(genesis);
     for height in 2..last {
@@ -98,305 +160,695 @@ fn authenticate(
     }
     let before_last = audit.history().clone();
     audit.advance(&tip)?;
-    let anchor = audit.finish()?;
+    inspect(&tip)?;
+    #[cfg(feature = "native-successor")]
+    let (anchor, consensus) = if last > FOUNDATION_HEIGHT {
+        use iroha_core::{state::AllocationBudget, sumeragi::certified_chain::ArchivedTairaParent};
+        let (predecessor, anchor, consensus) = audit.finish_with_archive_parent()?;
+        // The independently selected ledger hash was checked against this
+        // exact tip before the walk. No second walk or local signer is needed.
+        let signers = ArchivedTairaParent::check(
+            &predecessor,
+            &anchor,
+            (last, tip.block_header.hash(), result),
+            &AllocationBudget::new(32 << 20),
+        )
+        .map_err(|_| "native Taira archive parent admission refused")?;
+        println!("verified_parent_height={last} verified_parent_signers={signers}");
+        (anchor, consensus)
+    } else {
+        audit.finish_with_consensus()?
+    };
+    #[cfg(not(feature = "native-successor"))]
+    let (anchor, consensus) = audit.finish_with_consensus()?;
     if anchor.height() != last || anchor.result() != result {
         return Err("source execution result differs".into());
     }
-    inspect(&tip)?;
     directory(root)?;
     Ok(Source {
-        before_last,
+        originals: originals
+            .map(|builder| builder.finish(&inventory))
+            .transpose()?,
+        consensus,
         tip,
+        before_last,
+        anchor,
         inventory,
     })
 }
 
-fn check_complete(inputs: &PrivateDirectory) -> Result<()> {
-    if inputs.read_optional("INCOMPLETE", 1)?.is_some() {
-        return Err("incomplete handoff inputs".into());
+const ISSUE_LIMIT: usize = 16 << 20;
+const USAGE: &str = "usage: taira-verify-history --migration ARCHIVE A A_BLOCK A_RESULT RECEIPTS.tsv \
+    (stage-history NEW | readback-history RESTORED_DIR NEW | \
+    stage-consensus NEW | stage-stakes PRINCIPALS SHA256 NEW | \
+    (produce-records|produce-escrow|produce-custody) LOCAL SNAPSHOT_SHA256 INPUT_SHA256 NEW_DIR | \
+    evidence LOCAL NEXT_BLOCK NEXT_RESULT NEW | statement LOCAL NEXT_BLOCK NEXT_RESULT NEW | \
+    assemble LOCAL NEXT_BLOCK NEXT_RESULT SIGNATURES NEW | \
+    boundary LOCAL NEXT_BLOCK NEXT_RESULT CURRENT CERTIFICATE NEW | \
+    ACTION CURRENT_DIR A1_BLOCK A1_RESULT A2_BLOCK A2_RESULT LOCAL_EVIDENCE LOCAL_EVIDENCE_SHA256 TARGET_HISTORY TAIL)\n\
+    ACTION and TAIL: prepare-handoff NEW_SIGNING_BYTES | assemble-handoff SIG1 SIG2 SIG3 SIG4 NEW_CERTIFICATE | verify-handoff CERTIFICATE\n\
+    With native-successor, commissioning actions also accept the following arguments.\n\
+    commission-source SNAPSHOT_SHA256 NEW_DIR | \
+    commission-request SNAPSHOT_SHA256 LOCAL PACKAGE NEXT_BLOCK NEXT_RESULT NEW_DIR | \
+    commission-approve SNAPSHOT_SHA256 LOCAL PACKAGE NEXT_BLOCK NEXT_RESULT SIGNATURES NEW_DIR";
+
+fn file_digest(path: &Path, limit: usize) -> Result<[u8; 32]> {
+    let mut file = regular(path, limit)?;
+    let size = file.metadata()?.len();
+    let mut bytes = [0u8; 32768];
+    let mut n = 0u64;
+    let mut hash = Sha256::new();
+    loop {
+        let read = file.read(&mut bytes)?;
+        if read == 0 {
+            break;
+        }
+        n += read as u64;
+        if n > size {
+            return Err("changed migration input".into());
+        }
+        hash.update(&bytes[..read]);
     }
-    inputs.revalidate()?;
-    Ok(())
+    if n == 0 || n != size || n > limit as u64 {
+        return Err("invalid migration file size".into());
+    }
+    Ok(hash.finalize().into())
 }
 
-// The target export must come from a new scan of the restored store. This
-// comparison checks equality, not the operator's custody of that separate scan.
+// LOCAL belongs to a single verifier. The operator independently verifies
+// authorization and release manifests and restores both Worlds in isolation.
+// A certificate never supplies or selects these local pins.
 fn local_evidence(
+    dir: &Path,
     inventory: &RetainedHistory,
-    inputs: &PrivateDirectory,
+    consensus: &TransitionConsensus,
 ) -> Result<TairaMigrationEvidenceV1> {
-    check_complete(inputs)?;
-    inventory.verify_readback(&inputs.read("history-readback.norito", HISTORY_LIMIT)?)?;
-    let bytes = inputs.read("migration-evidence.norito", 8192)?;
-    let evidence: TairaMigrationEvidenceV1 =
-        norito::decode_canonical_with_limits(&bytes, norito::canonical_decode_limits(bytes.len()))?;
-    if norito::encode_canonical(&evidence)? != bytes.as_slice()
-        || [
-            evidence.external_index,
-            evidence.external_receipts,
-            evidence.all_index,
-            evidence.all_receipts,
-        ] != inventory.commitments()
-    {
-        return Err("local migration evidence differs from retained history".into());
+    let evidence = reconcile(dir, inventory, consensus)?;
+    let authorization = file_digest(&dir.join("authorization.norito"), ISSUE_LIMIT)?;
+    let release = file_digest(&dir.join("release.norito"), ISSUE_LIMIT)?;
+    directory(dir)?;
+    Ok(evidence.bind(authorization, release))
+}
+
+// An unsigned reconciliation is never a migration evidence object. Separate
+// the reconciled bytes from the two independently approved file digests.
+#[cfg_attr(feature = "native-successor", derive(norito::Encode, norito::Decode))]
+struct Reconciliation {
+    source_snapshot: [u8; 32],
+    published_source: [u8; 32],
+    monetary_rows: [u8; 32],
+    external_index: [u8; 32],
+    external_receipts: [u8; 32],
+    all_index: [u8; 32],
+    all_receipts: [u8; 32],
+    obligations: [u8; 32],
+    target_snapshot: [u8; 32],
+    published_target: [u8; 32],
+}
+
+impl Reconciliation {
+    fn bind(self, authorization: [u8; 32], release: [u8; 32]) -> TairaMigrationEvidenceV1 {
+        TairaMigrationEvidenceV1 {
+            source_snapshot: self.source_snapshot,
+            published_source: self.published_source,
+            monetary_rows: self.monetary_rows,
+            external_index: self.external_index,
+            external_receipts: self.external_receipts,
+            all_index: self.all_index,
+            all_receipts: self.all_receipts,
+            obligations: self.obligations,
+            target_snapshot: self.target_snapshot,
+            published_target: self.published_target,
+            authorization,
+            release,
+        }
     }
+}
+
+fn reconcile(
+    dir: &Path,
+    inventory: &RetainedHistory,
+    consensus: &TransitionConsensus,
+) -> Result<Reconciliation> {
+    directory(dir)?;
+    inventory.verify_readback(&read(&dir.join("target-history.norito"), HISTORY_LIMIT)?)?;
+    let rows = read(&dir.join("source-issue.norito"), ISSUE_LIMIT)?;
+    let target = read(&dir.join("target-issue.norito"), ISSUE_LIMIT)?;
+    let issue: MigratedIssueV1 =
+        norito::decode_canonical_with_limits(&rows, norito::canonical_decode_limits(rows.len()))?;
+    let target_issue: MigratedIssueV1 = norito::decode_canonical_with_limits(
+        &target,
+        norito::canonical_decode_limits(target.len()),
+    )?;
+    let monetary_rows = IssueMigration::from_projection(&issue)?.compare(&target_issue)?;
+    if norito::encode_canonical(&issue)? != rows || target != rows {
+        return Err("noncanonical issue inventory".into());
+    }
+    for (name, expected) in [
+        ("movements", issue.controls.movements),
+        ("authorities", issue.controls.authorities),
+        ("wallet-rows", issue.controls.wallet_rows),
+        ("wallet-actions", issue.controls.wallet_actions),
+    ] {
+        for side in ["source", "target"] {
+            if file_digest(&dir.join(format!("{side}-{name}.bin")), HISTORY_LIMIT)? != expected {
+                return Err("local retained control data differs".into());
+            }
+        }
+    }
+    let [external_index, external_receipts, all_index, all_receipts] = inventory.commitments();
+    let root = |name: &str| -> Result<[u8; 32]> {
+        read(&dir.join(name), 32)?
+            .try_into()
+            .map_err(|_| "expected a 32-byte published World root".into())
+    };
+    let evidence = Reconciliation {
+        source_snapshot: file_digest(&dir.join("source.snapshot"), 1 << 30)?,
+        target_snapshot: file_digest(&dir.join("target.snapshot"), 1 << 30)?,
+        published_source: root("source.world")?,
+        published_target: root("target.world")?,
+        monetary_rows,
+        external_index,
+        external_receipts,
+        all_index,
+        all_receipts,
+        obligations: obligations(dir, &issue, consensus)?,
+    };
+    directory(dir)?;
     Ok(evidence)
 }
 
-fn verify_handoff(source: &Source, current: &Path, inputs: &PrivateDirectory) -> Result<()> {
-    let last = source.inventory.through();
-    // authenticate bounded A+2 and retained this exact last proof from the archive walk.
-    let evidence = local_evidence(&source.inventory, inputs)?;
-    let certificate = inputs.read("migration-certificate.norito", 8192)?;
-    let boundary = TairaMigrationCertificateV1::verify_handoff(
-        &certificate,
-        &source.before_last,
-        &source.tip,
-        &proof(current, last + 1)?,
-        &proof(current, last + 2)?,
-        evidence,
+// Reconstruct the liability start for each independently authenticated genesis
+// principal. The target export includes the actual current stake-share lots.
+fn obligations(
+    dir: &Path,
+    issue: &MigratedIssueV1,
+    consensus: &TransitionConsensus,
+) -> Result<[u8; 32]> {
+    let registrations = read(&dir.join("source-principals.norito"), ISSUE_LIMIT)?;
+    let source: Vec<GenesisSelfStakeV1> = norito::decode_canonical_with_limits(
+        &registrations,
+        norito::canonical_decode_limits(registrations.len()),
     )?;
-    if norito::encode_canonical(&boundary)?
-        != inputs.read("taira-encoding.norito", 8192)?.as_slice()
+    let stakes = read(&dir.join("target-stakes.norito"), ISSUE_LIMIT)?;
+    let target: Vec<BondedPrincipalV1> = norito::decode_canonical_with_limits(
+        &stakes,
+        norito::canonical_decode_limits(stakes.len()),
+    )?;
+    reconcile_genesis_stakes(&source, &consensus.obligations()?, &target)?;
+    let grants = read(&dir.join("source-grants.norito"), ISSUE_LIMIT)?;
+    let permissions: Vec<(AccountId, Permission)> = norito::decode_canonical_with_limits(
+        &grants,
+        norito::canonical_decode_limits(grants.len()),
+    )?;
+    if permissions.is_empty()
+        || permissions.windows(2).any(|w| w[0] >= w[1])
+        || permissions
+            .iter()
+            .any(|(id, _)| !issue.accounts.iter().any(|a| &a.account == id))
+        || read(&dir.join("target-grants.norito"), ISSUE_LIMIT)? != grants
+        || norito::encode_canonical(&permissions)? != grants
+        || norito::encode_canonical(&source)? != registrations
+        || norito::encode_canonical(&target)? != stakes
     {
-        return Err("certified handoff differs from the independently pinned boundary".into());
+        return Err("invalid financial obligations or grant read-back".into());
     }
-    directory(current)?;
-    check_complete(inputs)
+    Ok(Sha256::new()
+        .chain_update(b"iroha:taira:monetary-obligations:v1\0")
+        .chain_update(issue.controls.digest()?)
+        .chain_update(Sha256::digest(&grants))
+        .chain_update(Sha256::digest(&registrations))
+        .chain_update(Sha256::digest(&stakes))
+        .chain_update(Sha256::digest(consensus.projection_bytes()?))
+        .finalize()
+        .into())
 }
 
-// Digest arguments come from independent, local review. Neither the plan nor the
-// signature collector can choose the source, the restored tables or the boundary.
-struct Export<'a> {
-    evidence: [u8; 32],
-    encoding: [u8; 32],
-    signatures: Option<&'a Path>,
-    output: &'a Path,
+// Statements always follow the finalizing committee of A. Neither names nor
+// transport order can supply the committee, assign a signer or change a pin.
+#[derive(Clone, Copy)]
+enum Action<'a> {
+    Prepare(&'a Path),
+    Assemble(&'a [String; 4], &'a Path),
+    Verify(&'a Path),
 }
 
-impl<'a> Export<'a> {
-    fn new(
-        evidence: &str,
-        encoding: &str,
-        signatures: Option<&'a str>,
-        output: &'a str,
-    ) -> Result<Self> {
-        let pin = |text: &str| -> Result<[u8; 32]> {
-            let value = digest(text)?;
-            if value == [0; 32] || hex::encode(value) != text {
-                return Err("expected a nonzero lowercase SHA-256 pin".into());
-            }
-            Ok(value)
-        };
-        if evidence == encoding {
-            return Err("expected distinct evidence and encoding pins".into());
+fn read_signatures(paths: [&Path; 4]) -> Result<[Signature; 4]> {
+    // Raw BLS-normal signatures alone. Accept no collector-supplied keys,
+    // alternate messages, partial roster or signature container.
+    let read_one = |path: &Path| -> Result<Signature> {
+        let raw = read(path, 96)?;
+        if raw.len() != 96 {
+            return Err("expected a 96-byte Taira migration signature".into());
         }
-        Ok(Self {
-            evidence: pin(evidence)?,
-            encoding: pin(encoding)?,
-            signatures: signatures.map(Path::new),
-            output: Path::new(output),
-        })
+        Ok(Signature::try_from_bytes(&raw)?)
+    };
+    let signatures = [
+        read_one(paths[0])?,
+        read_one(paths[1])?,
+        read_one(paths[2])?,
+        read_one(paths[3])?,
+    ];
+    for (i, signature) in signatures.iter().enumerate() {
+        if signatures[..i]
+            .iter()
+            .any(|prior| prior.payload() == signature.payload())
+        {
+            return Err("duplicate migration signature".into());
+        }
+    }
+    Ok(signatures)
+}
+
+impl<'a> Action<'a> {
+    fn parse(action: &str, tail: &'a [String]) -> Result<Self> {
+        match (action, tail) {
+            ("prepare-handoff", [out]) => Ok(Self::Prepare(Path::new(out))),
+            ("assemble-handoff", [paths @ .., out]) => Ok(Self::Assemble(
+                paths.try_into().map_err(|_| USAGE)?,
+                Path::new(out),
+            )),
+            ("verify-handoff", [certificate]) => Ok(Self::Verify(Path::new(certificate))),
+            _ => Err(USAGE.into()),
+        }
     }
 
-    fn check_pins(&self, evidence: &[u8], encoding: &[u8]) -> Result<()> {
-        let hash = |bytes: &[u8]| <[u8; 32]>::from(Sha256::digest(bytes));
-        if hash(evidence) != self.evidence || hash(encoding) != self.encoding {
-            return Err("handoff inputs differ from independent SHA-256 pins".into());
+    // Never add a tool output to a proof directory. Publishing uses create_new
+    // and reads the bytes back even after this inexpensive preflight.
+    fn check_output(self, archive: &Path, current: &Path) -> Result<()> {
+        let (Self::Prepare(out) | Self::Assemble(_, out)) = self else {
+            return Ok(());
+        };
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        if out.file_name().is_none()
+            || out.try_exists()?
+            || parent.starts_with(archive.canonicalize()?)
+            || parent.starts_with(current.canonicalize()?)
+        {
+            return Err("use a new migration output outside both proof directories".into());
         }
         Ok(())
     }
 }
 
-// Detached files are canonical Signature frames in finalizing committee order.
-// Decoding grants no authority. The reconstructed plan verifies each seat.
-fn detached(dir: &PrivateDirectory) -> Result<[Signature; 4]> {
-    let read_seat = |seat: u8| -> Result<Signature> {
-        let bytes = dir.read(format!("signature-{seat}.norito"), 256)?;
-        let sig: Signature = norito::decode_canonical_with_limits(
+// A collector's certificate must never be the source of the local plan.
+// Every independent digest is required, including the separate BLS decisions.
+struct Handoff<'a> {
+    current: &'a Path,
+    block: [[u8; 32]; 2],
+    result: [[u8; 32]; 2],
+    evidence: &'a Path,
+    evidence_digest: [u8; 32],
+    readback: &'a Path,
+    action: Action<'a>,
+}
+
+impl<'a> Handoff<'a> {
+    fn parse(action: &str, args: &'a [String]) -> Result<Self> {
+        let [
+            current,
+            first,
+            first_result,
+            next,
+            next_result,
+            evidence,
+            pin,
+            readback,
+            tail @ ..,
+        ] = args
+        else {
+            return Err(USAGE.into());
+        };
+        Ok(Self {
+            current: Path::new(current),
+            block: [digest(first)?, digest(next)?],
+            result: [digest(first_result)?, digest(next_result)?],
+            evidence: Path::new(evidence),
+            evidence_digest: digest(pin)?,
+            readback: Path::new(readback),
+            action: Action::parse(action, tail)?,
+        })
+    }
+
+    fn check_paths(&self, archive: &Path, last: u64) -> Result<()> {
+        if last <= FOUNDATION_HEIGHT || last.checked_add(2).is_none() {
+            return Err("migration requires a source above the original foundation".into());
+        }
+        directory(archive)?;
+        directory(self.current)?;
+        let archive = archive.canonicalize()?;
+        let current = self.current.canonicalize()?;
+        if archive.starts_with(&current) || current.starts_with(&archive) {
+            return Err("use disjoint predecessor and current proof directories".into());
+        }
+        self.action.check_output(&archive, &current)
+    }
+
+    // Report unavailable inputs before spending minutes authenticating the whole
+    // predecessor chain. The full verification reads and checks them again.
+    fn preflight(&self, archive: &Path, last: u64) -> Result<()> {
+        self.check_paths(archive, last)?;
+        for height in [last + 1, last + 2] {
+            regular(&self.current.join(format!("{height}.norito")), super::LIMIT)
+                .map_err(|e| format!("current proof at height {height}: {e}"))?;
+        }
+        match self.action {
+            Action::Verify(path) => {
+                regular(path, 8192).map_err(|e| format!("migration certificate: {e}"))?;
+            }
+            Action::Assemble(paths, _) => {
+                read_signatures(paths.each_ref().map(Path::new))
+                    .map_err(|e| format!("migration signatures: {e}"))?;
+            }
+            Action::Prepare(_) => {}
+        }
+        regular(self.readback, HISTORY_LIMIT).map_err(|e| format!("target history: {e}"))?;
+        let evidence = read(self.evidence, 4096)?;
+        if <[u8; 32]>::from(Sha256::digest(evidence)) != self.evidence_digest {
+            return Err("independent migration inventory pin differs".into());
+        }
+        Ok(())
+    }
+
+    fn local_evidence(&self, roots: [[u8; 32]; 4]) -> Result<TairaMigrationEvidenceV1> {
+        let bytes = read(self.evidence, 4096)?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != self.evidence_digest {
+            return Err("independent migration inventory pin differs".into());
+        }
+        let evidence: TairaMigrationEvidenceV1 = norito::decode_canonical_with_limits(
             &bytes,
             norito::canonical_decode_limits(bytes.len()),
         )?;
-        if sig.payload().len() != Algorithm::BlsNormal.signature_payload_len()
-            || norito::encode_canonical(&sig)? != bytes.as_slice()
+        if norito::encode_canonical(&evidence)? != bytes {
+            return Err("noncanonical migration inventory".into());
+        }
+        if [
+            evidence.external_index,
+            evidence.external_receipts,
+            evidence.all_index,
+            evidence.all_receipts,
+        ] != roots
         {
-            return Err("expected one canonical detached BLS signature".into());
+            return Err("migration inventory differs from authenticated receipts".into());
         }
-        Ok(sig)
-    };
-    let slots = [read_seat(1)?, read_seat(2)?, read_seat(3)?, read_seat(4)?];
-    if dir.entries(4)?.len() != 4 {
-        return Err("expected exactly four detached signature files".into());
-    }
-    Ok(slots)
-}
-
-pub(super) fn destination<'a>(
-    output: &'a Path,
-    sources: &[&Path],
-) -> Result<(PrivateDirectory, &'a std::ffi::OsStr)> {
-    let name = output.file_name().ok_or("expected a new output name")?;
-    let parent = output.parent().ok_or("missing output parent")?;
-    let parent = PrivateDirectory::open(if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    })?;
-    let root = parent.path().canonicalize()?;
-    for source in sources {
-        if root.starts_with(source.canonicalize()?) {
-            return Err("handoff output must be separate from inputs".into());
-        }
-    }
-    Ok((parent, name))
-}
-
-fn publish_handoff(output: &Path, sources: &[&Path], files: &[(&str, &[u8])]) -> Result<()> {
-    let (parent, name) = destination(output, sources)?;
-    // No incomplete plan/message pair is ever visible under the requested name.
-    let published = parent.publish_private_child(name, files)?;
-    if published.entries(files.len())?.len() != files.len() {
-        return Err("unexpected handoff output inventory".into());
-    }
-    for &(name, bytes) in files {
-        if published.read(name, bytes.len())?.as_slice() != bytes {
-            return Err("handoff output differs on read-back".into());
-        }
-    }
-    published.revalidate()?;
-    Ok(())
-}
-
-fn export_handoff(
-    root: &Path,
-    source: &Source,
-    current: &Path,
-    inputs: &PrivateDirectory,
-    export: Export<'_>,
-) -> Result<()> {
-    let last = source.inventory.through();
-    let evidence = local_evidence(&source.inventory, inputs)?;
-    let encoding = inputs.read("taira-encoding.norito", 8192)?;
-    export.check_pins(&norito::encode_canonical(&evidence)?, &encoding)?;
-    let first = proof(current, last + 1)?;
-    let second = proof(current, last + 2)?;
-    let (plan, boundary) = TairaMigrationPlanV1::prepare_handoff(
-        &source.before_last,
-        &source.tip,
-        &first,
-        &second,
-        evidence,
-    )?;
-    if norito::encode_canonical(&boundary)? != encoding.as_slice() {
-        return Err("certified decisions differ from the pinned encoding boundary".into());
+        Ok(evidence)
     }
 
-    let publish = |files: &[(&str, &[u8])]| -> Result<()> {
-        directory(root)?;
-        directory(current)?;
-        check_complete(inputs)?;
-        let mut sources = vec![root, current, inputs.path()];
-        if let Some(signatures) = export.signatures {
-            sources.push(signatures);
+    fn run(&self, archive: &Path, source: Source) -> Result<()> {
+        let last = source.anchor.height();
+        self.check_paths(archive, last)?;
+        let local = self.local_evidence(source.inventory.commitments())?;
+        source
+            .inventory
+            .verify_readback(&read(self.readback, HISTORY_LIMIT)?)?;
+        let first = proof(self.current, last + 1)?;
+        let second = proof(self.current, last + 2)?;
+        // These are ordinary, independently certified decisions. The migration
+        // statements cannot produce either decision or replace their quorums.
+        let mut history = source.before_last.clone();
+        let anchor = history.advance_with_source_anchor(&source.tip)?;
+        let a1 = history.advance_current(&first)?;
+        let a2 = history.advance_current(&second)?;
+        a2.verify_immediate_global_successor_of(&a1, anchor.network_id(), TAIRA_CHAIN_ID_V1)?;
+        let mut schedule = source.consensus.schedule().clone();
+        for (i, decision) in [&a1, &a2].into_iter().enumerate() {
+            if <[u8; 32]>::from(Hash::from(decision.header().hash())) != self.block[i]
+                || decision.result().0 != self.result[i]
+            {
+                return Err("current decision differs from independently selected pins".into());
+            }
+            let outcome = &decision.commitment().schedule;
+            if outcome.current.mode != ConsensusMode::Npos
+                || outcome
+                    .boundary
+                    .as_ref()
+                    .is_some_and(|b| b.next.mode != ConsensusMode::Npos)
+            {
+                return Err("migration requires the original NPoS handoff".into());
+            }
+            schedule = schedule.advanced(outcome)?;
         }
-        publish_handoff(export.output, &sources, files)
-    };
-    if let Some(path) = export.signatures {
-        let signatures = PrivateDirectory::open(path)?;
-        let cert = plan.assemble(detached(&signatures)?)?.to_bytes()?;
-        let checked = TairaMigrationCertificateV1::verify_handoff(
-            &cert,
+        if a1.header().prev_block_hash() != Some(anchor.block_hash())
+            || a1.commitment().execution.parent_world_state_root.0 != local.published_source
+            || a2.commitment().execution.parent_world_state_root.0 != local.published_target
+        {
+            return Err("successor or published World differs from the migration cut".into());
+        }
+        let plan =
+            TairaMigrationPlanV1::prepare(&anchor, a1.header().hash(), a1.result().0, local)?;
+        self.check_paths(archive, last)?;
+        let certificate = match self.action {
+            Action::Prepare(output) => {
+                let bytes = plan.signing_bytes()?;
+                publish(output, &bytes)?;
+                println!(
+                    "statement_sha256={} signed=false verified_handoff=false installed=false",
+                    hex::encode(Sha256::digest(&bytes))
+                );
+                return Ok(());
+            }
+            Action::Assemble(paths, _) => plan
+                .assemble(read_signatures(paths.each_ref().map(Path::new))?)?
+                .to_bytes()?,
+            Action::Verify(path) => read(path, 8192)?,
+        };
+        // A file is published only after the complete native handoff verifier
+        // has checked its canonical bytes against the two original decisions.
+        let boundary = TairaMigrationCertificateV1::verify_handoff(
+            &certificate,
             &source.before_last,
             &source.tip,
             &first,
             &second,
-            evidence,
+            local,
         )?;
-        if checked != boundary {
-            return Err("assembled certificate differs from the pinned boundary".into());
+        self.check_paths(archive, last)?;
+        let pin = Sha256::digest(norito::encode_canonical(&boundary)?);
+        if let Action::Assemble(_, output) = self.action {
+            publish(output, &certificate)?;
         }
-        signatures.revalidate()?;
-        publish(&[("migration-certificate.norito", &cert)])?;
-        println!("assembled_migration_certificate_through={}", last + 2);
-    } else {
-        publish(&[
-            ("plan.norito", &norito::encode_canonical(&plan)?),
-            ("signing.bin", &plan.signing_bytes()?),
-        ])?;
-        println!("exported_unsigned_plan_through={}", last + 2);
+        println!(
+            "verified_handoff=true last_archived={last} current_through={} boundary_sha256={} installed=false",
+            last + 2,
+            hex::encode(pin)
+        );
+        Ok(())
     }
-    Ok(())
+}
+
+fn signatures(dir: &Path) -> Result<[Signature; 4]> {
+    directory(dir)?;
+    let paths = [0, 1, 2, 3].map(|slot| dir.join(format!("{slot}.sig")));
+    read_signatures(paths.each_ref().map(|path| path.as_path()))
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {
-    let usage = "usage: taira-verify-history --migration ARCHIVE A A_BLOCK A_RESULT RECEIPTS.tsv (stage-history NEW_FILE | readback-history RESTORED_DIR NEW_FILE | verify-handoff CURRENT_DIR INPUTS_DIR | export-plan CURRENT_DIR INPUTS_DIR EVIDENCE_SHA256 ENCODING_SHA256 NEW_PLAN_DIR | assemble-certificate CURRENT_DIR INPUTS_DIR EVIDENCE_SHA256 ENCODING_SHA256 SIGNATURES_DIR NEW_CERT_DIR)";
-    let [root, height, hash, result, table, action, paths @ ..] = args else {
-        return Err(usage.into());
+    #[cfg(feature = "native-successor")]
+    if let [flag, rest @ ..] = args
+        && matches!(flag.as_str(), "native-components" | "native-state")
+    {
+        return producer::native::run(rest, flag == "native-state");
+    }
+    let [root, height, hash, result, table, action, options @ ..] = args else {
+        return Err(USAGE.into());
     };
-    let root = Path::new(root);
-    let last = height.parse()?;
-    let load = |inspect: &mut dyn FnMut(&super::SumeragiFinalityProof) -> Result<()>| {
+    let last = height.parse::<u64>()?;
+    let archive = Path::new(root);
+    let load = |retain, readback: Option<&mut readback::Scan>| {
         authenticate(
-            root,
+            archive,
             last,
             digest(hash)?,
             digest(result)?,
             Path::new(table),
-            inspect,
+            retain,
+            readback,
         )
     };
-    let source = match (action.as_str(), paths) {
-        ("stage-history", [output]) => {
-            let source = load(&mut |_| Ok(()))?;
-            let path = Path::new(output);
-            publish(path, &source.inventory.to_bytes()?)?;
-            source
-                .inventory
-                .verify_readback(&read(path, HISTORY_LIMIT)?)?;
-            source
-        }
-        ("readback-history", [restored, output]) => {
-            let mut restored = readback::Scan::open(Path::new(restored), last)?;
-            let source = load(&mut |p| restored.collect(p))?;
-            restored.publish(root, &source.inventory, Path::new(output))?;
-            source
-        }
-        (_, [current, inputs, extra @ ..]) => {
-            let export = match (action.as_str(), extra) {
-                ("verify-handoff", []) => None,
-                ("export-plan", [evidence, encoding, output]) => {
-                    Some(Export::new(evidence, encoding, None, output)?)
-                }
-                ("assemble-certificate", [evidence, encoding, signatures, output]) => {
-                    Some(Export::new(evidence, encoding, Some(signatures), output)?)
-                }
-                _ => return Err(usage.into()),
-            };
-            let current = Path::new(current);
-            directory(current)?;
-            if last <= FOUNDATION_HEIGHT || current.canonicalize()? == root.canonicalize()? {
-                return Err("expected a cut after the original foundation and a separate current proof directory".into());
-            }
-            let inputs = PrivateDirectory::open(inputs)?;
-            let source = load(&mut |_| Ok(()))?;
-            if let Some(export) = export {
-                export_handoff(root, &source, current, &inputs, export)?;
-            } else {
-                verify_handoff(&source, current, &inputs)?;
-                directory(root)?;
-                println!("verified_handoff_through={}", last + 2);
-            }
-            source
-        }
-        _ => return Err(usage.into()),
+    if action == "readback-history" {
+        let [restored, output] = options else {
+            return Err(USAGE.into());
+        };
+        let mut scan = readback::Scan::open(Path::new(restored), last)?;
+        let source = load(false, Some(&mut scan))?;
+        scan.publish(archive, &source.inventory, Path::new(output))?;
+        println!("verified_readback_through={last}");
+        return Ok(());
+    }
+    // Handoff verification consumes an existing certificate. Only the artifact
+    // commands below always end in a new output path.
+    if matches!(
+        action.as_str(),
+        "prepare-handoff" | "assemble-handoff" | "verify-handoff"
+    ) {
+        let pins = Handoff::parse(action, options)?;
+        pins.preflight(archive, last)?;
+        return pins.run(archive, load(false, None)?);
+    }
+    let (output, extras) = options.split_last().ok_or(USAGE)?;
+    #[cfg(feature = "native-successor")]
+    let commissioning = commission::accepts(action, extras.len());
+    #[cfg(not(feature = "native-successor"))]
+    let commissioning = false;
+    if !commissioning
+        && !matches!(
+            (action.as_str(), extras.len()),
+            ("stage-history" | "stage-consensus", 0)
+                | ("produce-records" | "produce-escrow" | "produce-custody", 3)
+                | ("stage-stakes", 2)
+                | ("statement" | "evidence", 3)
+                | ("assemble", 4)
+                | ("boundary", 5)
+        )
+    {
+        return Err(USAGE.into());
+    }
+    if last <= FOUNDATION_HEIGHT {
+        return Err("selected height does not follow the original foundation".into());
+    }
+    let path = Path::new(output);
+    if path.try_exists()? {
+        return Err("expected a new output".into());
+    }
+    let produce = matches!(
+        action.as_str(),
+        "produce-records" | "produce-escrow" | "produce-custody"
+    );
+    let production = if produce {
+        let [local, snapshot, inputs] = extras else {
+            return Err(USAGE.into());
+        };
+        Some(producer::Inputs::new(
+            Path::new(local),
+            digest(snapshot)?,
+            digest(inputs)?,
+            action,
+            (last, digest(hash)?, digest(result)?),
+        )?)
+    } else {
+        None
     };
+    let source = load(produce, None)?;
     let inventory = &source.inventory;
+    let consensus = &source.consensus;
+    let next = consensus.next()?;
+    let obligations = consensus.obligations()?;
     println!(
-        "height={} external={} all={} commitments={:?}",
-        last,
-        inventory.external_index().len(),
-        inventory.receipts().len(),
-        inventory.commitments().map(hex::encode)
+        "verified_source={} next={} seats={} pulses={} preparations={} live_obligations={} historical_obligations={}",
+        source.anchor.height(),
+        next.height,
+        next.epoch.committee.len(),
+        consensus.pulses().len(),
+        consensus.preparations().len(),
+        obligations.live.len(),
+        obligations.historical.len()
+    );
+    if let Some(inputs) = production {
+        return producer::run(source, inputs, path);
+    }
+    #[cfg(feature = "native-successor")]
+    if commissioning {
+        return commission::run(&source, action, extras, path);
+    }
+    if action == "stage-history" {
+        publish(path, &inventory.to_bytes()?)?;
+        inventory.verify_readback(&read(path, HISTORY_LIMIT)?)?;
+        println!(
+            "height={} external={} all={} commitments={:?}",
+            last,
+            inventory.external_index().len(),
+            inventory.receipts().len(),
+            inventory.commitments().map(hex::encode)
+        );
+        return Ok(());
+    }
+    if action == "stage-stakes" {
+        let [registrations, pin] = extras else {
+            return Err(USAGE.into());
+        };
+        let raw = read(Path::new(registrations), ISSUE_LIMIT)?;
+        if <[u8; 32]>::from(Sha256::digest(&raw)) != digest(pin)? {
+            return Err(
+                "genesis principal export differs from the independently authenticated pin".into(),
+            );
+        }
+        let registered: Vec<GenesisSelfStakeV1> =
+            norito::decode_canonical_with_limits(&raw, norito::canonical_decode_limits(raw.len()))?;
+        if norito::encode_canonical(&registered)? != raw {
+            return Err("noncanonical registration export".into());
+        }
+        let image = stage_genesis_stakes(&registered, &obligations)?;
+        let staged = norito::encode_canonical(&image)?;
+        publish(path, &staged)?;
+        let check = read(path, ISSUE_LIMIT)?;
+        let decoded: Vec<BondedPrincipalV1> = norito::decode_canonical_with_limits(
+            &check,
+            norito::canonical_decode_limits(check.len()),
+        )?;
+        reconcile_genesis_stakes(&registered, &obligations, &decoded)?;
+        println!(
+            "stakes={} sha256={}",
+            image.len(),
+            hex::encode(Sha256::digest(&check))
+        );
+        return Ok(());
+    }
+    let npos = consensus.projection_bytes()?;
+    if action == "stage-consensus" {
+        publish(path, &npos)?;
+        println!("consensus_sha256={}", hex::encode(Sha256::digest(&npos)));
+        return Ok(());
+    }
+    let [local, block, execution, inputs @ ..] = extras else {
+        return Err(USAGE.into());
+    };
+    let local = Path::new(local);
+    if read(&local.join("pre-execution-npos.norito"), HISTORY_LIMIT)? != npos {
+        return Err("pre-execution consensus records differ from archive".into());
+    }
+    let evidence = local_evidence(local, inventory, consensus)?;
+    let hash = Hash::from_marked_bytes(digest(block)?).ok_or("invalid block hash marker")?;
+    let current = HashOf::from_untyped_unchecked(hash);
+    let result = digest(execution)?;
+    let plan = TairaMigrationPlanV1::prepare(&source.anchor, current, result, evidence)?;
+    let bytes = match (action.as_str(), inputs) {
+        ("evidence", []) => norito::encode_canonical(&evidence)?,
+        ("statement", []) => plan.signing_bytes()?,
+        ("assemble", [dir]) => plan.assemble(signatures(Path::new(dir))?)?.to_bytes()?,
+        ("boundary", [dir, cert]) => {
+            let here = Path::new(dir);
+            directory(here)?;
+            if here.canonicalize()? == archive.canonicalize()? {
+                return Err("expected a separate current proof source".into());
+            }
+            let certificate = read(Path::new(cert), 8192)?;
+            TairaMigrationCertificateV1::verify_bytes(&certificate, &plan)?;
+            let first = proof(here, last + 1)?;
+            let second = proof(here, last + 2)?;
+            consensus.verify_successors(&first, &second)?;
+            let boundary = TairaMigrationCertificateV1::verify_handoff(
+                &certificate,
+                &source.before_last,
+                &source.tip,
+                &first,
+                &second,
+                evidence,
+            )?;
+            directory(here)?;
+            norito::encode_canonical(&boundary)?
+        }
+        _ => return Err(USAGE.into()),
+    };
+    directory(archive)?;
+    directory(local)?;
+    publish(path, &bytes)?;
+    println!(
+        "height={last} artifact={action} sha256={}",
+        hex::encode(Sha256::digest(bytes))
     );
     Ok(())
 }
@@ -404,305 +856,323 @@ pub(super) fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_data_model::sumeragi_finality::taira_history::TairaOriginV1;
-    use iroha_fs::PublishMode;
+    use std::fs;
 
-    fn inventory(through: u64) -> RetainedHistory {
-        let rows = format!(
-            "entrypoint_hex\theight\tposition\tanonymous\trejected\tinput_sha256\toutput_sha256\n\
-             {}\t1\t0\t0\t0\t{}\t{}\n{}\t2\t0\t1\t0\t{}\t{}\n",
+    fn args(root: &Path) -> Vec<String> {
+        let path = |name| root.join(name).to_str().unwrap().to_owned();
+        vec![
+            path("current"),
             "01".repeat(32),
             "02".repeat(32),
             "03".repeat(32),
+            "04".repeat(32),
+            path("local.norito"),
             "05".repeat(32),
-            "06".repeat(32),
-            "07".repeat(32),
-        );
-        RetainedHistory::read(rows.as_bytes(), through).unwrap()
+            path("target-history.norito"),
+            path("certificate.norito"),
+        ]
     }
 
-    fn evidence(history: &RetainedHistory) -> TairaMigrationEvidenceV1 {
-        let [external_index, external_receipts, all_index, all_receipts] = history.commitments();
-        TairaMigrationEvidenceV1 {
-            external_index,
-            external_receipts,
-            all_index,
-            all_receipts,
+    #[test]
+    fn action_shapes_are_disjoint_and_outputs_are_fresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("archive");
+        let a = args(tmp.path());
+        let preparer = Handoff::parse("prepare-handoff", &a).unwrap();
+        let Action::Prepare(output) = preparer.action else {
+            panic!("unexpected action")
+        };
+        fs::create_dir(&archive).unwrap();
+        fs::create_dir(preparer.current).unwrap();
+        preparer.check_paths(&archive, 5528).unwrap();
+        assert!(!output.exists());
+        fs::write(output, [1]).unwrap();
+        assert!(preparer.check_paths(&archive, 5528).is_err());
+        assert_eq!(fs::read(output).unwrap(), [1]);
+        for parent in [&*archive, preparer.current] {
+            let nested = parent.join("out");
+            assert!(
+                Action::Prepare(&nested)
+                    .check_output(&archive, preparer.current)
+                    .is_err()
+            );
+        }
+        assert!(Handoff::parse("assemble-handoff", &a).is_err());
+        assert!(Handoff::parse("sign", &a).is_err());
+        let mut complete = a[..8].to_vec();
+        complete.extend(["one", "two", "three", "four", "out"].map(String::from));
+        let collector = Handoff::parse("assemble-handoff", &complete).unwrap();
+        let Action::Assemble(paths, out) = collector.action else {
+            panic!("unexpected action")
+        };
+        assert_eq!(
+            paths.each_ref().map(String::as_str),
+            ["one", "two", "three", "four"]
+        );
+        assert_eq!(out, Path::new("out"));
+        assert!(Handoff::parse("verify-handoff", &complete).is_err());
+        assert!(Handoff::parse("prepare-handoff", &complete).is_err());
+        complete.push("extra".into());
+        assert!(Handoff::parse("assemble-handoff", &complete).is_err());
+        for n in 8..13 {
+            assert!(Handoff::parse("assemble-handoff", &complete[..n]).is_err());
+        }
+    }
+
+    #[test]
+    fn only_four_distinct_fixed_width_raw_payloads_reach_native_verification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let names = ["0.sig", "1.sig", "2.sig", "3.sig"].map(|s| tmp.path().join(s));
+        let paths = names.each_ref().map(|s| s.as_path());
+        for (i, path) in paths.iter().enumerate() {
+            assert!(read_signatures(paths).is_err());
+            // Framing only. None of these bytes authorizes a migration.
+            fs::write(path, [u8::try_from(i + 1).unwrap(); 96]).unwrap();
+        }
+        let framed = read_signatures(paths).unwrap();
+        assert_eq!(signatures(tmp.path()).unwrap(), framed);
+        for (i, sig) in framed.iter().enumerate() {
+            assert_eq!(sig.payload(), [u8::try_from(i + 1).unwrap(); 96]);
+        }
+        for malformed in [
+            vec![],
+            vec![0; 96],
+            vec![4; 96],
+            vec![1; 95],
+            vec![1; 97],
+            vec![b'f'; 192],
+        ] {
+            fs::write(paths[0], malformed).unwrap();
+            assert!(read_signatures(paths).is_err());
+            assert!(signatures(tmp.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn verification_treats_an_existing_certificate_as_input_before_scanning_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("archive");
+        let options = args(tmp.path());
+        fs::create_dir(&archive).unwrap();
+        fs::create_dir(&options[0]).unwrap();
+        let certificate = &options[8];
+        fs::write(certificate, [1]).unwrap();
+        let mut command = vec![
+            archive.to_str().unwrap().to_owned(),
+            "5528".into(),
+            "01".repeat(32),
+            "02".repeat(32),
+            "receipts.tsv".into(),
+        ];
+        command.extend(["stage-history".to_owned(), certificate.clone()]);
+        assert_eq!(
+            run(&command).unwrap_err().to_string(),
+            "expected a new output"
+        );
+        command.truncate(5);
+        command.push("verify-handoff".into());
+        command.extend_from_slice(&options);
+        assert!(
+            run(&command)
+                .unwrap_err()
+                .to_string()
+                .contains("current proof at height 5529")
+        );
+        assert_eq!(fs::read(certificate).unwrap(), [1]);
+    }
+
+    #[test]
+    fn new_actions_never_publish_on_missing_decisions_or_bad_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("archive");
+        let a = args(tmp.path());
+        let mut collect = a[..8].to_vec();
+        for index in 1..=4 {
+            collect.push(
+                tmp.path()
+                    .join(format!("sig-{index}"))
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        collect.push(a[8].clone());
+        let prepare = Handoff::parse("prepare-handoff", &a).unwrap();
+        let assemble = Handoff::parse("assemble-handoff", &collect).unwrap();
+        fs::create_dir(&archive).unwrap();
+        fs::create_dir(prepare.current).unwrap();
+        for check in [&prepare, &assemble] {
+            assert!(
+                check
+                    .preflight(&archive, 5528)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("5529")
+            );
+        }
+        for h in [5529, 5530] {
+            fs::write(prepare.current.join(format!("{h}.norito")), [1]).unwrap();
+        }
+        assert!(assemble.preflight(&archive, 5528).is_err());
+        assert!(
+            prepare
+                .preflight(&archive, 5528)
+                .unwrap_err()
+                .to_string()
+                .contains("target history")
+        );
+        assert!(!Path::new(&a[8]).exists());
+    }
+
+    #[test]
+    fn refuses_optional_pins_and_wrong_action_shapes() {
+        let mut valid = args(Path::new("."));
+        assert!(Handoff::parse("verify-handoff", &valid[..8]).is_err());
+        let p = Handoff::parse("verify-handoff", &valid).unwrap();
+        assert_eq!(p.block, [[1; 32], [3; 32]]);
+        assert_eq!(p.result, [[2; 32], [4; 32]]);
+        valid[6].pop();
+        assert!(Handoff::parse("verify-handoff", &valid).is_err());
+        let mut base = ["a", "5528", "b", "r", "t", "verify-handoff"].map(String::from);
+        assert!(run(&base).is_err());
+        base[5] = "stage-history".to_owned();
+        assert!(run(&base).is_err());
+        base[5] = "sign".to_owned();
+        assert!(run(&base).is_err());
+    }
+
+    #[test]
+    fn requires_separate_complete_sources_and_space_for_two_successors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = args(tmp.path());
+        let check = Handoff::parse("verify-handoff", &a).unwrap();
+        let archive = tmp.path().join("archive");
+        fs::create_dir(&archive).unwrap();
+        fs::create_dir(check.current).unwrap();
+        check.check_paths(&archive, FOUNDATION_HEIGHT + 1).unwrap();
+        assert!(check.check_paths(&archive, FOUNDATION_HEIGHT).is_err());
+        assert!(check.check_paths(&archive, u64::MAX - 1).is_err());
+        assert!(
+            check
+                .check_paths(check.current, FOUNDATION_HEIGHT + 1)
+                .is_err()
+        );
+        assert!(
+            check
+                .check_paths(tmp.path(), FOUNDATION_HEIGHT + 1)
+                .is_err()
+        );
+        fs::write(check.current.join("INCOMPLETE"), []).unwrap();
+        assert!(check.check_paths(&archive, FOUNDATION_HEIGHT + 1).is_err());
+    }
+
+    #[test]
+    fn missing_handoff_inputs_fail_before_history_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("history");
+        fs::create_dir(&archive).unwrap();
+        let a = args(tmp.path());
+        let mut request = Handoff::parse("verify-handoff", &a).unwrap();
+        fs::create_dir(request.current).unwrap();
+        for height in [5529, 5530] {
+            assert!(
+                request
+                    .preflight(&archive, 5528)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&height.to_string())
+            );
+            fs::write(request.current.join(format!("{height}.norito")), [1]).unwrap();
+        }
+        assert!(
+            request
+                .preflight(&archive, 5528)
+                .unwrap_err()
+                .to_string()
+                .contains("certificate")
+        );
+        fs::write(Path::new(&a[8]), [1]).unwrap();
+        assert!(
+            request
+                .preflight(&archive, 5528)
+                .unwrap_err()
+                .to_string()
+                .contains("target history")
+        );
+        fs::write(request.readback, [1]).unwrap();
+        fs::write(request.evidence, [1]).unwrap();
+        assert!(request.preflight(&archive, 5528).is_err());
+        request.evidence_digest = Sha256::digest([1]).into();
+        request.preflight(&archive, 5528).unwrap();
+        assert!(request.local_evidence([[0; 32]; 4]).is_err());
+    }
+
+    #[test]
+    fn canonical_local_input_requires_its_own_pin_and_all_four_roots() {
+        // Codec and comparison only. This never constructs a migration certificate.
+        let tmp = tempfile::tempdir().unwrap();
+        let a = args(tmp.path());
+        let mut check = Handoff::parse("verify-handoff", &a).unwrap();
+        let evidence = TairaMigrationEvidenceV1 {
             source_snapshot: [1; 32],
             published_source: [2; 32],
             monetary_rows: [3; 32],
-            obligations: [4; 32],
-            authorization: [5; 32],
-            release: [6; 32],
-            target_snapshot: [7; 32],
-            published_target: [8; 32],
-        }
-    }
-
-    #[test]
-    fn readback_checks_both_tables_cut_and_all_four_commitments() {
-        let tmp = tempfile::tempdir().unwrap();
-        let history = inventory(3);
-        let original = evidence(&history);
-        for case in 0..=7 {
-            let inputs =
-                PrivateDirectory::open_or_create(tmp.path().join(case.to_string())).unwrap();
-            let mut changed = original;
-            match case {
-                1 => changed.external_index[0] ^= 1,
-                2 => changed.external_receipts[0] ^= 1,
-                3 => changed.all_index[0] ^= 1,
-                4 => changed.all_receipts[0] ^= 1,
-                _ => {}
-            }
-            let mut wire = norito::encode_canonical(&changed).unwrap();
-            if case == 5 {
-                wire.push(0);
-            }
-            let target = inventory(if case == 6 { 4 } else { 3 });
-            inputs
-                .write_atomic("migration-evidence.norito", &wire, PublishMode::CreateNew)
-                .unwrap();
-            inputs
-                .write_atomic(
-                    "history-readback.norito",
-                    &target.to_bytes().unwrap(),
-                    PublishMode::CreateNew,
-                )
-                .unwrap();
-            if case == 7 {
-                inputs
-                    .write_atomic("INCOMPLETE", b"1", PublishMode::CreateNew)
-                    .unwrap();
-            }
-            let checked = local_evidence(&history, &inputs);
-            if case == 0 {
-                assert_eq!(checked.unwrap(), original);
-            } else {
-                assert!(checked.is_err(), "accepted case {case}");
-            }
-        }
-    }
-
-    #[test]
-    fn archive_only_inputs_never_verify_or_publish_a_handoff() {
-        let tmp = tempfile::tempdir().unwrap();
-        let inputs = PrivateDirectory::open_or_create(tmp.path().join("inputs")).unwrap();
-        let archive =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");
-        let origin = TairaOriginV1::authenticate(&proof(&archive, 1).unwrap()).unwrap();
-        let source = Source {
-            before_last: origin.into_history(),
-            tip: proof(&archive, 2).unwrap(),
-            inventory: inventory(2),
+            external_index: [4; 32],
+            external_receipts: [5; 32],
+            all_index: [6; 32],
+            all_receipts: [7; 32],
+            obligations: [8; 32],
+            authorization: [9; 32],
+            release: [10; 32],
+            target_snapshot: [11; 32],
+            published_target: [12; 32],
         };
-        for (name, bytes) in [
-            (
-                "migration-evidence.norito",
-                norito::encode_canonical(&evidence(&source.inventory)).unwrap(),
-            ),
-            (
-                "history-readback.norito",
-                source.inventory.to_bytes().unwrap(),
-            ),
-            ("migration-certificate.norito", vec![1, 2, 3]),
-        ] {
-            inputs
-                .write_atomic(name, &bytes, PublishMode::CreateNew)
-                .unwrap();
+        let mut bytes = norito::encode_canonical(&evidence).unwrap();
+        let roots = [[4; 32], [5; 32], [6; 32], [7; 32]];
+        assert!(check.local_evidence(roots).is_err());
+        fs::write(check.evidence, &bytes).unwrap();
+        assert!(check.local_evidence(roots).is_err());
+        check.evidence_digest = Sha256::digest(&bytes).into();
+        assert_eq!(check.local_evidence(roots).unwrap(), evidence);
+        for i in 0..4 {
+            let mut changed = roots;
+            changed[i][0] ^= 1;
+            assert!(check.local_evidence(changed).is_err());
         }
-        assert!(verify_handoff(&source, &archive, &inputs).is_err());
-        let args = [
-            archive.display().to_string(),
-            "2".into(),
-            "00".repeat(32),
-            "00".repeat(32),
-            "receipts.tsv".into(),
-            "verify-handoff".into(),
-            tmp.path().display().to_string(),
-            inputs.path().display().to_string(),
-        ];
-        assert!(run(&args).unwrap_err().to_string().contains("foundation"));
-        let mut later = args.clone();
-        later[1] = (FOUNDATION_HEIGHT + 1).to_string();
-        later[6] = later[0].clone();
-        assert!(run(&later).unwrap_err().to_string().contains("separate"));
-        assert!(run(&args[..7]).is_err());
-        assert!(!inputs.path().join("taira-encoding.norito").exists());
+        bytes.push(0);
+        fs::write(check.evidence, &bytes).unwrap();
+        check.evidence_digest = Sha256::digest(&bytes).into();
+        assert!(check.local_evidence(roots).is_err());
+        fs::write(check.evidence, [1u8; 4097]).unwrap();
+        assert!(check.local_evidence(roots).is_err());
+        assert!(!Path::new(&a[8]).exists());
+        assert!(!check.readback.exists());
     }
 
     #[test]
-    fn export_requires_distinct_canonical_artifact_pins() {
-        let original = b"independently checked evidence";
-        let boundary = b"independently checked boundary";
-        let first = hex::encode(Sha256::digest(original));
-        let second = hex::encode(Sha256::digest(boundary));
-        let export = Export::new(&first, &second, None, "new-plan").unwrap();
-        export.check_pins(original, boundary).unwrap();
-        assert!(export.check_pins(boundary, original).is_err());
-        assert!(export.check_pins(b"changed", boundary).is_err());
-        assert!(export.check_pins(original, b"changed").is_err());
-        for invalid in [
-            &first[..63],
-            &first.to_uppercase(),
-            &"00".repeat(32),
-            &second,
-        ] {
-            assert!(Export::new(invalid, &second, None, "new-plan").is_err());
-        }
-    }
-
-    #[test]
-    fn detached_frames_require_all_four_positions_and_exact_framing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = PrivateDirectory::open_or_create(tmp.path().join("slots")).unwrap();
-        let width = Algorithm::BlsNormal.signature_payload_len();
-        // Test framing only. The data-model tests exercise verification in seat order.
-        let frame = |value, length| {
-            norito::encode_canonical(&Signature::try_from_bytes(&vec![value; length]).unwrap())
-                .unwrap()
-        };
-        for seat in 1..=4u8 {
-            assert!(detached(&dir).is_err());
-            dir.write_atomic(
-                format!("signature-{seat}.norito"),
-                &frame(seat, width),
-                PublishMode::CreateNew,
-            )
-            .unwrap();
-        }
-        let signatures = detached(&dir).unwrap();
-        assert_eq!(signatures.map(|sig| sig.payload()[0]), [1, 2, 3, 4]);
-        let mut trailing = frame(4, width);
-        trailing.push(1);
-        for malformed in [trailing, frame(4, width - 1), vec![1; 257]] {
-            dir.write_atomic("signature-4.norito", &malformed, PublishMode::Replace)
-                .unwrap();
-            assert!(detached(&dir).is_err());
-        }
-        dir.write_atomic("signature-4.norito", &frame(4, width), PublishMode::Replace)
-            .unwrap();
-        dir.write_atomic("INCOMPLETE", b"1", PublishMode::CreateNew)
-            .unwrap();
-        assert!(detached(&dir).is_err());
-    }
-
-    #[test]
-    fn publication_preserves_input_and_never_exposes_a_partial_pair() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = PrivateDirectory::open_or_create(temp.path().join("private")).unwrap();
-        let source = root.create_child("inputs").unwrap();
-        let pair = [
-            ("plan.norito", &b"plan"[..]),
-            ("signing.bin", &b"message"[..]),
-        ];
-        let inputs = [source.path()];
-        let output = root.path().join("published");
-        assert!(publish_handoff(&source.path().join("bad"), &inputs, &pair).is_err());
-        assert!(publish_handoff(&output, &inputs, &[pair[0], pair[0]]).is_err());
-        assert!(!output.exists());
-        publish_handoff(&output, &inputs, &pair).unwrap();
-        assert!(publish_handoff(&output, &inputs, &[("changed", b"no")]).is_err());
-        let published = root.open_child("published").unwrap();
-        for (name, expected) in pair {
-            assert_eq!(published.read(name, 32).unwrap().as_slice(), expected);
-        }
-        assert!(source.entries(1).unwrap().is_empty());
-    }
-
-    #[test]
-    fn neither_plan_nor_assembly_can_use_an_archive_without_current_decisions() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = PrivateDirectory::open_or_create(tmp.path().join("private")).unwrap();
-        let output = root.path().join("out");
-        let current = root.create_child("current").unwrap();
-        let inputs = root.create_child("inputs").unwrap();
-        let signatures = root.create_child("signatures").unwrap();
-        let archived =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");
-        let origin = TairaOriginV1::authenticate(&proof(&archived, 1).unwrap()).unwrap();
-        let source = Source {
-            before_last: origin.into_history(),
-            tip: proof(&archived, 2).unwrap(),
-            inventory: inventory(2),
-        };
-        let evidence = norito::encode_canonical(&evidence(&source.inventory)).unwrap();
-        let encoding = b"pinned for missing-decision test";
-        for (name, bytes) in [
-            ("migration-evidence.norito", evidence.as_slice()),
-            ("taira-encoding.norito", encoding.as_slice()),
-            (
-                "history-readback.norito",
-                source.inventory.to_bytes().unwrap().as_slice(),
-            ),
-        ] {
-            inputs
-                .write_atomic(name, bytes, PublishMode::CreateNew)
-                .unwrap();
-        }
-        let mut args = vec![
-            archived.display().to_string(),
-            "3".into(),
-            "01".repeat(32),
-            "02".repeat(32),
-            "receipts.tsv".into(),
-            "export-plan".into(),
-            current.path().display().to_string(),
-            inputs.path().display().to_string(),
-            "03".repeat(32),
-            "04".repeat(32),
-            output.display().to_string(),
-        ];
-        for assembly in [false, true] {
-            if assembly {
-                args[5] = "assemble-certificate".into();
-                args.insert(10, signatures.path().display().to_string());
-            }
-            assert!(run(&args).unwrap_err().to_string().contains("foundation"));
-            assert!(run(&args[..args.len() - 1]).is_err());
-            // Exercise both reconstruction paths beyond the argument and foundation guards.
-            let export = Export {
-                evidence: Sha256::digest(&evidence).into(),
-                encoding: Sha256::digest(encoding).into(),
-                signatures: assembly.then_some(signatures.path()),
-                output: &output,
-            };
-            let refusal =
-                export_handoff(&archived, &source, current.path(), &inputs, export).unwrap_err();
-            assert_eq!(
-                refusal.downcast_ref::<std::io::Error>().unwrap().kind(),
-                std::io::ErrorKind::NotFound
-            );
-            assert!(!output.exists());
-        }
-    }
-
-    #[test]
-    fn staged_history_is_create_only_and_refuses_the_wrong_source() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("test.norito");
-        let bytes = inventory(3).to_bytes().unwrap();
-        publish(&path, &bytes).unwrap();
-        assert!(publish(&path, b"replacement").is_err());
-        assert_eq!(read(&path, HISTORY_LIMIT).unwrap(), bytes);
-        let args = [
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../fixtures/sumeragi/taira-adoption")
-                .display()
-                .to_string(),
-            "2".into(),
-            "00".repeat(32),
-            "00".repeat(32),
-            "receipts.tsv".into(),
-            "stage-history".into(),
-            tmp.path().join("new.norito").display().to_string(),
-        ];
-        assert!(
-            run(&args)
-                .unwrap_err()
-                .to_string()
-                .contains("wrong source block")
+    fn staging_is_exclusive_and_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("test");
+        publish(&path, b"original").unwrap();
+        assert!(publish(&path, b"changed").is_err());
+        assert_eq!(read(&path, 8).unwrap(), b"original");
+        assert!(read(&path, 7).is_err());
+        assert_eq!(
+            file_digest(&path, 8).unwrap(),
+            <[u8; 32]>::from(Sha256::digest(b"original"))
         );
-        assert!(!tmp.path().join("new.norito").exists());
+        assert!(file_digest(&path, 7).is_err());
+        assert!(signatures(root.path()).is_err());
+        File::create(root.path().join("INCOMPLETE")).unwrap();
+        assert!(directory(root.path()).is_err());
+    }
+
+    #[test]
+    fn rejects_early_handoff_and_unknown_actions_before_writing() {
+        for action in ["stage-history", "boundary", "sign", "assemble", "statement"] {
+            let arguments =
+                [".", "5527", "block", "result", "table", action, "out"].map(String::from);
+            assert!(run(&arguments).is_err());
+        }
     }
 }

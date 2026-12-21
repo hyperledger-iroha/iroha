@@ -19,6 +19,9 @@ pub use parent_service_copy::{
 };
 use parent_service_qc::ParentServiceQcPreparation;
 mod parent_service_context;
+mod parent_service_inputs;
+mod taira_parent;
+pub use taira_parent::ArchivedTairaParent;
 mod parent_service_signers;
 use parent_service_context::{
     ParentServiceBlock, parent_service_authority, verify_service_boundary,
@@ -1163,12 +1166,16 @@ mod allocation_tests {
 /// A local original-source refusal or an invalid consensus-carried parent proof.
 #[derive(Debug, thiserror::Error)]
 pub enum ParentServiceError {
+    /// The consensus-carried proof failed verification.
     #[error("invalid parent service proof: {0}")]
     Invalid(String),
+    /// The original proposal or its authenticated ancestry could not be read.
     #[error("parent service original source is unavailable: {0}")]
     Source(QueryExecutionFail),
+    /// The native chain reader could not supply a required decision.
     #[error("parent service native source: {0}")]
     NativeSource(ChainReadError),
+    /// A local resource limit prevented verification on this attempt.
     #[error("parent service authentication deferred: {0}")]
     Deferred(crate::execution_attempt::ExecutionDeferred),
 }
@@ -1508,7 +1515,7 @@ fn check_parent_service_original(
 
 fn verify_parent_service_relation(
     parent: &dyn ParentServiceBlock,
-    current: &dyn parent_service_context::ParentServiceCurrent,
+    current: &dyn ParentServiceBlock,
     qc: &Qc,
     authority: AuthorityRef<'_>,
     context: PrefixVerifierContext,
@@ -1543,7 +1550,7 @@ fn verify_parent_service_relation(
 
 fn verified_parent_service(
     proposal: &SignedBlock,
-    current: &dyn ParentServiceBlock,
+    current: &dyn parent_service_context::ParentServiceCurrent,
     signers: RetainedSigners,
 ) -> Result<VerifiedParentService, ParentServiceError> {
     Ok(VerifiedParentService {
@@ -1652,6 +1659,7 @@ impl ParentServicePreparation {
         view: &(impl StateReadOnly + ?Sized),
         proposal: &SignedBlock,
         inputs: Option<&crate::tx::BlockInputsChecked<'_>>,
+        workers: Option<&rayon::ThreadPool>,
     ) -> Result<(), ParentServiceError> {
         if proposal
             .lane_merge()
@@ -1660,6 +1668,9 @@ impl ParentServicePreparation {
             return Err(ParentServiceError::Invalid(
                 "a proposal carries merged entrypoints".into(),
             ));
+        }
+        if let (Some(gate), Some(pool)) = (inputs, workers) {
+            parent_service_inputs::prepare_identities(proposal, gate, pool);
         }
         self.prepare_proposal_qc(view, proposal, inputs)
     }

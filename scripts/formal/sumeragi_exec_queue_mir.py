@@ -192,12 +192,14 @@ def find(fns: list[Fn], method: str, first: str, path: str) -> Fn:
     return hits[0]
 
 
-def scheduler_constructor(fns: list[Fn]) -> Fn:
-    """Match the scheduler by its full MIR signature independently of source offsets."""
-    new = find(fns, "new", "u64", "exec.rs")
-    if new.params != [(1, "u64"), (2, "Backoff"), (3, "ExecutionRegistrations")] or new.ret != "ExecSched":
+def scheduler_constructor(fns: list[Fn], done: Fn) -> Fn:
+    """Bind new to the reviewed ExecSched impl even when its source span moves."""
+    name = done.name.removesuffix("::done") + "::new"
+    hits = [f for f in fns if f.name == name]
+    signature = [(1, "u64"), (2, "Backoff"), (3, "ExecutionRegistrations")]
+    if len(hits) != 1 or hits[0].params != signature or hits[0].ret != EXEC:
         raise Unsupported("ExecSched::new")
-    return new
+    return hits[0]
 
 
 # ================================================================ places
@@ -1704,7 +1706,7 @@ def generate_all(mir: str) -> tuple[str, str]:
     )
     take = find(fns, "take_events", f"&mut {EXEC}", "exec.rs")
     take_term, _ = run(an, take, kinds, "exec", finish_take, selfsym, exec_state())
-    new = scheduler_constructor(fns)
+    new = scheduler_constructor(fns, done)
     new_term, _ = run(an, new, kinds, "pure", finish_new, {1: Sym("val", "applied", "U64")}, {})
     if "none" in take_term.split() or "none" in new_term.split():
         raise Unsupported("take_events or new without a normal return")
@@ -1918,7 +1920,7 @@ def generate_stage(fns: list[Fn], tags, exec_layout, kernel_layout, qc_fields) -
                              {**selfsym, 2: Sym("val", "block", "Body"), 3: Sym("val", "qc", "Qc")}, exec_state())
         take = find(fns, "take_events", f"&mut {EXEC}", "exec.rs")
         take_term, _ = run(an, take, kinds, "exec", finish_take, selfsym, exec_state())
-        new = scheduler_constructor(fns)
+        new = scheduler_constructor(fns, done)
         new_term, _ = run(an, new, kinds, "pure", finish_new, {1: Sym("val", "applied", "U64")}, {})
         if ws.sites:
             raise Unsupported(f"commit_step summarises modelled state at {ws.sites}")

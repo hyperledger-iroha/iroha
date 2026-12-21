@@ -1,7 +1,7 @@
 //! Typed signed-transaction evidence for the independent Makoto node.
 //!
-//! `schema <out-dir>` writes the structural schema closure of every built-in
-//! instruction payload (`schema.tsv`) and the instruction inventory with each
+//! `schema <out-dir>` writes the structural schema closure of the payloads in
+//! `instructions.rs` (`schema.tsv`) and the instruction inventory with each
 //! payload's frame identity (`instructions.tsv`).
 //! `bench <candidates> <rounds>` checks each candidate once, then reports
 //! the number of successful wire decodes and the elapsed nanoseconds.
@@ -9,7 +9,10 @@
 
 use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path};
 
-use iroha_schema::{FloatMode, IntMode, IntoSchema, MetaMap, Metadata};
+use iroha_schema::{IntoSchema, MetaMap};
+
+#[path = "../../src/isi/registry/payload_shape.rs"]
+mod payload_shape;
 
 include!("instructions.rs");
 
@@ -23,72 +26,6 @@ struct Inventory {
     roots: Vec<(String, String)>,
 }
 
-fn shape_of(schema: &MetaMap, metadata: &Metadata) -> String {
-    let ids: BTreeMap<core::any::TypeId, &str> = schema
-        .iter()
-        .map(|(rust, entry)| (*rust, entry.type_id.as_str()))
-        .collect();
-    let id = |ty: &core::any::TypeId| -> String {
-        ids.get(ty)
-            .map(|s| (*s).to_owned())
-            .unwrap_or_else(|| "<missing>".to_owned())
-    };
-    let list = |items: Vec<String>| items.join("|");
-    match metadata {
-        Metadata::Struct(fields) => format!(
-            "struct{{{}}}",
-            list(
-                fields
-                    .declarations
-                    .iter()
-                    .map(|f| format!("{}:{}", f.name, id(&f.ty)))
-                    .collect()
-            )
-        ),
-        Metadata::Tuple(fields) => {
-            format!("tuple({})", list(fields.types.iter().map(id).collect()))
-        }
-        Metadata::Enum(variants) => format!(
-            "enum{{{}}}",
-            list(
-                variants
-                    .variants
-                    .iter()
-                    .map(|v| match &v.ty {
-                        Some(ty) => format!("{}#{}({})", v.tag, v.discriminant, id(ty)),
-                        None => format!("{}#{}", v.tag, v.discriminant),
-                    })
-                    .collect()
-            )
-        ),
-        Metadata::Int(IntMode::FixedWidth) => "int".to_owned(),
-        Metadata::Int(IntMode::Compact) => "compact-int".to_owned(),
-        Metadata::Float(FloatMode::Binary32) => "binary32".to_owned(),
-        Metadata::Float(FloatMode::Binary64) => "binary64".to_owned(),
-        Metadata::String => "string".to_owned(),
-        Metadata::Bool => "bool".to_owned(),
-        Metadata::FixedPoint(fixed) => {
-            format!("fixed({};{})", id(&fixed.base), fixed.decimal_places)
-        }
-        Metadata::Array(array) => format!("array[{};{}]", id(&array.ty), array.len),
-        Metadata::Vec(vector) => format!("vec<{}>", id(&vector.ty)),
-        Metadata::Map(map) => format!("map<{},{}>", id(&map.key), id(&map.value)),
-        Metadata::Option(ty) => format!("option<{}>", id(ty)),
-        Metadata::Result(result) => format!("result<{},{}>", id(&result.ok), id(&result.err)),
-        Metadata::Bitmap(bitmap) => format!(
-            "bitmap<{}>{{{}}}",
-            id(&bitmap.repr),
-            list(
-                bitmap
-                    .masks
-                    .iter()
-                    .map(|m| format!("{}={}", m.name, m.mask))
-                    .collect()
-            )
-        ),
-    }
-}
-
 impl Inventory {
     fn add_root<T: IntoSchema>(&mut self, label: &str) {
         let root = self.merge::<T>();
@@ -97,15 +34,23 @@ impl Inventory {
 
     fn merge<T: IntoSchema>(&mut self) -> String {
         let schema = T::schema();
-        let root = core::any::TypeId::of::<T>();
-        let mut root_id = String::new();
-        for (rust, entry) in schema.iter() {
-            let shape = shape_of(&schema, &entry.metadata);
-            if *rust == root {
-                root_id.clone_from(&entry.type_id);
-            }
+        self.merge_types(&schema);
+        schema
+            .get_entry(core::any::TypeId::of::<T>())
+            .map(|entry| entry.type_id.clone())
+            .unwrap_or_default()
+    }
+
+    fn merge_types(&mut self, schema: &MetaMap) {
+        for (_, entry) in schema.iter() {
+            let shape = payload_shape::render(&entry.metadata, "|", |ty| {
+                schema
+                    .get_entry(ty)
+                    .map_or("<missing>", |target| target.type_id.as_str())
+            });
             match self.types.get(&entry.type_id) {
                 Some((_, existing)) if *existing != shape => {
+                    // Distinguish different shapes sharing a stable identifier.
                     self.types.insert(
                         format!("{}@{}", entry.type_id, entry.type_name),
                         (entry.type_name.clone(), shape),
@@ -118,36 +63,13 @@ impl Inventory {
                 }
             }
         }
-        root_id
     }
 
     fn add<T>(&mut self, wire_id: &str, tolerant: bool, label: &str)
     where
         T: IntoSchema + norito::NoritoSchema,
     {
-        let schema = T::schema();
-        let root = core::any::TypeId::of::<T>();
-        let mut root_id = String::new();
-        for (rust, entry) in schema.iter() {
-            let shape = shape_of(&schema, &entry.metadata);
-            if *rust == root {
-                root_id.clone_from(&entry.type_id);
-            }
-            match self.types.get(&entry.type_id) {
-                Some((_, existing)) if *existing != shape => {
-                    // Two Rust types share one stable identifier with different shapes.
-                    self.types.insert(
-                        format!("{}@{}", entry.type_id, entry.type_name),
-                        (entry.type_name.clone(), shape),
-                    );
-                }
-                Some(_) => {}
-                None => {
-                    self.types
-                        .insert(entry.type_id.clone(), (entry.type_name.clone(), shape));
-                }
-            }
-        }
+        let root_id = self.merge::<T>();
         let frame_name = <T as norito::NoritoSchema>::frame_name();
         let hash = norito::schema::identity::frame_hash::<T>();
         let align = norito::core::archived_payload_align::<T>();
@@ -160,6 +82,32 @@ impl Inventory {
             format!("{label}\t{align}"),
         ));
     }
+}
+
+#[test]
+fn instruction_and_transaction_roots_share_payload_shapes() {
+    use iroha_data_model::isi::RegisterBox;
+
+    let mut inventory = Inventory::default();
+    inventory.add::<RegisterBox>("iroha.register", false, "RegisterBox");
+    let types = inventory.types.clone();
+    inventory.add_root::<RegisterBox>("register");
+    assert_eq!(inventory.types, types);
+    let id = &inventory.instructions[0].2;
+    assert_eq!(id, &inventory.roots[0].1);
+    assert!(inventory.types[id].1.contains('|'));
+
+    let boxed = inventory.merge::<Vec<Box<u8>>>();
+    assert_eq!(inventory.types[&boxed].1, "vec<Box<u8>>");
+}
+
+#[test]
+fn incomplete_corpus_types_keep_their_missing_reference_marker() {
+    let mut schema = Vec::<u8>::schema();
+    schema.remove::<u8>();
+    let mut inventory = Inventory::default();
+    inventory.merge_types(&schema);
+    assert_eq!(inventory.types["Vec<u8>"].1, "vec<<missing>>");
 }
 
 fn schema(out: &Path) {

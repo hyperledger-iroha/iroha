@@ -168,7 +168,7 @@ impl ParentServiceQcPreparation {
 }
 
 /// Preserve actual source/pool/decoder refusal before any diagnostic formatting.
-fn custody_error(error: QcCustodyError) -> ParentServiceError {
+pub(super) fn custody_error(error: QcCustodyError) -> ParentServiceError {
     use iroha_allocation::{
         AllocatorRefusal, ChargedBufferError, ChargedBufferFromChargeError, PrepaidSharedError,
     };

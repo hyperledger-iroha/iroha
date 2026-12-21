@@ -115,7 +115,95 @@ fn single_admission_publishes_one_event_and_gossip_position_only_on_success() {
     ));
     let pending = queue.pending_order.lock();
     assert_eq!(pending.gossip_len(), 1);
+    assert_eq!(pending.fresh_gossip_len(), 1);
     assert_eq!(pending.gossip_window(&mut [0; 2]), &[incarnation]);
+}
+
+#[test]
+fn ingress_capacity_uses_resident_counters_while_selection_holds_the_fifo() {
+    let (mut state, time) = resident_fixture();
+    let mut config = config_factory();
+    config.capacity = nonzero!(2_usize);
+    config.capacity_per_user = nonzero!(2_usize);
+    let queue = Queue::test(config, &time);
+    let input = resident_signed_input(&time, 256);
+    register_accepted_tx_authority_for_queue_test(&mut state, &input);
+    queue.push(input, state.view()).unwrap();
+
+    // Both Torii pressure checks must complete without reading the FIFO.
+    // Keep a bounded wait so an accidental reintroduced age read fails this test.
+    let received = std::thread::scope(|scope| {
+        let fifo = queue.pending_order.lock();
+        let (send, recv) = std::sync::mpsc::channel();
+        let queue = &queue;
+        scope.spawn(move || {
+            let cadence = Duration::from_secs(2);
+            queue.refresh_pressure_budget(cadence);
+            let one = queue.check_ingress_capacity(cadence, nonzero!(1_usize));
+            let two = queue.check_ingress_capacity(cadence, nonzero!(2_usize));
+            let _ = send.send((one, two, queue.current_backpressure()));
+        });
+        let result = recv.recv_timeout(Duration::from_secs(30));
+        drop(fifo);
+        result
+    });
+    let (one, two, current) = received.expect("count and byte checks do not wait for the FIFO");
+    assert_eq!(one, Ok(()));
+    assert_eq!(
+        two,
+        Err(BackpressureState::Saturated {
+            queued: 1,
+            capacity: nonzero!(2_usize),
+        })
+    );
+    assert_eq!(current, queue.pressure_snapshot().into_backpressure());
+    assert!(
+        !current.is_saturated(),
+        "the watch reports actual residents"
+    );
+    assert_eq!(queue.pressure_age_budget_ms.load(Ordering::Relaxed), 5_000);
+
+    let mut watch = queue.backpressure_handle().subscribe();
+    queue
+        .accepted_work_validation_fault
+        .store(true, Ordering::Release);
+    assert_eq!(
+        queue.check_ingress_capacity(Duration::ZERO, nonzero!(1_usize)),
+        two
+    );
+    assert!(watch.borrow_and_update().is_saturated());
+    assert_eq!(queue.pressure_age_budget_ms.load(Ordering::Relaxed), 2_000);
+}
+
+#[test]
+fn ingress_capacity_matches_full_pressure_on_count_and_byte_boundaries() {
+    let (_, time) = TimeSource::new_mock(Duration::ZERO);
+    let mut config = config_factory();
+    config.capacity = nonzero!(3_usize);
+    config.capacity_per_user = nonzero!(3_usize);
+    let ceiling = 4 * TX_RETAINED_OVERHEAD_BYTES;
+    config.max_retained_bytes = NonZeroU64::new(ceiling).unwrap();
+    let queue = Queue::test(config, &time);
+    for retained in [0, 1, ceiling / 2, ceiling / 2 + 1, ceiling - 1, ceiling] {
+        let full = queue.set_retained_bytes_for_tests(retained);
+        for count in [1, 2, 3, 4, usize::MAX] {
+            let would_saturate = full.saturated_by_count
+                || full.saturated_by_bytes
+                || count > full.capacity.get().saturating_sub(full.tracked_tx_count)
+                || full
+                    .retained_bytes
+                    .saturating_add(Queue::retained_byte_cost_floor_for_transactions(count))
+                    > full.max_retained_bytes.get();
+            let result =
+                queue.check_ingress_capacity(Duration::ZERO, NonZeroUsize::new(count).unwrap());
+            assert_eq!(
+                result.is_err(),
+                would_saturate,
+                "count {count}, bytes {retained}"
+            );
+            assert_eq!(queue.current_backpressure(), full.into_backpressure());
+        }
+    }
 }
 
 #[test]
@@ -167,6 +255,11 @@ fn removed_pending_owner_retains_original_resident_credit_until_last_reader() {
         "removing a slot cannot refund its live shell"
     );
     assert!(backpressure.borrow_and_update().is_saturated());
+    assert!(
+        queue
+            .check_ingress_capacity(Duration::ZERO, nonzero!(1_usize))
+            .is_err()
+    );
     let refusal = queue
         .push(second, state.view())
         .expect_err("retained residence still refuses admission");
@@ -189,6 +282,11 @@ fn removed_pending_owner_retains_original_resident_credit_until_last_reader() {
         "the actual last refund wakes pressure observers"
     );
     assert!(!backpressure.borrow_and_update().is_saturated());
+    assert!(
+        queue
+            .check_ingress_capacity(Duration::ZERO, nonzero!(1_usize))
+            .is_ok()
+    );
     queue
         .push(*refusal.tx, state.view())
         .expect("same original Queue and State retry after refund");

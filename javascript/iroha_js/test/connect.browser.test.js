@@ -2521,7 +2521,7 @@ test("Stock Connect verifies and finalizes one ML-DSA-65 settlement or independe
     const claim = Boolean(f.pins.owner);
     const candidate = structuredClone(f.settlement);
     const { request, preview, keys, socket, approve, inspected } = await stockPairing(f, { settlement: candidate });
-    assert.equal(request.terms.operation, claim ? "ClaimGamePayoutV1" : "SettleGameSessionV1");
+    assert.equal(request.terms.operation, claim ? "ClaimGamePayoutV1" : "SettleStockSessionV1");
     // The app cannot change transaction terms between launch and approval.
     candidate.outcome.winner_slots.splice(0);
     if (!claim) assert.deepEqual(request.terms.winnerSlots, [0, 2]);

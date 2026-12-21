@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use iroha_data_model::{
     NetworkId,
     content_policy::ContentPolicyV1,
+    deployment_route_policy::DeploymentRoutePolicyV1,
     nexus_quota_policy::NexusQuotaPolicyV1,
     parameter::CustomParameter,
     runtime::{
@@ -57,8 +58,12 @@ pub struct ParameterAddition {
 pub type ParameterInstaller = fn(&[u8]) -> Result<CustomParameter, String>;
 
 /// The typed committed parameters this release adds, in publication order.
-pub const PARAMETERS: &[ParameterAddition] =
-    &[CONTENT_POLICY, SETTLEMENT_ROUTER_POLICY, NEXUS_QUOTA_POLICY];
+pub const PARAMETERS: &[ParameterAddition] = &[
+    CONTENT_POLICY,
+    SETTLEMENT_ROUTER_POLICY,
+    NEXUS_QUOTA_POLICY,
+    DEPLOYMENT_ROUTE_POLICY,
+];
 
 /// The committed content-bundle limits `PublishContentBundle` applies (`content_policy_v1`).
 pub const CONTENT_POLICY: ParameterAddition = ParameterAddition {
@@ -131,6 +136,26 @@ pub const NEXUS_QUOTA_POLICY: ParameterAddition = ParameterAddition {
             "{} is not the Nexus quota policy parameter",
             parameter.id().name()
         )),
+    },
+};
+
+/// A disabled-by-default physical routing refinement for a single owner generation.
+pub const DEPLOYMENT_ROUTE_POLICY: ParameterAddition = ParameterAddition {
+    name: DeploymentRoutePolicyV1::PARAMETER_ID_STR,
+    nominal: || norito::schema::identity::nominal_name::<DeploymentRoutePolicyV1>().into_owned(),
+    initial: || {
+        norito::encode_canonical(&DeploymentRoutePolicyV1::protocol_default())
+            .map_err(|error| error.to_string())
+    },
+    install: |bytes| {
+        let policy = norito::decode_canonical::<DeploymentRoutePolicyV1>(bytes)
+            .map_err(|error| error.to_string())?;
+        policy.validate().map_err(|error| error.to_string())?;
+        Ok(policy.into_custom_parameter())
+    },
+    canonical: |parameter| {
+        let policy = DeploymentRoutePolicyV1::from_custom_parameter(parameter)?;
+        norito::encode_canonical(&policy).map_err(|error| error.to_string())
     },
 };
 
@@ -410,8 +435,7 @@ mod tests {
 
     #[test]
     fn the_draft_activates_only_the_parameters_a_root_does_not_recognize() {
-        // A root that activated the content and router policies before this release added the
-        // quota policy drafts the quota policy alone.
+        // A root with every earlier parameter drafts the deployment policy alone.
         let catalog = release_catalog().expect("release catalog");
         let mut published: BTreeMap<DefinitionId, DefinitionDescriptorV1> = catalog
             .baseline_definitions
@@ -419,24 +443,21 @@ mod tests {
             .map(|id| (*id, catalog.definitions[id].clone()))
             .collect();
         let mut current = catalog.baseline.clone();
-        for addition in [CONTENT_POLICY, SETTLEMENT_ROUTER_POLICY] {
+        for addition in [CONTENT_POLICY, SETTLEMENT_ROUTER_POLICY, NEXUS_QUOTA_POLICY] {
             let id = addition.definition_id().expect("definition");
             published.insert(id, catalog.definitions[&id].clone());
             current.active.push(id);
         }
         current.active = sorted(current.active);
-        let quotas = NEXUS_QUOTA_POLICY.definition_id().expect("definition");
+        let route = DEPLOYMENT_ROUTE_POLICY.definition_id().expect("definition");
         let change = catalog
             .parameter_activation(&current, &published, network(), 9, [3; 32])
             .expect("draft");
-        assert_eq!(
-            change.transitions,
-            [SelectionTransitionV1::Activate(quotas)]
-        );
-        assert_eq!(change.publish, [catalog.definitions[&quotas].clone()]);
+        assert_eq!(change.transitions, [SelectionTransitionV1::Activate(route)]);
+        assert_eq!(change.publish, [catalog.definitions[&route].clone()]);
         let applied = change
             .apply(&current, &published)
-            .expect("the draft applies to a root that recognizes two parameters");
+            .expect("the draft applies to a root that recognizes three parameters");
         for id in catalog.parameter_definitions() {
             assert!(applied.selection.active.binary_search(&id).is_ok());
         }

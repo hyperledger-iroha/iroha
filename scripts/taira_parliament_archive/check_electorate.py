@@ -218,4 +218,3 @@ if __name__ == "__main__":
         main()
     except (ValueError, IndexError, OSError, OverflowError):
         sys.exit("Electorate comparison refused")
-

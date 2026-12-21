@@ -113,7 +113,10 @@ REQUIRED_SNIPPETS = {
         "iroha_panic_hook::catch_unwind_suppressed(dispatch)",
         "let shared = iroha_panic_hook::catch_unwind_suppressed(||",
         "record_local_batch_entry(&mut complete, hash, ||",
-        "complete.push((hash, ordinary_transaction_admission_worker_failure()))",
+        "complete.push(\n"
+        "                BatchEntryStatus::from_response(ordinary_transaction_admission_worker_failure())\n"
+        "                    .outcome(hash),\n"
+        "            );",
     ),
     "crates/iroha_torii/src/private_settlement.rs": (
         "crate::panic_recovery::spawn_blocking_recoverable",

@@ -185,10 +185,12 @@ class ValidatorNetworkTests(unittest.TestCase):
             with self.assertRaisesRegex(gate.native.CheckError, "changed before hashing"):
                 gate.executable_sha256(str(binary), identity)
 
-    def test_all_six_cases_are_mandatory_and_ignored_is_a_failure(self):
+    def test_all_seven_cases_are_mandatory_and_ignored_is_a_failure(self):
         cases = [case for _, names in gate.SCENARIOS for case in names]
-        self.assertEqual(len(cases), 6)
-        self.assertEqual(len(set(cases)), 6)
+        self.assertEqual(len(cases), 7)
+        self.assertEqual(len(set(cases)), 7)
+        gas_case = "staking_self_bond_charges_separate_gas_asset_and_preserves_custody_after_restart"
+        self.assertIn(gas_case, cases)
         root = Path(__file__).resolve().parents[2]
         source = (root / "integration_tests/tests" / (gate.HARNESS + ".rs")).read_text()
         for case in cases:
@@ -214,7 +216,7 @@ class ValidatorNetworkTests(unittest.TestCase):
                 skip = int(name == ignored)
                 output = (f"running 1 test\ntest {name} ... {'ignored' if skip else 'ok'}\n"
                           f"test result: ok. {1-skip} passed; 0 failed; {skip} ignored; "
-                          f"0 measured; 5 filtered out; finished in 0.02s\n")
+                          f"0 measured; {len(cases)-1} filtered out; finished in 0.02s\n")
             return subprocess.CompletedProcess(args, 0, stdout=output, stderr="")
 
         with (patch.dict("os.environ", IROHA_TEST_NETWORK_BASE_SEED="unrelated-run",
@@ -228,6 +230,6 @@ class ValidatorNetworkTests(unittest.TestCase):
             listed = cases
             gate.run_networks(root, root / "target", "node", "ceremony", "broker", "harness")
             self.assertEqual(observed, cases)
-            ignored = cases[0]
+            ignored = gas_case
             with self.assertRaises(gate.native.CheckError):
                 gate.run_networks(root, root / "target", "node", "ceremony", "broker", "harness")

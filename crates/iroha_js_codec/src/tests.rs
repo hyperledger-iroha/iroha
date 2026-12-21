@@ -558,7 +558,7 @@ pub(super) fn stock_checkpoint_fixture(ordinary: &Value) -> Value {
 }
 
 /// Explicit game catalog payloads assembled from the shared native fixture vectors.
-fn game_fixture_payloads() -> [(&'static str, Value); 15] {
+fn game_fixture_payloads() -> [(&'static str, Value); 16] {
     let fixture: Value = json::from_json(include_str!(
         "../../../javascript/iroha_js/test/fixtures/game-v1-codec.json"
     ))
@@ -630,6 +630,14 @@ fn game_fixture_payloads() -> [(&'static str, Value); 15] {
                 ("outcome", fixture_value(&fixture, "GameOutcomeV1")),
             ]),
         ),
+        (
+            "SettleStockSessionV1",
+            object([
+                ("session_id", session.clone()),
+                ("proof", proof.clone()),
+                ("outcome", fixture_value(&fixture, "GameOutcomeV1")),
+            ]),
+        ),
         ("ExpireGameSessionV1", object([("session_id", session)])),
         (
             "ClaimGamePayoutV1",
@@ -673,6 +681,7 @@ fn all_browser_game_instruction_families_roundtrip_native_json() {
             RevealGameInputsV1 => iroha_data_model::isi::game::RevealGameInputsV1,
             AdvanceGameDeadlineV1 => iroha_data_model::isi::game::AdvanceGameDeadlineV1,
             SettleGameSessionV1 => iroha_data_model::isi::game::SettleGameSessionV1,
+            SettleStockSessionV1 => iroha_data_model::isi::game::SettleStockSessionV1,
             ExpireGameSessionV1 => iroha_data_model::isi::game::ExpireGameSessionV1,
             ClaimGamePayoutV1 => iroha_data_model::isi::game::ClaimGamePayoutV1,
             StakeGameItemV1 => iroha_data_model::isi::game::StakeGameItemV1,

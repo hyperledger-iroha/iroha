@@ -644,7 +644,7 @@ def test_registered_core_rules_have_real_hooks_and_named_core_regressions():
 
 def test_mutation_ids_select_one_rule_across_all_implementation_owners():
     mutations = [*gate.MUTATIONS, *gate.CORE_MUTATIONS, *gate.DAEMON_MUTATIONS, *gate.MODEL_MUTATIONS,
-                 *gate.SDK_MUTATIONS, *gate.DEPLOY_MUTATIONS, *gate.TORII_MUTATIONS,
+                 *gate.SDK_MUTATIONS, *gate.PAYMENT_MUTATIONS, *gate.DEPLOY_MUTATIONS, *gate.TORII_MUTATIONS,
                  *gate.NORITO_MUTATIONS, *gate.P2P_MUTATIONS]
     assert len(gate.index_mutations(mutations)) == len(mutations)
     handshake_and_consensus = gate.index_mutations(
@@ -724,6 +724,12 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (997, "queue/pending_order.rs"),
     (1016, "queue.rs"),
     (1017, "queue.rs"),
+    (1023, "queue.rs"),
+    (1024, "gossiper.rs"),
+    (1025, "queue.rs"),
+    (1026, "gossiper.rs"),
+    (1027, "gossiper/worker.rs"),
+    (1028, "gossiper.rs"),
     (1018, "queue/pending_order.rs"),
     (1019, "queue/pending_order.rs"),
     (1020, "sumeragi/lanes/step.rs"),
@@ -3839,18 +3845,19 @@ def test_pending_penalty_physical_key_refusal_has_exact_original_owner_and_contr
     assert "last-owner drop refunds actual pending fields" in control
     assert "original_pointer" in control
 
-# These families belong to actual SDK/Deploy unit-test compilations. The production
+# These families belong to actual SDK, payment and Deploy unit-test compilations. The production
 # registry/feature hooks below never inject a cfg into Core or a dependency.
 MANAGED_BOOTSTRAP_OWNERS = (
-    ("sdk", "iroha", "SDK", "sumeragi_sdk_mutation", "SUMERAGI_SDK_MUTATION"),
-    ("deploy", "iroha_deploy", "DEP", "sumeragi_deploy_mutation", "SUMERAGI_DEPLOY_MUTATION"),
+    ("sdk", "iroha", "SDK1", "sumeragi_sdk_mutation", "SUMERAGI_SDK_MUTATION"),
+    ("payment", "iroha_payment", "SDK2", "sumeragi_sdk_mutation", "SUMERAGI_SDK_MUTATION"),
+    ("deploy", "iroha_deploy", "DEP1", "sumeragi_deploy_mutation", "SUMERAGI_DEPLOY_MUTATION"),
 )
 
 
 UNIT_TEST_MUTATION_OWNERS = MANAGED_BOOTSTRAP_OWNERS + (
-    ("torii", "iroha_torii", "TOR", "sumeragi_torii_mutation", "SUMERAGI_TORII_MUTATION"),
-    ("norito", "norito", "NC", "sumeragi_norito_mutation", "SUMERAGI_NORITO_MUTATION"),
-    ("p2p", "iroha_p2p", "NET", "sumeragi_p2p_mutation", "SUMERAGI_P2P_MUTATION"),
+    ("torii", "iroha_torii", "TOR1", "sumeragi_torii_mutation", "SUMERAGI_TORII_MUTATION"),
+    ("norito", "norito", "NC1", "sumeragi_norito_mutation", "SUMERAGI_NORITO_MUTATION"),
+    ("p2p", "iroha_p2p", "NET1", "sumeragi_p2p_mutation", "SUMERAGI_P2P_MUTATION"),
 )
 
 
@@ -3858,6 +3865,8 @@ def test_managed_bootstrap_owned_registry_has_real_hooks_and_original_named_cont
     expected = {
         "sdk": {
             "SDK1": "public_norito_reads_refuse_missing_foreign_media_and_elapsed_requests",
+        },
+        "payment": {
             "SDK2": "preflight_refusal_preserves_earlier_ambiguous_dispatch",
         },
         "deploy": {
@@ -3883,17 +3892,19 @@ def test_managed_bootstrap_owned_registry_has_real_hooks_and_original_named_cont
             for selector in rule.tests:
                 assert f'fn {selector.rsplit("::", 1)[-1]}(' in texts
             assert f'all(test, {cfg} = "{identifier}")' in texts
-            assert not gate.has_switch(identifier, **{"deploy" if owner == "sdk" else "sdk": True})
+            for other in expected.keys() - {owner}:
+                assert not gate.has_switch(identifier, **{other: True})
         baseline_names = {selector.rsplit("::", 1)[-1] for rule in table for selector in rule.tests}
-        assert baseline_names == set(expected[owner].values()) | (
-            {"public_norito_reads_select_only_fixed_media_and_retain_original_public_policies"}
-            if owner == "sdk" else {
+        assert baseline_names == set(expected[owner].values()) | {
+            "sdk": {"public_norito_reads_select_only_fixed_media_and_retain_original_public_policies"},
+            "payment": set(),
+            "deploy": {
                 "managed_amx_sources_keep_original_g1_h2_across_advanced_checkpoint_and_reopen",
                 "managed_amx_sources_feed_real_private_staging_and_exact_retained_generation",
                 "managed_amx_sources_reopen_preserves_original_native_pair_and_directory_without_new_reads",
                 "managed_amx_sources_refuse_incomplete_staging_without_refetch_or_new_deadline",
-            }
-        )
+            },
+        }[owner]
         manifest = (source / "Cargo.toml").read_text()
         assert "mutation-testing = []" in manifest
         assert "/mutation-testing" not in manifest
@@ -3912,13 +3923,22 @@ def test_managed_bootstrap_owned_registry_has_real_hooks_and_original_named_cont
         assert f'mod {owner}_mutation_guard;' in (source / "src/lib.rs").read_text()
 
 
-@pytest.mark.parametrize("owner,package,prefix,cfg,environment", UNIT_TEST_MUTATION_OWNERS)
+def test_payment_preflight_mutation_requires_the_original_workflow_assertion():
+    rule = gate.index_mutations(gate.PAYMENT_MUTATIONS)["SDK2"]
+    cause = gate.ExpectedFailure("preflight refusal consumed a dispatch without a send",
+                                 "crates/iroha_payment/src/workflow/engine_tests.rs")
+    assert rule.causes == (cause,)
+    test = named_rust_function((ROOT / cause.source).read_text(), rule.tests[0].rsplit("::", 1)[-1])
+    assert cause.cause in test
+
+
+@pytest.mark.parametrize("owner,package,first_id,cfg,environment", UNIT_TEST_MUTATION_OWNERS)
 @pytest.mark.parametrize("selected", [False, True])
 def test_managed_bootstrap_cargo_preserves_exact_owner_profile_caps_and_isolates_all_selectors(
-    monkeypatch, tmp_path, owner, package, prefix, cfg, environment, selected
+    monkeypatch, tmp_path, owner, package, first_id, cfg, environment, selected
 ):
     monkeypatch.setattr(gate.time, "monotonic", lambda: 100.0)
-    identifier = prefix + "1" if selected else None
+    identifier = first_id if selected else None
     captured = {}
     class Process:
         returncode = 0
@@ -3949,16 +3969,16 @@ def test_managed_bootstrap_cargo_preserves_exact_owner_profile_caps_and_isolates
     assert cfg not in " ".join(captured["command"])
 
 
-@pytest.mark.parametrize("owner,package,prefix,cfg,environment", UNIT_TEST_MUTATION_OWNERS)
+@pytest.mark.parametrize("owner,package,first_id,cfg,environment", UNIT_TEST_MUTATION_OWNERS)
 @pytest.mark.parametrize("status,verdict", [("fail", "killed_by_test"), ("pass", "survived"),
     ("execution-error", "error"), ("build-error", "error"), ("missing-test", "error"), ("timeout", "error")])
 def test_managed_bootstrap_kill_requires_actual_complete_named_failure(
-    monkeypatch, tmp_path, owner, package, prefix, cfg, environment, status, verdict
+    monkeypatch, tmp_path, owner, package, first_id, cfg, environment, status, verdict
 ):
     observed = []
     def switch(identifier, **owners):
         observed.append(owners)
-        return owners == {owner: True} and identifier == prefix + "1"
+        return owners == {owner: True} and identifier == first_id
     monkeypatch.setattr(gate, "has_switch", switch)
     monkeypatch.setattr(gate, "build", lambda *args: gate.Step(status="pass"))
     calls = []
@@ -3970,18 +3990,18 @@ def test_managed_bootstrap_kill_requires_actual_complete_named_failure(
                          panics=panics, panic_owners_valid=True)
     monkeypatch.setattr(gate, "run_step", named)
     args = SimpleNamespace(**{owner: True}, target_dir=tmp_path, timeout_test=900, fast=False)
-    rule = gate.index_mutations(getattr(gate, owner.upper() + "_MUTATIONS"))[prefix + "1"]
+    rule = gate.index_mutations(getattr(gate, owner.upper() + "_MUTATIONS"))[first_id]
     result = gate.evaluate(args, tmp_path, rule)
-    assert result["verdict"] == verdict and result["id"] == prefix + "1"
+    assert result["verdict"] == verdict and result["id"] == first_id
     assert observed == [{owner: True}] and len(calls) == 1
     assert calls[0][2:6] == (rule.id, rule.tests, None, 900)
     assert "scenario" not in result
 
 
-@pytest.mark.parametrize("owner,package,prefix,cfg,environment", UNIT_TEST_MUTATION_OWNERS)
+@pytest.mark.parametrize("owner,package,first_id,cfg,environment", UNIT_TEST_MUTATION_OWNERS)
 @pytest.mark.parametrize("baseline,expected", [("pass", 0), ("fail", 1), ("error", 1)])
 def test_managed_bootstrap_main_keeps_baseline_all_rules_default_caps_and_truthful_report(
-    monkeypatch, tmp_path, owner, package, prefix, cfg, environment, baseline, expected
+    monkeypatch, tmp_path, owner, package, first_id, cfg, environment, baseline, expected
 ):
     target = tmp_path / owner
     monkeypatch.setattr(sys, "argv", ["sumeragi_mutation_gate.py", "--" + owner, "--jobs", "1", "--strict", "--target-dir", str(target)])
@@ -4012,6 +4032,8 @@ def test_managed_bootstrap_main_keeps_baseline_all_rules_default_caps_and_truthf
     ["--torii", "--only", "HC184"], ["--core", "--only", "TOR1"],
     ["--torii", "--only", "TOR1,TOR1"], ["--torii", "--only", ","],
     ["--sdk", "--deploy"], ["--sdk", "--core"], ["--sdk", "--model"], ["--sdk", "--daemon"],
+    ["--payment", "--sdk"], ["--payment", "--only", "SDK1"], ["--sdk", "--only", "SDK2"],
+    ["--payment", "--core-profile", "test"], ["--payment", "--strict", "--skip-baseline"],
     ["--deploy", "--core"], ["--deploy", "--model"], ["--deploy", "--daemon"],
     ["--sdk", "--core-profile", "test"], ["--deploy", "--core-profile", "test"],
     ["--sdk", "--only", "DEP1"], ["--deploy", "--only", "SDK1"],
@@ -4027,8 +4049,8 @@ def test_managed_bootstrap_cli_refuses_cross_owner_and_skipped_baseline_before_n
     assert error.value.code == 2 and not target.exists()
 
 
-@pytest.mark.parametrize("owner,package,prefix,cfg,environment", UNIT_TEST_MUTATION_OWNERS)
-def test_managed_bootstrap_nightly_owns_all_rules_and_ordinary_feature_policy_remains_closed(owner, package, prefix, cfg, environment):
+@pytest.mark.parametrize("owner,package,first_id,cfg,environment", UNIT_TEST_MUTATION_OWNERS)
+def test_managed_bootstrap_nightly_owns_all_rules_and_ordinary_feature_policy_remains_closed(owner, package, first_id, cfg, environment):
     source = (ROOT / ".github/workflows/nightly_sumeragi.yml").read_text()
     match = re.search(rf"(?ms)^  {owner}_mutation_gate:\n(.*?)(?=^  [a-z_]+:|\Z)", source)
     assert match is not None
@@ -4043,16 +4065,16 @@ def test_managed_bootstrap_nightly_owns_all_rules_and_ordinary_feature_policy_re
     module = importlib.util.module_from_spec(ci_spec)
     sys.modules[ci_spec.name] = module
     ci_spec.loader.exec_module(module)
-    assert module.MUTATION_FEATURE_OWNERS == {"iroha_data_model", "iroha_core", "irohad_lib", "iroha_sumeragi", "iroha", "iroha_deploy", "iroha_torii", "norito", "iroha_p2p"}
+    assert module.MUTATION_FEATURE_OWNERS == {"iroha_data_model", "iroha_core", "irohad_lib", "iroha_sumeragi", "iroha", "iroha_payment", "iroha_deploy", "iroha_torii", "norito", "iroha_p2p"}
 
 
 # Genuine standalone compiler guard checks are part of the subsequent owner gate review.
 # They are intentionally not executed by an ignored source-only preparation.
-@pytest.mark.parametrize("owner,package,prefix,cfg,environment", UNIT_TEST_MUTATION_OWNERS)
+@pytest.mark.parametrize("owner,package,first_id,cfg,environment", UNIT_TEST_MUTATION_OWNERS)
 @pytest.mark.parametrize("test_build,mutation_feature,accepted", [
     (False, False, True), (True, False, True), (True, True, True), (False, True, False),
 ])
-def test_managed_bootstrap_compiler_guard_rejects_mutation_feature_in_dependencies(tmp_path, owner, package, prefix, cfg, environment, test_build, mutation_feature, accepted):
+def test_managed_bootstrap_compiler_guard_rejects_mutation_feature_in_dependencies(tmp_path, owner, package, first_id, cfg, environment, test_build, mutation_feature, accepted):
     guard = ROOT / "crates" / package / "src" / f"{owner}_mutation_guard.rs"
     command = ["rustc", "--edition=2024", "--crate-type=lib", "--emit=metadata", str(guard), "-o", str(tmp_path / "guard.rmeta")]
     if test_build:
@@ -4067,7 +4089,7 @@ def test_managed_bootstrap_compiler_guard_rejects_mutation_feature_in_dependenci
 
 @pytest.fixture(scope="session", params=UNIT_TEST_MUTATION_OWNERS)
 def managed_bootstrap_compiler_build_script(request, tmp_path_factory):
-    owner, package, prefix, cfg, environment = request.param
+    owner, package, first_id, cfg, environment = request.param
     executable = tmp_path_factory.mktemp(owner + "-build-guard") / "build-script"
     result = subprocess.run(["rustc", "--edition=2024", str(ROOT / "crates" / package / "build.rs"), "-o", str(executable)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
@@ -4083,16 +4105,16 @@ def managed_bootstrap_compiler_build_script(request, tmp_path_factory):
     (False, "last", "", True, False), (True, "last", "", True, True),
 ])
 def test_managed_bootstrap_compiler_build_script_selects_only_registered_owning_cfg(managed_bootstrap_compiler_build_script, feature, selection, flags, accepted, emitted):
-    (owner, package, prefix, cfg, environment), executable = managed_bootstrap_compiler_build_script
+    (owner, package, first_id, cfg, environment), executable = managed_bootstrap_compiler_build_script
     build = (ROOT / "crates" / package / "build.rs").read_text()
     ids = re.search(r'const IDS: &\[&str\] = &\[(.*?)\];', build, re.S)
     assert ids is not None
     declared = re.findall(r'"([A-Z]+[0-9]+)"', ids.group(1))
-    identifier = prefix + "1" if selection == "first" else declared[-1] if selection == "last" else selection
+    identifier = first_id if selection == "first" else declared[-1] if selection == "last" else selection
     variables = dict(os.environ)
     variables.pop("CARGO_FEATURE_MUTATION_TESTING", None)
     variables.pop(environment, None)
-    variables["CARGO_ENCODED_RUSTFLAGS"] = f'--cfg\x1f{cfg}="{prefix}1"' if flags else ""
+    variables["CARGO_ENCODED_RUSTFLAGS"] = f'--cfg\x1f{cfg}="{first_id}"' if flags else ""
     if feature:
         variables["CARGO_FEATURE_MUTATION_TESTING"] = "1"
     if identifier is not None:
@@ -4103,9 +4125,9 @@ def test_managed_bootstrap_compiler_build_script_selects_only_registered_owning_
     values = ", ".join(f'"{identifier}"' for identifier in declared)
     assert f'cargo:rustc-check-cfg=cfg({cfg}, values({values}))' in result.stdout
 
-@pytest.mark.parametrize("owner,package,prefix,cfg,environment", UNIT_TEST_MUTATION_OWNERS)
+@pytest.mark.parametrize("owner,package,first_id,cfg,environment", UNIT_TEST_MUTATION_OWNERS)
 @pytest.mark.parametrize("forwarded", [False, True])
-def test_managed_bootstrap_ordinary_feature_matrix_excludes_only_the_owned_selector(tmp_path, owner, package, prefix, cfg, environment, forwarded):
+def test_managed_bootstrap_ordinary_feature_matrix_excludes_only_the_owned_selector(tmp_path, owner, package, first_id, cfg, environment, forwarded):
     spec = importlib.util.spec_from_file_location("managed_bootstrap_feature_matrix", ROOT / "scripts/rust_ci.py")
     ci = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = ci
@@ -4127,6 +4149,7 @@ def test_managed_bootstrap_ordinary_feature_matrix_excludes_only_the_owned_selec
 
 
 @pytest.mark.parametrize("owners", [
+    {"payment": True, "sdk": True},
     {"torii": True, "sdk": True}, {"torii": True, "deploy": True},
     {"torii": True, "core": True}, {"torii": True, "daemon": True}, {"torii": True, "model": True},
     {"sdk": True, "core": True}, {"sdk": True, "model": True},
@@ -5315,6 +5338,7 @@ def test_torii_named_kill_accounts_for_both_exact_adapters_and_selected_extras(
     ("daemon", "irohad_lib", "mutation-testing", ["--release"], "SUMERAGI_DAEMON_MUTATION"),
     ("model", "iroha_data_model", "mutation-testing", ["--profile", "test"], "SUMERAGI_MODEL_MUTATION"),
     ("sdk", "iroha", "mutation-testing", ["--profile", "test"], "SUMERAGI_SDK_MUTATION"),
+    ("payment", "iroha_payment", "mutation-testing", ["--profile", "test"], "SUMERAGI_SDK_MUTATION"),
     ("deploy", "iroha_deploy", "mutation-testing", ["--profile", "test"], "SUMERAGI_DEPLOY_MUTATION"),
     ("torii", "iroha_torii", "mutation-testing", ["--profile", "test"], "SUMERAGI_TORII_MUTATION"),
     ("norito", "norito", "mutation-testing", ["--profile", "test"], "SUMERAGI_NORITO_MUTATION"),
@@ -13203,7 +13227,7 @@ def test_paired_membership_delta_mutations_bind_exact_original_native_controls(m
     }
     assert owners == {source_owner}
     all_rules = [*gate.MUTATIONS, *gate.CORE_MUTATIONS, *gate.DAEMON_MUTATIONS, *gate.MODEL_MUTATIONS,
-                 *gate.SDK_MUTATIONS, *gate.DEPLOY_MUTATIONS, *gate.TORII_MUTATIONS,
+                 *gate.SDK_MUTATIONS, *gate.PAYMENT_MUTATIONS, *gate.DEPLOY_MUTATIONS, *gate.TORII_MUTATIONS,
                  *gate.NORITO_MUTATIONS, *gate.P2P_MUTATIONS]
     assert len(gate.index_mutations(all_rules)) == len(all_rules)
     controls = (ROOT / test_owner).read_text()
@@ -13219,7 +13243,7 @@ def test_paired_membership_delta_mutations_bind_exact_original_native_controls(m
  ])
 def test_cell_policy_delta_mutations_keep_exact_source_and_causal_controls(mid, selector, cause, test_owner, source_owner):
     all_rules = [*gate.MUTATIONS, *gate.CORE_MUTATIONS, *gate.DAEMON_MUTATIONS, *gate.MODEL_MUTATIONS,
-                 *gate.SDK_MUTATIONS, *gate.DEPLOY_MUTATIONS, *gate.TORII_MUTATIONS,
+                 *gate.SDK_MUTATIONS, *gate.PAYMENT_MUTATIONS, *gate.DEPLOY_MUTATIONS, *gate.TORII_MUTATIONS,
                  *gate.NORITO_MUTATIONS, *gate.P2P_MUTATIONS]
     assert len(gate.index_mutations(all_rules)) == len(all_rules)
     rule = gate.index_mutations(gate.CORE_MUTATIONS)[mid]
@@ -13241,7 +13265,7 @@ def test_cell_policy_delta_mutations_keep_exact_source_and_causal_controls(mid, 
 def test_field5_penalty_custody_mutations_have_unique_original_owners_and_causal_controls():
     controls = (('DM48', 'block::prepared_signatures::tests::penalty_action_tests::field5_penalty_actions_keep_canonical_wire_and_original_shared_graph', 'field 5 must retain the original admitted action graph', 'crates/iroha_data_model/src/block/prepared_signatures/tests/penalty_action_tests.rs', 'crates/iroha_data_model/src/block/prepared_signatures.rs'), ('DM49', 'block::prepared_signatures::tests::penalty_action_tests::field5_penalty_refusal_retains_original_prefix_pool_and_exact_retry', 'field 5 retry must retain the original partial action owner and release cut', 'crates/iroha_data_model/src/block/prepared_signatures/tests/penalty_action_tests.rs', 'crates/iroha_data_model/src/block/prepared_signatures.rs'), ('HC458', 'sumeragi::executor::decoded_custody_tests::same_wire_distinct_action_owner_is_refused_at_original_lend_and_validation_return', 'same-wire action substitution must fail original lend', 'crates/iroha_core/src/sumeragi/executor_decoded_custody_tests.rs', 'crates/iroha_core/src/sumeragi/executor.rs'), ('HC459', 'execution_attempt::prepared_penalty_action_attempt_retains_exact_capacity_and_allocator_causes', 'field 5 must preserve the exact original capacity cause', 'crates/iroha_core/src/execution_attempt.rs', 'crates/iroha_core/src/execution_attempt.rs'))
     all_rules = [*gate.MUTATIONS, *gate.CORE_MUTATIONS, *gate.DAEMON_MUTATIONS, *gate.MODEL_MUTATIONS,
-                 *gate.SDK_MUTATIONS, *gate.DEPLOY_MUTATIONS, *gate.TORII_MUTATIONS,
+                 *gate.SDK_MUTATIONS, *gate.PAYMENT_MUTATIONS, *gate.DEPLOY_MUTATIONS, *gate.TORII_MUTATIONS,
                  *gate.NORITO_MUTATIONS, *gate.P2P_MUTATIONS]
     assert len(gate.index_mutations(all_rules)) == len(all_rules)
     for mid, selector, cause, test_owner, source_owner in controls:
@@ -13269,7 +13293,7 @@ def test_field5_penalty_custody_mutations_have_unique_original_owners_and_causal
 def test_parent_qc_custody_mutations_have_unique_owners_and_causal_controls():
     controls = (('DM50', 'consensus::parent_service::prepared::tests::parent_service_owner_keeps_vec_wire_json_and_exact_admitted_clone', 'parent-QC clone must retain the original immutable byte owner', 'crates/iroha_data_model/src/consensus/parent_service/tests.rs', 'crates/iroha_data_model/src/consensus/parent_service.rs'), ('DM51', 'consensus::parent_service::prepared::tests::parent_service_source_and_capacity_retry_preserve_original_full_frame_pool_and_layout', 'parent-QC custody must bind bytes outside the selected field', 'crates/iroha_data_model/src/consensus/parent_service/tests.rs', 'crates/iroha_data_model/src/consensus/parent_service/prepared.rs'), ('DM52', 'block::prepared_signatures::tests::parent_service_tests::field5_parent_service_survives_later_action_refusal_with_exact_original_cut_and_retry', 'outer retry must retain parent-QC custody and original release cut', 'crates/iroha_data_model/src/block/prepared_signatures/tests/parent_service_tests.rs', 'crates/iroha_data_model/src/block/prepared_signatures.rs'), ('HC460', 'sumeragi::executor::decoded_custody_tests::same_wire_parent_qc_substitution_preserving_actions_and_signatures_is_refused_at_both_boundaries', 'same-wire parent-QC substitution must fail original lend', 'crates/iroha_core/src/sumeragi/executor_decoded_custody_tests.rs', 'crates/iroha_core/src/sumeragi/executor.rs'), ('HC461', 'execution_attempt::prepared_parent_service_attempt_preserves_original_capacity_and_allocator_fields', 'parent-QC decode must retain its original capacity cause', 'crates/iroha_core/src/execution_attempt.rs', 'crates/iroha_core/src/execution_attempt.rs'))
     all_rules = [*gate.MUTATIONS, *gate.CORE_MUTATIONS, *gate.DAEMON_MUTATIONS, *gate.MODEL_MUTATIONS,
-                 *gate.SDK_MUTATIONS, *gate.DEPLOY_MUTATIONS, *gate.TORII_MUTATIONS,
+                 *gate.SDK_MUTATIONS, *gate.PAYMENT_MUTATIONS, *gate.DEPLOY_MUTATIONS, *gate.TORII_MUTATIONS,
                  *gate.NORITO_MUTATIONS, *gate.P2P_MUTATIONS]
     assert len(gate.index_mutations(all_rules)) == len(all_rules)
     for mid, selector, cause, test_owner, source_owner in controls:
@@ -13298,7 +13322,7 @@ def test_semantic_parent_qc_custody_controls_have_unique_sources_and_exact_cause
     """Registry/source checks are metadata controls, not a native mutation verdict."""
     controls = (('MS82', 'qc_custody::tests::shared_qc_refuses_same_wire_replacement_and_different_source_span', 'shared QC retry must retain the exact original immutable source control', 'crates/iroha_sumeragi/src/qc_custody/tests.rs', 'crates/iroha_sumeragi/src/qc_custody.rs'), ('MS83', 'qc_custody::tests::shared_qc_requires_leaf_and_control_to_share_the_exact_original_pool', 'shared QC source control must belong to the original byte pool', 'crates/iroha_sumeragi/src/qc_custody/tests.rs', 'crates/iroha_sumeragi/src/qc_custody.rs'), ('HC462', 'sumeragi::executor::parent_service_custody_tests::parent_service_semantic_qc_worker_keeps_partial_owner_and_exact_refusal_until_retry', 'semantic QC refusal must retain the original worker source and partial decoder', 'crates/iroha_core/src/sumeragi/executor_parent_service_custody_tests.rs', 'crates/iroha_core/src/sumeragi/certified_chain/state_certificate/parent_service_qc.rs'), ('HC463', 'sumeragi::certified_chain::state_certificate::parent_service_qc::tests::semantic_qc_error_transport_retains_exact_original_capacity_and_allocator_fields', 'parent-service semantic QC must preserve the original capacity cause', 'crates/iroha_core/src/sumeragi/certified_chain/state_certificate/parent_service_qc/tests.rs', 'crates/iroha_core/src/sumeragi/certified_chain/state_certificate/parent_service_qc.rs'))
     families = (gate.MUTATIONS, gate.CORE_MUTATIONS, gate.DAEMON_MUTATIONS,
-                gate.MODEL_MUTATIONS, gate.SDK_MUTATIONS, gate.DEPLOY_MUTATIONS,
+                gate.MODEL_MUTATIONS, gate.SDK_MUTATIONS, gate.PAYMENT_MUTATIONS, gate.DEPLOY_MUTATIONS,
                 gate.TORII_MUTATIONS, gate.NORITO_MUTATIONS, gate.P2P_MUTATIONS)
     all_rules = [rule for family in families for rule in family]
     assert len(gate.index_mutations(all_rules)) == len(all_rules)

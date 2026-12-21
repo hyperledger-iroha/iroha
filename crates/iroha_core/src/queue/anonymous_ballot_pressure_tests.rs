@@ -194,6 +194,11 @@ fn ballots_never_move_ordinary_pressure_and_ordinary_residents_still_saturate_it
         (0, 0, 0)
     );
     assert!(!snapshot.is_saturated());
+    assert!(
+        queue
+            .check_ingress_capacity(Duration::ZERO, nonzero!(1_usize))
+            .is_ok()
+    );
     queue.assert_pressure_counters_consistent_for_tests();
 
     // One ordinary resident fills the ordinary capacity: the queue saturates and refuses a
@@ -214,6 +219,10 @@ fn ballots_never_move_ordinary_pressure_and_ordinary_residents_still_saturate_it
         (1, 1)
     );
     assert!(snapshot.saturated_by_count && !snapshot.saturated_by_bytes);
+    assert_eq!(
+        queue.check_ingress_capacity(Duration::ZERO, nonzero!(1_usize)),
+        Err(snapshot.into_backpressure())
+    );
     assert!(matches!(
         reside(&queue, &state, accepted_tx_by_someone(&time_source)),
         Err(Error::Full)
