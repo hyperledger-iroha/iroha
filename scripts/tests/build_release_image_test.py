@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -736,9 +737,7 @@ def _dockerfile_build_inventory(config_profile: str, binaries: str) -> subproces
         ("single", "iroha kagami", "iroha3d iroha kagami"),
         ("nexus", "iroha", "iroha3d iroha"),
         ("nexus", "iroha3d iroha3d_pq iroha-stock", "iroha3d iroha3d_pq iroha-stock"),
-        ("taira", "iroha kagami", "iroha3d_taira iroha kagami"),
         ("single", "iroha3d_taira iroha iroha", "iroha3d iroha3d_taira iroha"),
-        ("taira", "iroha3d iroha3d_taira", "iroha3d_taira iroha3d"),
         ("single", "", "iroha3d"),
     ),
 )
@@ -748,6 +747,48 @@ def test_dockerfile_builds_the_profile_daemon_plus_requested_binaries(
     result = _dockerfile_build_inventory(config_profile, binaries)
     assert result.returncode == 0, result.stderr
     assert result.stdout == expected
+
+
+def test_taira_profile_includes_every_native_release_binary_and_package() -> None:
+    release = ast.parse((REPO_ROOT / "scripts/taira_release.py").read_text(encoding="utf-8"))
+    inventory = next(
+        ast.literal_eval(statement.value)
+        for statement in release.body
+        if isinstance(statement, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "BINARIES" for target in statement.targets)
+    )
+    names = [name for name, _ in inventory]
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    default = dockerfile.split('ARG BINARIES="', 1)[1].split('"', 1)[0]
+    for requested in ("", default, "iroha kagami", "iroha3d iroha3d_taira"):
+        result = _dockerfile_build_inventory("taira", requested)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split() == list(dict.fromkeys([*names, *requested.split()]))
+    for profile in ("single", "nexus"):
+        result = _dockerfile_build_inventory(profile, default)
+        assert result.stdout.split() == ["iroha3d", *default.split()]
+
+    # sorafs_node is outside workspace default-members. Exercise the actual Cargo
+    # argument builder under /bin/sh without executing Cargo or Docker.
+    start = dockerfile.index('if [ "${CONFIG_PROFILE}" = "taira" ]; then')
+    end = dockerfile.index("done;", start) + len("done;")
+    command = dockerfile[start:end].replace("\\\n", " ")
+    for profile in ("single", "nexus", "taira"):
+        binaries = _dockerfile_build_inventory(profile, default).stdout.split()
+        result = subprocess.run(
+            ["/bin/sh", "-euc", command + '\nprintf "%s\\n" "$@"'],
+            env={"CONFIG_PROFILE": profile, "PROFILE": "deploy", "CARGOFLAGS": "",
+                 "FEATURES": "external-software-signer-bin", "build_bins": " ".join(binaries)},
+            capture_output=True, text=True, check=True,
+        )
+        args = result.stdout.splitlines()
+        packages = list(dict.fromkeys(package for _, package in inventory)) if profile == "taira" else []
+        assert [args[i + 1] for i, value in enumerate(args) if value == "-p"] == packages
+        assert [args[i + 1] for i, value in enumerate(args) if value == "--bin"] == binaries
+        features = ["external-software-signer-bin"]
+        if profile == "taira":
+            features.append("iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint")
+        assert [args[i + 1] for i, value in enumerate(args) if value == "--features"] == features
 
 
 def test_dockerfile_default_inventory_links_one_daemon() -> None:

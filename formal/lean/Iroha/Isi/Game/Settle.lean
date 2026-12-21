@@ -1,6 +1,6 @@
 import Iroha.Isi.Game.Awards
 
-/-! `SettleGameSessionV1` and `ExpireGameSessionV1`. -/
+/-! `SettleGameSessionV1`, `SettleStockSessionV1` and `ExpireGameSessionV1`. -/
 
 namespace Iroha.Isi.Game
 variable {A : Type}
@@ -31,11 +31,12 @@ def verifiedHistory (c : Crypto) (s : Session) (p : Proof) (o : Outcome) : Bool 
   if s.profile = c.stockProfile then s.pending.isNone && c.verifyStockReplay p s o
   else c.verifyHistory p s.manifest o (historyOf s)
 
-def settleGuards (ctx : Ctx A) (f : State A) (l : Ledger) (s : Session) (p : Proof) (o : Outcome) :
-    Guards :=
-  [(s.phase == .proof || s.phase == .commit || s.phase == .reveal, .policy)] ++
+def settleGuards (ctx : Ctx A) (route : SessionRoute) (f : State A) (l : Ledger)
+    (s : Session) (p : Proof) (o : Outcome) : Guards :=
+  [(route.accepts ctx s, .policy), (ctx.mayRelay s, .policy),
+    (s.phase == .proof || s.phase == .commit || s.phase == .reveal, .policy)] ++
   statementGuards ctx s p o ++
-  [(verifiedHistory ctx.crypto s p o, .verification), (ctx.mayRelay s, .policy)] ++
+  [(verifiedHistory ctx.crypto s p o, .verification)] ++
   itemAwardGuards ctx l f.nft s o.winners
 
 def settleRecipients (s : Session) (o : Outcome) : List Nat :=
@@ -51,25 +52,30 @@ def settledSession (ctx : Ctx A) (t : Session) (p : Proof) (o : Outcome) : Sessi
 def withReleases (f : State A) (s : Session) (winners : List Nat) : State A :=
   { f with nft := f.nft.releaseAll (itemReleases s winners) }
 
-def settle (ctx : Ctx A) (id : Nat) (p : Proof) (o : Outcome) : Prog (State A) Unit := do
+/-- Shared implementation after decoding one of the two governed settlement wires. -/
+def settle (ctx : Ctx A) (route : SessionRoute) (id : Nat) (p : Proof) (o : Outcome) :
+    Prog (State A) Unit := do
   let s ← load id
   let w ← view
-  checkAll (settleGuards ctx w.fam w.ledger s p o)
+  checkAll (settleGuards ctx route w.fam w.ledger s p o)
   setFam (withReceipt ctx w.fam p)
   let t ← payout ctx s (settleRecipients s o) o.winners.isEmpty
   modifyFam fun f => withReleases f s o.winners
   save ctx (settledSession ctx t p o)
 
-theorem settle_ok {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome} {w w' : World (State A)}
-    {u : Unit} :
-    (settle ctx id p o).run w = .ok (u, w') ↔
-      ∃ s t m, w.fam.sessions id = some s ∧ Passed (settleGuards ctx w.fam w.ledger s p o) ∧
-        PaidOut ctx s (settleRecipients s o) o.winners.isEmpty
-          { w with fam := withReceipt ctx w.fam p } t m ∧
-        Savable ctx (withReleases m.fam s o.winners) (settledSession ctx t p o) ∧
-        w' = { m with
-          fam := stored (withReleases m.fam s o.winners) (sealed ctx (settledSession ctx t p o)) } := by
-  unfold settle
+def Settled (ctx : Ctx A) (route : SessionRoute) (id : Nat) (p : Proof) (o : Outcome)
+    (w w' : World (State A)) : Prop :=
+  ∃ s t m, w.fam.sessions id = some s ∧ Passed (settleGuards ctx route w.fam w.ledger s p o) ∧
+    PaidOut ctx s (settleRecipients s o) o.winners.isEmpty
+      { w with fam := withReceipt ctx w.fam p } t m ∧
+    Savable ctx (withReleases m.fam s o.winners) (settledSession ctx t p o) ∧
+    w' = { m with
+      fam := stored (withReleases m.fam s o.winners) (sealed ctx (settledSession ctx t p o)) }
+
+theorem settle_ok {ctx : Ctx A} {route : SessionRoute} {id : Nat} {p : Proof} {o : Outcome}
+    {w w' : World (State A)} {u : Unit} :
+    (settle ctx route id p o).run w = .ok (u, w') ↔ Settled ctx route id p o w w' := by
+  unfold settle Settled
   constructor
   · intro r0
     obtain ⟨s, _, a1, r1⟩ := bind_ok_iff.1 r0
@@ -91,65 +97,70 @@ theorem settle_ok {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome} {w w' : Wor
         bind_ok_iff.2 ⟨t, m, payout_ok.2 hp, bind_ok_iff.2 ⟨(), _, modifyFam_ok_iff.2 rfl,
           save_ok.2 ⟨hv, rfl⟩⟩⟩⟩⟩⟩⟩
 
-theorem settle_within (ctx : Ctx A) (id : Nat) (p : Proof) (o : Outcome) :
-    (settle ctx id p o).Within custodyEffects := by
+theorem settle_within (ctx : Ctx A) (route : SessionRoute) (id : Nat) (p : Proof) (o : Outcome) :
+    (settle ctx route id p o).Within custodyEffects := by
   unfold settle
   exact .bind (load_within id) fun _ => .bind .view fun _ => .bind (checkAll_within _) fun _ =>
     .bind (.setFam rfl _) fun _ => .bind (payout_within ..) fun _ => .bind (.modifyFam rfl _)
       fun _ => save_within rfl ctx _
 
-theorem settle_conserves {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome} {w w' : World (State A)}
-    (h : (settle ctx id p o).run w = .ok ((), w')) : w'.ledger.supply = w.ledger.supply :=
-  conserves (settle_within ctx id p o) h
+/-- The session is live and the proof statement is bound to the selected history. -/
+def BoundStatement (ctx : Ctx A) (s : Session) (p : Proof) (o : Outcome) : Prop :=
+  (s.phase = .proof ∨ s.phase = .commit ∨ s.phase = .reveal) ∧
+    p.statement.session = s.id ∧ p.statement.network = s.network ∧
+    p.statement.dispute = s.disputeRoot ∧ p.statement.roster = s.rosterHash ∧
+    p.statement.outcome = ctx.crypto.outcomeHash s.network o
 
-/-- Nobody settles without a proof of this exact session: admission, manifest, dispute history and
-outcome are all bound, and the compiled relation accepted the retained history. -/
-theorem settle_authority {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome} {w w' : World (State A)}
-    (h : (settle ctx id p o).run w = .ok ((), w')) :
-    ∃ s, w.fam.sessions id = some s ∧ (s.phase = .proof ∨ s.phase = .commit ∨ s.phase = .reveal) ∧
-      p.statement.session = s.id ∧ p.statement.network = s.network ∧
-      p.statement.dispute = s.disputeRoot ∧ p.statement.roster = s.rosterHash ∧
-      p.statement.outcome = ctx.crypto.outcomeHash s.network o ∧
-      verifiedHistory ctx.crypto s p o = true := by
+theorem settle_authority {ctx : Ctx A} {route : SessionRoute} {id : Nat} {p : Proof} {o : Outcome}
+    {w w' : World (State A)} (h : (settle ctx route id p o).run w = .ok ((), w')) :
+    ∃ s, w.fam.sessions id = some s ∧ route.accepts ctx s = true ∧
+      ctx.mayRelay s = true ∧ BoundStatement ctx s p o ∧ verifiedHistory ctx.crypto s p o = true := by
   obtain ⟨s, t, m, hs, hg, _⟩ := settle_ok.1 h
   simp only [settleGuards, statementGuards, List.cons_append, List.nil_append, passed_cons,
     Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, decide_eq_true_eq] at hg
-  obtain ⟨hph, _, _, hst, _, hv, _⟩ := hg
-  exact ⟨s, hs, hph.elim (fun h => h.elim .inl fun h => .inr (.inl h)) fun h => .inr (.inr h),
+  obtain ⟨hr, ha, hph, _, _, hst, _, hv, _⟩ := hg
+  refine ⟨s, hs, hr, ha, ?_, hv⟩
+  exact ⟨hph.elim (fun h => h.elim .inl fun h => .inr (.inl h)) fun h => .inr (.inr h),
     hst.1.1.1.1.1.1.1.1.2, hst.1.1.1.1.1.1.1.1.1.2, hst.1.1.1.1.1.2, hst.1.1.1.1.1.1.1.2,
-    hst.1.1.1.1.2, hv⟩
+    hst.1.1.1.1.2⟩
 
-/-- A Stock relayer requires no roster slot. Its account must be ML-DSA-65 and the full
-selected session must satisfy the replay relation, with no pending frontier. -/
-theorem settle_stock {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome} {w w' : World (State A)}
-    (h : (settle ctx id p o).run w = .ok ((), w')) {s : Session}
-    (hs : w.fam.sessions id = some s) (hp : s.profile = ctx.crypto.stockProfile) :
-    ctx.crypto.stockWallet ctx.relayer = true ∧ s.pending = none ∧
-      ctx.crypto.verifyStockReplay p s o = true := by
-  obtain ⟨t, _, _, ht, hg, _⟩ := settle_ok.1 h
-  have he := Option.some.inj (ht.symm.trans hs)
-  subst t
-  simp only [settleGuards, statementGuards, List.cons_append, List.nil_append, passed_cons] at hg
-  obtain ⟨_, _, _, _, _, hv, hr, _⟩ := hg
-  simp [Ctx.mayRelay, Crypto.authority, hp] at hr
-  exact ⟨hr.2, by simpa [verifiedHistory, hp] using hv⟩
+def settleGameSession (ctx : Ctx A) (id : Nat) (p : Proof) (o : Outcome) : Prog (State A) Unit :=
+  settle ctx .game id p o
 
-/-- Changing the entry asset cannot change a settlement or its rejection. -/
+theorem settleGameSession_ok {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome}
+    {w w' : World (State A)} {u : Unit} :
+    (settleGameSession ctx id p o).run w = .ok (u, w') ↔ Settled ctx .game id p o w w' :=
+  settle_ok (route := .game)
+
+theorem settleGameSession_within (ctx : Ctx A) (id : Nat) (p : Proof) (o : Outcome) :
+    (settleGameSession ctx id p o).Within custodyEffects :=
+  settle_within ctx .game id p o
+
+theorem settleGameSession_conserves {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome}
+    {w w' : World (State A)} (h : (settleGameSession ctx id p o).run w = .ok ((), w')) :
+    w'.ledger.supply = w.ledger.supply :=
+  conserves (settleGameSession_within ctx id p o) h
+
+/-- The installed instruction cannot authorize the Stock replay verifier. -/
+theorem settleGameSession_authority {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome}
+    {w w' : World (State A)} (h : (settleGameSession ctx id p o).run w = .ok ((), w')) :
+    ∃ s, w.fam.sessions id = some s ∧ s.profile ≠ ctx.crypto.stockProfile ∧
+      BoundStatement ctx s p o ∧ ctx.crypto.verifyHistory p s.manifest o (historyOf s) = true := by
+  obtain ⟨s, hs, hr, _, hb, hv⟩ := settle_authority (route := .game) h
+  have hp : s.profile ≠ ctx.crypto.stockProfile := by simpa [SessionRoute.accepts] using hr
+  exact ⟨s, hs, hp, hb, by simpa [verifiedHistory, hp] using hv⟩
+
+/-- Changing the entry asset cannot change an installed settlement or its rejection. -/
 theorem settle_entry_asset (ctx : Ctx A) (asset : Option AssetDefId) (id : Nat)
     (p : Proof) (o : Outcome) (w : World (State A)) :
-    (settle { ctx with policy := { ctx.policy with asset := asset } } id p o).run w =
-      (settle ctx id p o).run w := by
-  with_unfolding_all rfl
-
-/-- Closing Stock admission preserves both accepted and refused settlement outcomes. -/
-theorem settle_through_restriction (ctx : Ctx A) (id : Nat) (p : Proof) (o : Outcome)
-    (w : World (State A)) :
-    (settle { ctx with policy := ⟨ctx.policy.asset, .restricted⟩ } id p o).run w =
-      (settle { ctx with policy := ⟨ctx.policy.asset, .admitting⟩ } id p o).run w := by
+    (settleGameSession { ctx with policy := { ctx.policy with asset := asset } } id p o).run w =
+      (settleGameSession ctx id p o).run w := by
   with_unfolding_all rfl
 
 isi "iroha.instruction.v1::game::SettleGameSessionV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for SettleGameSessionV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn settle_session",
+    "crates/iroha_core_privacy/src/execution_proofs/registry.rs::pub fn verify_game_proof_for_history_v1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_statement",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_authority",
     "crates/iroha_data_model/src/game.rs::pub fn validate_for_manifest",
@@ -161,18 +172,90 @@ isi "iroha.instruction.v1::game::SettleGameSessionV1" where
     "crates/iroha_data_model/src/game.rs::pub fn from_replay_session",
     "crates/iroha_data_model/src/game.rs::fn from_admission_parts",
     "crates/iroha_data_model/src/game.rs::pub fn game_winner_amounts_v1",
-    "crates/iroha_data_model/src/game/stock.rs::pub fn stock_source_commitment_v1",
-    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn derive_stock_settlement_v1",
-    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn verify_stock_settlement_v1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn payout(",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn winner_amounts",
     "crates/iroha_core/src/smartcontracts/isi/game_items.rs::pub(super) fn prepare_item_payouts",
     "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(in crate::smartcontracts::isi) fn prepare_nft_releases_v1"]
-  model := settle
-  characterization := [settle_ok]
-  effects := [settle_within]
-  authority := [settle_authority, settle_stock, settle_entry_asset, settle_through_restriction]
-  conservation := [settle_conserves]
+  model := settleGameSession
+  characterization := [settleGameSession_ok]
+  effects := [settleGameSession_within]
+  authority := [settleGameSession_authority, settle_entry_asset]
+  conservation := [settleGameSession_conserves]
+
+def settleStockSession (ctx : Ctx A) (id : Nat) (p : Proof) (o : Outcome) : Prog (State A) Unit :=
+  settle ctx .stock id p o
+
+theorem settleStockSession_ok {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome}
+    {w w' : World (State A)} {u : Unit} :
+    (settleStockSession ctx id p o).run w = .ok (u, w') ↔ Settled ctx .stock id p o w w' :=
+  settle_ok (route := .stock)
+
+theorem settleStockSession_within (ctx : Ctx A) (id : Nat) (p : Proof) (o : Outcome) :
+    (settleStockSession ctx id p o).Within custodyEffects :=
+  settle_within ctx .stock id p o
+
+theorem settleStockSession_conserves {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome}
+    {w w' : World (State A)} (h : (settleStockSession ctx id p o).run w = .ok ((), w')) :
+    w'.ledger.supply = w.ledger.supply :=
+  conserves (settleStockSession_within ctx id p o) h
+
+/-- Only live, selected Stock sessions qualify for protective completion. The relayer must use
+ML-DSA-65 and the retained replay must verify with no pending frontier. -/
+theorem settleStockSession_authority {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome}
+    {w w' : World (State A)} (h : (settleStockSession ctx id p o).run w = .ok ((), w')) :
+    ∃ s, w.fam.sessions id = some s ∧ ctx.policy.stock ≠ .dormant ∧
+      s.profile = ctx.crypto.stockProfile ∧ ctx.crypto.stockWallet ctx.relayer = true ∧
+      BoundStatement ctx s p o ∧ s.pending = none ∧ ctx.crypto.verifyStockReplay p s o = true := by
+  obtain ⟨s, hs, hr, ha, hb, hv⟩ := settle_authority (route := .stock) h
+  have hp : ctx.policy.stock ≠ .dormant ∧ s.profile = ctx.crypto.stockProfile := by
+    simpa [SessionRoute.accepts, Bool.and_eq_true, bne_iff_ne] using hr
+  simp [Ctx.mayRelay, Crypto.authority, hp.2] at ha
+  exact ⟨s, hs, hp.1, hp.2, ha.2, hb, by simpa [verifiedHistory, hp.2] using hv⟩
+
+/-- Changing the entry asset cannot change the settlement of an admitted Stock session. -/
+theorem settleStockSession_entry_asset (ctx : Ctx A) (asset : Option AssetDefId) (id : Nat)
+    (p : Proof) (o : Outcome) (w : World (State A)) :
+    (settleStockSession { ctx with policy := { ctx.policy with asset := asset } } id p o).run w =
+      (settleStockSession ctx id p o).run w := by
+  with_unfolding_all rfl
+
+/-- Closing Stock admission preserves both accepted and refused settlement outcomes. -/
+theorem settle_through_restriction (ctx : Ctx A) (id : Nat) (p : Proof) (o : Outcome)
+    (w : World (State A)) :
+    (settleStockSession { ctx with policy := ⟨ctx.policy.asset, .restricted⟩ } id p o).run w =
+      (settleStockSession { ctx with policy := ⟨ctx.policy.asset, .admitting⟩ } id p o).run w := by
+  with_unfolding_all rfl
+
+isi "iroha.instruction.v1::game::SettleStockSessionV1" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for SettleStockSessionV1",
+    "crates/iroha_core/src/runtime/obligations.rs::pub fn step(",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn settle_session",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::pub(super) fn get(st",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn replay_selected",
+    "crates/iroha_core/src/runtime/stock_replay.rs::pub fn selected(",
+    "crates/iroha_data_model/src/game/stock.rs::pub fn stock_source_commitment_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn derive_stock_settlement_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn verify_stock_settlement_v1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_statement",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_authority",
+    "crates/iroha_data_model/src/game.rs::pub fn validate_for_manifest",
+    "crates/iroha_data_model/src/game.rs::fn validate_for_algorithm",
+    "crates/iroha_data_model/src/game.rs::pub fn gameplay_algorithm",
+    "crates/iroha_data_model/src/game.rs::pub fn game_custody_account_v1",
+    "crates/iroha_data_model/src/game.rs::pub fn replay_game_dispute_root_v1",
+    "crates/iroha_data_model/src/game.rs::fn dispute_root(",
+    "crates/iroha_data_model/src/game.rs::pub fn from_replay_session",
+    "crates/iroha_data_model/src/game.rs::fn from_admission_parts",
+    "crates/iroha_data_model/src/game.rs::pub fn game_winner_amounts_v1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn payout(",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn winner_amounts",
+    "crates/iroha_core/src/smartcontracts/isi/game_items.rs::pub(super) fn prepare_item_payouts",
+    "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(in crate::smartcontracts::isi) fn prepare_nft_releases_v1"]
+  model := settleStockSession
+  characterization := [settleStockSession_ok]
+  effects := [settleStockSession_within]
+  authority := [settleStockSession_authority, settleStockSession_entry_asset, settle_through_restriction]
+  conservation := [settleStockSession_conserves]
 
 /-! ## Lobby expiry -/
 

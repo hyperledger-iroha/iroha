@@ -8,7 +8,7 @@ use iroha_data_model::{
     execution_proofs::{EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1, ExecutionProofEnvelopeV1},
     game::{
         GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1, GameAccessV1, GameCommitmentSetV1, GameManifestV1,
-        GameSlotSignatureV1,
+        GameOutcomeV1, GameSlotSignatureV1,
     },
     game_resources::{
         GAME_RESOURCE_MAX_SET_BYTES_V1, validate_game_nft_identity_v1, validate_resource_clauses_v1,
@@ -204,14 +204,24 @@ fn reveal_inputs(value: &RevealGameInputsV1) -> CodecResult<()> {
 }
 
 fn settle(value: &SettleGameSessionV1) -> CodecResult<()> {
-    proof(&value.proof)?;
-    if value.outcome.winner_slots.len() > MAX_VECTOR_ITEMS {
+    settlement_fields(&value.proof, &value.outcome)
+}
+
+fn settle_stock(value: &SettleStockSessionV1) -> CodecResult<()> {
+    settlement_fields(&value.proof, &value.outcome)
+}
+
+fn settlement_fields(
+    envelope: &ExecutionProofEnvelopeV1,
+    outcome: &GameOutcomeV1,
+) -> CodecResult<()> {
+    proof(envelope)?;
+    if outcome.winner_slots.len() > MAX_VECTOR_ITEMS {
         return Err(invalid(
             "GameOutcomeV1.winner_slots exceeds the 255-item bound",
         ));
     }
-    if value
-        .outcome
+    if outcome
         .winner_slots
         .windows(2)
         .any(|pair| pair[0] >= pair[1])
@@ -220,11 +230,7 @@ fn settle(value: &SettleGameSessionV1) -> CodecResult<()> {
             "GameOutcomeV1.winner_slots must be unique and ordered",
         ));
     }
-    bounded_bytes(
-        &value.outcome.result,
-        MAX_OPAQUE_BYTES,
-        "GameOutcomeV1.result",
-    )
+    bounded_bytes(&outcome.result, MAX_OPAQUE_BYTES, "GameOutcomeV1.result")
 }
 
 fn stake(value: &StakeGameItemV1) -> CodecResult<()> {
@@ -363,6 +369,7 @@ instruction_catalog! {
     RevealGameInputsV1 => (reveal_inputs, GAME_RESOURCE_MAX_SET_BYTES_V1),
     AdvanceGameDeadlineV1 => (no_additional_wire_fields, GAME_RESOURCE_MAX_SET_BYTES_V1),
     SettleGameSessionV1 => (settle, EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1),
+    SettleStockSessionV1 => (settle_stock, EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1),
     ExpireGameSessionV1 => (no_additional_wire_fields, GAME_RESOURCE_MAX_SET_BYTES_V1),
     ClaimGamePayoutV1 => (no_additional_wire_fields, GAME_RESOURCE_MAX_SET_BYTES_V1),
     StakeGameItemV1 => (stake, GAME_RESOURCE_MAX_SET_BYTES_V1),

@@ -73,15 +73,20 @@ fn replay_selected(world: &impl WorldReadOnly) -> bool {
 
 fn stock_admission_open(st: &StateTransaction<'_, '_>) -> bool {
     let selection = st.world.runtime_selection();
-    selection
-        .bindings
+    iroha_data_model::runtime::STOCK_REPLAY_WIRE_IDS
         .iter()
-        .find(|binding| binding.wire_id == CommitStockCheckpointV1::WIRE_ID)
-        .is_some_and(|binding| {
-            [binding.interface, binding.implementation]
+        .all(|wire| {
+            selection
+                .bindings
                 .iter()
-                .all(|id| {
-                    crate::runtime::blocking_restriction(selection, id, st.block_height()).is_none()
+                .find(|binding| binding.wire_id == *wire)
+                .is_some_and(|binding| {
+                    [binding.interface, binding.implementation]
+                        .iter()
+                        .all(|id| {
+                            crate::runtime::blocking_restriction(selection, id, st.block_height())
+                                .is_none()
+                        })
                 })
         })
 }
@@ -1449,62 +1454,92 @@ impl Execute for SettleGameSessionV1 {
         authority: &AccountId,
         st: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let mut session = get(st, &self.session_id)?;
-        check_authority(&session.manifest, authority)?;
-        if !matches!(
-            session.phase,
-            GamePhaseV1::AwaitingProof | GamePhaseV1::ForcedCommit | GamePhaseV1::ForcedReveal
-        ) {
-            return Err(invalid(
-                "session history selection is not sealed for terminal proof",
-            ));
-        }
-        validate_statement(&session, &self.proof, &self.outcome)?;
-        if session.profile_id == stock_replay_profile_id_v1() {
-            crate::execution_proofs::verify_stock_settlement_v1(
-                &session,
-                &self.proof,
-                &self.outcome,
-            )
-        } else {
-            crate::execution_proofs::verify_game_proof_for_history_v1(
-                &self.proof,
-                &session.manifest,
-                &self.outcome,
-                crate::execution_proofs::GameProofHistoryV1 {
-                    checkpoint: session.checkpoint.as_ref().map(|c| &c.checkpoint),
-                    anchors: &session.transcript_anchors,
-                    batches: &session.forced_batches,
-                    participants: &session.participants,
-                    epoch: session.epoch,
-                },
-            )
-        }
-        .map_err(|e| invalid(format!("execution proof rejected: {e}")))?;
-        let recipients = if self.outcome.winner_slots.is_empty() {
-            (0..session.participants.len()).collect::<Vec<_>>()
-        } else {
-            self.outcome
-                .winner_slots
-                .iter()
-                .map(|s| usize::from(*s))
-                .collect()
-        };
-        let item_payouts = items::prepare_item_payouts(st, &session, &self.outcome.winner_slots)?;
-        let verification_id = retain_execution_verification(st, &self.proof);
-        payout(
-            st,
-            &mut session,
-            &recipients,
-            self.outcome.winner_slots.is_empty(),
-        )?;
-        items::apply_item_payouts(st, &mut session, item_payouts);
-        session.verification_id = Some(verification_id);
-        session.terminal_at_height = Some(st.block_height());
-        session.phase = GamePhaseV1::Settled;
-        session.result = Some(self.outcome);
-        save(st, session)
+        settle_session(st, authority, self, false)
     }
+}
+impl Execute for SettleStockSessionV1 {
+    fn execute(
+        self,
+        authority: &AccountId,
+        st: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        settle_session(
+            st,
+            authority,
+            SettleGameSessionV1::new(self.session_id, self.proof, self.outcome),
+            true,
+        )
+    }
+}
+fn settle_session(
+    st: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    incoming: SettleGameSessionV1,
+    stock: bool,
+) -> Result<(), Error> {
+    let mut session = get(st, &incoming.session_id)?;
+    if stock != (session.profile_id == stock_replay_profile_id_v1())
+        || (stock && !replay_selected(&st.world))
+    {
+        return Err(invalid(
+            "settlement instruction does not match selected game profile",
+        ));
+    }
+    check_authority(&session.manifest, authority)?;
+    if !matches!(
+        session.phase,
+        GamePhaseV1::AwaitingProof | GamePhaseV1::ForcedCommit | GamePhaseV1::ForcedReveal
+    ) {
+        return Err(invalid(
+            "session history selection is not sealed for terminal proof",
+        ));
+    }
+    validate_statement(&session, &incoming.proof, &incoming.outcome)?;
+    if session.profile_id == stock_replay_profile_id_v1() {
+        crate::execution_proofs::verify_stock_settlement_v1(
+            &session,
+            &incoming.proof,
+            &incoming.outcome,
+        )
+    } else {
+        crate::execution_proofs::verify_game_proof_for_history_v1(
+            &incoming.proof,
+            &session.manifest,
+            &incoming.outcome,
+            crate::execution_proofs::GameProofHistoryV1 {
+                checkpoint: session.checkpoint.as_ref().map(|c| &c.checkpoint),
+                anchors: &session.transcript_anchors,
+                batches: &session.forced_batches,
+                participants: &session.participants,
+                epoch: session.epoch,
+            },
+        )
+    }
+    .map_err(|e| invalid(format!("execution proof rejected: {e}")))?;
+    let recipients = if incoming.outcome.winner_slots.is_empty() {
+        (0..session.participants.len()).collect::<Vec<_>>()
+    } else {
+        incoming
+            .outcome
+            .winner_slots
+            .iter()
+            .map(|s| usize::from(*s))
+            .collect()
+    };
+    let item_payouts = items::prepare_item_payouts(st, &session, &incoming.outcome.winner_slots)?;
+    let verification_id = retain_execution_verification(st, &incoming.proof);
+    payout(
+        st,
+        &mut session,
+        &recipients,
+        incoming.outcome.winner_slots.is_empty(),
+    )?;
+    items::apply_item_payouts(st, &mut session, item_payouts);
+    session.verification_id = Some(verification_id);
+    session.terminal_at_height = Some(st.block_height());
+    session.phase = GamePhaseV1::Settled;
+    session.result = Some(incoming.outcome);
+    save(st, session)
 }
 fn register_compiled_profile(st: &mut StateTransaction<'_, '_>, id: Hash) -> Result<(), Error> {
     if id == stock_replay_profile_id_v1() && !stock_admission_open(st) {
@@ -2934,7 +2969,19 @@ mod tests {
             let (proof, outcome) =
                 crate::execution_proofs::derive_stock_settlement_v1(&selected).unwrap();
             assert_eq!(outcome.winner_slots, vec![0]);
-            let settlement = SettleGameSessionV1::new(session_id, proof, outcome.clone());
+            assert!(
+                SettleGameSessionV1::new(session_id, proof.clone(), outcome.clone())
+                    .execute(&relayer, &mut st)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not match")
+            );
+            let settlement = SettleStockSessionV1::new(session_id, proof, outcome.clone());
+            let request: iroha_data_model::isi::InstructionBox = settlement.clone().into();
+            assert_eq!(
+                crate::runtime::obligations::step(&request, &st.world),
+                Some(crate::runtime::obligations::Step::Complete)
+            );
             assert!(settlement.clone().execute(&ed, &mut st).is_err());
             let mut changed = settlement.clone();
             changed.proof.proof_bytes[4] ^= 1;
@@ -2943,6 +2990,7 @@ mod tests {
             settlement.clone().execute(&relayer, &mut st).unwrap();
             let closed = get(&st, &session_id).unwrap();
             assert_eq!(closed.phase, GamePhaseV1::Settled);
+            assert_eq!(crate::runtime::obligations::step(&request, &st.world), None);
             assert_eq!(closed.result.as_ref(), Some(&outcome));
             assert!(closed.verification_id.is_some());
             validate_restored_game_history(&closed).unwrap();

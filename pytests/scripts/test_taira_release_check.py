@@ -229,6 +229,15 @@ def production_library_events():
             for name in ("iroha_core", "iroha_core_zk", "iroha_core_privacy", "iroha_torii")]
 
 
+def shipping_binary_features(binary):
+    if binary in {"iroha3d", "iroha3d_taira", "taira_bootle_lantern_broker",
+                  "sorafs_governance_dag", "sorafs_external_software_signer"}:
+        return ["default", "external-software-signer-bin", "telegram-alerts", "profiling-endpoint"]
+    if binary in {"iroha-taira-connect", "attachment_sanitizer"}:
+        return ["default", "zk-proof-tags"]
+    return ["default"]
+
+
 def isolate_shipping_fixture(case, *, keep_network_prerequisites=False):
     """Keep unrelated orchestration fixtures focused on their selected harnesses."""
     if not keep_network_prerequisites:
@@ -2556,8 +2565,16 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                 "sora_network::tests::localnet_runtime_bundle_separates_ledger_and_http_operator_custody",
                 "sora_network::tests::generated_nexus_localnet_serves_xor_faucet_from_client_signer",
                 "sora_network::tests::canonical_taira_generation_binds_four_runtime_signers_to_validator_peers",
+                "sora_network::tests::parent_admission_is_enabled_for_taira_and_disposable_global_roots",
+                "sora_network::tests::canonical_taira_seated_genesis_stays_within_bootstrap_network_inputs",
+                "sora_network::private_beacon_launch_tests::private_beacon_state_rejects_serving_roots_and_linked_candidate_storage",
             ),
             "cli": (
+                "taira_public_reset::executor_model::tests::every_guest_release_binary_is_mandatory_and_shared",
+                "taira_public_reset::history::tests::sealed_validator_artifacts_are_historical_proof_only",
+                "taira_dataspace_deploy::runtime_update::tests::runtime_transition_requires_every_ordered_release_artifact",
+                "taira_public_reset::host::dispatcher_transition::prepare::topology::tests::candidate_binaries_map_the_complete_import_to_the_validator_release",
+                "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_requires_every_release_binary_in_order_from_its_package",
                 "taira_public_reset::validator_config::tests::materialization_projects_split_torii_bind_without_changing_p2p_or_signer_custody",
                 "taira_public_reset::validator_config::tests::materialization_rejects_invalid_torii_listener_and_port_drift",
                 "taira_public_reset::validator_config::tests::materialization_torii_bind_argument_requires_canonical_ip_and_nonzero_port",
@@ -4539,6 +4556,7 @@ class EarlyReleaseCheckTests(unittest.TestCase):
             (True, {"iroha3d", "iroha", "iroha3d_taira", "kagami"}),
         ):
             events = [{"reason": "compiler-artifact", "target": {"name": name, "kind": ["bin"]},
+                       "features": ["default"] if focused else shipping_binary_features(name),
                        "profile": {"test": False}, "executable": "/warm/" + name}
                       for name in sorted(expected_names)]
             child = MagicMock()
@@ -4560,7 +4578,9 @@ class EarlyReleaseCheckTests(unittest.TestCase):
             self.assertEqual(built_names, expected_names)
             self.assertEqual(len(records), len(expected_names))
             self.assertEqual("-p" in command and "sorafs_node" in command, not focused)
-            self.assertEqual("irohad/external-software-signer-bin" in command, not focused)
+            self.assertEqual("--features" in command, not focused)
+            if not focused:
+                self.assertEqual(command[command.index("--features") + 1], ",".join(gate.SHIPPING_FEATURES))
 
     def test_beacon_fixture_broker_has_a_separate_explicit_feature_build(self):
         event = {"reason": "compiler-artifact", "target": {"name": "iroha_test_runtime_provider_broker", "kind": ["bin"]},
@@ -5725,7 +5745,22 @@ class ShippingMetadataCheckTests(unittest.TestCase):
         return json.dumps({"reason": "compiler-artifact", "target": {
             "name": gate.HARNESS_TARGETS[name][1], "kind": [kind]},
             "profile": {"test": test}, "executable": None,
+            "features": shipping_binary_features(gate.HARNESS_TARGETS[name][1]),
             "filenames": ["/warm/production.rmeta"]}) + "\n"
+
+    def test_shipping_metadata_detects_omitted_features_even_with_all_binaries(self):
+        for name, features in (("taira-launcher", ["default", "external-software-signer-bin"]),
+                               ("taira-connect", ["default"]), ("attachment-sanitizer", None),
+                               ("sorafs-signer", "external-software-signer-bin")):
+            events = {key: json.loads(self.artifact(key)) for key in self.shipping}
+            events[name]["features"] = features
+            lines = "".join(json.dumps(event) + "\n" for event in events.values())
+            with self.subTest(name=name), \
+                 patch.object(gate, "shipping_harnesses", return_value=self.shipping), \
+                 patch.object(gate.subprocess, "Popen", return_value=self.process(lines)), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 self.assertRaisesRegex(gate.CheckError, "features for " + gate.HARNESS_TARGETS[name][1]):
+                gate.check_shipping_binaries(Path("/frozen"), self.env, ())
 
     def test_shipping_metadata_uses_authoritative_binaries_and_warm_custody(self):
         root = SCRIPT.parent.parent
@@ -5744,7 +5779,8 @@ class ShippingMetadataCheckTests(unittest.TestCase):
             "--bin", "iroha3d_taira", "--bin", "iroha", "--bin", "sorafs-node", "--bin", "kagami",
             "--bin", "attachment_sanitizer", "--bin", "iroha-taira-connect",
             "--bin", "taira_bootle_lantern_broker", "--bin", "sorafs_governance_dag",
-            "--bin", "sorafs_external_software_signer", "--features", "irohad/external-software-signer-bin",
+            "--bin", "sorafs_external_software_signer", "--features",
+            "irohad/external-software-signer-bin,iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint",
             "--message-format=json-render-diagnostics",
         ])
         for forbidden in ("--profile", "--tests", "--test", "--lib", "--all-targets",

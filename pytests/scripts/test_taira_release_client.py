@@ -142,8 +142,13 @@ class ClientBuildTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE((self.output / "bin" / self.binary).stat().st_mode), 0o500)
         self.assertEqual(stat.S_IMODE((self.output / "result.json").stat().st_mode), 0o400)
         self.assertEqual(release.read_record(self.output / "result.json"), result)
-        self.assertEqual(tuple(name for name, _ in release.BINARIES),
-                         ("iroha3d_taira", "iroha", "sorafs-node", "kagami"))
+        self.assertEqual(release.BINARIES, (
+            ("iroha3d_taira", "irohad"), ("iroha", "iroha_cli"),
+            ("sorafs-node", "sorafs_node"), ("kagami", "iroha_kagami"),
+            ("attachment_sanitizer", "iroha_torii"), ("iroha-taira-connect", "iroha_torii"),
+            ("taira_bootle_lantern_broker", "irohad"), ("sorafs_governance_dag", "irohad"),
+            ("sorafs_external_software_signer", "irohad"),
+        ))
 
     def test_foreign_or_test_harness_emission_never_publishes_success(self):
         for field in ("manifest_path", "executable", "profile"):
@@ -210,6 +215,11 @@ class ClientBuildTests(unittest.TestCase):
         self.assertFalse(hasattr(args, "zig"))
         command = release.client_build_command(self.source, self.target, "/pinned/cargo", HOST, self.binary)
         self.assertEqual(command[-4:], ["-p", self.package, "--bin", self.binary])
+        self.assertEqual(command.count("-p"), 1)
+        self.assertEqual(command.count("--bin"), 1)
+        self.assertNotIn("--features", command)
+        self.assertNotIn("--all-features", command)
+        self.assertNotIn("--no-default-features", command)
         self.assertNotIn("--jobs", command)
         with self.assertRaisesRegex(release.PrepareError, "native macOS"):
             release.client_build_command(self.source, self.target, "/pinned/cargo", release.TARGET, self.binary)

@@ -425,6 +425,26 @@ pub fn step(
     instruction: &InstructionBox,
     world: &crate::state::WorldTransaction<'_, '_>,
 ) -> Option<Step> {
+    if let Some(settlement) = instruction
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::game::SettleStockSessionV1>()
+    {
+        use iroha_data_model::game::{GamePhaseV1, stock_replay_profile_id_v1};
+        return (super::stock_replay::selected(world.runtime_selection.get())
+            && world
+                .replay_game_sessions
+                .get(&settlement.session_id)
+                .is_some_and(|session| {
+                    session.profile_id == stock_replay_profile_id_v1()
+                        && matches!(
+                            session.phase,
+                            GamePhaseV1::AwaitingProof
+                                | GamePhaseV1::ForcedCommit
+                                | GamePhaseV1::ForcedReveal
+                        )
+                }))
+        .then_some(Step::Complete);
+    }
     if let Some(checkpoint) = instruction
         .as_any()
         .downcast_ref::<iroha_data_model::isi::game::CommitStockCheckpointV1>(

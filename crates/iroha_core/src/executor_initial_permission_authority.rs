@@ -1823,6 +1823,7 @@ fn initial_native_instruction_is_explicitly_admitted(instruction: &InstructionBo
         iroha_data_model::isi::game::RegisterExecutionProofProfileV1,
         iroha_data_model::isi::game::VerifyExecutionProofV1,
         iroha_data_model::isi::game::SettleGameSessionV1,
+        iroha_data_model::isi::game::SettleStockSessionV1,
         iroha_data_model::isi::game::OpenGameSessionV1,
         iroha_data_model::isi::game::JoinGameSessionV1,
         iroha_data_model::isi::game::StartGameSessionV1,

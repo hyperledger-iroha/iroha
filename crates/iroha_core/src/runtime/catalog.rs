@@ -274,6 +274,7 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
     !matches!(
         wire_id,
         iroha_data_model::isi::game::CommitStockCheckpointV1::WIRE_ID
+            | iroha_data_model::isi::game::SettleStockSessionV1::WIRE_ID
             | BootstrapPrivacyIronwoodPoolV1::WIRE_ID
             | SubmitPrivacyIronwoodProofV1::WIRE_ID
             | SchedulePrivacyIronwoodLimitsUpdateV1::WIRE_ID
@@ -1237,6 +1238,16 @@ impl ReleaseCatalog {
             reason,
         };
         let (migration, descriptor) = self.migration_definition(module, current)?;
+        if module == super::stock_replay::MIGRATION
+            && (!self.stock.owners.contains_key(&current.services_profile)
+                || !additions::RUNTIME_LIFECYCLE.storage.iter().all(|field| {
+                    self.world_storage
+                        .get(field.field())
+                        .is_some_and(|id| current.installed_storage.binary_search(id).is_ok())
+                }))
+        {
+            return Err(fail("Stock migration requires the selected lifecycle tables and a compiled cutover owner".into()));
+        }
         if matches!(step, MigrationStep::CutOver | MigrationStep::Retire)
             && current.active.binary_search(&migration).is_err()
         {

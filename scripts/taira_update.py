@@ -52,7 +52,7 @@ def need(value, reason):
 
 
 def guest_progress(output, started, status, **fields):
-    """Report only phase, elapsed time and the owner-private evidence path."""
+    """Report progress and the private log path without exposing command output."""
     value = {'phase':'guest-apply', 'status':status,
              'elapsed_seconds':round(time.monotonic() - started, 3),
              'private_log':str(output), **fields}
@@ -471,13 +471,21 @@ def prepare_artifacts(args, deployment, build_raw):
     argv = retry.validate_ovh_guest(deployment['guest_ssh'])
     args.output.mkdir(mode=0o700)
     write_new(args.output / 'artifact-preparation.json', (json.dumps(plan, sort_keys=True) + '\n').encode())
+    started = time.monotonic()
     admission = admit_storage(plan, 'prepare', args.output)
     for index, (artifact, path) in enumerate(retained):
-        remote = transfer_code(artifact['name'], index == 0, plan, admission)
-        with path.open('rb') as source, (args.output / (artifact['name'] + '-transfer.stderr')).open('xb') as error:
-            result = subprocess.run(artifact_transfer_argv(argv, remote), stdin=source,
-                stdout=subprocess.DEVNULL, stderr=error, timeout=300)
-        need(result.returncode == 0, 'native artifact preparation failed; retain partial release for inspection')
+        name = artifact['name']
+        remote = transfer_code(name, index == 0, plan, admission)
+        log = args.output / (name + '-transfer.stderr')
+        guest_progress(args.output, started, 'uploading', phase='artifact-transfer',
+                       artifact=name, index=index + 1, total=len(retained))
+        with path.open('rb') as source, log.open('xb') as error:
+            try:
+                result = subprocess.run(artifact_transfer_argv(argv, remote), stdin=source,
+                    stdout=subprocess.DEVNULL, stderr=error, timeout=300)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f'{name} transfer timed out. Inspect {log} before retrying') from None
+        need(result.returncode == 0, f'{name} transfer failed. Inspect {log} before retrying')
         write_new(args.output / (artifact['name'] + '-transfer.json'),
             json.dumps({'exit_code': 0, 'name': artifact['name'], 'size': artifact['size']}).encode())
     return verify_prepared_remote(plan, argv, args.output)
@@ -691,5 +699,8 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except subprocess.SubprocessError as error:
+        # A subprocess exception can contain the complete SSH command.
+        raise SystemExit(f'Taira update failed ({type(error).__name__}). Inspect the private attempt before retrying') from None
     except (RuntimeError, OSError, ValueError) as error:
         raise SystemExit(f'Taira update failed: {error}') from None

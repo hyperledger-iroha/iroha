@@ -288,7 +288,7 @@ function approveInWallet(operation, payloadBytes, pins, wallet) {
 
 /** Verify the ordered awards and the exact fee without signing. */
 export function reviewStockSettlementV1(payloadBytes, pins, wallet) {
-  return reviewRequest("SettleGameSessionV1", payloadBytes, pins, wallet);
+  return reviewRequest("SettleStockSessionV1", payloadBytes, pins, wallet);
 }
 
 /** Verify a full payment to the original owner without signing. */
@@ -297,7 +297,7 @@ export function reviewStockClaimV1(payloadBytes, pins, wallet) {
 }
 
 export function approveStockSettlementV1(payloadBytes, pins, wallet) {
-  return approveRequest("SettleGameSessionV1", payloadBytes, pins, wallet);
+  return approveRequest("SettleStockSessionV1", payloadBytes, pins, wallet);
 }
 
 export function approveStockClaimV1(payloadBytes, pins, wallet) {
@@ -305,7 +305,7 @@ export function approveStockClaimV1(payloadBytes, pins, wallet) {
 }
 
 export function approveStockSettlementInWalletV1(payloadBytes, pins, wallet) {
-  return approveInWallet("SettleGameSessionV1", payloadBytes, pins, wallet);
+  return approveInWallet("SettleStockSessionV1", payloadBytes, pins, wallet);
 }
 
 export function approveStockClaimInWalletV1(payloadBytes, pins, wallet) {

@@ -315,7 +315,7 @@ async fn exercise(mode: Mode) -> Result<()> {
         }
         let tx = prepare_instruction(
             &relay,
-            SettleGameSessionV1::new(source.session_id, proof, outcome),
+            SettleStockSessionV1::new(source.session_id, proof, outcome),
             fees(),
         )
         .await?;

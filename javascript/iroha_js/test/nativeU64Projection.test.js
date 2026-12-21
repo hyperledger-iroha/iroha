@@ -135,6 +135,7 @@ test("native execution instruction codecs reject an empty proof payload", () => 
   const instructions = [
     { VerifyExecutionProofV1: { proof } },
     { SettleGameSessionV1: { session_id: proof.statement.session_id, proof, outcome: row("GameOutcomeV1") } },
+    { SettleStockSessionV1: { session_id: proof.statement.session_id, proof, outcome: row("GameOutcomeV1") } },
   ];
   for (const instruction of instructions) {
     assert.throws(() => noritoEncodeInstruction(instruction, 753), /proof_bytes must not be empty/u);

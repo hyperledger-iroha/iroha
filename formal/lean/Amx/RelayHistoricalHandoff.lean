@@ -16,6 +16,11 @@ modeled here. We do not prove cryptography, worker fairness or archive availabil
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) fn handoff_effect(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn advance_native(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) async fn applied(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) fn handoff_applied(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) async fn recover_handoff(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::enum HandoffVisit {
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn handoff_visit(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn extend_handoff(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) fn has_pending(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn contains(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn acquire_observation(
@@ -348,5 +353,127 @@ theorem earliest_retry (pending incoming : Nat) (later : pending < incoming) :
     permittedBoundary (retry pending incoming) pending false = true ∧
     permittedBoundary (retry pending incoming) incoming false = false := by
   simp [retry, permittedBoundary, Nat.not_le.mpr later, Nat.ne_of_gt later]
+
+/-! Admitted boundaries have a durable pair of slots. The scheduler sees the
+route result after the attempt. Independent evidence can come from rechecking
+the saved proof or from advancing the same authenticated walk. -/
+
+/-- The first projection advances the boundary. The second tracks unresolved
+local custody. Exact success includes the route owner's durable completion. -/
+def boundary (bound lease exactOk : Bool) (evidence : Result) (localId : Option Identity) :
+    Bool × Option Identity :=
+  if bound ∧ lease then
+    if exactOk then (true, none)
+    else match evidence with
+      | .confirmed _ => (true, localId)
+      | _ => (false, localId)
+  else (false, localId)
+
+theorem boundary_gate (bound lease exactOk : Bool) (evidence : Result)
+    (localId : Option Identity) :
+    (boundary bound lease exactOk evidence localId).1 = true ↔
+      bound = true ∧ lease = true ∧ (exactOk = true ∨ ∃ h, evidence = .confirmed h) := by
+  cases bound <;> cases lease <;> cases exactOk <;> cases evidence <;> simp [boundary]
+
+/-- The verifier supplies the link from the observation flag to the original
+effect. This covers both a saved success and the last step of scan_sound. -/
+theorem independent_boundary (k : Key) (fetch : Fetch) (evidence : Result)
+    (verified : ∀ h, evidence = .confirmed h → check k fetch h = some true)
+    (id : Identity) (advanced : (boundary true true false evidence (some id)).1 = true) :
+    (boundary true true false evidence (some id)).2 = some id ∧
+    ∃ h, evidence = .confirmed h ∧ 2 ≤ h ∧
+      ∃ p, fetch h = some p ∧ p.decoded = true ∧ p.height = h ∧ p.nativeVerified = true ∧
+        ∃ r ∈ p.rows, k.effect ∈ r.effects ∧ r.verified = true ∧ r.applied = true := by
+  obtain ⟨_, _, impossible | ⟨h, found⟩⟩ := (boundary_gate _ _ _ _ _).mp advanced
+  · contradiction
+  · exact ⟨by simp [boundary, found], h, found, check_sound k fetch h (verified h found)⟩
+
+/-- A loaded negative handoff checkpoint under the original binding and lease.
+The fetch map here describes certified history. Inspecting the saved proof
+does not require another network read. The verifier is an opaque state atom. -/
+structure Negative (fetch : Fetch) where
+  key : Key
+  tip : Nat
+  verifier : Nat
+  proof : Proof
+  positive : 0 < tip
+  saved : fetch tip = some proof
+  missed : ∀ j, 0 < j → j ≤ tip → check key fetch j = some false
+
+structure Window (fetch : Fetch) where
+  inspected : Negative fetch
+  through : Nat
+
+/-- Only the carrier turn requires a successful compare-and-publish before
+the next read. A walk without a carrier publishes progress at its next step. -/
+inductive Turn (fetch : Fetch) where
+  | workflow (unchanged : Window fetch)
+  | walk (target : Window fetch)
+  | readCarrier (id : Identity) (published : Window fetch)
+  | refused
+
+def visit {fetch : Fetch} (s : Window fetch) (hint : Option Nat)
+    (signed : Option Identity) (cas : Bool) : Turn fetch :=
+  if s.inspected.tip < s.through then
+    if hint = some s.inspected.tip then .workflow s else .walk s
+  else match hint with
+    | none => .refused
+    | some h =>
+      if s.through < h then
+        let next := { s with through := h }
+        match signed with
+        | none => .walk next
+        | some id => if cas then .readCarrier id next else .refused
+      else .workflow s
+
+/-- A corrected height only reopens normal workflow checks. The durable
+target, authority, inspected proof and contiguous negative prefix survive. -/
+theorem corrected_hint {fetch : Fetch} (s after : Window fetch) (hint : Option Nat)
+    (signed : Option Identity) (cas : Bool) (unfinished : s.inspected.tip < s.through) :
+    (visit s hint signed cas = .workflow after ↔
+      hint = some s.inspected.tip ∧ s = after) ∧
+    check s.inspected.key fetch s.inspected.tip = some false := by
+  refine ⟨?_, s.inspected.missed _ s.inspected.positive (Nat.le_refl _)⟩
+  by_cases corrected : hint = some s.inspected.tip <;> simp [visit, unfinished, corrected]
+
+/-- Both actions draw from one visit budget. A read-only carrier lookup can
+consume zero or more reads, leaving only the unspent portion for the walk. -/
+def effectWork {fetch : Fetch} (fuel spent : Nat) : Turn fetch → Option Result
+  | .walk s => some (scan s.inspected.key fetch s.through fuel s.inspected.tip)
+  | .readCarrier _ s =>
+    some (scan s.inspected.key fetch s.through (fuel - spent) s.inspected.tip)
+  | _ => none
+
+/-- Publication freezes the finite target with exactly the old proof and
+verifier. Losing the CAS refuses the lookup. Spending one read leaves none. -/
+theorem signed_growth {fetch : Fetch} (s : Window fetch) (id : Identity) (h : Nat)
+    (complete : s.inspected.tip = s.through) (growth : s.through < h) :
+    visit s (some h) (some id) false = .refused ∧
+    visit s (some h) (some id) true = .readCarrier id { s with through := h } ∧
+    effectWork 1 1 (visit s (some h) (some id) true) = some (.held s.inspected.tip) := by
+  simp [visit, complete, growth, effectWork, scan]
+
+/-- Even after restart or carrier read failure, continued growth cannot take
+another carrier turn before the next effect step. A successful proof read
+either advances the prefix by one or finds the effect. -/
+theorem next_effect_turn {fetch : Fetch} (s : Window fetch) (id : Identity)
+    (h later : Nat) (cas : Bool) (complete : s.inspected.tip = s.through)
+    (growth : s.through < h) (fits : h < 2^64) (continued : h ≤ later)
+    (hit : Bool) (read : check s.inspected.key fetch (s.inspected.tip + 1) = some hit) :
+    let frozen := { s with through := h }
+    visit s (some h) (some id) true = .readCarrier id frozen ∧
+    visit frozen (some later) (some id) cas = .walk frozen ∧
+    effectWork 1 0 (visit frozen (some later) (some id) cas) =
+      some (if hit then .confirmed (s.inspected.tip + 1) else .held (s.inspected.tip + 1)) := by
+  dsimp only
+  have unfinished : s.inspected.tip < h := by omega
+  have different : later ≠ s.inspected.tip := by omega
+  have walk : visit { s with through := h } (some later) (some id) cas =
+      .walk { s with through := h } := by simp [visit, unfinished, different]
+  refine ⟨(signed_growth s id h complete growth).2.1, walk, ?_⟩
+  rw [walk, effectWork]
+  dsimp only
+  rw [scan, if_neg (by omega), if_neg (by omega), read]
+  cases hit <;> rfl
 
 end Amx.RelayHistoricalHandoff

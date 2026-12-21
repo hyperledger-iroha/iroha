@@ -436,7 +436,7 @@ fn stock_requires_authenticated_world_exact_witnesses_and_successful_transaction
         header.creation_time_ms - 1,
     ));
     let signed = tx
-        .with_instructions([SettleGameSessionV1::new(
+        .with_instructions([SettleStockSessionV1::new(
             source.session_id,
             proposal,
             outcome,

@@ -4,6 +4,7 @@ This static census binds test declarations to registered Rust source owners.
 It is not release evidence; executable --list verification and actual execution remain required.
 Signed RS16 payload transport qualification remains open (specs/sumeragi_goals.md, question 8).
 """
+from functools import lru_cache
 from pathlib import Path
 import re
 
@@ -415,6 +416,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'npos_epoch_schedule_uses_committed_epoch_length',
     )),
     ('native certified prefix authority', 'sumeragi/certified_chain/tests.rs', 'sumeragi/certified_chain/prefix_tests.rs', 'prefix_tests', 'sumeragi::certified_chain::tests::prefix_tests', (
+        'shared_prefix_test_owns_cache_order_for_the_entire_opt_in',
         'measured_receipts_still_compare_the_proposal_and_execution_to_the_certificate',
         'streamed_prefix_emits_genesis_execution_anchor_only_after_real_successor',
         'unsigned_changed_genesis_result_cannot_be_exported_by_streamed_reader',
@@ -527,6 +529,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'restore_lane_custody_refusal_keeps_original_typed_local_error',
     )),
     ('native beacon custody', 'sumeragi/epoch_beacon/producer.rs', 'sumeragi/epoch_beacon/producer/tests.rs', 'tests', 'sumeragi::epoch_beacon::producer::tests', (
+        'every_partial_requires_the_exact_sender_in_the_original_epoch',
         'all_seats_drive_real_shares_once_and_followers_use_only_transported_pulse',
         'wrong_source_sender_and_proof_never_change_the_owned_round',
         'explicitly_anchored_no_demand_needs_neither_session_nor_fake_observer_key',
@@ -804,6 +807,9 @@ def validate_native_source_inventory(root, *, owners=NATIVE_CORE_TEST_OWNERS,
                                      windows_only=NATIVE_WINDOWS_ONLY_TESTS):
     """Require the complete reviewed native declaration census and parent registration."""
     mask = rust_source_masker(root)
+    # Several suites share a large parent module. Read it on each visit but
+    # only rescan identical Rust text once within this inventory check.
+    mask_parent = lru_cache(maxsize=16)(mask)
     package = Path(root) / "crates/iroha_core/src"
     # Attribute blocks before and after #[test] are captured to find an attached #[cfg(windows)].
     declarations = re.compile(r"((?:#\[[^\]]*\]\s*)*)#\[(?:tokio::)?test(?:\([^\]]*\))?\]\s*((?:#\[[^\]]*\]\s*)*)(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*\(")
@@ -819,7 +825,7 @@ def validate_native_source_inventory(root, *, owners=NATIVE_CORE_TEST_OWNERS,
             raise ValueError("native owners repeat exact test selectors")
         seen.update(selected)
         parent_text = (package / parent).read_text()
-        parent_mask = mask(parent_text)
+        parent_mask = mask_parent(parent_text)
         registrations = list(re.finditer(r"\bmod\s+" + re.escape(module) + r"\s*([;{])", parent_mask))
         target = (package / source).resolve()
         bound = []

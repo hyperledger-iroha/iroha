@@ -442,7 +442,7 @@ key.
 
 Facts it records about the current tree:
 
-- 90 instructions are registered in these families. Twelve operations have no
+- 91 instructions are registered in these families. Twelve operations have no
   instruction. Seven travel another way: a complete IVM proof is a separate
   executable variant, the ordinary FASTPQ artifact is produced and checked
   only by the node that proves it, RAM-LFE execution is a Torii route, the
@@ -490,18 +490,20 @@ Facts it records about the current tree:
   AXT FASTPQ proof is the fee-sponsor vault allocation. The accepted HKDF
   RAM-LFE backend has no consumer, and identifier claims rest on a resolver
   signature.
-- Sixteen operations have an `implemented` verifier. Thirteen cite default
+- Seventeen operations have an `implemented` verifier. Thirteen cite default
   tests. Recording Kaigi usage with a proof requires a feature-gated test.
-  Committee validation of a settlement leg and Ironwood proof submission
-  have no qualifying verifier test in the inventory. Among the twelve
-  protocols no test calls the IVM private-note verifier, and the default
-  PQ-MASP test shows rejections only.
-- Stock settlement replays authenticated public session history. Standalone
-  verification refuses Stock. The default settlement test exercises an
-  unfunded Stock session. RaceV1 tests verify a proof through the adapter
-  and reject a wrong profile through the registry. Settlement through the
-  history-bound RaceV1 verifier still lacks a successful test. Joining with
-  stakes or resources requires a qualified profile.
+  Ordinary RaceV1 settlement, committee validation of a settlement leg and
+  Ironwood proof submission have no qualifying verifier test in the
+  inventory. Among the twelve protocols no test calls the IVM private-note
+  verifier, and the default PQ-MASP test shows rejections only.
+- `SettleStockSessionV1` replays authenticated public history on a root that
+  selected the Stock release. Standalone verification refuses Stock. The
+  cited settlement test exercises an unfunded Stock session and rejects
+  `SettleGameSessionV1` on that session. Funded Stock entry requires open
+  admission and the globally scoped fee asset. Stock excludes item stakes.
+  Ordinary RaceV1 funding and resource admission require a qualified proof
+  profile. Its adapter tests verify a proof and the registry rejects a wrong
+  profile.
 - Kaigi creation and ending verify a host authorization proof in a private
   session, like joining and leaving. `VerifyProof` requires no relation: the
   circuit of the registered key selects it.
@@ -517,7 +519,7 @@ Facts it records about the current tree:
   history. State construction rebuilds the proof-status index and validates
   standalone election state. The content of a verifying-key record is
   validated at use, not at restore.
-- Of 17 selection sites, a substituted Halo2 key, a generic STARK key under a
+- Of 18 selection sites, a substituted Halo2 key, a generic STARK key under a
   semantic name, an election key without a vote role, an uploaded RAM-LFE
   verifier description, a drifted SoraCloud role key, a changed envelope
   digest, a release manifest with another catalog commitment and a fee-sponsor

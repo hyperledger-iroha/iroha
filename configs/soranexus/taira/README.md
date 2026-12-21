@@ -12,8 +12,8 @@ not present the local harness below as a public-network join procedure.
 
 ## Update an existing testnet
 
-**Check history compatibility first.** The [account ID cutover](../../../status.md)
-requires a fresh Taira genesis under the signed reset procedure. The updater
+**Check history compatibility first.** The [account ID cutover](../../../status.md#deployment-state)
+requires a fresh Taira genesis under the [signed reset procedure](#public-reset). The updater
 preserves the existing ledger, signing custody, genesis and committed catalog.
 It cannot perform the cutover.
 
@@ -47,6 +47,9 @@ scope explicitly omits the guest workload.
   or matching keys under each peer's `torii/zk_prover/keys`. Attachment
   processing requires the adjacent `attachment_sanitizer` and working Linux
   `bwrap` isolation.
+- Public and rehearsal builds include proof-tag queries, operator-authenticated
+  profiling and Telegram alerts. Alerts require a telemetry profile that permits
+  developer outputs, a bot key and a chat ID in operator custody.
 - Configure the Connect relay, Bootle/Lantern broker and SoraFS signer with
   their own operator inputs. Installing the programs does not create service
   credentials, grant issuer authority or register storage providers. See

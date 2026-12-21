@@ -269,7 +269,7 @@ fn install_child_admin_initial(
 /// Replay-bearing Stock checkpoints and the separately migrated session table.
 pub const STOCK_REPLAY: Addition = Addition {
     module: "iroha.game.stock_replay.v1",
-    instructions: &[iroha_data_model::isi::game::CommitStockCheckpointV1::WIRE_ID],
+    instructions: &iroha_data_model::runtime::STOCK_REPLAY_WIRE_IDS,
     rebinds: &[],
     storage: &[StorageAddition::Table("world.replay_game_sessions")],
 };

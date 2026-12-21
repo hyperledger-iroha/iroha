@@ -1324,7 +1324,7 @@ async fn settle(
             outcome: &outcome,
             position,
             approval_frame: &approval_frame,
-            instruction: SettleGameSessionV1::new(session_id, proof, outcome.clone()).into(),
+            instruction: SettleStockSessionV1::new(session_id, proof, outcome.clone()).into(),
             action: StockActionV1::Settle,
         },
     ))

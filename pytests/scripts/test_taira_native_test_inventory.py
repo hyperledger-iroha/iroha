@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("taira_native_inventory_test", ROOT / "scripts/taira_native_test_inventory.py")
@@ -32,6 +33,19 @@ class NativeInventoryTests(unittest.TestCase):
 
     def test_exact_owner_and_registered_source(self):
         self.assertEqual(self.validate(), {"owner::tests::exact_case"})
+
+    def test_shared_parent_is_masked_once_and_fresh_bytes_are_rechecked(self):
+        self.parent.write_text('#[path = "tests.rs"]\nmod tests;\n#[path = "more.rs"]\nmod more;\n')
+        (self.package / "more.rs").write_text('#[test]\nfn another() {}\n')
+        owners = self.owners + (("next", "owner.rs", "more.rs", "more", "owner::more", ("another",)),)
+        mask = Mock(wraps=inventory.rust_source_masker(self.root))
+        with patch.object(inventory, "rust_source_masker", return_value=mask):
+            self.assertEqual(inventory.validate_native_source_inventory(self.root, owners=owners),
+                             {"owner::tests::exact_case", "owner::more::another"})
+            self.assertEqual(mask.call_count, 3)
+            self.parent.write_text(self.parent.read_text().replace("mod more;", "mod gone;"))
+            with self.assertRaisesRegex(ValueError, "registration differs"):
+                inventory.validate_native_source_inventory(self.root, owners=owners)
 
     def test_missing_extra_duplicate_and_comment_cases_fail(self):
         for source in ('', '#[test]\nfn other() {}', '#[test]\nfn exact_case() {}\n#[test]\nfn extra() {}',
@@ -169,7 +183,7 @@ class NativeInventoryTests(unittest.TestCase):
     def test_real_checkout_matches_every_reviewed_owner(self):
         names = inventory.validate_native_source_inventory(ROOT)
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
-        self.assertEqual(len(names), 713)
+        self.assertEqual(len(names), 715)
 
     def test_authenticated_epoch_schedule_stays_in_exact_boundary_census(self):
         owner, = (row for row in inventory.NATIVE_CORE_TEST_OWNERS
@@ -613,6 +627,7 @@ class NativeInventoryTests(unittest.TestCase):
             "sumeragi::certified_chain::tests::prefix_tests",
         ))
         self.assertEqual(owner[-1], (
+            "shared_prefix_test_owns_cache_order_for_the_entire_opt_in",
             "measured_receipts_still_compare_the_proposal_and_execution_to_the_certificate",
             "streamed_prefix_emits_genesis_execution_anchor_only_after_real_successor",
             "unsigned_changed_genesis_result_cannot_be_exported_by_streamed_reader",

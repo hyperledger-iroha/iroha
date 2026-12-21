@@ -348,6 +348,76 @@ mod tests {
     }
 
     #[test]
+    fn stock_replay_keeps_exact_padding_owners_in_both_orders() {
+        use crate::runtime::{catalog::MigrationStep, stock_replay};
+
+        let catalog = release_catalog().unwrap();
+        let activate = |current: &RootSelectionV1, module: &str| {
+            catalog
+                .activation(
+                    module,
+                    current,
+                    &catalog.definitions,
+                    network(),
+                    10,
+                    [1; 32],
+                )
+                .unwrap()
+                .apply(current, &catalog.definitions)
+                .unwrap()
+                .selection
+        };
+        let migrate = |mut current: RootSelectionV1| {
+            for (height, step) in [
+                (11, MigrationStep::Start),
+                (12, MigrationStep::CutOver),
+                (13, MigrationStep::Retire),
+            ] {
+                let change = catalog
+                    .migration_step(
+                        stock_replay::MIGRATION,
+                        step,
+                        &current,
+                        &catalog.definitions,
+                        network(),
+                        height,
+                        [1; 32],
+                    )
+                    .unwrap();
+                let next = change
+                    .apply(&current, &catalog.definitions)
+                    .unwrap()
+                    .selection;
+                check_transition(&World::default().view(), &current, &next).unwrap();
+                current = next;
+            }
+            current
+        };
+        let root = activate(&catalog.lifecycle, additions::RUNTIME_LIFECYCLE.module);
+        let predecessor = catalog.padding_for(&root).unwrap();
+        let padding_first = migrate(activate(&root, ADDITION.module));
+        let stock_first = migrate(root);
+        let successor = catalog.padding_for(&stock_first).unwrap();
+        assert_eq!(
+            successor.implementation,
+            catalog.stock.replacements[&predecessor.implementation]
+        );
+        assert_eq!(predecessor.interfaces, successor.interfaces);
+        assert_eq!(predecessor.rebinds, successor.rebinds);
+        assert_eq!(activate(&stock_first, ADDITION.module), padding_first);
+        assert!(private_settlement_padding_enabled(&padding_first).unwrap());
+        assert_eq!(catalog.unsupported(&padding_first), None);
+        let mut wrong = padding_first;
+        wrong
+            .bindings
+            .iter_mut()
+            .find(|binding| binding.wire_id == ADDITION.rebinds[0])
+            .unwrap()
+            .implementation = predecessor.implementation;
+        assert!(private_settlement_padding_enabled(&wrong).is_err());
+    }
+
+    #[test]
     fn private_settlement_padding_inherits_the_replaced_owners_restriction() {
         use iroha_data_model::runtime::definition::RestrictionV1;
 

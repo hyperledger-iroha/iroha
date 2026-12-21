@@ -61,6 +61,10 @@ The validator checks the previous prefix, forced batches, transcript and
 integer state before installing a certificate. A certified pending frontier
 must be resolved. The forced path remains usable without a new certificate.
 
+Stock uses `SettleStockSessionV1` under the same governed owner. It reserves
+the full bounded replay and signature cost. The ordinary settlement instruction
+keeps its original verification charge and cannot settle a Stock session.
+
 At settlement the [adapter](../../crates/iroha_core_privacy/src/execution_proofs/stock.rs)
 reads the selected checkpoint controls and retained forced batches from
 `world.replay_game_sessions`. It rechecks the selected certificate, genesis,

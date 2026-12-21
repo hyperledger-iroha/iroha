@@ -73,18 +73,34 @@ The repository-root `Dockerfile` builds the runtime image used for published
   `/opt/iroha/configs/soranexus/taira` and expect an operator-owned validator
   config to be mounted at `/config/config.toml`
 
-The build always uses the tracked workspace lockfile with `cargo --locked`.
-Feature selection is explicit; `CONFIG_PROFILE=taira` no longer changes the
-feature graph, binary list, source tree, or build profile behind the caller's
-back. The Inrou runtime is part of every daemon build; it has no feature-gated
-stub or alternate implementation. `iroha3d_taira` only adds the fixed-descriptor
-signer-custody launcher around that same daemon. Request only genuinely optional
-components, such as the external software signer binary:
+The build uses the tracked workspace lockfile with `cargo --locked`.
+`CONFIG_PROFILE=taira` includes the nine executables in
+`scripts/taira_release.py`, including the Connect relay, attachment sanitizer
+and Bootle/Lantern broker. `BINARIES` can add executables to this profile.
+The image starts `iroha3d_taira`, which adds fixed-descriptor signer custody
+to the daemon. Packaging a helper does not provision its credentials or start
+an independent service.
+
+Only the Taira Docker source build adds `iroha_torii/zk-proof-tags`,
+`irohad/telegram-alerts` and `irohad/profiling-endpoint` to the default
+software signer. Proof tag queries keep Torii's access and rate controls.
+Telegram delivery requires explicit runtime settings and a Developer or
+Full telemetry profile. The CPU profiler at `/debug/pprof/profile` requires
+an operator signature.
+
+For a Linux x86_64 build, set `IROHA_RUST_BUILDER_IMAGE` and
+`IROHA_RUNTIME_IMAGE` to reviewed digest-pinned base images. The runtime
+base must provide a package source with the required QEMU lifecycle support.
+From a clean checkout of the revision to build, run
 
 ```bash
-docker build \
+revision="$(git rev-parse HEAD)"
+docker build --platform linux/amd64 \
+  --build-arg IROHA_RUST_BUILDER_IMAGE="${IROHA_RUST_BUILDER_IMAGE:?}" \
+  --build-arg IROHA_RUNTIME_IMAGE="${IROHA_RUNTIME_IMAGE:?}" \
+  --build-arg IROHA_GIT_COMMIT_HASH="$revision" \
+  --build-arg VERGEN_GIT_SHA="$revision" \
   --build-arg CONFIG_PROFILE=taira \
-  --build-arg FEATURES=external-software-signer-bin \
   -t hyperledger/iroha:taira-local .
 ```
 
@@ -92,7 +108,7 @@ The Taira-aware entrypoint requires `IROHA_TAIRA_GENESIS` to name an
 operator-materialized complete manifest and starts:
 
 ```bash
-iroha3d_taira --sora --config /config/config.toml --genesis-manifest-json "$IROHA_TAIRA_GENESIS"
+iroha3d_taira --sora --config /storage/runtime-config.toml --genesis-manifest-json "$IROHA_TAIRA_GENESIS"
 ```
 
 Keep validator-specific runtime material out of the image. Mount the exact
@@ -114,12 +130,19 @@ validates the duplicate snapshot, then overwrites, syncs, truncates, and syncs
 the launch file before provider resolution or node startup. The mounted source
 is never written or truncated and remains available for restart.
 
-For example, after preparing both owner-only files for container UID `1001`:
+This example shows the entrypoint mounts for one validator. Set
+`TAIRA_VALIDATOR_DIR` to its private directory outside the checkout. Prepare
+the configuration, complete manifest and signer for container UID `1001` and
+give that UID a dedicated writable `storage` directory. Add any other mounts
+and host resources required by the validator configuration.
 
 ```bash
-docker run --rm \
-  --mount type=bind,src="$PWD/config.toml",dst=/config/config.toml,readonly \
-  --mount type=bind,src="$PWD/runtime-signer.private_key",dst=/run/secrets/iroha-taira-runtime-signer.private_key,readonly \
+docker run --rm --platform linux/amd64 \
+  --env IROHA_TAIRA_GENESIS=/config/genesis.json \
+  --mount type=bind,src="${TAIRA_VALIDATOR_DIR:?}/config.toml",dst=/config/config.toml,readonly \
+  --mount type=bind,src="$TAIRA_VALIDATOR_DIR/genesis.json",dst=/config/genesis.json,readonly \
+  --mount type=bind,src="$TAIRA_VALIDATOR_DIR/runtime-signer.private_key",dst=/run/secrets/iroha-taira-runtime-signer.private_key,readonly \
+  --mount type=bind,src="$TAIRA_VALIDATOR_DIR/storage",dst=/storage \
   hyperledger/iroha:taira-local
 ```
 
@@ -127,8 +150,8 @@ The daemon uses the canonical rANS tables compiled into `iroha3d` unless
 `streaming.codec.rans_tables_path` names another artefact; the runtime image also
 carries the repository tables under `/opt/iroha/codec/rans/tables` for explicit paths.
 
-For disconnected or one-node smoke starts, mount both a manifest JSON and a
-signed genesis payload. The entrypoint accepts `IROHA_TAIRA_SIGNED_GENESIS` and
+For a validator bootstrapping from a signed genesis payload, also mount the
+payload read-only. The entrypoint accepts `IROHA_TAIRA_SIGNED_GENESIS` and
 rewrites the copied runtime config so `genesis.file` points at the mounted
 payload path before `iroha3d_taira` starts.
 
@@ -170,8 +193,8 @@ qualifying that deployment.
 ## Build memory and time
 
 The root `Dockerfile` builds the daemon its `CONFIG_PROFILE` starts (`iroha3d`
-for `single` and `nexus`, `iroha3d_taira` for `taira`) plus every binary
-`BINARIES` names, in one Cargo invocation with the `deploy` profile, so each
+for `single` and `nexus`, `iroha3d_taira` for `taira`), its profile tools and
+every executable `BINARIES` names in one Cargo invocation with the `deploy` profile, so each
 crate compiles once. Both daemons link the whole node, so an image links only
 one of them unless `BINARIES` names the other. The profile uses ThinLTO. The
 largest compiler processes are the daemon's ThinLTO link and `iroha_core`

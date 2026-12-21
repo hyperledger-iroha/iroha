@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -195,7 +196,22 @@ class CanonicalUpdateContractTests(unittest.TestCase):
     def test_updater_installs_every_binary_from_the_release_builder(self):
         import taira_release
         import taira_disk_capacity
+        import taira_release_check
+        import taira_release_transfer
+        import taira_retained_release
+
+        # The guest, transfer and retirement controllers travel independently.
+        # Compare actual selection order as well as role names across all three.
+        self.assertEqual(taira_release.BINARIES, taira_release_transfer.BINARIES)
+        self.assertEqual(tuple(runner.retry.BINARY_ROLES.items()),
+                         tuple(taira_retained_release.ROLE_NAMES.items()))
         self.assertEqual(runner.retry.BINARY_ROLES, taira_disk_capacity.BINARY_ROLES)
+        shipping = taira_release_check.shipping_harnesses(ROOT)
+        self.assertEqual(tuple(taira_release_check.HARNESS_TARGETS[key][1] for key in shipping),
+                         runner.UPDATE_NAMES)
+        command = taira_release.build_command(ROOT, ROOT / 'target', 'cargo', runner.OVH_TARGET)
+        self.assertEqual(command[command.index('--features') + 1].split(','),
+                         list(taira_release_check.SHIPPING_FEATURES))
         self.assertEqual(tuple(runner.retry.BINARY_ROLES.values()), runner.UPDATE_NAMES)
         build, _ = fixture()
         selected = runner.validate_build(build, build['commit'])
@@ -206,6 +222,18 @@ class CanonicalUpdateContractTests(unittest.TestCase):
             next(row for row in changed['artifacts'] if row['name'] == 'sorafs-node')[key] = value
             with self.assertRaisesRegex(RuntimeError, 'sorafs-node'):
                 runner.validate_build(changed, build['commit'])
+
+    def test_taira_docker_inventory_and_node_features_match_the_linux_release(self):
+        import check_release_feature_graph as graph
+        import taira_cargo_artifact
+
+        dockerfile = (ROOT / 'Dockerfile').read_text()
+        graph._validate_dockerfile_cargo_scope(dockerfile, Path('Dockerfile'))
+        self.assertEqual(graph.TAIRA_DOCKER_FEATURES, taira_cargo_artifact.TAIRA_NODE_FEATURES)
+        selection = re.search(r'taira\)\s+profile_daemon=([a-z0-9_]+);\s+profile_binaries="([^"]+)"',
+                              dockerfile.replace('\\\n', ' '))
+        self.assertIsNotNone(selection)
+        self.assertEqual((selection[1], *selection[2].split()), runner.UPDATE_NAMES)
 
     def test_small_helpers_still_require_an_elf_header_and_daemon_keeps_its_floor(self):
         build, _ = fixture()
@@ -2740,8 +2768,13 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
             stack.enter_context(patch.object(runner, 'verify_prepared_remote', side_effect=verify))
             stack.enter_context(patch.object(runner.subprocess, 'run', side_effect=dispatch))
             printed = stack.enter_context(redirect_stdout(io.StringIO()))
-            stack.enter_context(redirect_stderr(io.StringIO()))
+            progress = stack.enter_context(redirect_stderr(io.StringIO()))
             runner.main()
+            uploads = [row for row in map(json.loads, progress.getvalue().splitlines())
+                       if row['phase'] == 'artifact-transfer']
+            self.assertEqual([row['artifact'] for row in uploads], list(runner.UPDATE_NAMES))
+            self.assertEqual([row['index'] for row in uploads], list(range(1, len(uploads) + 1)))
+            self.assertTrue(all(row['total'] == len(uploads) for row in uploads))
             self.assertEqual(events, ['prepare', *runner.UPDATE_NAMES, 'verify', 'apply', 'verify', 'apply-runtime'])
             next_path = Path(json.loads(printed.getvalue())['next_deployment'])
             current = json.loads(next_path.read_bytes())['current']
@@ -2791,6 +2824,26 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
                  self.assertRaisesRegex(RuntimeError, 'choose one action'):
                 runner.main()
             read.assert_not_called()
+
+    def test_failed_upload_identifies_exact_artifact_without_printing_the_remote_command(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            record, _, _, result = local_inputs(directory)
+            args = SimpleNamespace(operation=OPERATION, output=result.parent / 'attempt', prepared_result=result)
+            stack.enter_context(patch.object(runner, 'retained_artifacts',
+                side_effect=lambda rows: [(row, result) for row in rows]))
+            stack.enter_context(patch.object(runner.retry, 'validate_ssh'))
+            stack.enter_context(patch.object(runner, 'admit_storage',
+                side_effect=lambda plan, phase, output: admission_for(plan, phase)))
+            upload = stack.enter_context(patch.object(runner.subprocess, 'run', side_effect=[
+                subprocess.CompletedProcess([], 0), subprocess.TimeoutExpired('PRIVATE-SSH-ARGV', 300)]))
+            verify = stack.enter_context(patch.object(runner, 'verify_prepared_remote'))
+            private = stack.enter_context(redirect_stderr(io.StringIO()))
+            with self.assertRaisesRegex(RuntimeError, 'iroha transfer timed out') as failure:
+                runner.prepare_artifacts(args, record, result.read_bytes())
+            self.assertIn('iroha-transfer.stderr', str(failure.exception))
+            self.assertNotIn('PRIVATE-SSH-ARGV', str(failure.exception) + private.getvalue())
+            self.assertEqual(upload.call_count, 2)
+            verify.assert_not_called()
 
     def test_failed_stage_never_dispatches_apply(self):
         with tempfile.TemporaryDirectory() as directory:

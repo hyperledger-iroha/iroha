@@ -48,6 +48,7 @@ const examples = {
   RevealGameInputsV1: { reveal: row("GameInputRevealV1").value },
   AdvanceGameDeadlineV1: { session_id },
   SettleGameSessionV1: { session_id, proof, outcome: row("GameOutcomeV1").value },
+  SettleStockSessionV1: { session_id, proof, outcome: row("GameOutcomeV1").value },
   ExpireGameSessionV1: { session_id },
   StakeGameItemV1: row("StakeGameItemV1").value,
   RegisterExecutionProofProfileV1: { profile_id: proof.profile_id },
@@ -77,6 +78,15 @@ for (const [name, value] of Object.entries(examples)) {
     );
   });
 }
+
+test("identical settlement bodies retain distinct committed wire identities", () => {
+  const body = examples.SettleGameSessionV1;
+  const game = encodeGameInstructionArchiveV1({ SettleGameSessionV1: body });
+  const stock = encodeGameInstructionArchiveV1({ SettleStockSessionV1: body });
+  assert.notDeepEqual(game, stock);
+  assert.deepEqual(decodeGameInstructionArchiveV1(game), { SettleGameSessionV1: body });
+  assert.deepEqual(decodeGameInstructionArchiveV1(stock), { SettleStockSessionV1: body });
+});
 
 test("native checkpoint frontier preserves ordered signatures and shared field error context", () => {
   for (const field of ["checkpoint", "frontier"]) {

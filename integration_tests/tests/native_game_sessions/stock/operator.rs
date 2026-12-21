@@ -56,7 +56,7 @@ fn commissioned_pq_validators_settle_and_export_verified_history() -> Result<()>
             ensure!(outcome.winner_slots == [0], "wrong Stock result");
             submit_instruction(
                 &client,
-                SettleGameSessionV1::new(source.session_id, proof, outcome),
+                SettleStockSessionV1::new(source.session_id, proof, outcome),
                 fees(),
             )
             .await?;
