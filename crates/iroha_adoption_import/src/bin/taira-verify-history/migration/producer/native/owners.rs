@@ -78,14 +78,14 @@ fn replace(ids: &Addresses, v: &mut Value) -> Checked<()> {
     *v = Value::String(owner(ids, string(v)?)?.to_owned());
     Ok(())
 }
-pub(super) fn typed<T: JsonDeserialize + JsonSerialize>(v: Value) -> Checked<T> {
+fn typed<T: JsonDeserialize + JsonSerialize>(v: Value) -> Checked<T> {
     let result: T = json::from_value(v.clone()).map_err(|_| 506u32)?;
     if json::to_value(&result).map_err(|_| 507u32)? != v {
         return Err(508);
     }
     Ok(result)
 }
-pub(super) fn key<K: JsonKeyCodec>(s: &str) -> Checked<K> {
+fn key<K: JsonKeyCodec>(s: &str) -> Checked<K> {
     K::decode_json_key(s).map_err(|_| 509)
 }
 fn amount_id(ids: &Addresses, v: &mut Value) -> Checked<()> {
@@ -254,7 +254,7 @@ fn append(out: &mut String, text: &str) -> Checked<()> {
     Ok(())
 }
 
-pub(super) fn storage<K, V>(
+fn storage<K, V>(
     root: &Map,
     mut key: impl FnMut(&str) -> Checked<K>,
     mut value: impl FnMut(&K, Value) -> Checked<V>,

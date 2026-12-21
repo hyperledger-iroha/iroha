@@ -1,7 +1,6 @@
-//! Strict current-format Taira compatibility review. Never rewrite a signed
-//! payload, infer a frozen policy, or delete undo evidence. The supplied
-//! next committee is a compatibility check only. It cannot authenticate past
-//! elections, policy, block time or the published runtime definitions.
+//! Verify Taira's signed runtime history and selection without changing the donor.
+//! The next committee alone cannot authenticate past elections, policy, block
+//! time or the published runtime definitions.
 
 use iroha_crypto::PublicKey;
 use iroha_data_model::{
@@ -17,12 +16,15 @@ use iroha_data_model::{
 };
 use norito::{
     derive::{JsonDeserialize, JsonSerialize},
-    json::{self, Value},
+    json,
 };
 use std::collections::BTreeMap;
 
 type Checked<T> = Result<T, u32>;
 const LIMIT: usize = 64 << 20;
+
+#[path = "runtime/historical.rs"]
+pub(super) mod historical;
 
 // ChangeSetId's JsonKeyCodec delegates to [u8; 32]. Decode both images
 // as typed maps and compare the entire serialization with the original.
@@ -48,44 +50,6 @@ struct Selection {
 #[norito(deny_unknown_fields)]
 struct PreviousSelection {
     value: RootSelectionV1,
-}
-
-// Diagnose known predecessor-only layouts only after a strict rejection.
-fn record_error(raw: &str) -> u32 {
-    let Ok(Value::Object(root)) = json::from_str(raw) else {
-        return 1202;
-    };
-    for image in ["blocks", "revert"] {
-        let Some(Value::Object(rows)) = root.get(image) else {
-            continue;
-        };
-        for row in rows.values() {
-            let Some(mut fields) = row.as_object() else {
-                continue;
-            };
-            if image == "revert" {
-                let Some(inner) = fields.get("value").and_then(Value::as_object) else {
-                    continue;
-                };
-                fields = inner;
-            }
-            if let Some(Value::Array(entries)) = fields.get("attestations")
-                && entries.iter().any(|entry| {
-                    entry
-                        .as_object()
-                        .and_then(|e| e.get("attestation"))
-                        .and_then(Value::as_object)
-                        .is_some_and(|a| a.contains_key("committee"))
-                })
-            {
-                return 1203; // legacy signature preimage
-            }
-            if !fields.contains_key("support_window_blocks") {
-                return 1204; // no frozen window
-            }
-        }
-    }
-    1202
 }
 
 fn selection_id(s: &RootSelectionV1) -> Checked<SelectionId> {
@@ -131,13 +95,11 @@ fn check_row(
     }
     let start = change.effective_height;
     let end = row.support_window_end().ok_or(1210u32)?;
+    // Core counts notice.blocks from proposal admission. The record only
+    // identifies the approval height, which must precede the support window.
     if row.approved_height == 0
         || row.approved_height > height
         || row.approved_height >= start
-        || row
-            .approved_height
-            .checked_add(row.notice.blocks)
-            .is_none_or(|n| n > start)
         || row.proposed_ms > row.approved_ms
         || row.proposed_ms.checked_add(row.notice.ms).is_none()
         || row
@@ -210,7 +172,10 @@ fn check_update(old: &ChangeSetRecordV1, new: &ChangeSetRecordV1, height: u64) -
         ChangeSetStatusV1::Scheduled => {}
         ChangeSetStatusV1::Cancelled(h) if h == height => {}
         ChangeSetStatusV1::Activated(h) | ChangeSetStatusV1::Lapsed(h)
-            if h == height && old.attestations == new.attestations => {}
+            if h == height && old.attestations == new.attestations =>
+        {
+            return Ok(());
+        }
         _ => return Err(1218),
     }
     for prior in &old.attestations {
@@ -265,12 +230,12 @@ fn schedule<'a>(
 }
 
 /// Accept only current-format records with byte-identical native readback.
-pub(super) fn convert(
+pub(super) fn verify(
     raw: &str,
     selection: &str,
     height: u64,
     committee: &[PublicKey],
-) -> Checked<String> {
+) -> Checked<()> {
     if height < 2
         || height == u64::MAX
         || committee.len() != TAIRA_ACTIVATION_COMMITTEE_SIZE_V1
@@ -289,10 +254,9 @@ pub(super) fn convert(
             .preflight_document()
             .map_err(|_| 1201u32)?;
     }
-    let table: History = json::from_str(raw).map_err(|_| record_error(raw))?;
-    let canonical = json::to_json_bounded(&table, LIMIT).map_err(|_| 1202u32)?;
-    if canonical != raw {
-        return Err(record_error(raw));
+    let table: History = json::from_str(raw).map_err(|_| 1202u32)?;
+    if json::to_json_bounded(&table, LIMIT).map_err(|_| 1202u32)? != raw {
+        return Err(1202);
     }
     let cell: Selection = json::from_str(selection).map_err(|_| 1205u32)?;
     if json::to_json_bounded(&cell, LIMIT).map_err(|_| 1205u32)? != selection {
@@ -351,8 +315,7 @@ pub(super) fn convert(
             Some(Some(undo)) => Some((key, &undo.value)),
             None => Some((key, row)),
         });
-    schedule(prior, previous)?;
-    Ok(canonical)
+    schedule(prior, previous)
 }
 
 #[cfg(test)]
@@ -465,19 +428,55 @@ mod tests {
     }
 
     #[test]
-    fn preserves_empty_and_explicit_absent_predecessor() {
+    fn accepts_empty_and_explicit_absent_predecessor() {
         let empty = r#"{"revert":{},"blocks":{}}"#;
-        assert_eq!(convert(empty, &cell(), 12, &committee()).unwrap(), empty);
+        assert_eq!(verify(empty, &cell(), 12, &committee()), Ok(()));
         let raw = encode(scheduled(), Some(None));
-        assert_eq!(convert(&raw, &cell(), 12, &committee()).unwrap(), raw);
-        assert_eq!(convert(&raw, &cell(), 13, &committee()), Err(1223));
+        assert_eq!(verify(&raw, &cell(), 12, &committee()), Ok(()));
+        assert_eq!(verify(&raw, &cell(), 13, &committee()), Err(1223));
         assert_eq!(
-            convert(&encode(scheduled(), None), &cell(), 12, &committee()),
+            verify(&encode(scheduled(), None), &cell(), 12, &committee()),
             Err(1224)
         );
         let mut duplicate = committee();
         duplicate[2] = duplicate[0].clone();
-        assert_eq!(convert(empty, &cell(), 12, &duplicate), Err(1200));
+        assert_eq!(verify(empty, &cell(), 12, &duplicate), Err(1200));
+    }
+
+    #[test]
+    fn approval_must_precede_activation_without_restarting_block_notice() {
+        let mut record = scheduled();
+        record.approved_height = 19;
+        let raw = encode(record.clone(), Some(None));
+        assert_eq!(verify(&raw, &cell(), 19, &committee()), Ok(()));
+        record.approved_height = 20;
+        let raw = encode(record, Some(None));
+        assert_eq!(verify(&raw, &cell(), 20, &committee()), Err(1211));
+    }
+
+    #[test]
+    fn support_can_be_renewed_until_the_block_start_decision() {
+        let prior = supported();
+        let mut updated = prior.clone();
+        let mut statement = prior.attestations[0].attestation.clone();
+        statement.release = [8; 32];
+        let signer = &keys()[0];
+        updated.attestations[0] = statement.clone().sign(signer.private_key()).unwrap();
+        // Core accepts a new signed release with the same expiry and checkpoint.
+        let check = |record| {
+            let raw = encode(record, Some(Some(prior.clone())));
+            verify(&raw, &cell(), 18, &committee())
+        };
+        assert_eq!(check(updated.clone()), Ok(()));
+        statement.tested_checkpoint -= 1;
+        updated.attestations[0] = statement.clone().sign(signer.private_key()).unwrap();
+        assert_eq!(check(updated.clone()), Err(1219));
+        statement.valid_until += 1;
+        updated.attestations[0] = statement.sign(signer.private_key()).unwrap();
+        assert_eq!(check(updated.clone()), Ok(()));
+        updated.status = ChangeSetStatusV1::Lapsed(20);
+        let raw = encode(updated, Some(Some(prior)));
+        assert_eq!(verify(&raw, &cell(), 20, &committee()), Err(1218));
     }
 
     #[test]
@@ -491,21 +490,18 @@ mod tests {
         })
         .unwrap();
         let raw = encode(activated.clone(), Some(Some(prior.clone())));
-        assert_eq!(
-            convert(&raw, &selected_after, 20, &committee()).unwrap(),
-            raw
-        );
-        assert_eq!(convert(&raw, &cell(), 20, &committee()), Err(1220));
+        assert_eq!(verify(&raw, &selected_after, 20, &committee()), Ok(()));
+        assert_eq!(verify(&raw, &cell(), 20, &committee()), Err(1220));
         let no_undo = json::to_json(&Selection {
             revert: None,
             blocks: selected(4),
         })
         .unwrap();
-        assert_eq!(convert(&raw, &no_undo, 20, &committee()), Err(1226));
+        assert_eq!(verify(&raw, &no_undo, 20, &committee()), Err(1226));
         let mut changed = prior.clone();
         changed.notice.blocks += 1;
         assert_eq!(
-            convert(
+            verify(
                 &encode(activated.clone(), Some(Some(changed))),
                 &selected_after,
                 20,
@@ -515,7 +511,7 @@ mod tests {
         );
         activated.attestations.pop();
         assert_eq!(
-            convert(
+            verify(
                 &encode(activated, Some(Some(prior))),
                 &selected_after,
                 20,
@@ -529,21 +525,21 @@ mod tests {
     fn refuses_legacy_layouts_and_malformed_ids() {
         let raw = encode(supported(), None);
         let missing = raw.replace(r#""support_window_blocks":3,"#, "");
-        assert_eq!(convert(&missing, &cell(), 18, &committee()), Err(1204));
+        assert_eq!(verify(&missing, &cell(), 18, &committee()), Err(1202));
         let legacy = raw.replacen(
             r#""attestation":{"#,
             r#""attestation":{"committee":"old","#,
             1,
         );
-        assert_eq!(convert(&legacy, &cell(), 18, &committee()), Err(1203));
+        assert_eq!(verify(&legacy, &cell(), 18, &committee()), Err(1202));
         let mut bad: History = json::from_str(&raw).unwrap();
         let (_, record) = bad.blocks.pop_first().unwrap();
         bad.blocks.insert([0; 32], record);
         assert_eq!(
-            convert(&json::to_json(&bad).unwrap(), &cell(), 18, &committee()),
+            verify(&json::to_json(&bad).unwrap(), &cell(), 18, &committee()),
             Err(1208)
         );
-        assert!(convert(&format!(" {raw}"), &cell(), 18, &committee()).is_err());
+        assert!(verify(&format!(" {raw}"), &cell(), 18, &committee()).is_err());
     }
 
     #[test]

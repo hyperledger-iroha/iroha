@@ -1,169 +1,156 @@
-//! Strict readback of scope-bound contract and privacy stores.
-//! No guessed data space, reserve reassignment or replacement signature.
-//! The cold State reader still owns policy and cross-store admission.
+//! Typed projections of contract and privacy tables. Schema decisions apply
+//! identically to the current rows and every retained undo record.
 use super::{
     TAIRA_DISCRIMINANT,
-    owners::{key, storage, typed},
+    triggers::{fields, member},
 };
-use iroha_core_privacy::privacy_state::{
-    PrivacyCommitmentKeyV1, PrivacyNullifierKeyV1, PrivacyRootHeadKeyV1, PrivacyRootHeadRecordV1,
-    PrivacyRootKeyV1, PrivacyRootProvenanceV1, PrivacyStateItemRecordV1,
-};
-use iroha_data_model::{
-    account::address::ChainDiscriminantGuard,
-    smart_contract::{ContractArtifactId, manifest::ContractManifest},
-};
-use norito::json::{self, JsonDeserialize, JsonKeyCodec, JsonSerialize, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use iroha_data_model::account::address::ChainDiscriminantGuard;
+use norito::json::{self, JsonDeserialize, JsonKeyCodec, JsonSerialize};
+use std::collections::BTreeMap;
+
+#[path = "contracts/manifest.rs"]
+mod manifest;
+pub(super) use manifest::Review;
+#[path = "contracts/privacy.rs"]
+mod privacy;
 
 type Checked<T> = Result<T, u32>;
-const MAX_BYTES: usize = 64 << 20;
+type Addresses = BTreeMap<String, String>;
+const LIMIT: usize = 64 << 20;
 
-// Both undo and current images must survive native decoding and re-encoding.
-// Restrict this path to schema-preserving conversions. In particular, reject
-// omitted, added or changed signed fields even if a decoder offers defaults.
-fn checked<K, V>(raw: &str, mut inspect: impl FnMut(&K, &V) -> Checked<()>) -> Checked<String>
-where
-    K: JsonKeyCodec + Ord,
-    V: JsonDeserialize + JsonSerialize,
-{
-    if raw.len() > MAX_BYTES {
-        return Err(1120);
+fn canonical<T: JsonDeserialize + JsonSerialize>(raw: &str, error: u32) -> Checked<T> {
+    let value: T = json::from_str(raw).map_err(|_| error)?;
+    if json::to_json_bounded(&value, LIMIT).map_err(|_| error)? != raw {
+        return Err(error);
     }
-    let original: Value = json::from_str(raw).map_err(|_| 1121u32)?;
-    let root = original.as_object().ok_or(1122u32)?;
-    if root.len() != 2 {
-        return Err(1123);
-    }
-    let result = storage(root, key::<K>, |id, v| {
-        let row = typed::<V>(v)?;
-        inspect(id, &row)?;
-        Ok(row)
-    })?;
-    if result != raw {
-        return Err(1125);
-    }
-    Ok(result)
+    Ok(value)
 }
 
+#[derive(Clone, Copy)]
+enum Image {
+    Undo,
+    Current,
+}
+
+// Authenticate the incoming key order and the full envelope (including
+// tombstones). Sort by the typed output key after the ownership conversion.
+fn storage<K: JsonKeyCodec + Ord + Copy>(
+    raw: &str,
+    mut project: impl FnMut(Image, K, Option<&str>) -> Checked<(K, Option<String>)>,
+) -> Checked<String> {
+    if raw.len() > LIMIT {
+        return Err(920);
+    }
+    let root = fields(raw, 0..raw.len())?;
+    if root.len() != 2 {
+        return Err(921);
+    }
+    let mut original = String::new();
+    let mut out = String::new();
+    for (image, name) in [(Image::Undo, "revert"), (Image::Current, "blocks")] {
+        let mut old = BTreeMap::new();
+        let mut new = BTreeMap::new();
+        for (key, span) in fields(raw, member(&root, name)?)? {
+            let id = K::decode_json_key(&key).map_err(|_| 922u32)?;
+            let row = match (image, &raw[span.clone()]) {
+                (Image::Undo, "null") => None,
+                (Image::Undo, _) => {
+                    let wrapper = fields(raw, span)?;
+                    if wrapper.len() != 1 {
+                        return Err(923);
+                    }
+                    Some(&raw[member(&wrapper, "value")?])
+                }
+                (_, s) => Some(s),
+            };
+            let (target, value) = project(image, id, row)?;
+            if row.is_some() != value.is_some()
+                || old.insert(id, row).is_some()
+                || new.insert(target, value).is_some()
+            {
+                return Err(924);
+            }
+        }
+        write_image(&mut original, image, old)?;
+        write_image(&mut out, image, new)?;
+    }
+    if original != raw {
+        return Err(925);
+    }
+    Ok(out)
+}
+fn write_image<K: JsonKeyCodec, V: AsRef<str>>(
+    out: &mut String,
+    image: Image,
+    rows: BTreeMap<K, Option<V>>,
+) -> Checked<()> {
+    let undo = matches!(image, Image::Undo);
+    out.push_str(if undo {
+        "{\"revert\":{"
+    } else {
+        ",\"blocks\":{"
+    });
+    for (i, (key, row)) in rows.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        key.encode_json_key(out);
+        out.push(':');
+        if let Some(v) = row {
+            if undo {
+                out.push_str("{\"value\":");
+            }
+            out.push_str(v.as_ref());
+            if undo {
+                out.push('}');
+            }
+        } else {
+            out.push_str("null");
+        }
+        if out.len() > LIMIT {
+            return Err(926);
+        }
+    }
+    out.push_str(if undo { "}" } else { "}}" });
+    if out.len() > LIMIT {
+        return Err(926);
+    }
+    Ok(())
+}
+
+/// Verify all immutable signed manifest rows before allowing a projection.
 pub(super) fn convert(
     name: &str,
     raw: &str,
-    _addresses: &BTreeMap<String, String>,
+    addresses: &Addresses,
+    review: &mut Review,
 ) -> Checked<String> {
+    let _network = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
     if name != "contract_manifests" {
-        return Err(1126);
+        return Err(910);
     }
-    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
-    checked::<ContractArtifactId, ContractManifest>(raw, |id, row| {
-        if row.code_hash != Some(id.code_hash) || row.abi_hash.is_none() {
-            return Err(1127);
-        }
-        let provenance = row.provenance.as_ref().ok_or(1128u32)?;
-        let bytes = norito::encode_canonical(&row.signature_payload()).map_err(|_| 1129u32)?;
-        provenance
-            .signature
-            .verify(&provenance.signer, &bytes)
-            .map_err(|_| 1130u32)
-    })
+    manifest::convert(raw, addresses, review)
 }
 
-fn items<K: JsonKeyCodec + Ord>(
-    raw: &str,
-    addresses: &BTreeMap<String, String>,
-) -> Checked<String> {
-    checked::<K, PrivacyStateItemRecordV1>(raw, |_, row| {
-        row.validate().map_err(|_| 1131u32)?;
-        if let Some((asset, _)) = row.public_reserve_custody_ref() {
-            let account = asset.account().to_string();
-            if !addresses.values().any(|owner| owner == &account) {
-                return Err(1132);
-            }
-        }
-        Ok(())
-    })
-}
-
-// Require each head and its exact provenance in the same root store and
-// reconcile both the current and reconstructed rollback images.
-fn images<K: JsonKeyCodec + Ord + Clone, V: JsonDeserialize + JsonSerialize + Clone>(
-    raw: &str,
-) -> Checked<[BTreeMap<K, V>; 2]> {
-    let data: Value = json::from_str(raw).map_err(|_| 1133u32)?;
-    let root = data.as_object().ok_or(1134u32)?;
-    let rows = |name: &str| root.get(name).and_then(Value::as_object).ok_or(1135u32);
-    let mut now = BTreeMap::new();
-    for (k, v) in rows("blocks")? {
-        if now.insert(key::<K>(k)?, typed::<V>(v.clone())?).is_some() {
-            return Err(1136);
-        }
-    }
-    let mut before = now.clone();
-    for (k, v) in rows("revert")? {
-        let id = key::<K>(k)?;
-        match v {
-            Value::Null => {
-                before.remove(&id);
-            }
-            Value::Object(w) if w.len() == 1 => {
-                let previous = w.get("value").ok_or(1137u32)?;
-                before.insert(id, typed::<V>(previous.clone())?);
-            }
-            _ => return Err(1137),
-        }
-    }
-    Ok([now, before])
-}
-
+/// Reconcile current and rollback privacy stores under one authenticated account map.
 pub(super) fn privacy(
     commitments: &str,
     roots: &str,
     nullifiers: &str,
     heads: &str,
-    addresses: &BTreeMap<String, String>,
+    addresses: &Addresses,
 ) -> Checked<[String; 4]> {
-    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
-    let commitments = items::<PrivacyCommitmentKeyV1>(commitments, addresses)?;
-    let nullifiers = items::<PrivacyNullifierKeyV1>(nullifiers, addresses)?;
-    let roots = checked::<PrivacyRootKeyV1, PrivacyRootProvenanceV1>(roots, |_, v| {
-        v.validate().map_err(|_| 1138u32)
-    })?;
-    let heads = checked::<PrivacyRootHeadKeyV1, PrivacyRootHeadRecordV1>(heads, |_, v| {
-        v.validate().map_err(|_| 1139u32)
-    })?;
-    for (history, current) in images::<PrivacyRootKeyV1, PrivacyRootProvenanceV1>(&roots)?
-        .into_iter()
-        .zip(images::<PrivacyRootHeadKeyV1, PrivacyRootHeadRecordV1>(
-            &heads,
-        )?)
-    {
-        let mut epochs: BTreeMap<_, BTreeSet<u64>> = BTreeMap::new();
-        for k in history.keys() {
-            let id = PrivacyRootHeadKeyV1::new(k.namespace(), k.role()).map_err(|_| 1140u32)?;
-            let head = current.get(&id).ok_or(1141u32)?;
-            if k.epoch() > head.epoch() {
-                return Err(1142);
-            }
-            if !epochs.entry(id).or_default().insert(k.epoch()) {
-                return Err(1145);
-            }
-        }
-        for (id, head) in current {
-            let key = PrivacyRootKeyV1::new(id.namespace(), id.role(), head.epoch(), head.root())
-                .map_err(|_| 1143u32)?;
-            if history.get(&key) != Some(head.provenance())
-                || epochs.get(&id).map(BTreeSet::len) != Some(head.retained_root_count() as usize)
-            {
-                return Err(1144);
-            }
-        }
-    }
-    Ok([commitments, roots, nullifiers, heads])
+    let _network = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    privacy::convert(commitments, roots, nullifiers, heads, addresses)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroha_core_privacy::privacy_state::{
+        PrivacyRootHeadKeyV1, PrivacyRootHeadRecordV1, PrivacyRootKeyV1, PrivacyRootProvenanceV1,
+    };
+    use iroha_data_model::smart_contract::{ContractArtifactId, manifest::ContractManifest};
     const EMPTY: &str = r#"{"revert":{},"blocks":{}}"#;
 
     #[test]
@@ -203,14 +190,27 @@ mod tests {
         let encode = |hash, row: &ContractManifest| {
             let mut key = String::new();
             ContractArtifactId::new(DataSpaceId::new(8), hash).encode_json_key(&mut key);
-            let value = json::to_json_bounded(row, MAX_BYTES).unwrap();
+            let value = json::to_json_bounded(row, super::LIMIT).unwrap();
             format!(r#"{{"revert":{{{key}:{{"value":{value}}}}},"blocks":{{{key}:{value}}}}}"#)
         };
-        let verify = |raw: &str| convert("contract_manifests", raw, &BTreeMap::new());
+        let verify = |raw: &str| {
+            convert(
+                "contract_manifests",
+                raw,
+                &Addresses::new(),
+                &mut Review::default(),
+            )
+        };
         let text = encode(hash, &row);
         assert_eq!(verify(&text).unwrap(), text);
         assert!(verify(&encode(Hash::new(b"different"), &row)).is_err());
         assert!(verify(&text.replacen("fixture", "changed", 1)).is_err());
+        let signed = row.provenance.take().unwrap();
+        assert!(verify(&encode(hash, &row)).is_err());
+        row.abi_hash = None;
+        row = row.try_signed(&context, LIMIT, &pair).unwrap();
+        assert!(verify(&encode(hash, &row)).is_err());
+        row.provenance = Some(signed);
         row.abi_hash = Some(Hash::new(b"other"));
         assert!(verify(&encode(hash, &row)).is_err());
     }
@@ -219,10 +219,10 @@ mod tests {
     fn binds_manifest_scope_and_preserves_both_empty_images() {
         let owners = BTreeMap::new();
         assert_eq!(
-            convert("contract_manifests", EMPTY, &owners).unwrap(),
+            convert("contract_manifests", EMPTY, &owners, &mut Review::default()).unwrap(),
             EMPTY
         );
-        assert!(convert("contract_code", EMPTY, &owners).is_err());
+        assert!(convert("contract_code", EMPTY, &owners, &mut Review::default()).is_err());
         for invalid in [
             r#"{"blocks":{},"revert":{}}"#,
             r#"{"revert":{}, "blocks":{}}"#,
@@ -231,7 +231,15 @@ mod tests {
             r#"{"revert":{"bad":null},"blocks":{}}"#,
             r#"{"revert":{},"blocks":{},"other":{}}"#,
         ] {
-            assert!(convert("contract_manifests", invalid, &owners).is_err());
+            assert!(
+                convert(
+                    "contract_manifests",
+                    invalid,
+                    &owners,
+                    &mut Review::default()
+                )
+                .is_err()
+            );
         }
     }
 
@@ -282,6 +290,23 @@ mod tests {
         // Both current stores still agree, but rollback would leave an orphaned head.
         let missing_undo = heads.replace(&format!("{head_key}:null"), "");
         assert_eq!(check(&roots, &missing_undo), Err(1144));
+        // A replacement must restore the matching provenance, even at the same root.
+        let prior =
+            PrivacyRootProvenanceV1::governance(PrivacyRootPublicationDigestV1::new([5; 32]), 1)
+                .unwrap();
+        let restore = |table: &str, value: String| {
+            table.replacen("null", &format!(r#"{{"value":{value}}}"#), 1)
+        };
+        let old_roots = restore(&roots, json::to_json(&prior).unwrap());
+        assert_eq!(check(&old_roots, &missing_undo), Err(1144));
+        let old_head = PrivacyRootHeadRecordV1::new(1, root, prior, None, 1).unwrap();
+        let old_heads = restore(&heads, json::to_json(&old_head).unwrap());
+        assert_eq!(
+            check(&old_roots, &old_heads).unwrap(),
+            [EMPTY, &old_roots, EMPTY, &old_heads]
+        );
+        let bad_count = heads.replace(r#""retained_root_count":1"#, r#""retained_root_count":2"#);
+        assert_eq!(check(&roots, &bad_count), Err(1144));
     }
 
     #[test]

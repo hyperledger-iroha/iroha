@@ -103,15 +103,13 @@ fn current(
     let boundary = kura
         .taira_encoding_boundary()
         .ok_or("missing Taira encoding pins")?;
-    let verified = if boundary.last_archived.checked_add(1) == Some(proof.height()) {
+    if boundary.last_archived.checked_add(1) == Some(proof.height()) {
         boundary
             .advance_first_current(walk, &proof)
-            .map_err(proof_error)?
+            .map_err(proof_error)
     } else {
-        walk.advance_current(&proof).map_err(proof_error)?
-    };
-    kura.verify_taira_migration_publication(&verified)?;
-    Ok(verified)
+        walk.advance_current(&proof).map_err(proof_error)
+    }
 }
 
 // Both operations verify the same archive and ordinary certified suffix.
@@ -266,6 +264,9 @@ impl NativeExecutionTipSnapshot {
             block
                 .verify_global_scope(*network, chain_id.as_ref())
                 .map_err(|e| e.to_string())?;
+            // A publication is visible to committed receipt readers on this
+            // Kura. Authenticate the signed Global instance before recording it.
+            kura.verify_taira_migration_publication(&block)?;
             let header = block.header();
             operation.observe(TairaCertifiedBlock {
                 header: &header,
@@ -292,6 +293,7 @@ impl NativeExecutionTipSnapshot {
             if successor.header().prev_block_hash() != Some(tip.iroha_hash) {
                 return Err("Taira successor differs from snapshot tip".into());
             }
+            kura.verify_taira_migration_publication(&successor)?;
             Some(successor.commitment().execution.parent_world_state_root)
         } else {
             None

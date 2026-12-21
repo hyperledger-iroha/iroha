@@ -13,7 +13,14 @@ use super::{
 use iroha_core::state::taira_successor::{cold, encoding};
 use iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
 
-pub(super) const USAGE: &str = "native-state GENERATION SHA256 SOURCE RECEIPTS CATALOG CATALOG_SHA256 CUSTODY ALIASES CURRENCY DONOR DONOR_SHA256 NEW_DIR";
+pub(super) const USAGE: &str = "native-state GENERATION SHA256 SOURCE RECEIPTS CATALOG CATALOG_SHA256 CUSTODY ALIASES CURRENCY DONOR DONOR_SHA256 [--rehearse-runtime | [--archive-terminal-support] [--prepare-manifests | --manifest-approvals DIRECTORY]] NEW_DIR";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Strict,
+    Archive,
+    Runtime,
+}
 const LIMIT: usize = 1 << 30;
 const REPORT_LIMIT: usize = 65_536;
 type Checked<T> = std::result::Result<T, u32>;
@@ -23,7 +30,7 @@ type Status = BTreeMap<String, &'static str>;
 // Retain large contract tables, signatures, fixed records and their undo
 // images byte-for-byte. A DOM round trip could change numeric spelling or
 // field order in authenticated data. Only decode the typed owners we change.
-fn parts(input: &str) -> Checked<Parts<'_>> {
+pub(in crate::migration) fn parts(input: &str) -> Checked<Parts<'_>> {
     let mut parser = json::Parser::new(input);
     let mut map = json::MapVisitor::new(&mut parser).map_err(|_| 1u32)?;
     if map.total_entries() > 1024 {
@@ -465,6 +472,80 @@ fn check_transitions(original: &str, staged: &str) -> Checked<()> {
     Ok(())
 }
 
+// The original signed donor remains immutable. This path can only review
+// a candidate in memory. It cannot publish a reduced governance history.
+fn historical_ballots(world: &Parts<'_>, sccp: &str, height: u64) -> Checked<[String; 4]> {
+    let get = |k| world.get(k).map(|v| v.as_ref()).ok_or(1105u32);
+    let [attempts, boards, registrations, proposals] = super::parliament::FIELDS;
+    super::parliament::project(
+        height,
+        [
+            get(attempts)?,
+            get(boards)?,
+            get(registrations)?,
+            get(proposals)?,
+        ],
+        get("parliament_anonymous_due")?,
+        world
+            .get("parliament_anonymous_runtime_enactments")
+            .map(|s| s.as_ref()),
+        super::sccp::historical_revisions(sccp)?,
+    )
+}
+
+// Check the complete publication map before installing anything in the
+// disposable World. Both cells have empty undo at these two cuts. Preserve
+// their donor undo exactly. Never add an activation to the source journal.
+fn review_runtime(world: &mut Parts<'_>, status: &mut Status, height: u64) -> Checked<()> {
+    use super::runtime_plan::Draft;
+    use norito::json::JsonKeyCodec;
+    const ROOT: &str = "runtime_selection";
+    const DEFS: &str = "runtime_definitions";
+    const NEW: &str = "parliament_anonymous_runtime_enactments";
+    let select = parts(world.get(ROOT).ok_or(1240u32)?)?;
+    let published = parts(world.get(DEFS).ok_or(1241u32)?)?;
+    if select.len() != 2
+        || published.len() != 2
+        || select.get("revert").map(|s| s.as_ref()) != Some("null")
+        || published.get("revert").map(|s| s.as_ref()) != Some("{}")
+        || world.contains_key(NEW)
+    {
+        return Err(1242);
+    }
+    let (draft, descriptors, change) = Draft::project(
+        select.get("blocks").ok_or(1243u32)?,
+        published.get("blocks").ok_or(1244u32)?,
+        height.checked_add(1).ok_or(1245u32)?,
+    )?;
+    if change.qualification != [0; 32] {
+        return Err(1246);
+    }
+    let mut keyed = BTreeMap::new();
+    for (id, descriptor) in descriptors {
+        let mut raw = String::new();
+        id.encode_json_key(&mut raw);
+        let name = json::from_str::<String>(&raw).map_err(|_| 1247u32)?;
+        if keyed.insert(name, descriptor).is_some() {
+            return Err(1248);
+        }
+    }
+    let root = json::to_json_bounded(&draft.selection, 4 << 20).map_err(|_| 1249u32)?;
+    let defs = json::to_json_bounded(&keyed, 64 << 20).map_err(|_| 1250u32)?;
+    world.insert(
+        ROOT,
+        Cow::Owned(format!(r#"{{"revert":null,"blocks":{root}}}"#)),
+    );
+    world.insert(
+        DEFS,
+        Cow::Owned(format!(r#"{{"revert":{{}},"blocks":{defs}}}"#)),
+    );
+    world.insert(NEW, Cow::Borrowed(r#"{"revert":{},"blocks":{}}"#));
+    for k in [ROOT, DEFS, NEW] {
+        status.insert(format!("world.{k}"), "converted");
+    }
+    Ok(())
+}
+
 fn materialize(
     input: &str,
     g: &Generation,
@@ -472,6 +553,8 @@ fn materialize(
     escrow: &AccountId,
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
+    review: &mut super::contracts::Review,
+    mode: Mode,
 ) -> Checked<(Status, Census, Refusals)> {
     let (state_names, world_names) = cold::schema();
     let mut status = Status::new();
@@ -479,6 +562,7 @@ fn materialize(
     let mut state = checked_source(input, "state", state_names, &mut status)?;
     let donor_world = state.remove("world").ok_or(44u32)?;
     let mut world = checked_source(&donor_world, "world", world_names, &mut status)?;
+    let ballots = historical_ballots(&world, state.get("sccp").ok_or(82u32)?, g.height);
     let component = |name: &str| -> Checked<&str> {
         std::str::from_utf8(files.get(name).ok_or(45u32)?).map_err(|_| 46)
     };
@@ -501,23 +585,49 @@ fn materialize(
         }
     }
     const CHANGES: &str = "runtime_change_sets";
-    match super::runtime::convert(
-        world.get(CHANGES).ok_or(1101u32)?,
-        world.get("runtime_selection").ok_or(1102u32)?,
-        g.height,
-        committee,
-    ) {
-        Ok(text) => {
-            world.insert(CHANGES, Cow::Owned(text));
-            status.insert(format!("world.{CHANGES}"), "converted");
+    let history = world.get(CHANGES).ok_or(1101u32)?;
+    let selection = world.get("runtime_selection").ok_or(1102u32)?;
+    let support = if mode != Mode::Strict {
+        // Authentic closed decisions still cannot serve as current-format
+        // records. Preserve them byte-for-byte, including both storage images.
+        super::runtime::historical::verify(
+            history,
+            selection,
+            g.height,
+            g.source_snapshot,
+            committee,
+        )
+        .and(Err(1239))
+    } else {
+        super::runtime::verify(history, selection, g.height, committee)
+    };
+    match support {
+        Ok(()) => {
+            status.insert(format!("world.{CHANGES}"), "verified");
         }
         Err(code) => diagnostic.reject(&mut status, format!("world.{CHANGES}"), code),
+    }
+    if mode == Mode::Runtime {
+        if let Err(code) = support
+            && code != 1239
+        {
+            return Err(code);
+        }
+        if support.is_ok() {
+            return Err(1240);
+        }
+        // Same non-live comparison point as the independently constructed
+        // release review for the 22,451 predecessor. Never build a block here.
+        if let Err(code) = review_runtime(&mut world, &mut status, 22_451) {
+            diagnostic.reject(&mut status, "world.runtime_selection".into(), code);
+        }
     }
     const MANIFESTS: &str = "contract_manifests";
     match super::contracts::convert(
         MANIFESTS,
         world.get(MANIFESTS).ok_or(1103u32)?,
         &census.addresses,
+        review,
     ) {
         Ok(text) => {
             world.insert(MANIFESTS, Cow::Owned(text));
@@ -646,6 +756,26 @@ fn materialize(
             }
         }
     }
+    // Check the ordinary proposal owner conversion even for terminal
+    // proposals. Archive the set atomically only if every check succeeded.
+    let ballot_fields = super::parliament::FIELDS;
+    let owner_rejected = ballot_fields
+        .iter()
+        .any(|k| status.get(&format!("world.{k}")) == Some(&"rejected"));
+    match ballots {
+        Ok(projected) if !owner_rejected => {
+            for (name, bytes) in ballot_fields.into_iter().zip(projected) {
+                world.insert(name, Cow::Owned(bytes));
+                status.insert(format!("world.{name}"), "converted");
+            }
+        }
+        error => {
+            let code = error.err().unwrap_or(1106);
+            for name in ballot_fields {
+                diagnostic.reject(&mut status, format!("world.{name}"), code);
+            }
+        }
+    }
     // Read the original installed selection before introducing new stores.
     // Never discard a source field because a newer release omits it.
     let mut absent = BTreeSet::new();
@@ -770,6 +900,8 @@ pub(super) fn check(
     escrow: &AccountId,
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
+    review: &mut super::contracts::Review,
+    mode: Mode,
 ) -> Checked<Vec<u8>> {
     if donor_pin != g.source_snapshot
         || g.network != TAIRA_NETWORK_ID_V1
@@ -782,7 +914,8 @@ pub(super) fn check(
         return Err(63);
     }
     let raw = std::str::from_utf8(&bytes).map_err(|_| 64u32)?;
-    let (status, counts, diagnostic) = materialize(raw, g, files, escrow, originals, committee)?;
+    let (status, counts, diagnostic) =
+        materialize(raw, g, files, escrow, originals, committee, review, mode)?;
     let mut report = json::Map::new();
     macro_rules! put {
         ($name:literal,$val:expr) => {
@@ -811,18 +944,29 @@ pub(super) fn check(
         .into_bytes())
 }
 
-pub(super) fn publish(dest: &Path, height: u64, report: &[u8]) -> super::Result<()> {
+pub(super) fn publish(
+    dest: &Path,
+    height: u64,
+    report: &[u8],
+    requests: Option<&str>,
+) -> super::Result<()> {
     let parent = PrivateDirectory::open(dest.parent().ok_or("missing private parent")?)?;
-    let child = parent.publish_private_child(
-        dest.file_name().ok_or("invalid output path")?,
-        &[("state-review.json", report)],
-    )?;
+    let mut files = vec![("state-review.json", report)];
+    if let Some(requests) = requests {
+        files.push(("manifest-requests.json", requests.as_bytes()));
+    }
+    let child =
+        parent.publish_private_child(dest.file_name().ok_or("invalid output path")?, &files)?;
     let reopened = PrivateDirectory::open(dest)?;
     if child.identity()? != reopened.identity()?
-        || reopened.entries(2)?.len() != 1
-        || reopened.read("state-review.json", REPORT_LIMIT)?.as_slice() != report
+        || reopened.entries(files.len() + 1)?.len() != files.len()
     {
         return Err("state review readback mismatch".into());
+    }
+    for (name, bytes) in files {
+        if reopened.read(name, bytes.len())?.as_slice() != bytes {
+            return Err("state review file mismatch".into());
+        }
     }
     parent.revalidate()?;
     println!(

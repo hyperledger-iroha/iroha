@@ -1,5 +1,8 @@
 //! Offline one-time migration checks. Files are inputs from the local operator,
 //! never trust roots supplied by a party collecting signatures.
+#[cfg(feature = "native-successor")]
+#[path = "migration/commission.rs"]
+mod commission;
 #[path = "migration/producer.rs"]
 mod producer;
 // Exercise signed change-set and undo checks in the lightweight verifier tests too.
@@ -164,7 +167,11 @@ const USAGE: &str = "usage: taira-verify-history --migration ARCHIVE A A_BLOCK A
     assemble LOCAL NEXT_BLOCK NEXT_RESULT SIGNATURES NEW | \
     boundary LOCAL NEXT_BLOCK NEXT_RESULT CURRENT CERTIFICATE NEW | \
     ACTION CURRENT_DIR A1_BLOCK A1_RESULT A2_BLOCK A2_RESULT LOCAL_EVIDENCE LOCAL_EVIDENCE_SHA256 TARGET_HISTORY TAIL)\n\
-    ACTION and TAIL: prepare-handoff NEW_SIGNING_BYTES | assemble-handoff SIG1 SIG2 SIG3 SIG4 NEW_CERTIFICATE | verify-handoff CERTIFICATE";
+    ACTION and TAIL: prepare-handoff NEW_SIGNING_BYTES | assemble-handoff SIG1 SIG2 SIG3 SIG4 NEW_CERTIFICATE | verify-handoff CERTIFICATE\n\
+    With native-successor, commissioning actions also accept the following arguments.\n\
+    commission-source SNAPSHOT_SHA256 NEW_DIR | \
+    commission-request SNAPSHOT_SHA256 LOCAL PACKAGE NEXT_BLOCK NEXT_RESULT NEW_DIR | \
+    commission-approve SNAPSHOT_SHA256 LOCAL PACKAGE NEXT_BLOCK NEXT_RESULT SIGNATURES NEW_DIR";
 
 fn file_digest(path: &Path, limit: usize) -> Result<[u8; 32]> {
     let mut file = regular(path, limit)?;
@@ -197,6 +204,53 @@ fn local_evidence(
     inventory: &RetainedHistory,
     consensus: &TransitionConsensus,
 ) -> Result<TairaMigrationEvidenceV1> {
+    let evidence = reconcile(dir, inventory, consensus)?;
+    let authorization = file_digest(&dir.join("authorization.norito"), ISSUE_LIMIT)?;
+    let release = file_digest(&dir.join("release.norito"), ISSUE_LIMIT)?;
+    directory(dir)?;
+    Ok(evidence.bind(authorization, release))
+}
+
+// An unsigned reconciliation is never a migration evidence object. Separate
+// the reconciled bytes from the two independently approved file digests.
+#[cfg_attr(feature = "native-successor", derive(norito::Encode, norito::Decode))]
+struct Reconciliation {
+    source_snapshot: [u8; 32],
+    published_source: [u8; 32],
+    monetary_rows: [u8; 32],
+    external_index: [u8; 32],
+    external_receipts: [u8; 32],
+    all_index: [u8; 32],
+    all_receipts: [u8; 32],
+    obligations: [u8; 32],
+    target_snapshot: [u8; 32],
+    published_target: [u8; 32],
+}
+
+impl Reconciliation {
+    fn bind(self, authorization: [u8; 32], release: [u8; 32]) -> TairaMigrationEvidenceV1 {
+        TairaMigrationEvidenceV1 {
+            source_snapshot: self.source_snapshot,
+            published_source: self.published_source,
+            monetary_rows: self.monetary_rows,
+            external_index: self.external_index,
+            external_receipts: self.external_receipts,
+            all_index: self.all_index,
+            all_receipts: self.all_receipts,
+            obligations: self.obligations,
+            target_snapshot: self.target_snapshot,
+            published_target: self.published_target,
+            authorization,
+            release,
+        }
+    }
+}
+
+fn reconcile(
+    dir: &Path,
+    inventory: &RetainedHistory,
+    consensus: &TransitionConsensus,
+) -> Result<Reconciliation> {
     directory(dir)?;
     inventory.verify_readback(&read(&dir.join("target-history.norito"), HISTORY_LIMIT)?)?;
     let rows = read(&dir.join("source-issue.norito"), ISSUE_LIMIT)?;
@@ -229,7 +283,7 @@ fn local_evidence(
             .try_into()
             .map_err(|_| "expected a 32-byte published World root".into())
     };
-    let evidence = TairaMigrationEvidenceV1 {
+    let evidence = Reconciliation {
         source_snapshot: file_digest(&dir.join("source.snapshot"), 1 << 30)?,
         target_snapshot: file_digest(&dir.join("target.snapshot"), 1 << 30)?,
         published_source: root("source.world")?,
@@ -240,8 +294,6 @@ fn local_evidence(
         all_index,
         all_receipts,
         obligations: obligations(dir, &issue, consensus)?,
-        authorization: file_digest(&dir.join("authorization.norito"), ISSUE_LIMIT)?,
-        release: file_digest(&dir.join("release.norito"), ISSUE_LIMIT)?,
     };
     directory(dir)?;
     Ok(evidence)
@@ -588,15 +640,21 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         return pins.run(archive, load(false)?);
     }
     let (output, extras) = options.split_last().ok_or(USAGE)?;
-    if !matches!(
-        (action.as_str(), extras.len()),
-        ("stage-history" | "stage-consensus", 0)
-            | ("produce-records" | "produce-escrow" | "produce-custody", 3)
-            | ("stage-stakes", 2)
-            | ("statement" | "evidence", 3)
-            | ("assemble", 4)
-            | ("boundary", 5)
-    ) {
+    #[cfg(feature = "native-successor")]
+    let commissioning = commission::accepts(action, extras.len());
+    #[cfg(not(feature = "native-successor"))]
+    let commissioning = false;
+    if !commissioning
+        && !matches!(
+            (action.as_str(), extras.len()),
+            ("stage-history" | "stage-consensus", 0)
+                | ("produce-records" | "produce-escrow" | "produce-custody", 3)
+                | ("stage-stakes", 2)
+                | ("statement" | "evidence", 3)
+                | ("assemble", 4)
+                | ("boundary", 5)
+        )
+    {
         return Err(USAGE.into());
     }
     if last <= FOUNDATION_HEIGHT {
@@ -641,6 +699,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     );
     if let Some(inputs) = production {
         return producer::run(source, inputs, path);
+    }
+    #[cfg(feature = "native-successor")]
+    if commissioning {
+        return commission::run(&source, action, extras, path);
     }
     if action == "stage-history" {
         publish(path, &inventory.to_bytes()?)?;
