@@ -537,6 +537,7 @@ fn delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding
 
 #[test]
 fn parent_wire_paid_transfer_reuses_only_the_matching_resident_after_a_fresh_read() {
+    use crate::kura::INDEX_STRUCTURE_REUSES;
     use crate::sumeragi::test_chain::native_payment::{
         PaymentKind, asset, fee_asset, payment_chain, recipient,
     };
@@ -568,7 +569,9 @@ fn parent_wire_paid_transfer_reuses_only_the_matching_resident_after_a_fresh_rea
             recipient(),
         )])
         .sign(signer.private_key());
+    INDEX_STRUCTURE_REUSES.set(0);
     assert_eq!(chain.commit(vec![signed]), [true]);
+    assert_eq!(INDEX_STRUCTURE_REUSES.get(), 1);
 
     let view = chain.state().view();
     let budget = view.execution_budget();
@@ -641,6 +644,17 @@ fn parent_wire_paid_transfer_reuses_only_the_matching_resident_after_a_fresh_rea
     assert!(!SharedSignedBlock::ptr_eq(first.block(), &resident));
     assert!(SharedSignedBlock::ptr_eq(second.block(), &resident));
     assert_eq!(first.proposal_identity(), second.proposal_identity());
+    let mut expected_wire = Vec::new();
+    resident
+        .write_resultless_proposal_wire(&mut expected_wire)
+        .unwrap();
+    let mut projected = vec![0; expected_wire.len()];
+    for parent in [&first, &second] {
+        projected.fill(0x55);
+        assert!(parent.try_write_parent_proposal_into(parent.block(), &mut projected));
+        assert_eq!(projected, expected_wire);
+    }
+    assert!(!first.try_write_parent_proposal_into(second.block(), &mut projected));
     assert_eq!(
         first.executed_identity().unwrap(),
         second.executed_identity().unwrap()

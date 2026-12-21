@@ -6,11 +6,19 @@ on:
     paths:
       - defaults/**
       - Dockerfile
+      - .dockerignore
+      - scripts/docker_entrypoint.sh
+      - scripts/tests/docker_entrypoint_test.py
+      - scripts/validate_release_image_bases.py
       - scripts/check_docker_compose.sh
       - scripts/tests/check_docker_compose_test.py
       - .github/workflows/pr_docker_compose.yml
       - crates/iroha_swarm/**
       - crates/iroha_kagami/src/swarm.rs
+      - crates/iroha_kagami/src/swarm/**
+      - crates/iroha_kagami/src/localnet.rs
+      - crates/iroha_deploy/src/localnet.rs
+      - crates/iroha_deploy/src/localnet/**
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -27,6 +35,10 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Test image entrypoints and Compose commands offline
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p docker_entrypoint_test.py
+          python3 -B -m unittest discover -s scripts/tests -p check_docker_compose_test.py
       - name: Validate digest-pinned Docker base images
         run: |
           python3 scripts/validate_release_image_bases.py \

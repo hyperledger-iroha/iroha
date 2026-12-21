@@ -259,7 +259,7 @@ fn append_exact_return(native: &mut NativeFinalityFixture, intent: &SettleAtomic
 
 #[test]
 fn native_linked_return_handles_keep_original_success_and_refuse_changed_terms() {
-    use crate::native_payment_ffi::{self as bridge, registry::Owner};
+    use crate::{self as bridge, registry::Owner};
     let _guard = ChainDiscriminantGuard::enter(DISCRIMINANT);
     let (mut native, intent) = certified_payment(false);
     let original_proof = native.latest().clone();

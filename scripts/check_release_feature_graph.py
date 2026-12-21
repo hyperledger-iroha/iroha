@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "d1cf29a9b6452e2f904327a85eaa2221ca7576e4b86f1f1e42569bf3042acbfc"
+    "de0a9019f7b799023c2d360d178d350170117fad777f0da225fe48e89c9ce7a0"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -1050,7 +1050,7 @@ def _dockerfile_binary_names(
     declared = _quoted_arg_words(source, "BINARIES", path, required=False)
     if declared:
         return tuple(dict.fromkeys((*profile_daemons, *declared)))
-    if declared == () and "workspace_metadata.docker_bins" in source:
+    if declared == () and "jq -er '.metadata.docker_bins | arrays |" in source:
         if not catalog.workspace_docker_bins:
             raise RuntimeError(f"{path}: workspace docker_bins metadata is empty")
         return tuple(dict.fromkeys((*profile_daemons, *catalog.workspace_docker_bins)))

@@ -333,10 +333,11 @@ jobs:
           PY
           )"
           printf '%s  %s\n' "$digest" "$(basename "$bundle")" > "$checksum"
-          echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
-          echo "checksum=$checksum" >> "$GITHUB_OUTPUT"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "asset_name=$(basename "$bundle")" >> "$GITHUB_OUTPUT"
+          printf '%s\n' \
+            "bundle=$bundle" \
+            "checksum=$checksum" \
+            "digest=$digest" \
+            "asset_name=$(basename "$bundle")" >> "$GITHUB_OUTPUT"
 
       - name: Attest release-calibration evidence
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8

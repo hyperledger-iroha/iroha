@@ -1204,7 +1204,9 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
         build_fixture_account(&subscriber, &provider),
     ];
     let world = World::with_assets(domains, accounts, [plan_def, charge_def], [asset], [nft]);
-    let bytecode = IvmBytecode::from_compiled(ivm::ProgramMetadata::default().encode());
+    let bytecode = IvmBytecode::from_compiled(
+        iroha_torii_shared::subscriptions::SUBSCRIPTION_BILLING_PROGRAM.to_vec(),
+    );
     let mut trigger_metadata = Metadata::default();
     let trigger_ref_key: Name = SUBSCRIPTION_TRIGGER_REF_METADATA_KEY.parse().unwrap();
     trigger_metadata.insert(
@@ -1213,7 +1215,7 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
             subscription_nft_id: nft_id.clone(),
         }),
     );
-    use crate::smartcontracts::isi::triggers::progress;
+    use crate::smartcontracts::isi::triggers::{BILLING_DEFERRED_AT_MS, progress};
     trigger_metadata.insert(
         iroha_torii_shared::subscriptions::subscription_billing_binding_key(&nft_id),
         Json::new(true),
@@ -1230,6 +1232,11 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
     trigger_metadata.insert(
         "__registered_at_ms".parse().unwrap(),
         Json::from(12_345_u64),
+    );
+    let deferred_at_ms = 13_000_u64;
+    trigger_metadata.insert(
+        BILLING_DEFERRED_AT_MS.parse().unwrap(),
+        Json::from(deferred_at_ms),
     );
     let schedule = Schedule {
         start_ms: scheduled_at_ms,
@@ -1262,7 +1269,7 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
     host.set_telemetry(StateTelemetry::new(Arc::clone(&metrics), true));
     host.set_query_state(&view);
     host.set_trigger_id(trigger_id.clone());
-    host.set_block_time_ms(scheduled_at_ms);
+    host.set_block_time_ms(deferred_at_ms + 1);
     let mut vm = IVM::new(1_000_000);
     let gas = host
         .syscall(ivm_sys::SYSCALL_SUBSCRIPTION_BILL, &mut vm)
@@ -1287,7 +1294,7 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
         subscription_nft_id: nft_id.clone(),
         period_start_ms: scheduled_at_ms - period_ms,
         period_end_ms: scheduled_at_ms,
-        attempted_at_ms: scheduled_at_ms,
+        attempted_at_ms: deferred_at_ms + 1,
         amount: amount.clone(),
         asset_definition: charge_asset_id.clone(),
         status: SubscriptionInvoiceStatus::Paid,

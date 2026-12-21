@@ -451,6 +451,10 @@ the native deployment workflow below.
 
 ## Preparing validator configuration for a public reset
 
+This section applies only to a separately authorized fresh network. Never
+use it to recover, upgrade or replace commissioned Taira. Follow the
+[retained-ledger requirements](#updating-an-initialized-testnet) instead.
+
 Generate the fresh four-validator Taira bundle with the same-revision native Kagami
 on the approved Linux validator host. Keep its private output outside Git at the
 same absolute path throughout installation and operation. Project each generated
@@ -649,6 +653,26 @@ signed source and release admission remain required. The implementation is
 `crates/iroha_cli/src/taira_public_reset_native_custody.rs`.
 
 ## Updating an initialized testnet
+
+Use this procedure only for a candidate that can restart the retained ledger.
+The [current candidate](../../status.md) cannot restart commissioned Taira.
+Keep the deployed binaries in service. Its World-only root requires genesis
+replay, which the configured upgrade checkpoint forbids. Preserve the original
+genesis, ledger, elections and historical signatures through the
+[governed transition](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
+Qualification requires matching replay from a positive-height snapshot on all
+four validators. Artifact preparation, a local plan and configuration checks
+cannot establish that result.
+
+A binary update changes the executable path while retaining the installed
+validator launcher. If the checked-out renderer differs, add
+`--retained-renderer /absolute/path/to/installed/taira_validator_unit.py`
+to `--plan-only`, `--deploy` and `--apply-prepared`. The public source bytes
+must match the deployment record and predecessor receipt. Keep the path and bytes unchanged
+between preview and apply. Omit this option for `--prepare-artifacts`, which
+only stages binaries. A unit needs the restore-aware launcher installed before
+it can act on a storage-restored marker. After quarantine, complete a normal
+restart before using the validator as an update predecessor.
 
 `scripts/taira_update.py` updates an existing four-validator deployment from a
 completed `x86_64-unknown-linux-gnu` preparation. Its [OVH deployment

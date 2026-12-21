@@ -155,8 +155,8 @@ fn world_publication_handle_keeps_one_allocation_across_moves_and_phases() {
     // The handle contains the publication phase, the actual budgeted
     // OriginalWorldFields control owner, native binding run and deferred-refund scope.
     // The fields owner retains its backing charge and initialization cursor.
-    // Account for these handles, shared policy controls and their alignment; the
-    // complete World inventory must remain in the same external allocation.
+    // Include both empty journal vector handles and the shared policy controls.
+    // The complete World inventory must remain in the same external allocation.
     let handle_layout =
         std::alloc::Layout::new::<Option<world_acquisition::OriginalWorldFields<'_>>>()
             .extend(std::alloc::Layout::new::<block_field::AggregatePublication>())
@@ -177,6 +177,9 @@ fn world_publication_handle_keeps_one_allocation_across_moves_and_phases() {
             >())
             .expect("retained policy decoder control layout")
             .0
+            .extend(std::alloc::Layout::new::<QuantityJournalScratch>())
+            .expect("block-local quantity journal scratch layout")
+            .0
             .pad_to_align();
     assert_eq!(std::mem::size_of::<WorldBlock<'_>>(), handle_layout.size());
     assert_eq!(
@@ -187,6 +190,7 @@ fn world_publication_handle_keeps_one_allocation_across_moves_and_phases() {
     let world = World::default();
     let block = world.block();
     let WorldBlock {
+        quantity_scratch: _,
         uid_binding_run: _,
         policy_decode_controls: _,
         publication: _,

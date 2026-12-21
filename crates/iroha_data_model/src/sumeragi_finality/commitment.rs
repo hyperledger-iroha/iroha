@@ -19,11 +19,10 @@ use norito::{
     derive::{JsonDeserialize, JsonSerialize},
 };
 use thiserror::Error;
-/// Largest consensus frame every node's transport accepts, the chain-wide bound that on-chain
-/// chain parameters are validated against (§9.4, O10): 16 MiB of payload, the sync entry's
-/// certificate/header allowance and the outer response allowance. This remains below the
-/// 17 MiB P2P plaintext cap. It is a protocol constant, not node configuration, so validation
-/// is deterministic; it is the driver's default frame limit.
+/// Chain-wide frame limit for validating committed parameters (§9.4, O10).
+/// The driver defaults to 16 MiB of payload plus the sync entry and outer
+/// response allowances. This fits the 32 MiB proposal and block-sync plaintext
+/// caps. Every node validates the same limit regardless of local configuration.
 pub const CHAIN_TRANSPORT_FRAME_LIMIT: u64 = 16 * 1024 * 1024 + 2 * FRAME_OVERHEAD as u64;
 
 /// Chain parameters of one height as stored in World and committed in `R` (§10.1, §12.4): the

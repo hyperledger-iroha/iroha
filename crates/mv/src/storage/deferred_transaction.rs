@@ -14,7 +14,7 @@ use super::{
 
 #[path = "value_transaction.rs"]
 mod value_transaction;
-pub use value_transaction::{ValueIter, ValueTransaction};
+pub use value_transaction::{ValueIter, ValueScratch, ValueTransaction};
 
 /// An ordinary map child that materializes its journal on first mutable access.
 ///

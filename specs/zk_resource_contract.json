@@ -24993,6 +24993,22 @@
         ]
       },
       {
+        "reason": "Local scheduling thresholds for comparing a transfer sequence against its canonical frame. The serial path uses the same typed entry writers. The shared worker slot grants no additional decode capacity or change in admissible inputs.",
+        "files": [
+          {
+            "path": "crates/iroha_data_model/src/block/prepared_signatures/payload_comparison.rs",
+            "symbols": [
+              "MIN_BYTES",
+              "MIN_ENTRIES"
+            ],
+            "exprs": {
+              "MIN_BYTES": "128 * 1024",
+              "MIN_ENTRIES": "256"
+            }
+          }
+        ]
+      },
+      {
         "reason": "Minimum size for overlapping two parent projections with the owning decode. Smaller inputs perform the same ordered checks serially. The threshold grants no decode or storage capacity.",
         "files": [
           {
@@ -33332,6 +33348,19 @@
               "path": "crates/iroha_data_model/src/block/mod.rs",
               "sites": {
                 "hint as u64 <= consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES / 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "After two service windows, a rotating leader can adopt one doubling supported by every recent batch, two consecutive affordable services and measured headroom. These tests only size optional local proposals.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/executor/proposal_sizing.rs",
+              "sites": {
+                "count >= 2 * HISTORY": 1,
+                "self.samples[(self.next + HISTORY - 2) % HISTORY].1 < budget": 1,
+                "t < budget - budget / 4": 1
               }
             }
           ]

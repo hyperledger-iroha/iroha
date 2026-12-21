@@ -938,40 +938,54 @@ After installing both SDK and native wheels, run
 the actual packaged proof, GIL progress, typed native preflight and owner closure.
 This integration check requires the native extension and never substitutes a mock.
 
-## Dataspace lifecycle helpers
+## Data space planning and status
 
-SDK users can plan and check their own Nexus dataspaces without copying helper
-scripts. Planning is pure Python: it returns the manifest, config snippet, and
-rollout summary, and writing is explicit.
+Plan a data space and one of its lanes offline. Supply the data space manifest
+hash as 32 bytes in hex and provide the real validator account and peer ID
+for each binding. The planner checks the shape, distinct identities and
+committee size. The node verifies the identities and governance policy.
+
+```python
+from iroha_python import DataspaceSpec, plan_dataspace, write_dataspace_plan
+
+
+def prepare_payments(dataspace_hash, validator_peers):
+    spec = DataspaceSpec(
+        dataspace_alias="boi",
+        dataspace_hash=dataspace_hash,
+        lane_alias="boi-payments",
+        lane_id=7,
+        governance_module="parliament",
+        settlement_handle="xor_global",
+        validators=[
+            {"validator": account_id, "peer_id": peer_id}
+            for account_id, peer_id in validator_peers
+        ],
+        route_instructions=["TransferAsset"],
+    )
+    return write_dataspace_plan(plan_dataspace(spec), "build/dataspaces")
+```
+
+For `3f + 1` bindings (`1 ≤ f ≤ 10`), the planner writes the data space
+`fault_tolerance` and a quorum of `2f + 1`. Each binding may include a public
+`torii_url`. The outputs are `boi-payments.manifest.json`, a TOML catalog
+snippet and a review summary. The manifest name preserves the lane alias
+exactly. For an existing data space, check its descriptor and avoid adding a
+duplicate. These files describe a candidate configuration for offline review.
+
+Use an authenticated client to check an already configured data space.
 
 ```python
 from iroha_python import (
-    DataspaceSpec,
     LocalSigningContext,
     NetworkId,
     ToriiCanonicalRequestAuth,
     ToriiClient,
-    plan_dataspace,
-    write_dataspace_plan,
 )
 
 network_id = NetworkId.parse(
     "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7"
 )
-
-spec = DataspaceSpec(
-    dataspace_alias="boi",
-    dataspace_id=42,
-    lane_alias="boi-payments",
-    lane_id=7,
-    governance_module="parliament",
-    settlement_handle="xor_global",
-    validators=["validator01"],
-    route_instructions=["TransferAsset"],
-)
-
-plan = plan_dataspace(spec)
-write_dataspace_plan(plan, "build/dataspaces", force=True)
 
 client = ToriiClient(
     "http://127.0.0.1:8080",
@@ -983,21 +997,20 @@ client = ToriiClient(
         public_key=wallet.public_key,
     ),
 )
-status = client.smoke_dataspace("boi")
+status = client.smoke_dataspace(42)
 print(status.dataspace_id, status.ready)
 ```
 
-The same client exposes dataspace-oriented Space Directory wrappers:
+Space Directory calls take a separate `AssetPermissionManifest` payload for the
+selected account and data space. Supply its version, timestamps, epochs and
+permission entries through `permission_fields`.
 
 ```python
 publish_draft = client.publish_dataspace_manifest(
     authority="<authority-account>",
     uaid="uaid:" + "11" * 32,
     dataspace=42,
-    manifest={
-        "version": "1",
-        "entries": [{"effect": {"allow": True}}],
-    },
+    manifest=permission_fields,
 )
 
 revoke_draft = client.revoke_dataspace_manifest(

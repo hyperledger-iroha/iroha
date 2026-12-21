@@ -77,6 +77,9 @@ pub(crate) fn can_reuse_publication_wire(
 pub(crate) struct PreparedIndexWitness<'block> {
     pub(super) block: &'block SharedSignedBlock,
     pub(super) prepared: &'block PreparedWireIdentity,
+    /// Only the successful append validator can bind the original comparison
+    /// to a structural check. A staging or preparation alone cannot mint it.
+    pub(super) checked: Option<publication::CheckedStructure<'block>>,
     /// The canonical writer independently checks the allocation and codec
     /// scope. The proposal never supplies a Merkle or durability verdict.
     pub(crate) proposal:
@@ -522,7 +525,14 @@ impl BlockStore for KuraBlockStore {
         first: u64,
         last: u64,
     ) -> Result<Option<Vec<BlockHeader>>, Attempt<io::Error>> {
-        let Some(floor) = self.kura.checkpoint_prefix_height() else {
+        let floor = if self.kura.has_taira_archive() {
+            self.kura
+                .taira_archived_parent()
+                .ok_or_else(|| invalid("Taira startup lacks an audited archive boundary"))?
+                .height()
+        } else if let Some(floor) = self.kura.checkpoint_prefix_height() {
+            floor
+        } else {
             return Ok(None);
         };
         if first > last || first > floor {
@@ -533,7 +543,7 @@ impl BlockStore for KuraBlockStore {
             .schedule
             .checkpoint_headers(first, prefix_end)?
             .ok_or_else(|| {
-                invalid("omitted startup history has no independent portable authority")
+                invalid("startup prefix has no independently authenticated header authority")
             })?;
         if prefix_end == last {
             return Ok(Some(prefix));

@@ -16,21 +16,41 @@ from taira_fake_libtest import executable
 gate = existing.gate
 ACTUAL_SHIPPING_AUDIT = gate.shipping_harnesses
 ACTUAL_COMPILE_TESTS = gate.compile_test_harnesses
-BINARIES = (("iroha3d_taira", "irohad"), ("iroha", "iroha_cli"),
-            ("sorafs-node", "sorafs_node"), ("kagami", "iroha_kagami"))
-SHIPPING = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+BINARIES = (
+    ("iroha3d_taira", "irohad"),
+    ("iroha", "iroha_cli"),
+    ("sorafs-node", "sorafs_node"),
+    ("kagami", "iroha_kagami"),
+    ("attachment_sanitizer", "iroha_torii"),
+    ("iroha-taira-connect", "iroha_torii"),
+    ("taira_bootle_lantern_broker", "irohad"),
+    ("sorafs_governance_dag", "irohad"),
+    ("sorafs_external_software_signer", "irohad"),
+)
+SHIPPING = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami", "attachment-sanitizer",
+            "taira-connect", "taira-broker", "sorafs-governance", "sorafs-signer")
+SIGNER_FEATURE = "irohad/external-software-signer-bin"
 
 
 def shipping_source(root):
     (root / "scripts").mkdir(exist_ok=True)
     (root / "scripts/taira_release.py").write_text("BINARIES = " + repr(BINARIES) + "\n")
+    packages = {}
     for name, package in BINARIES:
+        packages.setdefault(package, []).append(name)
+    for package, names in packages.items():
         directory = gate.native_package_root(root, package)
         (directory / "src").mkdir(parents=True, exist_ok=True)
-        (directory / "src/main.rs").write_text("fn main() {}\n")
-        (directory / "Cargo.toml").write_text(
-            f'[package]\nname = "{package}"\n[features]\ndefault = ["shipping"]\nshipping = ["entry"]\nentry = []\n'
-            f'[[bin]]\nname = "{name}"\npath = "src/main.rs"\nrequired-features = ["entry"]\n')
+        manifest = (f'[package]\nname = "{package}"\n[features]\ndefault = ["shipping"]\n'
+                    'shipping = ["entry"]\nentry = []\n')
+        if package == "irohad":
+            manifest += 'external-software-signer-bin = []\n'
+        for name in names:
+            source = "src/main.rs" if len(names) == 1 else f"src/{name}.rs"
+            (directory / source).write_text("fn main() {}\n")
+            required = "external-software-signer-bin" if name == "sorafs_external_software_signer" else "entry"
+            manifest += f'[[bin]]\nname = "{name}"\npath = "{source}"\nrequired-features = ["{required}"]\n'
+        (directory / "Cargo.toml").write_text(manifest)
 
 
 class ShippingSourceTests(unittest.TestCase):
@@ -80,6 +100,12 @@ class ShippingSourceTests(unittest.TestCase):
                     ACTUAL_SHIPPING_AUDIT(self.root)
         path.write_text(original)
         self.assertEqual(ACTUAL_SHIPPING_AUDIT(self.root), SHIPPING)
+
+    def test_software_signer_requires_its_explicit_feature(self):
+        manifest = gate.native_package_root(self.root, "irohad") / "Cargo.toml"
+        manifest.write_text(manifest.read_text().replace("external-software-signer-bin = []", ""))
+        with self.assertRaisesRegex(gate.CheckError, "missing shipping software signer feature"):
+            ACTUAL_SHIPPING_AUDIT(self.root)
 
     def test_nonliteral_duplicate_or_malformed_shipping_table_is_rejected_without_execution(self):
         path = self.root / "scripts/taira_release.py"
@@ -138,7 +164,7 @@ class ShippingArtifactTests(unittest.TestCase):
         stack.enter_context(patch.object(gate, "run_network_checks", side_effect=self.network))
 
     def build(self, root, env, *, harnesses, lock_fds):
-        self.assertEqual(harnesses, ("kagami", "network", "cli", "taira-launcher", "cli-bin", "sorafs-bin"))
+        self.assertEqual(harnesses, ("kagami", "network", "cli", *(key for key in SHIPPING if key != "kagami")))
         events = copy.deepcopy([self.events[name] for name in harnesses if name != self.missing])
         if self.wrong_manifest:
             events[0]["manifest_path"] = str(self.source / "crates/wrong/Cargo.toml")
@@ -153,7 +179,8 @@ class ShippingArtifactTests(unittest.TestCase):
         for name, package in BINARIES:
             self.assertIn(package, command)
             self.assertIn(name, command)
-        self.assertNotIn("--features", command)
+        self.assertEqual([command[i + 1] for i, value in enumerate(command) if value == "--features"],
+                         [SIGNER_FEATURE])
         self.assertEqual(command.count("--no-run"), 1)
         self.observations.append(result.observations)
         return result
@@ -192,7 +219,7 @@ class ShippingArtifactTests(unittest.TestCase):
         self.assertTrue(all(not Path(row["path"]).exists() for row in self.observations[-1]))
 
     def test_missing_shipping_artifacts_or_wrong_manifest_stop_before_any_test(self):
-        for missing, wrong in (("taira-launcher", False), ("sorafs-bin", False), ("kagami", False), (None, True)):
+        for missing, wrong in [*((name, False) for name in SHIPPING), (None, True)]:
             with self.subTest(missing=missing, wrong=wrong):
                 self.missing, self.wrong_manifest = missing, wrong
                 with self.assertRaises(gate.CheckError):
@@ -225,7 +252,7 @@ class NativeShippingGraphTests(unittest.TestCase):
     def setUp(self):
         existing.NativeArtifactIsolationTests.setUp(self)
         shipping_source(self.source)
-        self.selections = ("iroha3d", "iroha", "taira-launcher", "sorafs-bin", "kagami")
+        self.selections = ("iroha3d", "iroha", *(key for key in SHIPPING if key != "cli-bin"))
         self.events = []
         for selection in self.selections:
             _, _, event = self.artifact(selection)
@@ -246,13 +273,26 @@ class NativeShippingGraphTests(unittest.TestCase):
                             for row in copies.observations))
         command = cargo.call_args.args[0]
         self.assertEqual([command[i + 1] for i, value in enumerate(command) if value == "-p"],
-                         ["irohad", "iroha_cli", "sorafs_node", "iroha_kagami"])
+                         ["irohad", "iroha_cli", "sorafs_node", "iroha_kagami", "iroha_torii"])
         self.assertEqual([command[i + 1] for i, value in enumerate(command) if value == "--bin"],
-                         ["iroha3d", "iroha", "iroha3d_taira", "sorafs-node", "kagami"])
-        self.assertNotIn("--features", command)
+                         ["iroha3d", "iroha", *(name for name, _ in BINARIES if name != "iroha")])
+        self.assertEqual([command[i + 1] for i, value in enumerate(command) if value == "--features"],
+                         [SIGNER_FEATURE])
         self.assertEqual(command.count("build"), 1)
         self.assertEqual(cargo.call_count, 1)
         self.assertEqual(cargo.call_args.kwargs["pass_fds"], (77,))
+
+    def test_focused_build_audits_all_binaries_but_keeps_the_signer_out_of_the_fixture(self):
+        required = {"iroha3d", "iroha", "taira-launcher", "kagami"}
+        events = [event for name, event in zip(self.selections, self.events, strict=True) if name in required]
+        with patch.object(gate.subprocess, "Popen", return_value=self.process(
+                [*self.library_events, *events])) as cargo:
+            copies = gate.compile_network_binaries(self.source, self.env, (77,), focused_fixture=True)
+        self.assertEqual(set(copies), required)
+        command = cargo.call_args.args[0]
+        self.assertEqual([command[i + 1] for i, value in enumerate(command) if value == "--bin"],
+                         ["iroha3d", "iroha", "iroha3d_taira", "kagami"])
+        self.assertNotIn("--features", command)
 
     def test_missing_or_test_only_shipping_binary_prevents_native_network_build_success(self):
         for missing in range(len(self.events)):

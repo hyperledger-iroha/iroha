@@ -30,11 +30,21 @@ impl TairaCertifiedBlock<'_> {
     }
 }
 
-fn proof_error(error: FinalityReadError) -> TipRestoreError {
+impl From<ExecutionAttemptError<String>> for TipRestoreError {
+    fn from(error: ExecutionAttemptError<String>) -> Self {
+        match error {
+            ExecutionAttemptError::Rejected(reason) => Self::History(reason),
+            ExecutionAttemptError::Deferred(original) => Self::Deferred(original),
+        }
+    }
+}
+
+/// Preserve the original verifier refusal for both restoration and historical reads.
+pub(crate) fn taira_proof_error(error: FinalityReadError) -> ExecutionAttemptError<String> {
     use crate::sumeragi::finality::ProofError;
     match ProofError::from(error) {
-        ProofError::Deferred(original) => TipRestoreError::Deferred(original),
-        error => TipRestoreError::History(error.to_string()),
+        ProofError::Deferred(original) => ExecutionAttemptError::Deferred(original),
+        error => ExecutionAttemptError::Rejected(error.to_string()),
     }
 }
 
@@ -76,6 +86,20 @@ fn current(
     if block.hash() != hash || block.header().height().get() != height as u64 {
         return Err("Taira current block differs from its journal slot".into());
     }
+    let boundary = kura
+        .taira_encoding_boundary()
+        .ok_or("missing Taira encoding pins")?;
+    Ok(advance_taira_current(walk, boundary, &block)?)
+}
+
+/// Authenticate the original current body against the preceding certified schedule.
+/// The caller must independently match this exact body to its selected journal slot.
+#[inline(never)]
+pub(crate) fn advance_taira_current(
+    walk: &mut TairaHistoryV1,
+    boundary: &iroha_data_model::sumeragi_finality::taira_history::TairaEncodingBoundaryV1,
+    block: &iroha_data_model::block::SignedBlock,
+) -> Result<VerifiedSumeragiBlock, ExecutionAttemptError<String>> {
     let certificate = block
         .commit_certificate()
         .ok_or("missing Taira current commit certificate")?;
@@ -83,7 +107,7 @@ fn current(
         certificate.result_preimage(),
         SumeragiRootScope::Global.into(),
     )
-    .map_err(|e| proof_error(e.into()))?;
+    .map_err(|e| taira_proof_error(e.into()))?;
     let committee = candidate
         .commitment()
         .schedule
@@ -100,15 +124,12 @@ fn current(
         block_wire: block.encode_wire().map_err(|e| e.to_string())?,
         committee,
     };
-    let boundary = kura
-        .taira_encoding_boundary()
-        .ok_or("missing Taira encoding pins")?;
     if boundary.last_archived.checked_add(1) == Some(proof.height()) {
         return boundary
             .advance_first_current(walk, &proof)
-            .map_err(proof_error);
+            .map_err(taira_proof_error);
     }
-    walk.advance_current(&proof).map_err(proof_error)
+    walk.advance_current(&proof).map_err(taira_proof_error)
 }
 
 impl NativeExecutionTipSnapshot {
@@ -142,7 +163,7 @@ impl NativeExecutionTipSnapshot {
             return Err("Taira snapshot does not extend the original durable archive".into());
         }
         let first = kura.staged_taira_proof(1, budget)?;
-        let origin = TairaOriginV1::authenticate(&first).map_err(proof_error)?;
+        let origin = TairaOriginV1::authenticate(&first).map_err(taira_proof_error)?;
         if origin.header().hash() != hashes[0] || origin.initial_epoch().network_id != *network {
             return Err("Taira snapshot genesis differs from the original network".into());
         }
@@ -159,7 +180,9 @@ impl NativeExecutionTipSnapshot {
             if proof.block_header.hash() != hash {
                 return Err("Taira historical block differs from the snapshot journal".into());
             }
-            let commitment = walk.advance_with_commitment(&proof).map_err(proof_error)?;
+            let commitment = walk
+                .advance_with_commitment(&proof)
+                .map_err(taira_proof_error)?;
             observe(RestoredCertifiedBlock::Taira(TairaCertifiedBlock {
                 header: &proof.block_header,
                 commitment: &commitment,
@@ -210,5 +233,25 @@ impl NativeExecutionTipSnapshot {
             .map_err(TipRestoreError::Admission)?,
             state_root: Some(successor.commitment().execution.parent_world_state_root),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_archive_errors_preserve_original_refusal() {
+        let error = ExecutionAttemptError::<String>::Deferred(
+            iroha_allocation::AllocationRefusal::DemandOverflow.into(),
+        );
+        assert!(matches!(
+            TipRestoreError::from(error),
+            TipRestoreError::Deferred(_)
+        ));
+        assert!(matches!(
+            TipRestoreError::from(ExecutionAttemptError::Rejected(String::from("changed slot"))),
+            TipRestoreError::History(message) if message == "changed slot"
+        ));
     }
 }

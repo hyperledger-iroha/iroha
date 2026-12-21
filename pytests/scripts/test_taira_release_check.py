@@ -2729,7 +2729,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
 
     def test_codegen_failure_stops_fixtures_and_checkpoint_changes_without_metadata_pass(self):
         env = {"CARGO": "/fixed/cargo", "CARGO_HOME": "/isolated", "CARGO_TARGET_DIR": "/warm"}
-        shipping = ("cli-bin", "kagami", "taira-launcher", "sorafs-bin")
+        shipping = ShippingMetadataCheckTests.shipping
         later = ("run_config_checks", "run_stages",
                  "check_shipping_binaries", "compile_network_binaries", "run_network_checks",
                  "independent_check_evidence")
@@ -3060,7 +3060,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
         for scope in gate.QUALIFICATION_SCOPES:
             copies, checkpoint = self.copies(), MagicMock()
             selected = gate.qualification_stages(scope)
-            shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+            shipping = ShippingMetadataCheckTests.shipping
             early, _, _ = gate.native_harness_plan(selected, shipping)
             independent = (("cli", selected["cli"]),) + early
             evidence = gate.independent_check_evidence(copies, independent, qualification_scope=scope)
@@ -3084,7 +3084,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
             checkpoint.assert_not_called()
 
     def test_shipping_codegen_failure_stops_long_tests_and_new_checkpoint(self):
-        shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+        shipping = ShippingMetadataCheckTests.shipping
         for scope in gate.QUALIFICATION_SCOPES:
             for reuse in (False, True):
                 copies, checkpoint, output, executed = self.copies(), MagicMock(), io.StringIO(), []
@@ -3149,7 +3149,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
         return independent, prefix, deferred
 
     def test_pre_network_partition_places_each_selected_independent_test_once(self):
-        shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+        shipping = ShippingMetadataCheckTests.shipping
 
         def rows(groups):
             return [(name, test) for name, stages in groups for _, tests in stages for test in tests]
@@ -3180,7 +3180,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                                        priority_torii=startup, native_archive=())
 
     def test_exact_pre_network_checkpoint_skips_prefix_but_reruns_network_and_deferred_groups(self):
-        shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+        shipping = ShippingMetadataCheckTests.shipping
         for scope in gate.QUALIFICATION_SCOPES:
             for reuse in (True, False):
                 copies, order, executed = self.copies(), [], []
@@ -5326,7 +5326,7 @@ class NativeTestBatchBuildTests(unittest.TestCase):
         return process
 
     def test_release_codegen_alone_enforces_the_complete_exact_harness_census(self):
-        shipping = ("cli-bin", "kagami", "taira-launcher", "sorafs-bin")
+        shipping = ShippingMetadataCheckTests.shipping
         for scope in gate.QUALIFICATION_SCOPES:
             _, names, _ = gate.native_harness_plan(gate.qualification_stages(scope), shipping)
             metadata_lines = "".join(json.dumps({
@@ -5564,15 +5564,16 @@ class NativeTestMetadataCheckTests(unittest.TestCase):
             "filenames": ["/warm/metadata.rmeta"]}) + "\n"
 
     def test_metadata_checks_exact_complete_test_graph_with_preserved_cargo_custody(self):
-        shipping = ("cli-bin", "kagami", "taira-launcher", "sorafs-bin")
+        shipping = ShippingMetadataCheckTests.shipping
         for scope in gate.QUALIFICATION_SCOPES:
             _, names, _ = gate.native_harness_plan(gate.qualification_stages(scope), shipping)
             self.assertEqual(names, (
                 "config", "norito-exact-field", "primitives-quantity", "primitives-quantity-allocations", "allocation", "allocation-shared", "mv", "mv-ebr", "mv-map", "mv-admitted-map", "concread", "config-fixtures", "config-unit", "genesis", "data-model",
                 "kagami", "deploy", "proof", "proof-flows", "crypto", "p2p", "core", "core-zk",
                 "sumeragi", "schema", "test-network", "client", "wallet", "torii-unit", "torii", "torii-shared",
-                "torii-lifecycle", "daemon", "network", "cli", "cli-bin", "taira-launcher",
-                "sorafs-bin",
+                "torii-lifecycle", "daemon", "network", "cli", "taira-launcher", "cli-bin",
+                "sorafs-bin", "attachment-sanitizer", "taira-connect", "taira-broker",
+                "sorafs-governance", "sorafs-signer",
             ))
             lines = "[cargo-fast] warm lane\n" + "".join(self.artifact(name) for name in names)
             lines += self.artifact("core")  # Cargo may repeat an identical target.
@@ -5592,6 +5593,8 @@ class NativeTestMetadataCheckTests(unittest.TestCase):
             self.assertEqual(check_command[4], "--keep-going")
             self.assertNotIn("--keep-going", build_command)
             self.assertEqual(check_command[5:-3], build_command[4:-2])
+            self.assertIn("irohad/external-software-signer-bin",
+                          check_command[check_command.index("--features") + 1].split(","))
             self.assertEqual(check_command[-3:], ["--profile", "test", "--message-format=json-render-diagnostics"])
             self.assertEqual(build_command[-2:], ["--no-run", "--message-format=json-render-diagnostics"])
             for forbidden in ("--tests", "--all-targets", "--all-features", "--no-default-features",
@@ -7257,8 +7260,16 @@ class NativeTestOutputOpenFileTests(unittest.TestCase):
             ]:
                 run.return_value = CompletedProcess([], code, stdout, stderr)
                 self.assertEqual(gate.native_test_output_confirmed_closed(Path("/exact/test")), expected)
-            run.side_effect = TimeoutExpired("lsof", 5)
-            self.assertFalse(gate.native_test_output_confirmed_closed(Path("/exact/test")))
+            for platform, limit in (("darwin", 120), ("linux", 5)):
+                with self.subTest(platform=platform), patch.object(gate.sys, "platform", platform):
+                    run.side_effect = TimeoutExpired("lsof", limit)
+                    self.assertIsNone(gate.native_test_output_confirmed_closed(Path("/exact/test")))
+                    self.assertEqual(run.call_args.kwargs["timeout"], limit)
+                    flags = ["-S120"] if platform == "darwin" else []
+                    self.assertEqual(
+                        run.call_args.args[0][1:],
+                        ["-nP", *flags, "-F", "p", "--", "/exact/test"],
+                    )
 
 
 

@@ -641,6 +641,107 @@ class CoordinatorTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     guest.verify_restored_checkpoint(obs, cp)
 
+    def test_stopped_tip_publication_requires_local_strict_replay_through_that_tip(self):
+        role = guest.ROLES[0]
+        stopped = {'role': role, 'systemd': {'InvocationID': 'a' * 32}, 'public': {'height': 219}}
+        started = {'role': role, 'systemd': {'InvocationID': 'b' * 32}, 'public': {'height': 228}}
+        selected = {'pointer_stamp': [0] * 7 + [90_000], 'selector': 'c' * 64}
+        tip = {'height': 221, 'hash': 'd' * 64}
+        published = {'time_us': 100, 'message': 'Successfully created a snapshot of state at_height=221'}
+        with patch.object(guest, 'snapshot_selection', return_value=selected), \
+             patch.object(guest, 'native_kura_tip', return_value=tip), \
+             patch.object(guest, 'snapshot_events', return_value=[published]):
+            checkpoint = guest.checkpoint_barrier(stopped, stopped=True)
+        self.assertEqual(checkpoint['checkpoint_height'], 221)
+        messages = [
+            'Validated snapshot block hashes against Kura snapshot_height=215 kura_height=221',
+            'Successfully loaded the state from a snapshot at_height=215',
+            'Strict startup replay complete stored_height=221 restored_height=215',
+            'Sumeragi rebuilt the state from genesis and Kura height=221 instance=abc',
+        ]
+        events = [{'_SYSTEMD_INVOCATION_ID': 'b' * 32, '__REALTIME_TIMESTAMP': str(110 + i),
+                   'MESSAGE': message} for i, message in enumerate(messages)]
+
+        def verify(rows, cp=checkpoint, observation=started):
+            raw = b'\n'.join(json.dumps(row).encode() for row in rows)
+            response = subprocess.CompletedProcess([], 0, stdout=raw, stderr=b'')
+            with patch.object(guest.subprocess, 'run', return_value=response) as query:
+                result = guest.verify_restored_checkpoint(observation, cp, allow_authenticated_replay=True)
+                self.assertIn('Strict startup replay complete', query.call_args.args[0][-1])
+                return result
+
+        with patch.object(guest, 'native_kura_hash', return_value=tip['hash']) as read:
+            receipt = verify(events)
+            read.assert_called_once_with(role, 221)
+            self.assertEqual(receipt['strict_snapshot_height'], 215)
+            self.assertEqual(receipt['restored_height'], 221)
+            self.assertTrue(receipt['native_strict_checkpoint_verified'])
+            self.assertNotIn('native_authenticated_kura_replay_verified', receipt)
+            self.assertEqual(receipt['invocation_id'], started['systemd']['InvocationID'])
+            self.assertEqual(len(receipt['events']), 4)
+
+            def retained(row, expected=started['systemd']['InvocationID']):
+                return guest.require_retained_restore_proof(
+                    row, checkpoint, source='e' * 40, network=guest.NETWORK,
+                    expected_invocation=expected)
+
+            self.assertTrue(retained(receipt))
+            for missing in ('checkpoint_height', 'kura_tip', 'proof_kind'):
+                removed = checkpoint.pop(missing)
+                try:
+                    with self.subTest(missing=missing), self.assertRaises(RuntimeError):
+                        retained(receipt)
+                finally:
+                    checkpoint[missing] = removed
+            with self.assertRaises(RuntimeError):
+                retained(receipt, 'f' * 32)
+            incomplete = {k: v for k, v in receipt.items() if k not in ('strict_snapshot_height', 'invocation_id')}
+            with self.assertRaises(RuntimeError):
+                retained(incomplete)
+            with self.assertRaises(RuntimeError):
+                retained(incomplete | {'events': []})
+            with self.assertRaises(RuntimeError):
+                retained(receipt | {'events': receipt['events'][:-1] + [receipt['events'][-1] | {'invocation_id': 'a' * 32}]})
+            for change in ({'strict_snapshot_height': 221}, {'restored_height': 228},
+                           {'invocation_id': 'a' * 32}, {'events': receipt['events'][:-1]}):
+                with self.subTest(change=change), self.assertRaises(RuntimeError):
+                    retained(receipt | change)
+            for change in ({'proof_kind': 'native_strict_restore'}, {'cohort_stopped': False},
+                           {'proof_invocation_id': None}, {'invocation_id': None},
+                           {'checkpoint_height': 220}, {'invocation_id': 'b' * 32}, {'role': guest.ROLES[1]}):
+                with self.subTest(change=change), self.assertRaises(RuntimeError):
+                    verify(events, checkpoint | change)
+            for i in range(4):
+                with self.subTest(missing=i), self.assertRaises(RuntimeError):
+                    verify(events[:i] + events[i + 1:])
+                with self.subTest(duplicate=i), self.assertRaises(RuntimeError):
+                    verify(events + [events[i]])
+                with self.subTest(mixed=i), self.assertRaisesRegex(RuntimeError, 'invocation'):
+                    verify(events[:i] + [events[i] | {'_SYSTEMD_INVOCATION_ID': 'a' * 32}] + events[i + 1:])
+            for i, message in [(0, messages[0].replace('221', '220')),
+                               (1, messages[1].replace('215', '216')),
+                               (2, messages[2].replace('215', '214')),
+                               (2, messages[2].replace('221', '220')),
+                               (3, messages[3].replace('221', '228')),
+                               (3, messages[3] + ' height=221')]:
+                with self.subTest(message=message), self.assertRaises(RuntimeError):
+                    verify(events[:i] + [events[i] | {'MESSAGE': message}] + events[i + 1:])
+            for invalid in ('145', '221', '222'):
+                with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                    verify([event | {'MESSAGE': event['MESSAGE'].replace('215', invalid)} for event in events])
+            with self.assertRaises(RuntimeError):
+                verify(events[:2] + [events[2] | {'__REALTIME_TIMESTAMP': '109'}, events[3]])
+            for message in ['Kura retains the configured-primary replay floor; rebuilding state from blocks',
+                            'Snapshot restore is disabled', 'emergency Fast',
+                            'Replaying authenticated complete Kura prefix start_height=215']:
+                with self.subTest(message=message), self.assertRaises(RuntimeError):
+                    verify(events + [events[-1] | {'MESSAGE': message}])
+            with self.assertRaisesRegex(RuntimeError, 'not restored'):
+                verify(events, observation=started | {'public': {'height': 220}})
+            read.return_value = 'f' * 64
+            with self.assertRaisesRegex(RuntimeError, 'prefix hash changed'):
+                verify(events)
+
     def test_current_invocation_strict_restore_authenticates_a_newer_selected_generation(self):
         observation = {'role': guest.ROLES[0], 'systemd': {'InvocationID': 'f' * 32},
                        'public': {'height': 221}}
@@ -894,8 +995,11 @@ class CoordinatorTests(unittest.TestCase):
                                        'retained_native_snapshot_verified': True,
                                        'commit': guest.OLD, 'network_id': guest.NETWORK},
                        'after.json': [{'role': role, 'public': {'commit': guest.OLD, 'network_id': guest.NETWORK}} for role in guest.ROLES],
-                       'checkpoint-stopped.json': [{'role': role} for role in guest.ROLES],
-                       'checkpoint-restored.json': [{'role': role, 'native_strict_checkpoint_verified': True} for role in guest.ROLES]}
+                       'checkpoint-stopped.json': [
+                           {'role': role, 'proof_kind': 'native_strict_restore',
+                            'checkpoint_height': 199, 'kura_tip': {'height': 200, 'hash': 'c' * 64}}
+                           for role in guest.ROLES],
+                       'checkpoint-restored.json': [{'role': role, 'native_strict_checkpoint_verified': True, 'restored_height': 199} for role in guest.ROLES]}
             for name, value in records.items():
                 (prior / name).write_text(json.dumps(value))
             before_bytes = {p.name: p.read_bytes() for p in prior.iterdir()}
@@ -935,8 +1039,11 @@ class CoordinatorTests(unittest.TestCase):
                 baseline.mkdir()
                 baseline_records = {
                     'intent.json': prior, 'after.json': records['before.json'],
-                    'checkpoint-stopped.json': [{'role': role} for role in guest.ROLES],
-                    'checkpoint-restored.json': [{'role': role, 'native_strict_checkpoint_verified': True}
+                    'checkpoint-stopped.json': [
+                           {'role': role, 'proof_kind': 'native_strict_restore',
+                            'checkpoint_height': 199, 'kura_tip': {'height': 200, 'hash': 'c' * 64}}
+                           for role in guest.ROLES],
+                    'checkpoint-restored.json': [{'role': role, 'native_strict_checkpoint_verified': True, 'restored_height': 199}
                                                  for role in guest.ROLES],
                     'result.json': {'schema': 'taira.daemon-update.result.v1',
                                     'runtime_update_complete': True, 'state_preserved': True,
@@ -2233,7 +2340,7 @@ class FailedStartChainTests(unittest.TestCase):
         baseline.mkdir()
         records = {'intent.json': prior, 'after.json': first['before.json'],
             'checkpoint-stopped.json': first['checkpoint-stopped.json'],
-            'checkpoint-restored.json': [{'role': role, 'native_strict_checkpoint_verified': True}
+            'checkpoint-restored.json': [{'role': role, 'native_strict_checkpoint_verified': True, 'restored_height': 199}
                 for role in deployment()['roles']],
             'result.json': {'schema': 'taira.daemon-update.result.v1',
                 'runtime_update_complete': True, 'state_preserved': True,
@@ -3252,6 +3359,23 @@ class NativeReplayTokenBoundaryTests(unittest.TestCase):
             {'time_us': 2, 'message': 'Kura retains the configured-primary replay floor; rebuilding state from blocks'},
             {'time_us': 3, 'message': 'Sumeragi rebuilt the state from genesis and Kura' + height_separator + 'height=146'},
         ]
+
+    def test_full_prefix_receipt_cannot_also_claim_a_strict_snapshot(self):
+        guest = fresh_guest()
+        tip = {'height': 146, 'hash': 'a' * 64}
+        stopped = {'role': 'seat', 'checkpoint_height': 145, 'kura_tip': tip}
+        receipt = dict(role='seat', native_strict_checkpoint_verified=False,
+                       native_authenticated_kura_replay_verified=True,
+                       proof_kind='native_authenticated_kura_replay', retained_kura_tip=tip,
+                       source_commit='b' * 40, network_id='network', restored_height=146,
+                       events=self.events())
+        def check(record):
+            return guest.require_retained_restore_proof(record, stopped, source='b' * 40,
+                                                       network='network', allow_authenticated_replay=True)
+        self.assertFalse(check(receipt))
+        for extra in ({'strict_snapshot_height': 145}, {'invocation_id': 'c' * 32}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, 'cannot claim'):
+                check(receipt | extra)
 
     def test_every_rust_unicode_whitespace_boundary_and_suffix_is_accepted(self):
         guest = fresh_guest()

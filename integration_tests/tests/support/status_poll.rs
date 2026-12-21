@@ -103,7 +103,7 @@ where
                     }) => {
                         if let Some(first) = first_transport_error {
                             let context = format!(
-                                "AMX status GET transport failed twice ({first:?}, {kind:?})"
+                                "diagnostic status GET transport failed twice ({first:?}, {kind:?})"
                             );
                             return Err(error.wrap_err(context));
                         }
@@ -493,6 +493,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn busy_then_lost_status_get_uses_only_the_fresh_height_within_one_deadline() {
+        for (retry_after, expected_wait) in [
+            (None, Duration::from_millis(200)),
+            (Some(Duration::from_millis(75)), Duration::from_millis(200)),
+            (Some(Duration::from_secs(2)), Duration::from_secs(2)),
+        ] {
+            let start = Instant::now();
+            let mut responses = [
+                Err(busy(StatusFailureReason::StateBusy, retry_after)),
+                Err(Error::Transport {
+                    operation: "diagnostic.status",
+                    kind: TransportErrorKind::Io(std::io::ErrorKind::ConnectionReset),
+                    details: "lost status connection".to_owned(),
+                }
+                .into()),
+                Ok(Status {
+                    blocks: 4,
+                    ..Status::default()
+                }),
+            ]
+            .into_iter();
+            let fresh = read_until(start + Duration::from_secs(3), || {
+                future::ready(responses.next().expect("no extra read"))
+            })
+            .await
+            .unwrap();
+            assert_eq!(fresh.blocks, 4);
+            assert_eq!(responses.len(), 0);
+            assert_eq!(Instant::now() - start, expected_wait + POLL_INTERVAL);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn status_poll_retry_after_exhausts_original_deadline_without_extra_dispatch() {
         let start = Instant::now();
         let reads = Cell::new(0);
@@ -594,7 +627,7 @@ mod tests {
             assert_eq!(reads.len(), 0);
             assert_eq!(
                 error.to_string(),
-                format!("AMX status GET transport failed twice ({kind:?}, {kind:?})")
+                format!("diagnostic status GET transport failed twice ({kind:?}, {kind:?})")
             );
             assert!(
                 matches!(error.downcast_ref::<Error>(), Some(Error::Transport { kind: actual, .. }) if *actual == kind)

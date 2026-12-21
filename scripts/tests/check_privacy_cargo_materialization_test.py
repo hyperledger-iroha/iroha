@@ -443,6 +443,36 @@ class CanonicalGraphWorkflowOrderTests(unittest.TestCase):
         self.check_workflow(self.workflow, errors)
         self.assertEqual(errors, [])
 
+    def test_swift_tool_lookup_failure_preserves_runner_environment(self):
+        name = "      - name: Bind the external privacy Swift Cargo envelope\n"
+        step = self.workflow.split(name, 1)[1]
+        commands = step.split("        run: |\n", 1)[1].split("      - name:", 1)[0]
+        probe = """
+        rustup() {
+            if [[ "$4" == "$MISSING_TOOL" ]]; then return 41; fi
+            printf '/tool path/bin/%s\\n' "$4"
+        }
+        """
+        with tempfile.TemporaryDirectory(prefix="swift runner ") as tmp:
+            runner = Path(tmp) / "runner environment"
+            for tool in ("rustc", "rustdoc"):
+                with self.subTest(tool=tool):
+                    runner.write_text("KEEP=original\n")
+                    result = subprocess.run(
+                        ["/bin/bash", "-euc", probe + commands],
+                        env={
+                            "PATH": os.defpath,
+                            "RUNNER_TEMP": tmp,
+                            "GITHUB_ENV": str(runner),
+                            "MISSING_TOOL": tool,
+                            "MOBILE_SDK_PYTHON_BINARY": sys.executable,
+                        },
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 41, result.stderr)
+                    self.assertEqual(runner.read_text(), "KEEP=original\n")
+
     def test_each_fresh_shell_rejects_graph_use_before_owner_import(self):
         checks = 0
         for step in re.split(r"(?m)(?=^      - )", self.workflow):

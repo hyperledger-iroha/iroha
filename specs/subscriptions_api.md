@@ -182,6 +182,24 @@ invocation limits still apply. An owner-declared native progress allowance
 expires with that registration. Renewals preserve the NFT binding and require
 ordinary transaction-driven blocks. The callback cannot renew the allowance.
 
+If the block limit excludes a due canonical one-shot, Core records the
+block timestamp in the registration's reserved `__billing_deferred_at_ms`
+metadata. That timestamp starts the next right-open interval. Each further
+capacity deferral advances this boundary without spending an attempt or
+changing the invoice, signed schedule or usage accumulator. Due retries
+retain priority. Deferred bills follow in order of first eligible time,
+then trigger ID. New matches follow in trigger ID order. A sustained stream
+of due retries can still delay payment.
+
+Only the frozen Time phase can move the boundary. An actual invocation,
+including a rejection or an output-limit failure, leaves no future match
+for the old date. Cancellation, replacement and renewal never transfer the
+boundary to another registration. Ordinary one-shots, periodic ticks,
+`PreCommit` actions and explicit trigger retry policies keep their own
+matching rules. Usage billing consumes the quantity accumulated at execution,
+including usage recorded while the bill waited. Check committed execution
+results and invoice history before preparing any manual replacement.
+
 The billing trigger runs a shared IVM bytecode contract with these steps:
 1. Load subscription NFT and plan metadata.
 2. Reject `paused/canceled/suspended` subscriptions; allow `active` and `past_due` billing retries.

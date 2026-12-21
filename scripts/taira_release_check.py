@@ -3555,11 +3555,16 @@ def native_test_output_confirmed_closed(path: Path) -> bool | None:
     executable = native_artifact_inspector_path()
     if not executable.is_file():
         return None
+    # On a loaded Darwin host, lsof can time out on its own stat(2) before
+    # it applies the pathname filter. Bound the entire inspection and give
+    # the internal lookup the same budget. An incomplete scan retains the file.
+    timeout = 120 if sys.platform == "darwin" else 5
+    stat_options = [f"-S{timeout}"] if sys.platform == "darwin" else []
     try:
         result = subprocess.run(
-            [str(executable), "-nP", "-F", "p", "--", str(path)],
+            [str(executable), "-nP", *stat_options, "-F", "p", "--", str(path)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=5, check=False,
+            timeout=timeout, check=False,
             env={"PATH": os.defpath, "LANG": "C", "LC_ALL": "C"},
         )
     except (OSError, subprocess.TimeoutExpired):

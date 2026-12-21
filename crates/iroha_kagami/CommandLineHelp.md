@@ -282,7 +282,7 @@ Generate a developer network bundle without starting validators
 * `-p`, `--peers <COUNT>` — Number of peers to generate (minimum four)
 
   Default value: `4`
-* `--validator-algorithm <VALIDATOR_ALGORITHM>` — Native Sumeragi suite. ML-DSA-65 selects a fixed permissioned committee and separate ML-DSA genesis and client keys
+* `--validator-algorithm <VALIDATOR_ALGORITHM>` — Native Sumeragi suite. ML-DSA-65 also selects separate ML-DSA genesis and client keys. NPoS still requires a threshold BLS beacon for epoch selection
 
   Default value: `bls_normal`
 
@@ -301,7 +301,7 @@ Generate a developer network bundle without starting validators
 * `--chain-discriminant <PREFIX>` — Account-address chain prefix written into genesis and client/peer configs
 * `--perf-profile <PROFILE>` — Sign the selected throughput profile into the generated developer genesis
 
-  Possible values: `10k-permissioned`, `10k-npos`, `20k-transfers`
+  Possible values: `10k-permissioned`, `10k-npos`, `20k-transfers`, `20k-transfers-1s`
 
 * `--bind-host <HOST>` — Host to bind P2P and Torii listeners to (host/IP only, no port)
 
@@ -396,7 +396,7 @@ Sign genesis for `kagami node init` validators and write the files every node sh
 
 * `--validator <PUBLIC_KEY@HOST:PORT=POP_HEX>` — One genesis validator, exactly as `kagami node init` prints it on the validator's host.
 
-   Repeat once per validator. The roster must be an exact Sumeragi `3f + 1` committee (4, 7, 10, ...) of distinct keys, all bls_normal or all ml-dsa. Each must have a valid proof of possession and a distinct `HOST:PORT` that other validators dial. ML-DSA-65 requires the default permissioned mode. NPoS uses a BLS threshold beacon.
+   Repeat once per validator. The roster must be an exact Sumeragi `3f + 1` committee (4, 7, 10, ...) of distinct keys, all bls_normal or all ml-dsa. Each must have a valid proof of possession and a distinct `HOST:PORT` that other validators dial. NPoS uses threshold BLS randomness with either validator signature suite.
 * `--out-dir <DIR>` — Output directory, created owner-only; an existing directory must be empty
 * `--chain-id <CHAIN_ID>` — Canonical chain identifier; a fresh random UUID when omitted
 * `--chain-discriminant <PREFIX>` — Account-address chain prefix written into genesis and the shared configuration.

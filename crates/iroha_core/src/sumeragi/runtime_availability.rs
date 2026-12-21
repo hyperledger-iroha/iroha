@@ -4,6 +4,8 @@
 //! Historical lane incarnations are recovered from the original context archive and complete
 //! certified prefix, including after retirement removes them from the current World projection.
 
+#[cfg(test)]
+use super::certified_chain::CertifiedChain;
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
 use parking_lot::Mutex;
 use std::{io, num::NonZeroUsize, sync::Arc};
@@ -17,7 +19,7 @@ use iroha_sumeragi::types::{Hash32, HeightConfig};
 
 use super::{
     availability_schedule::AvailabilitySchedule,
-    certified_chain::{CertifiedChain, ChainReadError, committed_block},
+    certified_chain::{ChainReadError, authenticated_instance, committed_block},
     crypto::BlsCrypto,
     lanes::{
         incarnation_instance,
@@ -34,6 +36,7 @@ use crate::{
 
 pub mod history;
 mod selection;
+mod taira;
 use history::HistoryScan;
 
 fn invalid(error: impl std::fmt::Display) -> io::Error {
@@ -83,35 +86,13 @@ impl NativeGlobalAvailability {
     ) -> Result<Self, Attempt<io::Error>> {
         let expected = {
             let view = state.try_view_once().map_err(state_view_error)?;
-            if let Some(origin) = view.kura().taira_origin() {
-                if view.network_id() != &origin.initial_epoch().network_id
-                    || view.chain_id().as_ref()
-                        != iroha_data_model::sumeragi_finality::pq::TAIRA_CHAIN_ID_V1
-                    || view.native_execution_tip().is_none_or(|tip| {
-                        tip.root_scope()
-                            != iroha_data_model::block::consensus::SumeragiRootScope::Global
-                            || view
-                                .kura()
-                                .upgrade_checkpoint()
-                                .is_none_or(|cut| tip.height() <= cut.height)
-                    })
-                {
-                    return Err(
-                        invalid("Taira availability requires the adopted native tip").into(),
-                    );
+            authenticated_instance(&view).map_err(|error| {
+                if cfg!(all(test, sumeragi_core_mutation = "HC47")) {
+                    invalid(error).into()
+                } else {
+                    error.map_rejection(invalid)
                 }
-                origin.instance()
-            } else {
-                CertifiedChain::new(&view)
-                    .map_err(|error| {
-                        if cfg!(all(test, sumeragi_core_mutation = "HC47")) {
-                            invalid(error).into()
-                        } else {
-                            error.map_rejection(invalid)
-                        }
-                    })?
-                    .instance()
-            }
+            })?
         };
         if expected != instance {
             return Err(invalid("global availability instance differs from State").into());
@@ -143,6 +124,25 @@ impl NativeGlobalAvailability {
             return Err(
                 invalid("native execution tip differs from captured State publication").into(),
             );
+        }
+        if view.kura().has_taira_archive() {
+            let archived = view
+                .kura()
+                .taira_archived_parent()
+                .ok_or_else(|| invalid("Taira has no audited availability predecessor"))?;
+            if height <= archived.height() {
+                return Err(
+                    invalid("archived Taira decisions have no current body authority").into(),
+                );
+            }
+            if height.checked_sub(1) == Some(archived.height()) {
+                if authenticated_instance(&view).map_err(|e| e.map_rejection(invalid))?
+                    != self.instance
+                {
+                    return Err(invalid("archived Taira availability instance differs").into());
+                }
+                return taira::first_schedule(archived, height).map(Some);
+            }
         }
         if view.kura().checkpoint_prefix_height() == height.checked_sub(1) {
             let sealed = super::certified_chain::portable_checkpoint_for_state(&view)
@@ -259,6 +259,39 @@ impl AvailabilitySchedule for NativeGlobalAvailability {
         first: u64,
         last: u64,
     ) -> Result<Option<Vec<iroha_sumeragi::message::BlockHeader>>, Attempt<io::Error>> {
+        if self.state.kura().has_taira_archive() {
+            let view = self.state.try_view_once().map_err(state_view_error)?;
+            if view.kura().native_consensus_gate().is_closed()
+                || authenticated_instance(&view).map_err(|error| error.map_rejection(invalid))?
+                    != self.instance
+            {
+                return Err(
+                    invalid("Taira startup is closed or belongs to another instance").into(),
+                );
+            }
+            let archived = view
+                .kura()
+                .taira_archived_parent()
+                .ok_or_else(|| invalid("Taira has no audited startup predecessor"))?;
+            let budget = view.execution_budget();
+            let hashes = view.block_hashes();
+            return budget.with_deferred_refund_notifications(|_| {
+                taira::startup_window(archived, self.instance, first, last, |height| {
+                    let slot = usize::try_from(height - 1).map_err(invalid)?;
+                    let proof = view
+                        .kura()
+                        .staged_taira_proof(height, &budget)
+                        .map_err(|error| error.map_rejection(invalid))?;
+                    if hashes.get(slot) != Some(&proof.block_header.hash()) {
+                        return Err(
+                            invalid("Taira startup slot differs from published State").into()
+                        );
+                    }
+                    Ok(proof)
+                })
+                .map(Some)
+            });
+        }
         let Some(floor) = self.state.kura().checkpoint_prefix_height() else {
             return Ok(None);
         };

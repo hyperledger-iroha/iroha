@@ -848,6 +848,14 @@
           "role": "test"
         },
         {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark/mask_inventory.rs",
+          "role": "source"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/quotient_mask_audit.rs",
+          "role": "source"
+        },
+        {
           "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ace_stark.rs",
           "role": "source"
         },
@@ -1657,6 +1665,14 @@
           {
             "path": "crates/iroha_core/src/smartcontracts/isi/game_resources.rs",
             "role": "source"
+          },
+          {
+            "path": "crates/iroha_core/src/state/game_session_fixture.rs",
+            "role": "source"
+          },
+          {
+            "path": "crates/iroha_core/src/state/keyed_state/game_session_retention/tests.rs",
+            "role": "test"
           },
           {
             "path": "crates/iroha_core/tests/isi_findings.rs",
@@ -2674,6 +2690,10 @@
           },
           {
             "path": "crates/iroha_core/src/private_settlement/committee.rs",
+            "role": "source"
+          },
+          {
+            "path": "crates/iroha_core/src/private_settlement/global_state/registration_fixture.rs",
             "role": "source"
           },
           {

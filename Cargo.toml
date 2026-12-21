@@ -94,6 +94,7 @@ iroha_i18n = { path = "crates/iroha_i18n" }
 # Canonical JSON and governance model identities are unconditional.
 # Crates request HTTP, crypto implementations and transparent APIs locally.
 iroha_data_model = { path = "crates/iroha_data_model", default-features = false }
+iroha_mobile_payment = { path = "crates/iroha_mobile_payment" }
 iroha_model_base = { path = "crates/iroha_model_base", default-features = false }
 iroha_js_codec = { path = "crates/iroha_js_codec", default-features = false }
 iroha_service_model = { path = "crates/iroha_service_model" }

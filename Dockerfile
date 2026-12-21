@@ -67,6 +67,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         cargo_target_profile_dir="${PROFILE}"; \
         if [ "${PROFILE}" = "dev" ] || [ "${PROFILE}" = "test" ]; then \
             cargo_target_profile_dir="debug"; \
+        elif [ "${PROFILE}" = "bench" ]; then \
+            cargo_target_profile_dir="release"; \
         fi; \
         set -- cargo ${CARGOFLAGS} build --locked --profile "${PROFILE}" --features "${FEATURES}"; \
         for bin in ${build_bins}; do \

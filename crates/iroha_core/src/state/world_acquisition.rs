@@ -486,6 +486,7 @@ macro_rules! build_world_block_from_fields {
             initialization.finish();
         });
         Ok(WorldBlock {
+            quantity_scratch: Default::default(),
             uid_binding_run: None,
             policy_decode_controls: None,
             publication: block_field::AggregatePublication::Executing,

@@ -2066,7 +2066,9 @@ def test_workflow_parser_tracks_continued_package_feature_build() -> None:
 
 @pytest.mark.parametrize("relative,export", (
     (Path(".github/workflows/sorafs-orchestrator-sdk.yml"),
-     'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen" >> "$GITHUB_ENV"'),
+     'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen"\n'
+     '            echo "SORAFS_MOBILE_NATIVE_MANIFEST=$manifest"\n'
+     '          } >> "$GITHUB_ENV"'),
     (Path(".github/workflows/mobile_sdk_artifacts.yml"),
      'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$fixture_generator" >> "$GITHUB_ENV"'),
 ))

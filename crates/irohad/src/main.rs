@@ -917,6 +917,20 @@ pub struct StartupArgs {
     /// snapshot directory or the tiered-state directory, and never opens runtime-only secrets.
     #[arg(long, conflicts_with_all = ["check_config", "check_storage", "managed_listeners"])]
     pub check_replay: bool,
+    /// Export the restored Taira replay index and original Kura frames into a new
+    /// private directory after a matched offline replay from the migration snapshot.
+    #[arg(
+        long,
+        value_name = "NEW_DIRECTORY",
+        requires = "check_replay",
+        conflicts_with_all = [
+            "export_runtime_checkpoint", "receive_runtime_checkpoint_from",
+            "recover_stock_row", "rehearse_sorafs_repair", "rehearse_taira_activation",
+            "rehearse_taira_keyed_state", "runtime_addition_review_request",
+            "world_payout_export_request", "ironwood_context_export_request",
+        ]
+    )]
+    pub export_taira_history: Option<PathBuf>,
     /// Restore the exact retained checkpoint at HEIGHT and reproduce the stopped store's
     /// certified suffix before signing one startup-floor statement as Norito JSON.
     ///
@@ -1046,7 +1060,8 @@ pub struct StartupArgs {
     /// once after any restore or clone of an image that contains the records, any copy of record
     /// files, or any doubt. It is a node-local safety action, not a protocol toggle, and always
     /// safe; restore at most `f` validators of a committee at a time.
-    // TODO: Taira validator launcher token for --sumeragi-storage-restored.
+    /// The Taira launcher requests this while the restored record store contains
+    /// its operator marker. Native quarantine moves the marker with the records.
     #[arg(long, conflicts_with_all = [
         "sumeragi_assert_fresh_key", "check_config", "check_storage", "check_replay",
         "attest_runtime_floor", "receive_runtime_checkpoint_from"
@@ -8856,7 +8871,13 @@ fn run_main_with_config_guard(
         if args.startup.rehearse_taira_keyed_state {
             return replay_check::run_check_keyed_state_rehearsal(&config);
         }
-        return replay_check::run_check_replay(&config, pq_runtime.is_some(), build);
+        return replay_check::run_check_replay(
+            &config,
+            pq_runtime.is_some(),
+            build,
+            args.startup.export_taira_history.as_deref(),
+            args.config.as_deref(),
+        );
     }
     if args.startup.check_config {
         let validated_genesis = validate_config_and_genesis_for_check(
@@ -11972,6 +11993,31 @@ mod tests {
             );
         }
         #[test]
+        fn taira_history_export_requires_exclusive_offline_replay() {
+            let mut args = vec!["iroha3d", "--export-taira-history", "/private/readback"];
+            assert!(Args::try_parse_from(&args).is_err());
+            args.push("--check-replay");
+            let parsed = Args::try_parse_from(&args).unwrap();
+            assert_eq!(
+                parsed.startup.export_taira_history,
+                Some(PathBuf::from("/private/readback"))
+            );
+            for extra in [
+                vec!["--check-storage"],
+                vec!["--rehearse-taira-keyed-state"],
+                vec![
+                    "--export-runtime-checkpoint",
+                    "2",
+                    "--runtime-checkpoint-output",
+                    "/private/out",
+                ],
+            ] {
+                let error = Args::try_parse_from(args.iter().copied().chain(extra)).unwrap_err();
+                assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+            }
+        }
+
+        #[test]
         fn runtime_checkpoint_export_requires_replay_and_fresh_output_argument() {
             let valid = [
                 "iroha3d",
@@ -13694,6 +13740,7 @@ mod tests {
                     check_storage: false,
                     check_replay: false,
                     attest_runtime_floor: None,
+                    export_taira_history: None,
                     export_runtime_checkpoint: None,
                     receive_runtime_checkpoint_from: None,
                     runtime_checkpoint_api_token_file: None,
@@ -13797,6 +13844,7 @@ mod tests {
                     check_storage: false,
                     check_replay: false,
                     attest_runtime_floor: None,
+                    export_taira_history: None,
                     export_runtime_checkpoint: None,
                     receive_runtime_checkpoint_from: None,
                     runtime_checkpoint_api_token_file: None,

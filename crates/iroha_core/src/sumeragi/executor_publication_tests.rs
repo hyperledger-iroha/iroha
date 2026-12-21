@@ -1263,6 +1263,7 @@ fn kura_index_tree_witness_is_bound_to_one_prepared_allocation_and_codec_scope()
         let witness = |block| PreparedIndexWitness {
             block,
             prepared: prepared_wire,
+            checked: None,
             proposal: None,
         };
         let independent = SharedSignedBlock::reserve(&worker.state.ivm_execution_budget())
@@ -1273,6 +1274,7 @@ fn kura_index_tree_witness_is_bound_to_one_prepared_allocation_and_codec_scope()
             block.encode_wire().unwrap()
         );
         assert!(witness(block).covers(block));
+        assert!(!witness(block).covers_structure(block));
         assert!(!witness(block).covers(&independent));
         assert!(!witness(&independent).covers(&independent));
         {

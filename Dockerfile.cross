@@ -88,20 +88,29 @@ RUN --mount=type=cache,target=/root/.cargo/git/db \
     --bins
 
 RUN --mount=type=cache,target=/app/target <<EOF
-  set -ex
+  set -eu
   test ! -e /app/bins && test ! -L /app/bins || exit 1
   mkdir -p ./bins
   target_triple="$(xx-cargo --print-target-triple)"
+  # Cargo shares the output directories of its built-in profiles.
+  case "${PROFILE}" in
+    dev|test) cargo_target_profile_dir=debug ;;
+    bench) cargo_target_profile_dir=release ;;
+    *) cargo_target_profile_dir="${PROFILE}" ;;
+  esac
   bins="${BINARIES}"
   if [ -z "${bins}" ]; then
-    bins="$(cargo metadata --no-deps --format-version 1 \
-      | jq -r 'if .workspace_metadata and .workspace_metadata.docker_bins then .workspace_metadata.docker_bins[] else empty end')"
+    metadata="$(cargo metadata --locked --no-deps --format-version 1)"
+    bins="$(printf '%s\n' "$metadata" | jq -er '.metadata.docker_bins | arrays | select(length > 0 and (map(type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_-]*\\z")) | all)) | .[]')"
   fi
-  if [ -z "${bins}" ]; then
-    bins="iroha iroha3d sorafs_governance_dag kagami attachment_sanitizer"
-  fi
-  for bin in ${bins}; do
-    bin_path="./target/${target_triple}/${PROFILE}/${bin}"
+  set -f
+  # Split the validated name list with globbing disabled.
+  # shellcheck disable=SC2086
+  set -- ${bins}
+  test "$#" -gt 0
+  for bin do
+    case "$bin" in ""|-*|*[!A-Za-z0-9_-]*) echo "Invalid binary name" >&2; exit 1 ;; esac
+    bin_path="./target/${target_triple}/${cargo_target_profile_dir}/${bin}"
     xx-verify "${bin_path}"
     mv "${bin_path}" ./bins/
   done

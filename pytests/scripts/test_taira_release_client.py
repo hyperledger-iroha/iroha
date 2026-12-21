@@ -143,7 +143,9 @@ class ClientBuildTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE((self.output / "result.json").stat().st_mode), 0o400)
         self.assertEqual(release.read_record(self.output / "result.json"), result)
         self.assertEqual(tuple(name for name, _ in release.BINARIES),
-                         ("iroha3d_taira", "iroha", "sorafs-node", "kagami"))
+                         ("iroha3d_taira", "iroha", "sorafs-node", "kagami", "attachment_sanitizer",
+                          "iroha-taira-connect", "taira_bootle_lantern_broker", "sorafs_governance_dag",
+                          "sorafs_external_software_signer"))
 
     def test_foreign_or_test_harness_emission_never_publishes_success(self):
         for field in ("manifest_path", "executable", "profile"):

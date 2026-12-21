@@ -56,7 +56,7 @@ class ValidatorUnitTests(unittest.TestCase):
                 path.write_bytes(os.urandom(size))
                 path.chmod(0o600)
             before = {path: path.read_bytes() for path in (key, credential)}
-            code = UNIT.launcher(UNIT.ROLES[0], str(key), str(credential))
+            code = UNIT.launcher(UNIT.ROLES[0], str(key), str(credential), state_root=str(root))
             # Run descriptor manipulation in a child. Intercept only the final
             # exec: the generated custody code does the real opens and copies.
             child = """

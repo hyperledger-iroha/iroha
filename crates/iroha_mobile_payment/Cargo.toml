@@ -1,0 +1,27 @@
+[package]
+name = "iroha_mobile_payment"
+description = "Bounded native payment sessions, receipt custody and recovery for mobile adapters"
+publish = false
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+iroha = { workspace = true }
+iroha_allocation = { workspace = true }
+iroha_crypto = { workspace = true }
+iroha_data_model = { workspace = true, features = ["application-model"] }
+iroha_model_base = { workspace = true }
+norito = { workspace = true, features = ["node-codec"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
+
+[dev-dependencies]
+hex = "0.4"
+iroha_data_model = { workspace = true, features = ["test-fixtures", "transparent_api"] }
+iroha_primitives = { workspace = true }
+tempfile = { workspace = true }

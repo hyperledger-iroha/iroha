@@ -128,8 +128,22 @@ impl Lookup {
         receipt: &VerifiedNativeExecutionCarrier,
         selector: &mut LaneSelection,
     ) -> io::Result<bool> {
-        let height = receipt.block().header().height().get();
-        let lanes = receipt.lanes();
+        self.observe_parts(
+            receipt.block().header().height().get(),
+            receipt.lanes(),
+            receipt.block().lane_merge(),
+            selector,
+        )
+    }
+
+    // Only the original prefix readers supply the certified state and executed merge.
+    pub(super) fn observe_parts(
+        &mut self,
+        height: u64,
+        lanes: &SumeragiLaneState,
+        section: Option<&SumeragiLaneMergeSection>,
+        selector: &mut LaneSelection,
+    ) -> io::Result<bool> {
         if self.selected.is_none() {
             let Some(record) = lanes.lanes.iter().find(|record| {
                 record.created_at == height
@@ -152,7 +166,7 @@ impl Lookup {
         self.selected
             .as_mut()
             .expect("original creation")
-            .observe(height, lanes, receipt.block().lane_merge())
+            .observe(height, lanes, section)
             .map_err(invalid)?;
         selector.observe(height, lanes)
     }

@@ -331,7 +331,11 @@ bytes in lowercase hexadecimal. A refused C call clears both output fields.
 ## Native payments
 
 The C `connect_norito_native_payment_*_v1` functions and Kotlin/JVM
-`NativePaymentNative` methods use the Rust SDK's native payment workflow.
+`NativePaymentNative` methods share the [mobile payment owner](../iroha_mobile_payment/src/lib.rs).
+It holds signing sessions, receipts, journals and the asynchronous runtime.
+Both adapters use the same bounded inputs and handle registry. The distributed
+library includes the Rust SDK through this owner. Neither adapter has direct
+access to a client, signing session or general Torii routes.
 Open a session with independently pinned signed genesis, explicit account and
 network settings, a journal directory and a finality directory. Supply the
 software signing key, optional API token and a separate 32-byte finality key

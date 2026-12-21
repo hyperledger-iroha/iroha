@@ -8,7 +8,7 @@
   "governance_permission": "CanEnactGovernance",
   "privacy_catalog": {
     "matrix_version": 1,
-    "matrix_file_sha256": "a1f81474a4f8a70e218fe5dbd181d886f813004d0a88ce65d75c3f744a6c23e3",
+    "matrix_file_sha256": "fa0a723845aa49a19a31ff403fe5f888780ab78c10ee5dfb5eb3fe1b36feac1d",
     "registry_sha256": "7730a8f3d6b59735fd4f2dd7c611f4e5123e13e3fdc540686d92ffd2ab5cdfb5",
     "protocols": [
       {
@@ -107,6 +107,6 @@
     "controller_observation_required": true,
     "mode": "ordered-restart-canary-convergence",
     "rollout_plan_path": "configs/soranexus/taira/privacy_rollout_plan_v1.json",
-    "rollout_plan_sha256": "8570a7c789620db43d2c9631c4e40c19a37127f0e03d13b0be3e2e01e9245008"
+    "rollout_plan_sha256": "20eef4aaaa37e1b7c747ff6cec8fc8303b5130dd9c69bd9ae1adcddcd455747a"
   }
 }

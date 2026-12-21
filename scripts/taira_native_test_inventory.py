@@ -440,6 +440,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'one_shot_admitted_push_admits_both_slots_before_a_refusal_can_release_itself',
         'one_shot_admitted_push_funds_no_owner_that_could_release_its_own_wait',
         'a_fresh_reader_resumes_from_the_shared_prefix_its_own_view_still_holds',
+        'shared_prefix_test_owns_cache_order_for_the_entire_opt_in',
         'historical_rereads_keep_their_verified_predecessor_and_reject_a_different_cut',
         'signer_source_capture_preserves_the_next_readers_decoder_budget',
     )),
@@ -529,6 +530,7 @@ NATIVE_CORE_TEST_OWNERS = (
     ('native beacon custody', 'sumeragi/epoch_beacon/producer.rs', 'sumeragi/epoch_beacon/producer/tests.rs', 'tests', 'sumeragi::epoch_beacon::producer::tests', (
         'all_seats_drive_real_shares_once_and_followers_use_only_transported_pulse',
         'wrong_source_sender_and_proof_never_change_the_owned_round',
+        'every_partial_requires_the_exact_sender_in_the_original_epoch',
         'explicitly_anchored_no_demand_needs_neither_session_nor_fake_observer_key',
         'refusal_classification_keeps_remote_faults_out_of_local_recovery',
         'native_invalid_local_share_is_never_retained_or_counted',

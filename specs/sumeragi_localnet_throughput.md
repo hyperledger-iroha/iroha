@@ -67,6 +67,15 @@ the current cap in less than the hint. Recovery is bounded by the latest
 batch and by the rate obtained by charging its entire duration to the
 old cap. A longer rotation permits no extra probe on this evidence.
 
+After at least 16 positive-duration calls, a follower may have served
+twice its stale proposal limit throughout the last eight calls. In the
+larger-miss case it may confirm that doubling when every earlier call
+finished below the hint, the last eight averaged below the hint, at least
+one of those eight took less than three quarters of the hint and both
+latest calls finished below it. Demand, competing work, aggregate pressure
+and each missed rate still constrain the result. None of this evidence
+can be reused on the next turn.
+
 A rotating leader can repeatedly see two affordable executions at its own
 cap followed by a larger miss. If the second largest affordable size equals
 the learned cap and the rotation has spare time, two positive-duration
@@ -421,14 +430,24 @@ A successful frozen slot carries a borrow of the exact admitted entrypoint.
 The block owns the source and its validation clock throughout execution.
 This avoids reserving an owned transaction variant and six queue caches
 per input. The serial owner takes each verdict once and checks the input
-against its authenticated projection before executing it. Genesis still
-requires its own authority, time and signature validation.
+against its authenticated projection before executing it. Only genesis
+reserves a separate vector of authenticated capabilities. Each capability
+retains its original input ordinal, authority checks and signature validation.
+The executor checks that the vector covers the entire genesis input set
+and is absent from every successor before freezing execution order.
 
 The caller visits the slots in source order. It checks the original physical
 route first and propagates a local refusal before the creation-time and fraud
 checks at that position. It installs routes and freezes reveal and quarantine
 order only under the same checks as serial admission. No worker can authorize
 a balance change, produce an output or commit a failed admission.
+
+The producer reserves room for every possible output and a completion bit
+for every Network input before execution. Consecutive results append directly
+to their reserved positions. A reveal that runs ahead of an earlier input
+leaves private placeholders in the skipped positions until their own inputs
+resolve. Every invocation still owns its exact bounded terminal before any
+business effects. No unresolved position may enter Pipeline, Time or sealing.
 
 ## Transfer digest work
 
@@ -450,6 +469,13 @@ use one run. State applies balances, fees and triggers in the original order. Ex
 compare the complete packed preimage before using the prepared digest. A miss
 takes the ordinary CPU path. Sealing also compares the supplied digest against
 the computed value and rejects a mismatch.
+
+For a recurring payer the charged account row can retain one compact Norito
+prefix up to the call hash, including the partial last word. Reuse requires
+the same source, destination, asset definition, unsigned 64-bit mantissa and
+scale. Each use appends the actual call hash and delimiter. The original
+packer handles other layouts, metered or nested calls and different fields.
+The prefix contains no balance, authorization, transaction result or receipt.
 
 Preparation covers up to 32,768 eligible inputs within a separate 16 MiB
 process-wide scratch pool. A plan requests at most the available number of
@@ -781,6 +807,18 @@ patch lengths and checksum in the reserved destination. A size mismatch,
 merged suffix or active codec budget uses the ordinary writer. This
 preserves the original custody and availability checks.
 
+The output owner holds a single State transaction and its witness overlay.
+Refusal or unwind before application drops both. Proof preverification in
+an output child reads the block deduplication cache until its first edit.
+Only a prepared apply hands that private version to the block. Ordinary
+preverification outside the output owner retains its direct block scope.
+Each child borrows the frozen FASTPQ context, AXT snapshot, AXT counter
+projection and original header for the hash comparison. Replacing a local
+header still requires hashing that replacement. Counter writes remain in
+the World journal. Catalog preparation allocates a lifecycle record only
+for a transaction staging a transition. Publication takes that prepared
+record without allocating.
+
 A State transaction borrows the block’s fixed fraud policy and transport
 settings, settlement engine and optional compliance engine. The child cannot
 replace these predecessor snapshots. It reads the block's pipeline, Nexus,
@@ -807,10 +845,16 @@ journal with its cleanup and rollback guards. An unopened child has no
 private touches. Applying it advances the checked parent counter exactly
 once, including after read-only accesses. The ten ordinary trigger stores
 use the same slots. They retain independent preimages, the existing lifecycle
-journal and reverse apply order. Prepaid maps and cells retain their
-existing reservation and rollback paths.
-After admission the output owner installs its State child in the rollback
-slot. Other callers can consume it by value without first filling a slot.
+journal and reverse apply order.
+
+A prepaid map still checks both writers and its original funding before
+opening a child. It advances both generations in the same order. It saves
+the root and buffer lengths on the first edit or before a nested checkpoint.
+An untouched rollback restores the original tags. An untouched apply
+retains the advances and counts one successful child without retiring
+empty tracking buffers. The first attempted edit installs the touch set
+and cleanup guard before admission can refuse it. Counter exhaustion
+poisons the parent even when both journals stayed unopened.
 Ordinary maps retain the first key for each ordered equivalence class.
 The first edit reserves three keys for the source, destination and fee
 balance. Up to four keys fit in a sorted buffer. Larger journals move these
@@ -831,6 +875,14 @@ them to the block in key order, keeps the first block preimage across
 siblings and advances the application counter once. A failed handoff
 prevents capture and publication of the parent. The separate FASTPQ
 quantity witness still consumes every individual permit in execution order.
+
+The World block lends each of these two journals its own empty vector.
+The loan spans a single exclusive transaction. Apply, discard and promotion
+drop or move every key and value before the next child receives the backing.
+No preimage, authorization or reservation can cross a sibling boundary in
+this scratch space. The State child also keeps one successful FASTPQ source
+inline. A distinct source or an error promotes the observations to the
+ordered accumulator. The block checks each surviving source at apply.
 
 Each worker can retain the canonical physical retail activation key for
 recent asset definitions. Each policy read still checks the live contract
@@ -1143,6 +1195,11 @@ acknowledged individually in partial batches, and authenticated successfully.
 The partial count includes each HTTP 202 matched to its signed hash by the client.
 Each stage uses its own observed clock. The report
 also includes steady TPS, p95 and unresolved offers by scheduled arrival window.
+Each completion window reports successful warmup and measured arrivals
+separately. Their sum is the original window count. Summing the measured
+counts and adding `steady_arrivals_committed_in_drain` gives
+`steady_arrivals_applied`. Use only `steady_arrivals_committed_per_window`
+to count measured traffic authenticated during the measurement period.
 After a failed run, each validator reports its final queue depth, retained bytes,
 configured limits and saturation flags when operator diagnostics are available.
 The p95 rank uses every steady arrival. It is unavailable if fewer than 95% of
@@ -1195,6 +1252,23 @@ measurement is used. The proposal retains
 the first two length-prefixed fields and the execution retains the first
 three. Norito emits each absent field and regenerates each header and
 checksum. Only the proposal hash includes the Sumeragi payload domain.
+
+In ordinary and prepared readers a compact sequence of at least 256
+plain signed transfers occupying at least 128 KiB can split its canonical
+comparison in two. One process-wide slot bounds the suffix worker. It
+compares every framed entry against the original bytes under the same
+registry. The owner writes the count and prefix in order and uses the
+original suffix only on an exact match. A prepared reader charges the
+suffix against its private counters at that position. On a miss the
+owner writes the typed suffix. Enclosing codec budgets retain the ordinary
+comparison. Neither the entry decoder nor the final frame check is skipped.
+
+When assembling a proposal, the funded parent verifier can use the State
+worker pool for independent BLS availability rows. The original committee
+keeps its admitted keys and scratch. Manifest verification precedes row
+work. Each window of up to 32 rows joins before its verdicts are consumed
+in index order. A nested Rayon job, a missing pool or a single worker
+leaves the work on the caller. ML-DSA verification stays sequential.
 
 For a large parent (at least 1 MiB), one process-wide worker may compute
 provisional identities during ordinary or prepared strict decoding. These
@@ -1250,7 +1324,12 @@ ownership. After independent strict decodes, ordinary and prepared readers
 can share the two hash projections for identical bytes and registry. Each
 decoded graph retains its own pool and decoder-mode requirements.
 The two height slots per store share a process-wide 64 MiB
-ceiling for these optional frame copies. A miss runs the original decoder.
+ceiling for these optional frame copies and their shared controls. An
+active reader can retain the charged image across slot replacement.
+After reserving the full availability destination it can reframe the
+checked signatures and payload there, provided the exact graph, registry,
+length and unmetered codec context still match. A miss uses the original
+proposal writer. The verifier still checks the signed manifest and rows.
 The measurements
 confer no certificate or ancestry authority. The reader checks both
 lengths and hashes at their original verification points. A missing or
@@ -1316,6 +1395,15 @@ growth in place. The hint only controls the initial capacity of the same
 canonical sink. All disk and wire checks use the resulting length.
 The borrow ends within this call and grants no publication authority.
 
+Kura's transaction index can use the successful append-time structure
+check on that same prepared allocation. This requires the original output
+tree witness, a successful whole-proposal comparison and unchanged codec
+scope from validation through index insertion. The index rechecks the
+allocation links after I/O. Without the structure check it validates the
+rows and proposal again, and without a tree witness it also recomputes
+the output tree. Reopen and independent store calls carry no such witness.
+The append, synchronization, retry and State publication order is unchanged.
+
 Under Kura's exclusive writer, an unstaged append can omit a post-flush
 resize only when metadata from the same open regular file reports the
 exact required data or index length. A stale tail, staged rewrite or
@@ -1337,6 +1425,12 @@ simple successful network rows under the original unmetered codec conditions.
 It repeats all structural, fee, proposal and policy checks. Public stores,
 startup, other graphs and other row shapes validate the full tree. No file
 write, sync, retry check or publication barrier depends on this optimization.
+
+The startup replay worker drops its request copies of the signed body and
+certificate before replying. A caller releasing its own copies can then
+reuse the original pool without waiting for another worker request. The
+exact completed replay receipt and any required retry custody stay with
+their existing owners.
 
 When reserving, opening or sealing the ordinary output plan, State validates the
 proposal header against its actual entrypoints and auxiliary payloads. It can
@@ -1360,6 +1454,15 @@ releases the lock and delivers pending notifications before retrying. Only a
 stable view can consume the submitted inputs. On success, rejection or unwind,
 reader notifications run after the lock is released.
 
+Within a single acquired view a batch can reuse the most recent lane
+eligibility and manifest authority checks. Each input must match the lane,
+data space and live immutable manifest registry owner. Changing the owner
+invalidates that projection even within a batch. Governance, privacy,
+proof and fee decisions still run per input. Local Torii batch dispatch
+consumes the handler’s typed outcome directly. A single authority charge
+can stage its bucket without copying the shard. It retains the original
+refill clock, pin, eviction and cancellation rules.
+
 Queue admission tracks live charges by payer or sponsor asset, budget window
 and spend lease. It checks each new charge against a fresh capacity quote.
 Ordinary fees use the sum for that resource. If a decimal sum can approach
@@ -1368,6 +1471,17 @@ the original holds in transaction-hash order. Releasing a hold retires its
 charges from all three indexes. Publishing a new state generation releases
 the exact certified fee holds under the admission fence. This prevents charging
 a newly visible debited balance for those same pending fees during archival.
+
+Checking cached Queue limits compares the fallback and every lane's effective
+limits against the committed catalog in lane ID order. The queue only needs
+to construct a replacement map when it installs a new projection.
+
+For one owner-signed asset transfer the router can select the universal
+coordinator directly when the exact definition has global balances and
+neither account needs a fallible alias or label lookup. An explicit AMX
+policy, a scoped codec, delegation or missing proof of global placement
+requires full resolution. Lane selection and physical policy checks still
+run against the current State.
 
 After genesis, ordered block execution can reuse decoded routing scope while the handshake
 metadata bytes match. The first read of new bytes and reads under an active

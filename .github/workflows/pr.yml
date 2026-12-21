@@ -1213,7 +1213,8 @@ jobs:
           readonly install_root="$runner_temp/promtool-$version"
           readonly promtool_bin="$install_root/promtool"
           if [[ ! -x "$promtool_bin" ]]; then
-            readonly download_dir="$(mktemp -d "$runner_temp/promtool-download.XXXXXX")"
+            download_dir="$(mktemp -d "$runner_temp/promtool-download.XXXXXX")"
+            readonly download_dir
             trap 'rm -rf -- "$download_dir"' EXIT
             readonly archive="$download_dir/prometheus-$version.linux-amd64.tar.gz"
             curl --fail --location --proto '=https' --tlsv1.2 \

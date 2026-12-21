@@ -188,10 +188,16 @@ fn original_canonical_account_matcher_preserves_decode_refusal_and_retry() {
 
     let (owner, _) = gen_account_in("canonical_routing_original");
     let encoded = owner.to_string();
-    // Plain I105 parsing returns inline ID bytes. Only the JSON reader of
-    // this same literal reserves decode scratch against the active quota.
-    let parsed = without_decode_allocation(|| AccountAddress::parse_encoded(&encoded, None));
-    assert_eq!(parsed.unwrap().to_account_id().unwrap(), owner);
+    // Both the plain address parser and the JSON reader charge conversion
+    // scratch. A scoped refusal must leave the routing decision open for retry.
+    let parse = || AccountAddress::parse_encoded(&encoded, None);
+    assert!(matches!(
+        without_decode_allocation(parse),
+        Err(AccountAddressError::DecodeResource(
+            norito::core::DecodeResourceError::TotalAllocationExceeded { limit: 0, .. }
+        ))
+    ));
+    assert_eq!(parse().unwrap().to_account_id().unwrap(), owner);
     let matches = || account_matches_literal_or_encoded(&encoded, &owner);
     let (refused, observed) = crate::test_allocations::refuse_one_layout_during(
         std::alloc::Layout::array::<u8>(65).unwrap(),
@@ -237,7 +243,7 @@ fn original_canonical_account_matcher_preserves_decode_refusal_and_retry() {
     let lanes = catalog_with_lanes(&[LaneId::SINGLE]);
     let route = || resolve_query_routing_decision(&policy, &lanes, &catalog, &owner, None);
     let expected = route().unwrap();
-    assert_eq!(without_decode_allocation(route).unwrap(), expected);
+    assert_route_deferred(&without_decode_allocation(route));
     assert_eq!(route().unwrap(), expected);
     for malformed in ["", "not-an-encoded-account", "0x00"] {
         assert_eq!(

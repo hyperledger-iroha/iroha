@@ -274,6 +274,19 @@ impl SuccessorContextPreparation {
             require_parent_link(parent.frame.committed(), original.tip)?;
             parent.complete = true;
         }
+        // The parent is current. The genesis of a commissioned archive is
+        // available only through the authenticated origin of this same Kura.
+        if let Some(context) = taira_context(state).map_err(source)? {
+            let identity = (context.instance, context.root_scope);
+            if self.genesis.is_some()
+                || self.genesis_authentication.is_some()
+                || self.authenticated.is_some_and(|prior| prior != identity)
+            {
+                return Err(source(ChainReadError::ForeignGenesis.into()));
+            }
+            self.authenticated = Some(identity);
+            return Ok(());
+        }
         // At the genesis successor, authenticate the signed body independently of its
         // execution receipt, but retain the identical raw frame and shared body allocation.
         let genesis = if height == GENESIS_HEIGHT {
@@ -411,7 +424,11 @@ impl SuccessorContextPreparation {
             .filter(|parent| parent.complete)
             .ok_or_else(|| unavailable(original.tip.height()))?;
         parent.carrier.recheck()?;
-        if original.tip.height() > GENESIS_HEIGHT {
+        if let Some(context) = taira_context(state).map_err(source)? {
+            if self.authenticated != Some((context.instance, context.root_scope)) {
+                return Err(source(ChainReadError::ForeignGenesis.into()));
+            }
+        } else if original.tip.height() > GENESIS_HEIGHT {
             self.genesis
                 .as_ref()
                 .ok_or_else(|| unavailable(GENESIS_HEIGHT))?

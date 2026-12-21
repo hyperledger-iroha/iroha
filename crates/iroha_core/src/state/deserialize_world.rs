@@ -10256,21 +10256,19 @@ fn validate_runtime_retirement_roots(state: &State) -> Result<(), MergeLedgerCom
         }
         let (root, height) = {
             let view = state.view();
-            let chain =
-                crate::sumeragi::certified_chain::CertifiedChain::new(&view).map_err(|error| {
-                    match error {
-                        crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
-                            invalid(error.to_string())
-                        }
-                        crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
-                            MergeLedgerCommitError::ExecutionDeferred(original)
-                        }
+            let (instance, scope) = crate::sumeragi::certified_chain::authenticated_root(&view)
+                .map_err(|error| match error {
+                    crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                        invalid(error.to_string())
+                    }
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                        MergeLedgerCommitError::ExecutionDeferred(original)
                     }
                 })?;
             let root = RuntimeRetirementRootV1 {
                 network: *view.network_id(),
-                scope: chain.root_scope(),
-                instance: chain.instance().0,
+                scope,
+                instance: instance.0,
             };
             let height =
                 u64::try_from(view.height()).map_err(|error| invalid(error.to_string()))?;

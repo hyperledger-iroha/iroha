@@ -39,13 +39,7 @@ fn lifecycle_failure_policy_captures_only_retained_retry_or_exhaustion() {
             })
             .unwrap()
             .unwrap();
-        let effects = policy
-            .transaction
-            .as_ref()
-            .unwrap()
-            .world
-            .triggers
-            .lifecycle_effects();
+        let effects = policy.transaction.world.triggers.lifecycle_effects();
         assert_eq!(effects.len(), 1);
         assert_eq!(effects[0].trigger_id.id, id);
         assert_eq!(
@@ -124,13 +118,7 @@ fn lifecycle_pipeline_quarantine_is_a_separate_disposable_policy_effect() {
         })
         .unwrap()
         .unwrap();
-    let effects = policy
-        .transaction
-        .as_ref()
-        .unwrap()
-        .world
-        .triggers
-        .lifecycle_effects();
+    let effects = policy.transaction.world.triggers.lifecycle_effects();
     assert_eq!(effects.len(), 1);
     assert_eq!(
         effects[0].origin,
@@ -152,8 +140,6 @@ fn lifecycle_pipeline_quarantine_is_a_separate_disposable_policy_effect() {
     assert_eq!(
         policy
             .transaction
-            .as_ref()
-            .unwrap()
             .world
             .triggers
             .pipeline_triggers()
@@ -203,8 +189,6 @@ fn time_policy_prepared_retry_is_disposable_and_legacy_apply_still_commits() {
         .unwrap();
     let retry = policy
         .transaction
-        .as_ref()
-        .unwrap()
         .world
         .triggers
         .time_triggers()
@@ -230,8 +214,6 @@ fn time_policy_reads_parent_retry_only_after_failed_body_overlay_is_dropped() {
         let mut body = OutputTransaction::new(&mut block).unwrap();
         assert!(
             body.transaction
-                .as_mut()
-                .unwrap()
                 .world
                 .triggers
                 .set_time_trigger_retry_state(
@@ -251,8 +233,6 @@ fn time_policy_reads_parent_retry_only_after_failed_body_overlay_is_dropped() {
         .unwrap();
     let retry = policy
         .transaction
-        .as_ref()
-        .unwrap()
         .world
         .triggers
         .time_triggers()
@@ -278,8 +258,6 @@ fn time_policy_exhaustion_drop_restores_action_and_apply_removes_it() {
     assert!(
         policy
             .transaction
-            .as_ref()
-            .unwrap()
             .world
             .triggers
             .time_triggers()
@@ -314,8 +292,6 @@ fn time_policy_no_policy_and_stale_original_do_not_prepare_mutations() {
     assert!(
         changed
             .transaction
-            .as_mut()
-            .unwrap()
             .world
             .triggers
             .set_time_trigger_retry_state(

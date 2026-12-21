@@ -1,5 +1,12 @@
 # Sumeragi Taira reset runbook
 
+**Scope** — A separately authorized fresh network only. The
+[account ID cutover](../account_id_commitment.md#92-owner-decision-and-taira)
+requires preserving commissioned Taira's signed genesis, NPoS elections,
+historical signatures and complete ledger. Do not reset that deployment or
+use a new genesis to recover it. Follow the
+[retained-ledger requirements](../../docs/source/taira_release.md#updating-an-initialized-testnet).
+
 Operator obligations of Sumeragi for a Taira reset: a fresh genesis with the current consensus
 parameters, the validators' consensus keys and their safety-record provenance
 (`specs/sumeragi.md` §7.4), key rotation (§7.4 **Keys**, §10.4) and governance-owned deployment
@@ -27,9 +34,7 @@ controller and payload separately. Public reset also binds the compiled CLI
 revision to the signed release. A new controller signature cannot bless a
 different release's CLI.
 
-For the [account ID cutover](../account_id_commitment.md#92-owner-decision-and-taira),
-preserve the incumbent history as evidence and use a fresh signed genesis.
-Check the live network identity before applying the authorization. Never
+Check the target network identity before applying the authorization. Never
 repeat a completed reset.
 
 ## 1. Deployment policy and optional fault diagnostics
@@ -272,11 +277,28 @@ active beacon provider nor admits an arbitrary configuration filename.
   R2, rule 5). The flag is safe to repeat: after a crash during the start, pass it again. It
   conflicts with `--sumeragi-assert-fresh-key`. Restore at most `f` validators of a committee at
   a time, because anchoring needs `2f + 1` replies from the others. An image taken before the
-  first boot also restores the first-boot token: remove it before the start (§5). The Taira
-  validator launcher cannot pass this flag yet (a `TODO` in `irohad`); until it can, stop the
-  unit and, as root, rename `/var/lib/taira/<role>/sumeragi-records` to an unused path outside
-  the managed role directory on the same filesystem. Keep `sumeragi-installation.log` in place.
-  Sync that filesystem (for example, `sync -f /var/lib/taira/<role>`) before starting the unit.
+  first boot also restores the first-boot token. Remove the restored token before starting (§5).
+- For a managed Taira validator, stop the unit and confirm that no other process holds the key.
+  Use the authenticated unit and script from the same release. Verify that the installed launcher
+  recognizes `sumeragi-storage-restored` before proceeding. Resolve any unfinished first-boot
+  publication while stopped. With the restored record directory in place, run as root on the
+  validator host, substituting its actual role.
+
+  ```sh
+  python3 scripts/taira_validator_unit.py --role taira-validator-1 --arm-storage-restored
+  ```
+
+  Confirm success before starting. The empty owner-only marker lives inside `sumeragi-records`.
+  The initial and beacon launchers pass `--sumeragi-storage-restored` until the daemon moves
+  that directory and marker together. A pre-quarantine crash retains the request. Leave the
+  installation log in place. If the record directory is already absent, verify the loss and
+  use the ordinary missing-record recovery below. Never assert freshness during recovery.
+- Verify quarantine, probe anchoring and resumed participation before recovering another node.
+  This maintenance procedure runs outside a public reset or rollback. Preserve the quarantined
+  directory as untrusted evidence. Perform a normal restart before a retained-ledger update.
+  Before another reset, archive the quarantine outside the managed role directory while
+  stopped and restart normally. The restore flag and quarantine
+  directories are outside the signed predecessor and reset admission rules in §5.
 - If the node halts with `SafetyRecordInconsistent` and logs the local fault
   `RecordContradicted`, it verified one of its own signatures that its record does not cover
   (SR46). Its storage was rolled back or the key signs on another machine. Stop every other

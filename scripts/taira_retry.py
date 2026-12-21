@@ -504,8 +504,8 @@ def validate_artifact_receipts(build, binary, source):
     return commit
 
 
-# Operator-supplied known_hosts bytes must match the signed OVH provisioning
-# pin in soramitsu/png2-deploy f560b66f9c4f4fbea98fa1bac53bd94e17757249.
+# Check the operator's known_hosts file digest and the OVH provisioning
+# fingerprint independently.
 OVH_HOST = "51.161.218.175"
 OVH_PORT = "2222"
 OVH_LOGIN = "ubuntu"

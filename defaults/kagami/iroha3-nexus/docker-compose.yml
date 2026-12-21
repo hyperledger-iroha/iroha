@@ -1,7 +1,9 @@
 # Intentionally non-deployable. Public Nexus has no repository-owned canonical
 # XOR asset-definition identity, so this checked-in template cannot be signed.
-# Regenerate the complete four-validator bundle with:
+# Regenerate the complete four-validator bundle outside the checkout.
 #
 # cargo xtask kagami-profiles --profile iroha3-nexus \
-#   --nexus-xor-asset-definition-id <BASE58>
+#   --nexus-xor-asset-definition-id <BASE58> \
+#   --xor-allocations-dir <DIR> --genesis-creation-time-ms <MILLISECONDS> \
+#   --out <PRIVATE_OUTPUT_DIR>
 services: {}

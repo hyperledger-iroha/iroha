@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,35 @@ SPEC.loader.exec_module(seal)
 
 
 class NoritoBridgeWorkspaceGraphTests(unittest.TestCase):
+    def test_only_payment_owner_brings_the_client_into_the_native_bridge(self) -> None:
+        # Use Cargo's resolved package names, including renamed and target-specific edges.
+        root = SCRIPT.resolve().parents[1]
+        metadata = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"],
+            cwd=root,
+        ))
+        edges = {
+            package["name"]: {
+                dependency["name"] for dependency in package["dependencies"]
+                if dependency["kind"] != "dev" and "path" in dependency
+            }
+            for package in metadata["packages"]
+        }
+        owner = "iroha_mobile_payment"
+        bridge = edges["connect_norito_bridge"]
+        self.assertIn(owner, bridge)
+        self.assertIn("iroha", edges[owner])
+        # Walk all other production and build edges, including any future indirect path.
+        pending = list(bridge - {owner})
+        seen = set()
+        while pending:
+            current = pending.pop()
+            if current not in seen:
+                seen.add(current)
+                pending.extend(edges.get(current, ()))
+        self.assertNotIn("iroha", seen)
+        self.assertNotIn(owner, seen)
+
     def test_tracked_cargo_lock_matches_the_external_graph_declaration(self) -> None:
         # Fixture graphs cannot detect a stale digest after a workspace dependency change.
         root = SCRIPT.resolve().parents[1]

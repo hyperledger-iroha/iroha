@@ -374,19 +374,41 @@ pub struct QueueLimits {
     per_lane: BTreeMap<LaneId, LaneSchedulingLimits>,
 }
 impl QueueLimits {
+    fn fallback_from_nexus(nexus: &Nexus) -> LaneSchedulingLimits {
+        LaneSchedulingLimits::new(
+            u64::from(nexus.fusion.exit_teu),
+            u64::from(nexus.da.rotation.window_slots.get()),
+        )
+    }
     /// Build limits using values from the runtime Nexus configuration.
     #[must_use]
     pub fn from_nexus(nexus: &Nexus) -> Self {
-        let fallback = LaneSchedulingLimits::new(
-            u64::from(nexus.fusion.exit_teu),
-            u64::from(nexus.da.rotation.window_slots.get()),
-        );
+        let fallback = Self::fallback_from_nexus(nexus);
         let mut per_lane = BTreeMap::new();
         for lane in nexus.lane_catalog.lanes() {
             let limits = Self::lane_limits_from_policy(lane, fallback);
             per_lane.insert(lane.id, limits);
         }
         Self { fallback, per_lane }
+    }
+    /// Compare the complete projection without rebuilding its map for each admission.
+    fn matches_policy(
+        &self,
+        fallback: LaneSchedulingLimits,
+        lanes: &[iroha_data_model::nexus::LaneConfig],
+    ) -> bool {
+        // LaneCatalog guarantees unique IDs sorted in the same order as the map.
+        // Compare in one pass, using exact membership if iteration order differs.
+        self.fallback == fallback
+            && self.per_lane.len() == lanes.len()
+            && self.per_lane.iter().zip(lanes).all(|((id, stored), lane)| {
+                let expected = Self::lane_limits_from_policy(lane, fallback);
+                if *id == lane.id {
+                    *stored == expected
+                } else {
+                    self.per_lane.get(&lane.id) == Some(&expected)
+                }
+            })
     }
     /// Derive lane-specific limits from typed overrides or fall back to the global defaults.
     pub(crate) fn lane_limits_from_policy(
@@ -1347,11 +1369,50 @@ enum TeuBacklogPublication {
     AfterBatch,
 }
 /// Scratch borrowed for one admission against the caller's fenced view.
-/// Privacy retirements are unique per operation. Only the root scope of
-/// an unmetered fee quote may be carried over to another input in the batch.
+/// Privacy retirements are unique per operation. Shared reads live no
+/// longer than the one committed view acquired for the ordered batch.
 struct AdmissionResources<'a> {
     retired: &'a mut QueuePrivacyRetirements,
-    fee_reads: &'a mut IngressFeeReads,
+    reads: &'a mut AdmissionReads,
+}
+
+#[derive(Default)]
+struct AdmissionReads {
+    fees: IngressFeeReads,
+    manifest: Option<ManifestEligibility>,
+}
+
+/// Exactly one authority projection per view, replaced on a route change.
+/// The lane set depends only on the committed catalog and next height. The
+/// Queue's manifest registry can change independently of either.
+struct ManifestEligibility {
+    lane: LaneId,
+    dataspace: DataSpaceId,
+    lanes: BTreeSet<LaneId>,
+    verified: std::cell::RefCell<Option<ManifestSnapshot>>,
+}
+
+impl ManifestEligibility {
+    fn contains(&self, lane: &LaneId) -> bool {
+        self.lanes.contains(lane)
+    }
+}
+
+type ManifestSnapshot = (
+    LaneManifestRegistryHandle,
+    Option<Arc<LaneManifestStatus>>,
+    ManifestAuthorityRules,
+);
+
+/// Own the resolved authority independently of the target status. A different
+/// eligible lane can supply the authority even when the target has policy rules.
+#[derive(Clone)]
+struct ManifestAuthorityRules(Option<Arc<GovernanceRules>>);
+
+impl ManifestAuthorityRules {
+    fn as_ref(&self) -> Option<&GovernanceRules> {
+        self.0.as_deref()
+    }
 }
 /// Exact detached owners retained by the operation which owns the outer guards.
 ///
@@ -1429,7 +1490,7 @@ trait QueueAdmissionStateAccess {
         &mut self,
         lane_id: LaneId,
         dataspace_id: DataSpaceId,
-    ) -> BTreeSet<LaneId>;
+    ) -> &ManifestEligibility;
     fn recheck_external_nexus_fee_admission(
         &mut self,
         queue: &Queue,
@@ -1451,7 +1512,8 @@ trait QueueAdmissionStateAccess {
 struct EagerAdmissionStateAccess<'view, 'state> {
     /// The actual committed observation shared by ordinary and native admission.
     view: &'view StateView<'state>,
-    fee_reads: Option<&'view mut IngressFeeReads>,
+    reads: Option<&'view mut AdmissionReads>,
+    local_manifest: Option<ManifestEligibility>,
     next_block_height: u64,
     ledger_time_ms: u64,
     /// Who submits the transaction; only the SCCP forgery ingress reads it.
@@ -1465,7 +1527,8 @@ impl EagerAdmissionStateAccess<'_, '_> {
     ) -> EagerAdmissionStateAccess<'view, 'state> {
         EagerAdmissionStateAccess {
             view,
-            fee_reads: None,
+            reads: None,
+            local_manifest: None,
             next_block_height,
             ledger_time_ms,
             origin: SubmissionOrigin::Remote,
@@ -1736,13 +1799,28 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
         &mut self,
         lane_id: LaneId,
         dataspace_id: DataSpaceId,
-    ) -> BTreeSet<LaneId> {
-        crate::state::nexus_manifest_authority_eligible_lanes_at_height(
-            lane_id,
-            dataspace_id,
-            &self.view.nexus,
-            self.next_block_height,
-        )
+    ) -> &ManifestEligibility {
+        let slot = match self.reads.as_deref_mut() {
+            Some(reads) => &mut reads.manifest,
+            None => &mut self.local_manifest,
+        };
+        if slot
+            .as_ref()
+            .is_some_and(|prior| prior.lane != lane_id || prior.dataspace != dataspace_id)
+        {
+            *slot = None;
+        }
+        slot.get_or_insert_with(|| ManifestEligibility {
+            lane: lane_id,
+            dataspace: dataspace_id,
+            lanes: crate::state::nexus_manifest_authority_eligible_lanes_at_height(
+                lane_id,
+                dataspace_id,
+                &self.view.nexus,
+                self.next_block_height,
+            ),
+            verified: Default::default(),
+        })
     }
     fn recheck_external_nexus_fee_admission(
         &mut self,
@@ -1773,7 +1851,7 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
             self.next_block_height,
             route_dataspace_id,
             sccp_committed_time_ms,
-            self.fee_reads.as_deref_mut(),
+            self.reads.as_deref_mut().map(|reads| &mut reads.fees),
         )
     }
     fn extract_lane_identity_metadata(
@@ -2183,7 +2261,7 @@ impl Queue {
                 }
                 state.with_lane_admission_view(|view| {
                     let mut accepted = 0;
-                    let mut fee_reads = IngressFeeReads::default();
+                    let mut reads = AdmissionReads::default();
                     for ((tx, plan), retired) in txs.into_iter().zip(retired.as_mut_slice()) {
                         if let Err(original) = self.sync_nexus_routing_with_view(view, retired) {
                             return Err(Failure {
@@ -2208,7 +2286,7 @@ impl Queue {
                             view,
                             AdmissionResources {
                                 retired,
-                                fee_reads: &mut fee_reads,
+                                reads: &mut reads,
                             },
                             SubmissionOrigin::Remote,
                             TeuBacklogPublication::AfterAdmission,
@@ -2751,22 +2829,32 @@ impl Queue {
         &self,
         lane_id: LaneId,
         dataspace_id: DataSpaceId,
-        authority_eligible_lanes: &BTreeSet<LaneId>,
-    ) -> Result<
-        (
-            LaneManifestRegistryHandle,
-            Option<LaneManifestStatus>,
-            Option<GovernanceRules>,
-        ),
-        GovernanceGuardError,
-    > {
-        let guard = self.lane_manifests.read();
-        guard.ensure_lane_ready(lane_id)?;
-        let status = guard.status(lane_id).cloned();
-        let authority_rules = guard
-            .dataspace_authority_rules_for_lanes(lane_id, dataspace_id, authority_eligible_lanes)?
-            .cloned();
-        Ok((Arc::clone(&*guard), status, authority_rules))
+        eligible: &ManifestEligibility,
+    ) -> Result<ManifestSnapshot, GovernanceGuardError> {
+        let source = Arc::clone(&self.lane_manifests.read());
+        // Each operation observes the currently installed immutable registry.
+        // A strong reference to the old owner prevents address reuse. Never
+        // cache a refusal or any transaction-specific authorization decision.
+        if eligible.lane == lane_id
+            && eligible.dataspace == dataspace_id
+            && let Some(previous) = eligible.verified.borrow().as_ref()
+            && Arc::ptr_eq(&previous.0, &source)
+        {
+            return Ok(previous.clone());
+        }
+        source.ensure_lane_ready(lane_id)?;
+        let status = source.status(lane_id).cloned().map(Arc::new);
+        let authority_rules = ManifestAuthorityRules(
+            source
+                .dataspace_authority_rules_for_lanes(lane_id, dataspace_id, &eligible.lanes)?
+                .cloned()
+                .map(Arc::new),
+        );
+        let snapshot = (source, status, authority_rules);
+        if eligible.lane == lane_id && eligible.dataspace == dataspace_id {
+            eligible.verified.replace(Some(snapshot.clone()));
+        }
+        Ok(snapshot)
     }
     fn enforcement_error(alias: &str, reason: impl Into<String>) -> Error {
         Error::GovernanceNotPermitted {
@@ -4620,7 +4708,7 @@ impl Queue {
                         Some(local),
                         AdmissionResources {
                             retired: &mut retired,
-                            fee_reads: &mut IngressFeeReads::default(),
+                            reads: &mut AdmissionReads::default(),
                         },
                         SubmissionOrigin::Remote,
                         TeuBacklogPublication::AfterBatch,
@@ -4807,7 +4895,7 @@ impl Queue {
             state_view,
             AdmissionResources {
                 retired: &mut retired,
-                fee_reads: &mut IngressFeeReads::default(),
+                reads: &mut AdmissionReads::default(),
             },
             SubmissionOrigin::Remote,
             TeuBacklogPublication::AfterAdmission,
@@ -4835,7 +4923,7 @@ impl Queue {
                         routing_plan,
                         AdmissionResources {
                             retired: &mut retired,
-                            fee_reads: &mut IngressFeeReads::default(),
+                            reads: &mut AdmissionReads::default(),
                         },
                         origin,
                         TeuBacklogPublication::AfterAdmission,
@@ -4945,7 +5033,7 @@ impl Queue {
         };
         let mut access = EagerAdmissionStateAccess::new(view, height, view.query_ledger_time_ms())
             .with_origin(origin);
-        access.fee_reads = Some(resources.fee_reads);
+        access.reads = Some(resources.reads);
         let prepared = self.prepare_checked_for_enqueue(
             checked,
             routing_plan,
@@ -6516,11 +6604,13 @@ impl Queue {
         ))
     }
     fn nexus_routing_matches(&self, nexus: &Nexus) -> bool {
-        let expected_limits = QueueLimits::from_nexus(nexus);
         *self.routing_policy.read() == nexus.routing_policy
             && self.lane_catalog.read().as_ref() == &nexus.lane_catalog
             && self.dataspace_catalog.read().as_ref() == &nexus.dataspace_catalog
-            && *self.nexus_limits.read() == expected_limits
+            && self.nexus_limits.read().matches_policy(
+                QueueLimits::fallback_from_nexus(nexus),
+                nexus.lane_catalog.lanes(),
+            )
     }
     /// Align cached Nexus metadata around an explicitly supplied test router.
     #[cfg(test)]

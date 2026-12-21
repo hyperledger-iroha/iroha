@@ -24,8 +24,8 @@ pub trait AvailabilitySchedule: Send + Sync {
     /// Historical state is corrupt, cannot be authenticated, or cannot be read.
     fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>>;
 
-    /// Authenticated portable startup headers, with no claim to missing body custody.
-    /// Nonportable schedules leave the ordinary committed-entry source in use.
+    /// Authenticated checkpoint or archived startup headers without body custody.
+    /// Ordinary schedules use the complete committed-entry source.
     ///
     /// # Errors
     /// Original proof, State identity, source or local resource failure.

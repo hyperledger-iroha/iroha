@@ -1,7 +1,10 @@
 //! Proof-bound inputs for checking a separate authorization against an
 //! archived finalizing committee. An anchor carries no transition authority.
 
-use super::{FinalityReadError, SumeragiFinalityProof, TairaHistoryV1};
+use super::{
+    CoreHeader, FinalityError, FinalityReadError, Image, SumeragiFinalityProof, TairaHistoryV1,
+    need,
+};
 use crate::{
     NetworkId,
     block::BlockHeader,
@@ -127,5 +130,68 @@ impl TairaSourceAnchorV1 {
     #[must_use]
     pub fn post_state_root(&self) -> Hash {
         self.commitment.execution.post_state_root
+    }
+}
+
+/// Descending Core header reader rooted at one fully verified Taira decision.
+/// It cannot be constructed from wire data or used to recover body custody.
+#[derive(Clone, Copy, Debug)]
+pub struct TairaHeaderCursorV1 {
+    height: u64,
+    ledger: HashOf<BlockHeader>,
+    core_hash: [u8; 32],
+    result: [u8; 32],
+}
+
+impl TairaSourceAnchorV1 {
+    /// Borrow the original history for the bounded Core restart window.
+    /// The first read must present this exact archived decision.
+    #[must_use]
+    pub fn header_cursor(&self) -> TairaHeaderCursorV1 {
+        TairaHeaderCursorV1 {
+            height: self.height(),
+            ledger: self.block_hash(),
+            core_hash: self.core_hash(),
+            result: self.result(),
+        }
+    }
+}
+
+impl TairaHeaderCursorV1 {
+    /// Reopen the original non-genesis header. Both ledger and Core identities
+    /// descend from the authenticated anchor, including the certified result.
+    /// No proof can select its own starting point or change the cursor on error.
+    ///
+    /// # Errors
+    /// Refuses a gap, replay, genesis, changed carrier or substituted decision.
+    pub fn read_previous(
+        &mut self,
+        proof: &SumeragiFinalityProof,
+    ) -> Result<CoreHeader, FinalityReadError> {
+        need(
+            self.height > 1
+                && proof.height() == self.height
+                && proof.block_header.hash() == self.ledger,
+            "Taira header does not match the authenticated archive slot",
+        )?;
+        let parent = proof
+            .block_header
+            .prev_block_hash()
+            .ok_or_else(|| FinalityError("missing Taira ledger predecessor".into()))?;
+        let (decision, checked, _) = Image::read(proof)?.check(proof)?;
+        let header = checked
+            .header
+            .ok_or_else(|| FinalityError("missing archived Taira consensus header".into()))?;
+        need(
+            header.height == self.height
+                && decision.core_hash.0 == self.core_hash
+                && decision.result.0 == self.result,
+            "Taira header differs from the certified decision",
+        )?;
+        self.height -= 1;
+        self.ledger = parent;
+        self.core_hash = header.parent_hash.0;
+        self.result = header.parent_result.0;
+        Ok(header)
     }
 }

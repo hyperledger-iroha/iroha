@@ -6466,6 +6466,7 @@ class TairaDevnetTests(unittest.TestCase):
             names(REPO_ROOT / "scripts"),
             {
                 "check_taira_initial_executor.py",
+                "check_taira_replay.py",  # Offline comparison of operator-collected reports.
                 "refresh_taira_nevo_fixtures.py",
                 "render_taira_edge_nginx_conf.py",
                 "taira_cargo_artifact.py",

@@ -158,7 +158,16 @@ pub struct RateLimitReservation {
 
 struct PendingRateLimitReservation {
     limiter: Arc<ShardedLimiter>,
-    charges: Vec<(usize, Vec<(String, usize)>)>,
+    charges: ReservationCharges,
+}
+
+enum ReservationCharges {
+    One {
+        shard: usize,
+        key: String,
+        count: usize,
+    },
+    Grouped(Vec<(usize, Vec<(String, usize)>)>),
 }
 const DEFAULT_MAX_BUCKETS: usize = 4_096;
 const DEFAULT_RATE_LIMITER_SHARDS: usize = 64;
@@ -435,8 +444,11 @@ impl InnerLimiter {
             max_buckets,
         }
     }
-    fn insert_full_bucket(&mut self, key: &str, now: Instant) -> bool {
-        while self.buckets.len() >= self.max_buckets {
+    /// Insert a previously absent key, evicting only the oldest unpinned
+    /// bucket. Finish all allocation before removing either index entry.
+    fn insert_bucket(&mut self, key: &str, bucket: TokenBucket) -> bool {
+        debug_assert!(self.buckets.len() <= self.max_buckets);
+        let eviction = if self.buckets.len() >= self.max_buckets {
             let Some(position) = self.order.iter().position(|candidate| {
                 self.buckets
                     .get(candidate)
@@ -444,22 +456,24 @@ impl InnerLimiter {
             }) else {
                 return false;
             };
+            Some(position)
+        } else {
+            None
+        };
+        let bucket_key = key.to_owned();
+        let order_key = bucket_key.clone();
+        self.buckets.reserve(1);
+        if let Some(position) = eviction {
             let oldest = self
                 .order
                 .remove(position)
                 .expect("rate-limit eviction position must remain valid");
             self.buckets.remove(&oldest);
+        } else {
+            self.order.reserve(1);
         }
-        let key_owned = key.to_string();
-        self.order.push_back(key_owned.clone());
-        self.buckets.insert(
-            key_owned,
-            TokenBucket {
-                tokens: self.burst,
-                last: now,
-                pending_reservations: 0,
-            },
-        );
+        self.order.push_back(order_key);
+        self.buckets.insert(bucket_key, bucket);
         true
     }
     #[expect(
@@ -499,13 +513,27 @@ impl InnerLimiter {
         let bucket = if let Some(bucket) = self.buckets.get_mut(key) {
             bucket
         } else {
-            if !self.insert_full_bucket(key, now) {
+            let full = TokenBucket {
+                tokens: burst,
+                last: now,
+                pending_reservations: 0,
+            };
+            if !self.insert_bucket(key, full) {
                 return false;
             }
             self.buckets
                 .get_mut(key)
                 .expect("inserted rate-limit bucket must be present")
         };
+        Self::debit_bucket(rate_per_sec, burst, bucket, required, now)
+    }
+    fn debit_bucket(
+        rate_per_sec: f64,
+        burst: f64,
+        bucket: &mut TokenBucket,
+        required: f64,
+        now: Instant,
+    ) -> bool {
         Self::refill_bucket(rate_per_sec, burst, bucket, now);
         if bucket.tokens >= required {
             bucket.tokens -= required;
@@ -555,6 +583,38 @@ impl InnerLimiter {
         true
     }
 
+    /// Stage one bucket, including its refill instant. An existing bucket
+    /// needs no eviction. A new one is inserted only after the debit succeeds.
+    fn reserve_one_repeated(&mut self, key: &str, count: usize, now: Instant) -> bool {
+        debug_assert_ne!(count, 0);
+        let existing = self.buckets.get_mut(key);
+        let mut shadow = existing.as_deref().copied().unwrap_or(TokenBucket {
+            tokens: self.burst,
+            last: now,
+            pending_reservations: 0,
+        });
+        let Some(pending) = shadow.pending_reservations.checked_add(1) else {
+            return false;
+        };
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Use the same count conversion as allow_repeated and finish_reservation."
+        )]
+        let required = count as f64;
+        if required > self.burst
+            || !Self::debit_bucket(self.rate_per_sec, self.burst, &mut shadow, required, now)
+        {
+            return false;
+        }
+        shadow.pending_reservations = pending;
+        if let Some(bucket) = existing {
+            *bucket = shadow;
+            true
+        } else {
+            self.insert_bucket(key, shadow)
+        }
+    }
+
     fn reservation_is_pending(&self, key: &str) -> bool {
         self.buckets
             .get(key)
@@ -599,15 +659,29 @@ impl Drop for RateLimitReservation {
 
 impl PendingRateLimitReservation {
     fn finish(self, refund: bool) {
-        let mut guards = self
-            .charges
+        let charges = match self.charges {
+            ReservationCharges::One { shard, key, count } => {
+                let mut guard = self.limiter.shards[shard].lock();
+                let pending = guard.reservation_is_pending(&key);
+                debug_assert!(
+                    pending,
+                    "the provisionally charged bucket must remain reserved"
+                );
+                if pending {
+                    guard.finish_reservation(&key, count, refund);
+                }
+                return;
+            }
+            ReservationCharges::Grouped(charges) => charges,
+        };
+        let mut guards = charges
             .iter()
             .map(|(shard_index, _)| self.limiter.shards[*shard_index].lock())
             .collect::<Vec<_>>();
 
         let all_pending = guards
             .iter()
-            .zip(&self.charges)
+            .zip(&charges)
             .all(|(guard, (_, shard_charges))| {
                 shard_charges
                     .iter()
@@ -621,7 +695,7 @@ impl PendingRateLimitReservation {
             return;
         }
 
-        for (guard, (_, shard_charges)) in guards.iter_mut().zip(&self.charges) {
+        for (guard, (_, shard_charges)) in guards.iter_mut().zip(&charges) {
             for (key, count) in shard_charges {
                 guard.finish_reservation(key, *count, refund);
             }
@@ -790,6 +864,32 @@ impl RateLimiter {
         std::future::ready(self.reserve_many_repeated_now(charges))
     }
 
+    /// Reserve one owned key without collecting a map. A missing key represents
+    /// an empty charge list. A disabled limiter never renders the key.
+    pub(crate) fn reserve_one_owned_now(
+        &self,
+        count: usize,
+        key: impl FnOnce() -> Option<String>,
+    ) -> Option<RateLimitReservation> {
+        if self.inner.disabled || count == 0 {
+            return Some(RateLimitReservation { pending: None });
+        }
+        let Some(key) = key() else {
+            return Some(RateLimitReservation { pending: None });
+        };
+        let shard = self.inner.shard_index_for(&key);
+        let mut guard = self.inner.shards[shard].lock();
+        if !guard.reserve_one_repeated(&key, count, Instant::now()) {
+            return None;
+        }
+        Some(RateLimitReservation {
+            pending: Some(PendingRateLimitReservation {
+                limiter: Arc::clone(&self.inner),
+                charges: ReservationCharges::One { shard, key, count },
+            }),
+        })
+    }
+
     /// Reserve every charge immediately; see [`Self::reserve_many_repeated`].
     pub(crate) fn reserve_many_repeated_now<I, K>(&self, charges: I) -> Option<RateLimitReservation>
     where
@@ -811,6 +911,10 @@ impl RateLimiter {
         }
         if combined.is_empty() {
             return Some(RateLimitReservation { pending: None });
+        }
+        if combined.len() == 1 {
+            let (key, count) = combined.pop_first().expect("one combined charge");
+            return self.reserve_one_owned_now(count, || Some(key));
         }
 
         let mut charges_by_shard = BTreeMap::<usize, Vec<(String, usize)>>::new();
@@ -853,7 +957,7 @@ impl RateLimiter {
         Some(RateLimitReservation {
             pending: Some(PendingRateLimitReservation {
                 limiter: Arc::clone(&self.inner),
-                charges: grouped_charges,
+                charges: ReservationCharges::Grouped(grouped_charges),
             }),
         })
     }
@@ -1943,6 +2047,142 @@ mod tests {
         assert!(limiter.allow_repeated("batch", 2).await);
         assert!(limiter.allow("batch").await);
         assert!(!limiter.allow("batch").await);
+    }
+    #[test]
+    fn limiter_reservation_owned_key_is_lazy_and_missing_authorities_have_no_charge() {
+        let disabled = RateLimiter::new(None, None);
+        let enabled = RateLimiter::new(Some(1), Some(1));
+        disabled
+            .reserve_one_owned_now(1, || panic!("disabled limiter formatted an authority"))
+            .unwrap()
+            .commit();
+        enabled
+            .reserve_one_owned_now(0, || panic!("empty charge formatted an authority"))
+            .unwrap()
+            .commit();
+        enabled.reserve_one_owned_now(1, || None).unwrap().commit();
+        for limiter in [&disabled, &enabled] {
+            assert!(limiter.inner.shards.iter().all(|shard| {
+                let guard = shard.lock();
+                guard.buckets.is_empty() && guard.order.is_empty()
+            }));
+        }
+    }
+    #[test]
+    fn limiter_reservation_owned_key_evicts_only_the_oldest_unpinned_bucket() {
+        let limiter = RateLimiter {
+            inner: Arc::new(ShardedLimiter::new(Some(0.0), 2.0, 3)),
+        };
+        let reserve =
+            |key: &str, count| limiter.reserve_one_owned_now(count, || Some(key.to_owned()));
+        let pinned = reserve("pinned", 2).unwrap();
+        reserve("old", 1).unwrap().commit();
+        reserve("new", 2).unwrap().commit();
+        assert!(reserve("replacement", 3).is_none());
+        assert!(reserve("pinned", 1).is_none());
+        {
+            let guard = limiter.inner.shards[0].lock();
+            assert!(
+                guard
+                    .order
+                    .iter()
+                    .map(String::as_str)
+                    .eq(["pinned", "old", "new"])
+            );
+        }
+        let replacement = reserve("replacement", 2).unwrap();
+        {
+            let guard = limiter.inner.shards[0].lock();
+            assert!(
+                guard
+                    .order
+                    .iter()
+                    .map(String::as_str)
+                    .eq(["pinned", "new", "replacement"])
+            );
+            assert!(!guard.buckets.contains_key("old"));
+            assert_eq!(guard.buckets["pinned"].pending_reservations, 1);
+            assert_eq!(guard.buckets["replacement"].pending_reservations, 1);
+            assert_eq!(
+                guard.buckets["replacement"].tokens.to_bits(),
+                0_f64.to_bits()
+            );
+        }
+        assert!(reserve("new", 1).is_none());
+        drop(replacement);
+        reserve("replacement", 2).unwrap().commit();
+        pinned.commit();
+        assert!(reserve("pinned", 1).is_none());
+    }
+    #[test]
+    fn limiter_reservation_one_key_matches_whole_shard_at_refill_and_eviction_boundaries() {
+        let start = Instant::now();
+        let mut initial = InnerLimiter::new(2.0, 4.0, 2);
+        assert!(initial.allow_repeated("payer", 4, start));
+        assert!(initial.allow_repeated("other", 1, start));
+        for pins in [0, 1, usize::MAX] {
+            for (key, count, millis) in [
+                ("payer", 1, 499),
+                ("payer", 1, 500),
+                ("payer", 4, 2_000),
+                ("payer", 5, 3_000),
+                ("other", 2, 10),
+                ("new", 1, 10),
+                ("new", 5, 10),
+            ] {
+                let now = start + Duration::from_millis(millis);
+                let mut actual = initial.clone();
+                actual
+                    .buckets
+                    .get_mut("payer")
+                    .unwrap()
+                    .pending_reservations = pins;
+                actual
+                    .buckets
+                    .get_mut("other")
+                    .unwrap()
+                    .pending_reservations = 1;
+                let mut expected = actual.clone();
+                let mut shadow = expected.clone();
+                let accepted = shadow.prepare_reservation_key(key)
+                    && shadow.reserve_prepared_repeated(key, count, now);
+                if accepted {
+                    expected = shadow;
+                }
+                assert_eq!(actual.reserve_one_repeated(key, count, now), accepted);
+                assert_eq!(actual.order, expected.order);
+                assert_eq!(actual.buckets.len(), expected.buckets.len());
+                for (name, prior) in &expected.buckets {
+                    let bucket = actual.buckets[name];
+                    assert_eq!(bucket.tokens.to_bits(), prior.tokens.to_bits());
+                    assert_eq!(bucket.last, prior.last);
+                    assert_eq!(bucket.pending_reservations, prior.pending_reservations);
+                }
+            }
+        }
+    }
+    #[test]
+    fn limiter_reservation_one_key_combines_duplicates_and_settles_each_pin_once() {
+        let limiter =
+            RateLimiter::new_without_refill_for_tests(std::num::NonZeroU32::new(5).unwrap());
+        let first = limiter.reserve_many_repeated_now([("payer", 1)]).unwrap();
+        let second = limiter
+            .reserve_many_repeated_now([("payer", 2), ("unused", 0), ("payer", 2)])
+            .unwrap();
+        assert!(limiter.reserve_many_repeated_now([("payer", 1)]).is_none());
+        assert!(
+            limiter
+                .reserve_many_repeated_now([("payer", usize::MAX), ("payer", 1)])
+                .is_none()
+        );
+        first.commit();
+        drop(second);
+        let remaining = limiter.reserve_many_repeated_now([("payer", 4)]).unwrap();
+        remaining.commit();
+        let shard = limiter.inner.shard_for("payer").lock();
+        assert_eq!(shard.buckets.len(), 1);
+        assert_eq!(shard.buckets["payer"].pending_reservations, 0);
+        assert_eq!(shard.buckets["payer"].tokens.to_bits(), 0_f64.to_bits());
     }
     #[tokio::test]
     async fn limiter_allow_many_repeated_canonicalizes_duplicate_keys() {

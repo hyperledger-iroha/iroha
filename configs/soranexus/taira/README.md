@@ -12,10 +12,24 @@ not present the local harness below as a public-network join procedure.
 
 ## Update an existing testnet
 
-**Check history compatibility first.** The [account ID cutover](../../../status.md)
-requires a fresh Taira genesis under the signed reset procedure. The updater
-preserves the existing ledger, signing custody, genesis and committed catalog.
-It cannot perform the cutover.
+**Keep the commissioned Taira network on its deployed release** until the
+[governed transition](../../../specs/account_id_commitment.md#92-owner-decision-and-taira)
+preserves its original genesis, elections, signatures and complete ledger.
+The [current candidate](../../../status.md) cannot restart that chain.
+A binary update assumes compatible retained state. Neither a fresh network
+nor a reset can qualify an upgrade.
+
+**Check history compatibility first.** The updater preserves the existing
+ledger, signing custody, genesis and committed catalog. The account ID cutover
+requires governed successor definitions, reconciled obligations and
+[independent replay on all four restored stores](../../../docs/source/sumeragi_pq_archive.md#check-the-handoff-and-the-four-restored-stores).
+The binary updater cannot perform this transition.
+
+If the checkout's validator launcher has changed, use
+`--retained-renderer /absolute/path/to/installed/taira_validator_unit.py`
+when previewing or applying an update. Supply the exact public source used
+to generate the installed units. Omit it during `--prepare-artifacts`. A
+binary update preserves the installed launcher and its recovery behavior.
 
 For a compatible candidate, [prepare the signed Linux release](../../../docs/source/taira_release.md)
 and run this from the `optimizations` checkout with a fresh output path under a
@@ -54,7 +68,10 @@ scope explicitly omits the guest workload.
 
 ## Disposable four-validator guest rehearsal
 
-Run this local qualification harness with a prepared Inrou guest workspace.
+On first use, [prepare the x86_64 guest workspace](#prepare-the-x86_64-guest-workspace)
+before starting the local harness. The public OVH build target is
+`x86_64-unknown-linux-gnu`. The disposable harness builds for the native
+x86_64 Linux host and launches an x86_64 guest on each of four validators.
 
 ```bash
 python3 scripts/taira_devnet.py up \
@@ -246,10 +263,15 @@ identity and hardened options. The current runtime does not impose a 128 MiB
 volume multiple or a host-side fixed ext4 feature profile. The selected 64 MiB
 app-data volume must pass actual guest format, write and restart qualification.
 
-Every successful run must prove a real guest launch, four placements, and the
-public route. Prepare verified x86_64 assets, generate the exact deploy
-workspace with the same-revision compiled CLI, and pass that workspace to the
-devnet:
+### Prepare the x86_64 guest workspace
+
+Run the following from the checkout as uid 0. Use a direct, root-owned parent
+directory outside the repository, the managed devnet and its Cargo target.
+Each ancestor must be root-owned and deny group and other writes. Leave the
+canary output directory absent. After asset preparation, the same-revision
+`iroha taira inrou-workspace` runs offline before the first `client.toml` exists.
+The kernel, ext4 root filesystem and initrd must be three distinct, nonempty
+regular files with no symlinks.
 
 The asset preparer uses the fixed official HTTPS URL for the repository-pinned
 Debian build. It permits only the observed single HTTPS redirect to

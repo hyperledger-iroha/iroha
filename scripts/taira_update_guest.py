@@ -7,7 +7,9 @@ Native alone retires the exact obsolete zk.halo2 table; Python never reads or
 rewrites config/key contents. No ledger removal, reset, or Python signing. Retired epoch
 worker services and state are rejected without process or journal mutation.
 Startup replay may expose a lower prefix; success still requires each retained
-checkpoint and a fresh anchored quorum. Heights within one process never regress.
+checkpoint and a fresh anchored quorum. A publication at the stopped tip has
+no successor yet. Record the lower authenticated snapshot separately and require
+the same daemon invocation to finish cold replay through the retained tip.
 A prestart Native restore leaves validators paused and publishes actual restored
 config metadata. It is not a healthy completion: a later update must reconcile
 that receipt because atomic restoration can change the original config inode.
@@ -746,7 +748,7 @@ def snapshot_events(role, invocation):
                'Failed to load state snapshot|creating an empty state|Snapshot restore is disabled|'
                'emergency Fast|Replaying authenticated complete Kura prefix|'
                'Kura retains the configured-primary replay floor; rebuilding state from blocks|'
-               'Sumeragi rebuilt the state from genesis and Kura')
+               'Strict startup replay complete|Sumeragi rebuilt the state from genesis and Kura')
     query = subprocess.run(['/usr/bin/journalctl', '--no-pager', '-o', 'json', '-n', '64',
                             '-u', f'iroha3d-{role}.service', '_SYSTEMD_INVOCATION_ID=' + invocation,
                             '--grep=' + pattern], stdin=subprocess.DEVNULL,
@@ -762,7 +764,7 @@ def snapshot_events(role, invocation):
     for line in raw.splitlines():
         event = json.loads(line)
         need(event.get('_SYSTEMD_INVOCATION_ID') == invocation, 'snapshot journal invocation differs')
-        result.append({'time_us': int(event['__REALTIME_TIMESTAMP']),
+        result.append({'invocation_id': invocation, 'time_us': int(event['__REALTIME_TIMESTAMP']),
                        'message': event['MESSAGE']})
     # journalctl --grep with a line limit can return newest-first. Select
     # checkpoint events by native timestamp, never incidental output order.
@@ -928,6 +930,50 @@ def authenticated_kura_replay_height(events):
     return int(heights[0])
 
 
+def strict_replayed_tip(events, checkpoint, role, invocation, loaded):
+    """Join the successor-backed snapshot and native replay of the stopped tip.
+
+    A generation published at the stopped Kura tip has no certified successor.
+    Strict startup authenticates an earlier generation, replays to the stored
+    height and verifies the cold State root before logging completion.
+    """
+    tip = checkpoint['kura_tip']['height']
+    need(checkpoint.get('cohort_stopped') is True and checkpoint.get('role') == role
+         and checkpoint.get('proof_kind') == 'native_publication'
+         and checkpoint['checkpoint_height'] == tip
+         and type(loaded) is int and max(REPLAY_BARRIER, 2) <= loaded < tip,
+         'strict replay requires a stopped tip publication and a qualifying snapshot')
+    need(isinstance(invocation, str) and re.fullmatch('[0-9a-f]{32}', invocation)
+         and checkpoint.get('invocation_id') and checkpoint.get('proof_invocation_id')
+         and invocation not in (checkpoint['invocation_id'], checkpoint['proof_invocation_id'])
+         and len(events) <= 64 and all(e.get('invocation_id') == invocation for e in events),
+         'strict replay invocation differs')
+    need(not any('Kura retains the configured-primary replay floor' in e['message']
+                 or native_replay_required_error(e['message']) for e in events),
+         'strict replay has a mixed startup mode')
+    stages = (
+        ('Validated snapshot block hashes against Kura', {'snapshot_height': loaded, 'kura_height': tip}),
+        ('Successfully loaded the state from a snapshot', {'at_height': loaded}),
+        ('Strict startup replay complete', {'restored_height': loaded, 'stored_height': tip}),
+        ('Sumeragi rebuilt the state from genesis and Kura', {'height': tip}),
+    )
+    previous = -1
+    time_us = 0
+    for label, expected in stages:
+        matches = [i for i, event in enumerate(events) if label in event['message']]
+        need(len(matches) == 1 and matches[0] > previous, 'strict replay sequence missing or ambiguous')
+        previous = matches[0]
+        event = events[previous]
+        need(type(event.get('time_us')) is int and event['time_us'] >= max(time_us, 1),
+             'strict replay timestamp differs')
+        time_us = event['time_us']
+        words = native_log_words(event['message'])
+        for name, value in expected.items():
+            fields = [word for word in words if word.startswith(name + '=')]
+            need(fields == [f'{name}={value}'], 'strict replay height differs: ' + name)
+    return tip
+
+
 def verify_restored_checkpoint(observation, checkpoint, *, allow_authenticated_replay=False):
     events = snapshot_events(observation['role'], observation['systemd']['InvocationID'])
     replay = allow_authenticated_replay and any(native_replay_required_error(e['message']) for e in events)
@@ -935,7 +981,12 @@ def verify_restored_checkpoint(observation, checkpoint, *, allow_authenticated_r
         height = authenticated_kura_replay_height(events)
     else:
         height, _loaded = strict_snapshot_height(events)
-    need(height >= max(REPLAY_BARRIER, checkpoint['checkpoint_height']),
+    restored = height
+    if (not replay and checkpoint.get('proof_kind') == 'native_publication'
+            and checkpoint['checkpoint_height'] == checkpoint['kura_tip']['height']):
+        restored = strict_replayed_tip(events, checkpoint, observation['role'],
+                                       observation['systemd']['InvocationID'], height)
+    need(restored >= max(REPLAY_BARRIER, checkpoint['checkpoint_height']),
          'new runtime snapshot restoration height is below the retained barrier')
     need(observation['public']['height'] >= checkpoint['kura_tip']['height'],
          'new runtime has not restored the retained Kura tip')
@@ -945,8 +996,10 @@ def verify_restored_checkpoint(observation, checkpoint, *, allow_authenticated_r
             start = re.search(r'\bstart_height=(\d+)\b', event['message'])
             need(start and int(start[1]) > height,
                  'historical replay crosses the authenticated retained checkpoint')
-    result = {'role': observation['role'], 'restored_height': height,
+    result = {'role': observation['role'], 'restored_height': restored,
               'native_strict_checkpoint_verified': not replay, 'events': events}
+    if restored != height:
+        result.update(strict_snapshot_height=height, invocation_id=observation['systemd']['InvocationID'])
     if replay:
         need(height >= checkpoint['kura_tip']['height']
              and height <= observation['public']['height']
@@ -961,12 +1014,30 @@ def verify_restored_checkpoint(observation, checkpoint, *, allow_authenticated_r
     return result
 
 
-def require_retained_restore_proof(restored, stopped, *, source, network, allow_authenticated_replay=False):
+def require_retained_restore_proof(restored, stopped, *, source, network, allow_authenticated_replay=False,
+                                   expected_invocation=None):
     if restored.get('native_strict_checkpoint_verified') is True:
         need(not {'proof_kind', 'native_authenticated_kura_replay_verified', 'retained_kura_tip',
                   'source_commit', 'network_id'}.intersection(restored),
              'Strict restore receipt cannot claim native replay')
+        height = stopped.get('checkpoint_height')
+        tip = stopped.get('kura_tip', {}).get('height')
+        need(type(height) is int and type(tip) is int and 0 < height <= tip
+             and type(restored.get('restored_height')) is int and restored['restored_height'] >= height,
+             'retained Strict checkpoint heights differ')
+        events = restored.get('events', [])
+        if ('strict_snapshot_height' in restored or 'invocation_id' in restored
+                or (height == tip and stopped.get('proof_kind') != 'native_strict_restore')):
+            loaded, _ = strict_snapshot_height(events)
+            need(restored.get('invocation_id') == expected_invocation
+                 and type(restored.get('strict_snapshot_height')) is int
+                 and restored['strict_snapshot_height'] == loaded
+                 and restored['restored_height'] == strict_replayed_tip(
+                     events, stopped, restored.get('role'), expected_invocation, loaded),
+                 'retained strict replay height differs')
         return True
+    need(not {'strict_snapshot_height', 'invocation_id'}.intersection(restored),
+         'native replay cannot claim a Strict snapshot')
     need(allow_authenticated_replay
          and restored.get('native_strict_checkpoint_verified') is False
          and restored.get('native_authenticated_kura_replay_verified') is True
@@ -1548,8 +1619,9 @@ def retained_attempt(plan):
              and row['public']['network_id'] == NETWORK for row in before),
          'installed predecessor runtime differs')
     strict_modes = [require_retained_restore_proof(recovered, checkpoint, source=PREDECESSOR['commit'],
-        network=NETWORK, allow_authenticated_replay=plan['schema'].endswith('.v2'))
-        for recovered, checkpoint in zip(restored, checkpoints, strict=True)]
+        network=NETWORK, allow_authenticated_replay=plan['schema'].endswith('.v2'),
+        expected_invocation=observed.get('systemd', {}).get('InvocationID'))
+        for recovered, checkpoint, observed in zip(restored, checkpoints, before, strict=True)]
     completed = public_record('result.json')
     require_completed_restore_modes(completed, strict_modes, modern=plan['schema'].endswith('.v2'))
     need(completed.get('schema') == PREDECESSOR['result_schema']

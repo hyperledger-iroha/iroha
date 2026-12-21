@@ -781,7 +781,7 @@ impl QueueAdmissionStateAccess for DeferredInclusionAccess {
         &mut self,
         _lane_id: LaneId,
         _dataspace_id: DataSpaceId,
-    ) -> BTreeSet<LaneId> {
+    ) -> &ManifestEligibility {
         panic!("admission continued after a deferred includable assessment")
     }
     fn recheck_external_nexus_fee_admission(
@@ -1218,7 +1218,7 @@ impl QueueAdmissionStateAccess for AbsentAuthorityAccess {
         &mut self,
         _lane_id: LaneId,
         _dataspace_id: DataSpaceId,
-    ) -> BTreeSet<LaneId> {
+    ) -> &ManifestEligibility {
         panic!("admission continued past the absent-authority row")
     }
     fn recheck_external_nexus_fee_admission(

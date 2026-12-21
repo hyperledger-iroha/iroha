@@ -34,6 +34,7 @@ use std::num::NonZeroUsize;
 
 pub(crate) mod stock_row;
 mod taira_compatibility;
+mod taira_readback;
 pub use taira_compatibility::TairaReplayCompatibilityV1;
 mod suffix_inventory;
 pub use suffix_inventory::KagemushaSuffixRowInventoryV1;
@@ -969,11 +970,39 @@ pub fn run_check_replay(
     config: &Config,
     pq_launcher: bool,
     build: iroha_core::release_identity::CompiledBuildMetadata,
+    export: Option<&Path>,
+    config_path: Option<&Path>,
 ) -> ReportResult<(), MainError> {
-    let report = if NetworkId::from_genesis_hash(config.genesis.expected_hash).as_bytes()
-        == &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1
-    {
-        check_replay_diagnostic(config, pq_launcher, Some(build), |_, _| {}, |_, _| Ok(()))?
+    let taira = NetworkId::from_genesis_hash(config.genesis.expected_hash).as_bytes()
+        == &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
+    if export.is_some() && !taira {
+        return Err(failure(
+            "history export requires the original Taira network",
+        ));
+    }
+    let report = if taira {
+        let destination = export
+            .map(|path| taira_readback::Destination::open(config, path, config_path))
+            .transpose()
+            .map_err(failure)?;
+        let mut published = false;
+        let report = check_replay_diagnostic(
+            config,
+            pq_launcher,
+            Some(build),
+            |_, _| {},
+            |matched, _| {
+                if let Some(destination) = destination {
+                    destination.export(matched).map_err(failure)?;
+                    published = true;
+                }
+                Ok(())
+            },
+        )?;
+        if export.is_some() && report.is_ok() && !published {
+            return Err(failure("Taira export requires nonempty matched replay"));
+        }
+        report
     } else if pq_launcher {
         check_replay_observed(config, true, |_, _| {}, |_, _| Ok(()))?
     } else {

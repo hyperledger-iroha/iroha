@@ -1459,7 +1459,6 @@ dependencies = [
  "blake3",
  "cc",
  "hex",
- "iroha",
  "iroha_accel",
  "iroha_allocation",
  "iroha_core",
@@ -1471,6 +1470,7 @@ dependencies = [
  "iroha_fs",
  "iroha_genesis",
  "iroha_js_codec",
+ "iroha_mobile_payment",
  "iroha_model_base",
  "iroha_parliament_ballot",
  "iroha_pasta",
@@ -1487,7 +1487,6 @@ dependencies = [
  "sorafs_chunker",
  "sorafs_manifest",
  "tempfile",
- "tokio",
  "tracing",
  "zeroize",
 ]
@@ -5144,6 +5143,23 @@ dependencies = [
  "libc",
  "norito",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "iroha_mobile_payment"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "hex",
+ "iroha",
+ "iroha_allocation",
+ "iroha_crypto",
+ "iroha_data_model",
+ "iroha_model_base",
+ "iroha_primitives",
+ "norito",
+ "tempfile",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

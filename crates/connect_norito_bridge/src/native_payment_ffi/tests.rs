@@ -52,9 +52,9 @@ fn c_output_handles_reset_before_invalid_input_and_wrong_handle_types_refuse() {
 #[test]
 fn output_copy_keeps_original_pool_and_short_buffers_never_partially_write() {
     let pool = AllocationBudget::new(4096);
-    let original = WorkflowBytes::copy_from(&[1, 2, 3], 3, &pool).unwrap();
+    let handle = retain_output(&[1, 2, 3], 3, &pool).unwrap();
     let charge = pool.reserved_bytes();
-    let handle = insert(Owner::Bytes(original)).unwrap();
+    assert!(charge >= 3);
     let mut destination = [9; 3];
     let mut required = 99;
     assert_eq!(
@@ -133,38 +133,6 @@ fn zero_and_wrong_owner_never_start_or_cancel_a_paid_call() {
         CLOSED
     );
     assert_eq!(output, 0);
-}
-
-#[test]
-fn constructor_original_decode_refusal_stays_local_through_terminal_status() {
-    let frame = norito::encode_canonical(&vec![1_u8; 32]).unwrap();
-    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
-    let attempt = norito::with_decode_limits_scope(limits, || {
-        norito::core::classify_decode_attempt(|| norito::decode_canonical::<Vec<u8>>(&frame))
-    })
-    .unwrap_err();
-    let captured = attempt.local_refusal().unwrap();
-    let error = Error::Context(context::ContextError::Finality(Box::new(attempt.into())));
-    assert_eq!(code(&error), RESOURCE);
-    let Error::Context(context::ContextError::Finality(source)) = error else {
-        panic!("source erased")
-    };
-    let iroha_data_model::sumeragi_finality::FinalityReadError::DecodeResource(retained) = *source
-    else {
-        panic!("source reclassified")
-    };
-    assert_eq!(retained.local_refusal(), Some(captured));
-    let malformed = context::bounded_json::<norito::json::Value>(b"{").unwrap_err();
-    assert_eq!(context_code(&malformed), INVALID);
-    let invalid_pins = context::original_pins(b"{").unwrap_err();
-    assert!(matches!(invalid_pins, context::ContextError::Json(_)));
-    assert_eq!(context_code(&invalid_pins), INVALID);
-    assert_eq!(
-        context_code(&context::ContextError::Json(
-            norito::json::Error::DecodeResourceLimit
-        )),
-        RESOURCE
-    );
 }
 
 #[test]

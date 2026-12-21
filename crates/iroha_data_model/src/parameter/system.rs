@@ -1974,9 +1974,24 @@ pub mod consensus_metadata {
                 .expect("consensus_handshake_meta is a valid Name"),
         )
     });
-    /// Identifier of the custom parameter embedding consensus handshake metadata.
+    /// Borrow the handshake parameter key without copying its name on each State read.
+    /// The parameter value and its validation still come from the caller's World.
+    pub fn handshake_meta_id_ref() -> &'static CustomParameterId {
+        &HANDSHAKE_META_ID
+    }
+
+    /// Owned identifier for constructing handshake metadata parameters.
     pub fn handshake_meta_id() -> CustomParameterId {
-        HANDSHAKE_META_ID.clone()
+        handshake_meta_id_ref().clone()
+    }
+
+    #[test]
+    fn handshake_key_borrows_the_same_identifier_used_at_genesis() {
+        assert_eq!(handshake_meta_id_ref(), &handshake_meta_id());
+        assert!(std::ptr::eq(
+            handshake_meta_id_ref(),
+            handshake_meta_id_ref()
+        ));
     }
 }
 /// Confidential registry metadata helpers used during genesis provisioning.

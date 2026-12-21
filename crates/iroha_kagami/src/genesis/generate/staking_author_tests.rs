@@ -231,7 +231,10 @@ fn public_profile_generation_enters_author_context_and_restores_on_success_and_e
     let mut invalid = args;
     invalid.crypto.allowed_signing = vec![Algorithm::Ed25519];
     let error = invalid.run(&mut BufWriter::new(Vec::new())).unwrap_err();
-    assert!(error.to_string().contains("explicitly allowing bls_normal"));
+    assert_eq!(
+        error.to_string(),
+        "NPoS requires explicitly allowing the validator signature suite (bls_normal or ml-dsa)"
+    );
     assert_eq!(
         iroha_data_model::account::address::chain_discriminant(),
         753

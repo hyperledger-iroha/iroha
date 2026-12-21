@@ -91,6 +91,40 @@ def test_makoto_http_fixture_workers_are_sealed_with_the_torii_tests() -> None:
     assert counts["task_spawn"] == counts["spawn_blocking"] == 1
 
 
+def test_paid_push_replay_seals_only_the_two_shared_driver_files(tmp_path: Path) -> None:
+    guard = load_guard_module()
+    owner = guard.ROOT / "crates/iroha_torii/src/push/tests/paid_recovery.rs"
+    driver = Path("crates/iroha_core/tests/sumeragi_driver_replay")
+    fixtures = {driver / "joined.rs": 0, driver / "publication.rs": 1}
+    references, failures = guard._rust_textual_source_references(owner, guard.ROOT)
+    assert failures == []
+    assert set(references) == {guard.ROOT / relative for relative in fixtures}
+    for relative, expected in fixtures.items():
+        assert relative in guard.AUDITED_SOURCE_PATHS
+        _, counts = guard._source_inventory(guard.ROOT / relative, guard.ROOT)
+        assert counts["task_spawn"] == expected
+
+    # A sibling or another directory's file with the same basename cannot
+    # use the two reviewed module paths to enter the source inventory.
+    torii = tmp_path / "crates/iroha_torii/src"
+    torii.mkdir(parents=True)
+    targets = [driver / "other.rs", driver.parent / "other/joined.rs"]
+    for target in targets:
+        (tmp_path / target).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / target).write_text("fn outside() {}\n", encoding="utf-8")
+    (torii / "lib.rs").write_text(
+        "".join(
+            f'#[path = "../../../{target.as_posix()}"] mod other_{i};\n'
+            for i, target in enumerate(targets)
+        ),
+        encoding="utf-8",
+    )
+    sources, failures = guard.torii_rust_source_closure(tmp_path)
+    assert sources == [torii / "lib.rs"]
+    assert len(failures) == len(targets)
+    assert all("escapes the audited source roots" in error for error in failures)
+
+
 READ_INDEX_FOLDS = (
     "crates/iroha_torii/src/multisig_approval_landings.rs",
     "crates/iroha_torii/src/routing/asset_movements.rs",

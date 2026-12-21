@@ -1900,7 +1900,15 @@ async fn contract_application_follows_only_the_original_peer_and_hash() -> Resul
     let missing = wait_for_tx_applied(&client, hash, budget, "verify")
         .await
         .expect_err("height zero cannot establish application");
-    assert!(missing.to_string().contains("no valid height"));
+    // The SDK rejects the malformed status before the wait can return an outcome.
+    assert_eq!(
+        missing.to_string(),
+        format!("verify: observing local application of {hash}")
+    );
+    assert_eq!(
+        missing.root_cause().to_string(),
+        format!("state-resolved Applied requires a positive block height for transaction {hash}")
+    );
     assert!(observer.reads.lock().unwrap().is_empty());
     Ok(())
 }

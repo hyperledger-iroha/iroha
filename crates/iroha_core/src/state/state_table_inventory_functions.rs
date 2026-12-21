@@ -24,7 +24,9 @@ pub(super) struct StateHashFunction {
 const BLOCK_HASH: &str = "Reads committed block hashes or the hash of the current block header: authenticated history and block identity, not a digest of State content";
 const RETIREMENT_ROOT_IDENTITY: &str = "Validates the original certified execution tip and returns the network, root scope and consensus instance that own the retirement cut";
 const RECORD_IDENTITY: &str = "Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell";
+const TAIRA_REPLAY_ENTRIES: &str = "Returns stored transaction entrypoint hashes and inclusion heights from the restored Taira replay index without computing a new State commitment";
 const RECOVERY_SOURCES: &str = "Returns individual provider identifiers from the validated placement and completion records for one SoraFS recovery order";
+const SIGNED_INSTANCE: &str = "Returns the consensus instance derived from signed genesis after checking the original source, with its root scope when requested";
 const DERIVED_SEED: &str =
     "Derives a sampling seed or an identifier from committed records or from the current block";
 const EXPECTED_VALUE: &str = "Canonical hash of one State value (the protected runtime catalog parameter) that a lane lifecycle transaction names as its expected value and that the status endpoint serves";
@@ -1595,6 +1597,18 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Roots(&["transaction_membership_root"]),
     ),
     function(
+        "crates/iroha_core/src/state/taira_replay_membership.rs",
+        "committed_prefix",
+        1,
+        UseOwner::Other(Use::Record, TAIRA_REPLAY_ENTRIES),
+    ),
+    function(
+        "crates/iroha_core/src/state/taira_replay_membership.rs",
+        "taira_replay_membership",
+        1,
+        UseOwner::Other(Use::Record, TAIRA_REPLAY_ENTRIES),
+    ),
+    function(
         "crates/iroha_core/src/state/world_projection.rs",
         "net_state_delta",
         1,
@@ -1677,6 +1691,18 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "proof_source_cut",
         1,
         UseOwner::Other(Use::Record, ORIGINAL_WIRE_FENCE),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/certified_chain/taira_resume.rs",
+        "authenticated_instance",
+        1,
+        UseOwner::Other(Use::Seed, SIGNED_INSTANCE),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/certified_chain/taira_resume.rs",
+        "authenticated_root",
+        1,
+        UseOwner::Other(Use::Seed, SIGNED_INSTANCE),
     ),
     function(
         "crates/iroha_core/src/sumeragi/evidence.rs",

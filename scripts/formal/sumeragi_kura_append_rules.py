@@ -31,6 +31,8 @@ RULES = {
     "kuraAppendDelegate": (STORE, IMPL, "fn append(&self, body:"),
     "kuraWrite": (WRITE, "KuraBlockStore", "pub(super) fn write("),
     "kuraIndexWitness": (STORE, "PreparedIndexWitness<'_>", "pub(crate) fn covers(&self, indexed:"),
+    "kuraIndexStructure": (WRITE, "PreparedIndexWitness<'_>", "pub(crate) fn covers_structure(&self, indexed:"),
+    "kuraIndexValidationScope": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub fn validation_scope("),
     "kuraIndexValidation": (KURA, "Kura", "fn index_outputs_valid("),
     "kuraStagingGet": (STORE, "Staging", "pub fn get(&self, block_hash:"),
     "kuraStagePrepared": (STORE, "Staging", "pub(super) fn stage_prepared("),

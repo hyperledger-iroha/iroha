@@ -299,17 +299,25 @@ delta = []
     #[test]
     fn native_bridge_links_owner_crates_without_the_rust_client_sdk() {
         let names = declared_dependency_names(BRIDGE_MANIFEST);
-        for owner in ["iroha_data_model", "iroha_crypto", "norito", "jni"] {
+        for owner in [
+            "iroha_data_model",
+            "iroha_crypto",
+            "iroha_mobile_payment",
+            "norito",
+            "jni",
+        ] {
             assert!(
                 names.iter().any(|name| name == owner),
                 "bridge manifest parser lost owner dependency {owner}: {names:?}"
             );
         }
-        // The SDK FFI surface links data-model, crypto and proof owners directly;
-        // the Rust client SDK and its Torii route surface never ship in it.
+        // C and JNI cannot open a Rust client or run a payment worker directly.
+        // Only the mobile payment owner links the SDK and manages its runtime.
         assert!(
-            !names.iter().any(|name| name == "iroha"),
-            "connect_norito_bridge must not depend on the iroha client SDK: {names:?}"
+            !names
+                .iter()
+                .any(|name| matches!(name.as_str(), "iroha" | "tokio")),
+            "payment clients and runtimes belong to iroha_mobile_payment: {names:?}"
         );
     }
 }

@@ -78,8 +78,8 @@ baseTest("Norito instruction APIs isolate immutable native runtimes", async () =
     Promise.resolve().then(() => apiB.inspectSubscriptionTriggerAction("action-b", 753)),
   ]);
   assert.equal(Object.isFrozen(apiA), true);
-  assert.deepEqual(resultA, { label: "A" });
-  assert.deepEqual(resultB, { label: "B" });
+  assert.deepEqual(resultA, { __proto__: null, label: "A" });
+  assert.deepEqual(resultB, { __proto__: null, label: "B" });
 });
 
 baseTest("encodeQuantityNoritoValue enforces the nominal Quantity boundary", () => {

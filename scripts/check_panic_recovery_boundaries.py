@@ -280,6 +280,10 @@ AUDITED_SOURCE_PATHS = (
     Path("crates/irohad"),
     Path("crates/iroha_panic_hook/src"),
     Path("crates/iroha_core_zk/src"),
+    # Torii paid push recovery compiles these two driver fixtures via #[path].
+    # Other replay tests remain outside the audited module closure.
+    Path("crates/iroha_core/tests/sumeragi_driver_replay/joined.rs"),
+    Path("crates/iroha_core/tests/sumeragi_driver_replay/publication.rs"),
     Path("crates/iroha_kagemusha_proof/tests/common/proof_fixtures/omega_hard_fixture.rs"),
     Path("crates/sorafs_manifest/src/signer/final_promotion/tests/statement_fixture_support.rs"),
     Path("crates/sorafs_manifest/src/signer/final_promotion/tests/statement_fixture.message"),

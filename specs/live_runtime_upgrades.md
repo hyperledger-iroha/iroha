@@ -1101,8 +1101,9 @@ not a date: it happens once everything its first selection needs is implemented 
    the gates of steps 2 to 6 passed. What those steps still lack reaches Taira through later
    releases and, where it changes execution, governed change sets. The keyed commitment reaches
    it through the two certified change sets of `specs/runtime/taira_keyed_state_v1.md`. Then the
-   acceptance journey (1.3). The account ID commitment cutover replaces this chain with a fresh
-   genesis (section 13).
+   acceptance journey (1.3). The [account ID commitment cutover](account_id_commitment.md#92-owner-decision-and-taira)
+   preserves Taira’s original genesis, elections, signatures and complete ledger. Each validator
+   verifies the restored obligations and certified history before adoption (section 13).
 8. **Later governed upgrades** on the running network, each using only extension contracts that
    already exist: the keyed commitment profile of `sumeragi.md` §16 (G.3), new rebinding
    implementations, specific migrations, the IVM instruction adapter (section 10), and independently

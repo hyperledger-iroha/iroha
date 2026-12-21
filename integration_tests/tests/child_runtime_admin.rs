@@ -67,6 +67,7 @@ mod multisig_activation;
 const LABEL: &str = "child-runtime-admin";
 const HEIGHT_TIMEOUT: Duration = Duration::from_secs(240);
 const MULTISIG_REGISTRATION: &str = "iroha.multisig.derived_registration.v1";
+const RESTRICTED_READ: &str = "iroha.dataspace.restricted_read_delegation.v1";
 
 fn admins() -> Vec<KeyPair> {
     let mut keys: Vec<_> = (0x71..=0x73)
@@ -390,11 +391,11 @@ fn certificate(
     })
 }
 
-fn draft(network: &Network, height: u64, marker: u8) -> Result<ChangeSetV1> {
+fn draft(network: &Network, module: &str, height: u64, marker: u8) -> Result<ChangeSetV1> {
     let mut agreed = None;
     for peer in network.validators() {
         let response = peer.client().client().post_runtime_draft_upgrade_json(
-            MULTISIG_REGISTRATION,
+            module,
             height,
             &hex::encode([marker; 32]),
         )?;
@@ -528,27 +529,9 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
     let original = foundation()?;
     let initial = policy();
     let cancel_height = harness::tip(&client)? + 14;
-    // Restricted reads have no compiled successor for the child-admin bundle.
-    // Drafting must fail without publishing or selecting another implementation.
-    for peer in network.validators() {
-        let refusal = peer
-            .client()
-            .client()
-            .post_runtime_draft_upgrade_json(
-                "iroha.dataspace.restricted_read_delegation.v1",
-                cancel_height,
-                &hex::encode([0x41; 32]),
-            )
-            .expect_err("uncompiled child predecessor must be refused");
-        ensure!(
-            refusal
-                .to_string()
-                .contains("restricted-read predecessor composition is not compiled"),
-            "unexpected restricted-read drafting error: {refusal:#}"
-        );
-    }
-    let cancelled = draft(&network, cancel_height, 0x41)?;
+    let cancelled = draft(&network, RESTRICTED_READ, cancel_height, 0x41)?;
     ensure!(cancelled.predecessor == original && cancelled.successor != original);
+    let successor = cancelled.successor;
     let cancelled_id = cancelled.id()?;
     let schedule = certificate(
         &network,
@@ -596,7 +579,7 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
     reject(&client, schedule, "nonce is not the next consumable nonce")?;
 
     // Three validator signatures are a consensus quorum but cannot authorize an upgrade.
-    let lapsed = draft(&network, harness::tip(&client)? + 8, 0x43)?;
+    let lapsed = draft(&network, RESTRICTED_READ, harness::tip(&client)? + 8, 0x43)?;
     let lapsed_id = lapsed.id()?;
     let height = submit(
         &client,
@@ -622,7 +605,25 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
         3,
     )?;
 
-    let change = draft(&network, harness::tip(&client)? + 12, 0x42)?;
+    let change = draft(&network, RESTRICTED_READ, harness::tip(&client)? + 12, 0x42)?;
+    ensure!(change.predecessor == original && change.successor == successor);
+    let catalog = iroha_core::runtime::release_catalog()?;
+    let mut wires = Vec::new();
+    for transition in &change.transitions {
+        if let SelectionTransitionV1::Bind(binding) = transition {
+            ensure!(catalog.native_module(&binding.implementation) == Some(RESTRICTED_READ));
+            wires.push(binding.wire_id.as_str());
+        }
+    }
+    ensure!(
+        wires
+            == [
+                "iroha.grant",
+                "iroha.register",
+                "iroha.revoke",
+                "iroha.unregister"
+            ]
+    );
     let id = change.id()?;
     let action = ChildRuntimeAdminActionV1::Schedule {
         change_set: change.clone(),
@@ -660,6 +661,15 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
         4,
     )?;
 
+    // The signed child foundation has a compiled restricted-read successor.
+    // Its newly selected permission bundle has no further such successor.
+    for peer in network.validators() {
+        let refusal = harness::draft_refusal(peer, RESTRICTED_READ, change.effective_height + 12)?;
+        ensure!(
+            refusal.contains("restricted-read predecessor composition is not compiled"),
+            "unexpected restricted-read drafting error: {refusal}"
+        );
+    }
     let mut rotated = initial.clone();
     rotated.revision = 2;
     rotated.threshold = 3;
@@ -721,7 +731,12 @@ fn four_validators_activate_derived_multisig_registration() -> Result<()> {
     let client = network.client();
     let original = foundation()?;
     let initial = policy();
-    let change = draft(&network, harness::tip(&client)? + 12, 0x4d)?;
+    let change = draft(
+        &network,
+        MULTISIG_REGISTRATION,
+        harness::tip(&client)? + 12,
+        0x4d,
+    )?;
     ensure!(change.predecessor == original && change.successor != original);
     let id = change.id()?;
     let mut rebinds = change

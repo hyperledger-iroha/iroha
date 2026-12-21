@@ -670,8 +670,14 @@ fn build_at(
         let original = parent_service
             .map_or_else(
                 || {
-                    super::certified_chain::CertifiedChain::new_for_parent_service(&view)
-                        .and_then(|reader| reader.parent_service_proposal_original(assembly.parent))
+                    super::certified_chain::CertifiedChain::new_for_parent_service(&view).and_then(
+                        |reader| {
+                            reader.parent_service_proposal_original(
+                                assembly.parent,
+                                state.pipeline_parallelism().pool(),
+                            )
+                        },
+                    )
                 },
                 |prepared| prepared.proposal_original(&view, assembly.parent),
             )

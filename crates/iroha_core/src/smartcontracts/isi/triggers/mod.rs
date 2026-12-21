@@ -15,6 +15,8 @@ pub mod specialized;
 pub(crate) const TRIGGER_ENABLED_METADATA_KEY: &str = "__enabled";
 /// Internal registration-height metadata used to defer new trigger incarnations.
 pub(crate) const TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY: &str = "__registered_block_height";
+/// First millisecond of the interval following a capacity-deferred billing occurrence.
+pub(crate) const BILLING_DEFERRED_AT_MS: &str = "__billing_deferred_at_ms";
 /// Internal authorization mode captured when a data trigger is registered.
 pub(crate) const DATA_TRIGGER_SCOPE_AUTHORIZATION_METADATA_KEY: &str =
     "__data_scope_authorization_v1";
@@ -233,9 +235,10 @@ pub mod isi {
     };
     use iroha_model_base::name::Name;
 
-    const RESERVED_TRIGGER_METADATA_KEYS: [&str; 5] = [
+    const RESERVED_TRIGGER_METADATA_KEYS: [&str; 6] = [
         TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY,
         "__registered_at_ms",
+        BILLING_DEFERRED_AT_MS,
         DATA_TRIGGER_SCOPE_AUTHORIZATION_METADATA_KEY,
         DATA_TRIGGER_SCOPE_AUTHORIZATION_GRANTEE_METADATA_KEY,
         progress::REMAINING_KEY,
@@ -4247,6 +4250,7 @@ mod tests {
     fn reserved_trigger_metadata_key_is_rejected() {
         for raw in [
             "__registered_block_height",
+            BILLING_DEFERRED_AT_MS,
             DATA_TRIGGER_SCOPE_AUTHORIZATION_METADATA_KEY,
             DATA_TRIGGER_SCOPE_AUTHORIZATION_GRANTEE_METADATA_KEY,
         ] {

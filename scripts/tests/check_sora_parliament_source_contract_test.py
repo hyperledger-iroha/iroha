@@ -1543,14 +1543,17 @@ def test_proved_trigger_registration_cannot_downgrade_to_plain_ivm() -> None:
         guard.require_proved_trigger_rejection(source + "\nlet bytes = proved.bytecode;\n")
 
 
-def test_source_contract_cli_help() -> None:
-    """The read-only command documents its prerequisites without checking sources."""
+@pytest.mark.parametrize("columns", [60, 80, 120])
+def test_source_contract_cli_help(columns: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the documented prerequisites independently of terminal wrapping."""
+    monkeypatch.setenv("COLUMNS", str(columns))
     result = subprocess.run(
         [sys.executable, guard.__file__, "--help"], capture_output=True, text=True
     )
     assert result.returncode == 0
-    assert "read-only" in result.stdout
-    assert "no third-party dependencies" in result.stdout
+    description = " ".join(result.stdout.split())
+    assert "read-only" in description
+    assert "no third-party dependencies" in description
     assert result.stderr == ""
 
 
@@ -2051,6 +2054,8 @@ CONSTRUCTION_POLICY_PATH = "crates/iroha_core/src/state/canonical_runtime/static
     (CONSTRUCTION_PATH, "            self,\n            &acquired.world,\n        ));",
      "            self,\n            &foreign.world,\n        ));"),
     (CONSTRUCTION_PATH, "network_signatures: Vec::new(),", "network_signatures: foreign_signatures,"),
+    (CONSTRUCTION_PATH, "pending_public_lane_slash_observability = Some(SlashObservations::default());",
+     "pending_public_lane_slash_observability = Some(other_observations);"),
     (CONSTRUCTION_PATH, "genesis_runtime_foundation: None,", "genesis_runtime_foundation: Some(foreign_foundation),"),
     (CONSTRUCTION_PATH, "ivm_elections_cache: ivm_elections::SnapshotCache::new(),",
      "ivm_elections_cache: foreign_cache,"),
@@ -2907,6 +2912,7 @@ def test_retained_world_validation_keeps_each_original_stage_and_success_owner(
     ("self.publication = Some(original);\n        if terminal {",
      "self.publication = None;\n        if terminal {"),
     ("*published = true;", "*published = false;"),
+    ("let tip = keyed_cut.as_ref().map(|cut| cut.tip);", "let tip = None;"),
 ))
 def test_retained_publication_rejects_substituted_or_repeated_owners(
     original: str, replacement: str, monkeypatch: pytest.MonkeyPatch,
@@ -2986,8 +2992,13 @@ def test_state_binds_its_retained_publication_module(original: str, replacement:
      "self.call(|reply| Request::Replay(block.clone(), commit_qc.clone(), reply))",
      "self.call(|reply| Request::Commit(block.clone(), commit_qc.clone(), reply))"),
     ("crates/iroha_core/src/sumeragi/executor.rs",
-     "let _ = reply.send(self.replay(&block, &qc));",
-     "let _ = reply.send(self.commit(&block, &qc));"),
+     "let result = self.replay(&block, &qc);",
+     "let result = self.commit(&block, &qc);"),
+    ("crates/iroha_core/src/sumeragi/executor.rs",
+     "drop((block, qc));", ""),
+    ("crates/iroha_core/src/sumeragi/executor.rs",
+     "drop((block, qc));\n                let _ = reply.send(result);",
+     "let _ = reply.send(result);\n                drop((block, qc));"),
     ("crates/iroha_core/src/sumeragi/executor.rs",
      "&& pending.telemetry_origin == origin", ""),
     ("crates/iroha_core/src/sumeragi/executor.rs",
@@ -3247,9 +3258,17 @@ def test_indexed_beacon_requirement_gates_native_admission_and_production() -> N
      "let parent = self.parent_source(state, context, applied).unwrap();"),
     (guard.EPOCH_BEACON_PATH, "let native = current.mode == ConsensusMode::Npos\n",
      "let native = current.mode != ConsensusMode::Npos\n"),
-    (guard.EPOCH_BEACON_PATH, "height.checked_add(1) == Some(current.authorization.last_height);",
-     "height.checked_add(2) == Some(current.authorization.last_height);"),
-    (guard.EPOCH_BEACON_PATH, "        && height.checked_add(1)", "        || height.checked_add(1)"),
+    (guard.EPOCH_BEACON_PATH, "height.checked_add(1) == Some(current.authorization.last_height)",
+     "height.checked_add(2) == Some(current.authorization.last_height)"),
+    (guard.EPOCH_BEACON_PATH, "        && (height.checked_add(1)", "        || (height.checked_add(1)"),
+    (guard.EPOCH_BEACON_PATH, "pq && height.checked_add(2)", "height.checked_add(2)"),
+    (guard.EPOCH_BEACON_PATH, "pq && height.checked_add(2)", "pq && height.checked_add(3)"),
+    (guard.EPOCH_BEACON_PATH, "world.global_beacon_key_sessions().iter().next().is_some()", "false"),
+    (guard.EPOCH_BEACON_PATH, "        if supplied.is_some() {", "        if false {"),
+    (guard.BEACON_PRODUCER_PATH, "if required => Some(PqDuty::PublicFrame)", "=> Some(PqDuty::PublicFrame)"),
+    (guard.BEACON_PRODUCER_PATH, "self.pq_duty = pq_duty;", "self.pq_duty = None;"),
+    (guard.BEACON_READINESS_PATH, "super::super::required(root_scope, world, current, context.height)",
+     "super::super::required(root_scope, world, current, context.height + 1)"),
     # The retired rule: a committed Parliament slot row is consensus demand.
     (guard.EPOCH_BEACON_PATH, NATIVE_ONLY,
      NATIVE_ONLY.replace("Ok(native)", PARLIAMENT_DISJUNCT)),
@@ -3317,9 +3336,9 @@ def test_indexed_beacon_requirement_gates_native_admission_and_production() -> N
      "    fn governance_slots(world: &impl WorldReadOnly) -> usize {\n"
      "        world.parliament_attempts().iter().count()\n    }\n"
      "    pub(crate) fn refresh_readiness("),
-    (guard.BEACON_PRODUCER_PATH, "        let active = if required {",
+    (guard.BEACON_PRODUCER_PATH, "        let active = if required && pq_duty.is_none() {",
      "        let _ = state.world().parliament_required_beacon_pulse_slots();\n"
-     "        let active = if required {"),
+     "        let active = if required && pq_duty.is_none() {"),
     # The in-file unit test of the retained index row.
     (guard.EPOCH_BEACON_PATH, "assert_eq!(required(scope, &view, &epoch, 7), Ok(false));",
      "assert_eq!(required(scope, &view, &epoch, 7), Ok(true));"),
@@ -3344,13 +3363,13 @@ def test_indexed_beacon_requirement_gates_native_admission_and_production() -> N
      "authenticated_global_threshold_beacon_roster_hash_iter_v1(&record.session, peers)",
      "authenticated_global_threshold_beacon_roster_hash_iter_v1(&record.session, foreign_peers)"),
     (guard.BEACON_PRODUCER_PATH,
-     "let active = if required {",
+     "let active = if required && pq_duty.is_none() {",
      "let active = if true {"),
     (guard.BEACON_PRODUCER_PATH,
      "            super::validate_pending_slot(state.world(), current, context.height)\n"
      "                .map_err(NativeBeaconError::Source)?;\n", ""),
     (guard.BEACON_PRODUCER_PATH,
-     "        if self.prepared.as_ref() == Some(context) {\n            return Ok(());\n        }\n", ""),
+     "        if self.prepared.as_ref() == Some(context) {\n            return Ok(current);\n        }\n", ""),
     (guard.BEACON_PRODUCER_PATH, "        self.active = active;\n", "        self.active = None;\n"),
     (guard.BEACON_PRODUCER_PATH,
      "            Some(active) => Some(active.finalized.ok_or(NativeBeaconError::AwaitingShares {\n"
@@ -3359,8 +3378,8 @@ def test_indexed_beacon_requirement_gates_native_admission_and_production() -> N
     (guard.BEACON_PRODUCER_PATH,
      "        if self.prepared.as_ref() != Some(&source) {\n"
      "            return Err(NativeBeaconError::Context);\n        }\n", ""),
-    (guard.BEACON_PRODUCER_PATH, "        let active = if required {",
-     "        let _ = attempt.requires_beacon_pulse_at(slot);\n        let active = if required {"),
+    (guard.BEACON_PRODUCER_PATH, "        let active = if required && pq_duty.is_none() {",
+     "        let _ = attempt.requires_beacon_pulse_at(slot);\n        let active = if required && pq_duty.is_none() {"),
     (guard.BEACON_PRODUCER_PATH,
      "            signer\n"
      "                .attest_partial_signing_capability(active.aggregator.session(), index)\n"
@@ -3399,8 +3418,8 @@ def test_beacon_requirement_rejects_lost_demand_or_unauthenticated_activation(
      "        || world.active_global_beacon_key_session().is_some()\n"),
     (guard.EPOCH_BEACON_PATH, '"private root cannot own global epoch or beacon control"',
      '"private root cannot own global epoch, Parliament, or beacon control"'),
-    (guard.EPOCH_BEACON_PATH, "world.active_global_beacon_key_session().is_some()", "false"),
-    (guard.EPOCH_BEACON_PATH, "        || world.global_beacon_pulses().iter().next().is_some()", "        || false"),
+    (guard.EPOCH_BEACON_PATH, "|| world.active_global_beacon_key_session().is_some()", "|| false"),
+    (guard.EPOCH_BEACON_PATH, "        || world.global_beacon_pulses().iter().next().is_some()\n", "        || false\n"),
     (guard.EPOCH_BEACON_PATH, "if !owns_global_control(scope, world, current)?", "if false"),
     (guard.EPOCH_BEACON_PATH, "(1, None) if supplied.is_none() => {}", "(1, None) => {}"),
     (guard.EPOCH_BEACON_PATH, "context.validate().map_err(str::to_owned)?;", ""),
@@ -3453,8 +3472,8 @@ def test_beacon_requirement_preserves_authenticated_root_scope_and_parent_cut(
     (guard.BEACON_READINESS_PATH, "    pub(crate) fn refresh_readiness(",
      "    const GOVERNANCE_NOTE: &'static str = \"Parliament slots create no demand\";\n"
      "    pub(crate) fn refresh_readiness("),
-    (guard.BEACON_PRODUCER_PATH, "        let active = if required {",
-     "        // Parliament state is not consulted.\n        let active = if required {"),
+    (guard.BEACON_PRODUCER_PATH, "        let active = if required && pq_duty.is_none() {",
+     "        // Parliament state is not consulted.\n        let active = if required && pq_duty.is_none() {"),
 ))
 def test_beacon_requirement_accepts_comment_literal_and_layout_changes(
     path: str, anchor: str, replacement: str,
@@ -3471,7 +3490,7 @@ def test_beacon_requirement_checks_root_before_reusing_prepared_context() -> Non
     sources = _beacon_sources()
     producer = sources[guard.BEACON_PRODUCER_PATH]
     guard.require_parliament_beacon_requirement(*sources.values())
-    early_return = "        if self.prepared.as_ref() == Some(context) {\n            return Ok(());\n        }\n"
+    early_return = "        if self.prepared.as_ref() == Some(context) {\n            return Ok(current);\n        }\n"
     scope_start = "        let root_scope = crate::sumeragi::lanes::routing::committed_root_scope(state.world())"
     assert producer.count(early_return) == producer.count(scope_start) == 1
     moved = producer.replace(early_return, "").replace(scope_start, early_return + scope_start)
@@ -3541,6 +3560,17 @@ def test_native_beacon_pulse_application_baseline_and_entrypoint() -> None:
      "                                    2,\n"),
     (BLOCK_PATH, '    include!("block/native_header_source.rs");',
      '    // include!("block/native_header_source.rs");'),
+    (guard.NATIVE_HEADER_SOURCE_PATH, "            native_header,\n            native_payload,",
+     "            foreign_header,\n            native_payload,"),
+    (guard.NATIVE_HEADER_SOURCE_PATH, "successor_context.pq_beacon = None;", ""),
+    (guard.NATIVE_HEADER_SOURCE_PATH,
+     "                    native_header,\n                    evidence,",
+     "                    foreign_header,\n                    evidence,"),
+    (guard.NATIVE_HEADER_SOURCE_PATH, "if evidence.is_some() {", "if false {"),
+    (guard.NATIVE_HEADER_SOURCE_PATH, "return Ok((None, draw));", "return Ok((pulse, draw));"),
+    (guard.SCHEDULE_EXECUTION_PATH, "if pq != lease.is_some()", "if false"),
+    (guard.SCHEDULE_EXECUTION_PATH, "!lease.matches(height, expected_context)", "false"),
+    (guard.SCHEDULE_EXECUTION_PATH, "selected.current() != current", "false"),
     (guard.NATIVE_HEADER_SOURCE_PATH,
      "crate::sumeragi::epoch_beacon::control::decode(&native_header.control_witness)",
      "crate::sumeragi::epoch_beacon::control::decode(&ControlWitness::empty())"),
@@ -4031,8 +4061,12 @@ def test_validator_boundary_keeps_complete_original_generation_and_credentials()
 
 
 @pytest.mark.parametrize("original,replacement", (
-    (".validate_against_preparing_authorization(&context.authorization)?;",
-     ".validate_against_preparing_authorization(&foreign.authorization)?;"),
+    ("context.validate_preparation(&transition.preparation)?;",
+     "context.validate_preparation(&foreign.preparation)?;"),
+    ("validate_readiness_policy(context.authorization.beacon, &transition)?;",
+     "validate_readiness_policy(foreign.authorization.beacon, &transition)?;"),
+    ("if context.authorization.beacon != BeaconEpochBindingV1::PqV1", "if false"),
+    ("!= Some(previous.session_id)", "!= Some(foreign.session_id)"),
     (".get(&credentials.beacon.session_id)", ".get(&foreign.beacon.session_id)"),
 ))
 def test_validator_boundary_rejects_substituted_generation_or_credentials(
@@ -4049,6 +4083,31 @@ def test_validator_boundary_rejects_substituted_generation_or_credentials(
     changed = source.replace(boundary, boundary.replace(original, replacement, 1), 1)
     with pytest.raises(RuntimeError, match=re.escape(path)):
         guard.require_validator_committee_boundary(changed)
+
+
+@pytest.mark.parametrize("path,original,replacement", (
+    ("crates/iroha_data_model/src/sumeragi/epoch.rs",
+     "preparation.validate_against_preparing_authorization(&self.authorization)?;",
+     "preparation.validate_against_preparing_authorization(&foreign.authorization)?;"),
+    ("crates/iroha_data_model/src/sumeragi/epoch.rs",
+     "committee_algorithm(&preparation.committee)?", "committee_algorithm(&foreign.committee)?"),
+    ("crates/iroha_core/src/state/validator_committee.rs",
+     "transition.credentials.is_some() || !transition.readiness.is_empty()\n", "false\n"),
+    ("crates/iroha_core/src/state/validator_committee.rs",
+     "        !transition.pq_readiness.is_empty()\n", "        false\n"),
+))
+def test_validator_boundary_preserves_preparation_and_readiness_owners(
+    path: str, original: str, replacement: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Do not accept a stale generation or readiness for the other beacon policy."""
+    original_read = guard.read
+    source = original_read(path)
+    assert source.count(original) == 1
+    changed = source.replace(original, replacement, 1)
+    monkeypatch.setattr(guard, "read", lambda target: changed if target == path else original_read(target))
+    committee = guard.read("crates/iroha_core/src/state/validator_committee.rs")
+    with pytest.raises(RuntimeError, match=re.escape(path)):
+        guard.require_validator_committee_boundary(committee)
 
 
 @pytest.mark.parametrize("old,new", (
@@ -5232,18 +5291,23 @@ def test_production_checker_enforces_pulse_isolation_state_and_model_pins(
 
 
 KURA_RETAINED_PATH = "crates/iroha_core/src/kura/publication_lease/retained.rs"
-RETIRED_KEYED_DROP = (
-    "            drop(\n                self.publication\n                    .as_mut()\n"
-    "                    .expect(\"publication\")\n                    .retired_keyed\n"
-    "                    .take(),\n            );\n"
-)
+KEYED_RETIREMENT = """            let publication = self.publication.as_mut().expect("publication");
+            let retired = publication.retired_keyed.take();
+            if publication.published
+                && let Some((previous, Some(tip))) = retired
+            {
+                // A fixed-size notice only, outside all State and lifecycle writers.
+                // Proof construction and disk I/O belong to the local worker.
+                previous.notify_session_export(tip);
+            }
+"""
 CHECKPOINT_PUBLISH = '            if self\n                .publication\n                .as_ref()\n                .is_some_and(|publication| publication.published)\n                && let Some(checkpoint) = self\n                    .publication\n                    .as_mut()\n                    .expect("publication")\n                    .runtime_checkpoint\n                    .take()\n            {\n                checkpoint.publish();\n            }\n'
 TERMINAL_RELEASE = (
     "        if terminal {\n            mv::BlockRetirement::release_writers(self);\n"
     + CHECKPOINT_PUBLISH
     + "            // Releasing persistent nodes can wake allocation waiters. All publication\n"
     "            // fences and physical writers must be free before dropping retired versions.\n"
-    + RETIRED_KEYED_DROP + "        }\n"
+    + KEYED_RETIREMENT + "        }\n"
 )
 TERMINAL_NOTICES = (
     "        // Every attempt scope has ended; reversible fields recovered above and\n"
@@ -5356,15 +5420,19 @@ def test_kura_claim_cleanup_live_noop_cannot_hide_behind_disabled_copy(
     (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
      "            .geometry_cleanup\n            .retire_notices();",
      "            .geometry_cleanup.release_writers();"),
-    # Retired keyed versions drop after the terminal writers, before Kura notices.
+    # Each mutation isolates retirement from the unchanged runtime checkpoint.
     (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(", TERMINAL_RELEASE,
-     "        if terminal {\n" + RETIRED_KEYED_DROP
-     + "            mv::BlockRetirement::release_writers(self);\n        }\n"),
-    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(", TERMINAL_RELEASE,
-     "        if terminal {\n            mv::BlockRetirement::release_writers(self);\n        }\n"),
+     "        if terminal {\n" + KEYED_RETIREMENT
+     + "            mv::BlockRetirement::release_writers(self);\n" + CHECKPOINT_PUBLISH + "        }\n"),
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(", KEYED_RETIREMENT, ""),
     (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(", TERMINAL_RELEASE + TERMINAL_NOTICES,
-     "        if terminal {\n            mv::BlockRetirement::release_writers(self);\n        }\n"
-     + TERMINAL_NOTICES + RETIRED_KEYED_DROP),
+     TERMINAL_RELEASE.replace(KEYED_RETIREMENT, "") + TERMINAL_NOTICES + KEYED_RETIREMENT),
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
+     "if publication.published", "if true"),
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
+     "previous.notify_session_export(tip);", ""),
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
+     "let terminal = original.poisoned", "previous.notify_session_export(tip); let terminal = original.poisoned"),
     (KURA_RETAINED_PATH, "impl Drop for Acquisition<'_, '_>",
      "self.fences.release_into(self.releases);", "drop(&mut self.fences);"),
     (KURA_RETAINED_PATH, "impl Drop for KuraPhysicalScope<'_, '_>",
@@ -5454,9 +5522,20 @@ def test_publication_keeps_original_kura_release_custody(
         guard.require_publication_kura_cleanup(changed if path == PUBLICATION_PATH else publication)
 
 
+DAEMON_PREPARE_CALL = """PreparedStartup::prepare(
+            config,
+            genesis,
+            runtime_deps.sumeragi_pq_finality.as_deref(),
+        )"""
+DAEMON_PINNED_PREPARE = f"Box::pin({DAEMON_PREPARE_CALL})"
+DAEMON_AWAITED_PREPARE = f"{DAEMON_PINNED_PREPARE}\n        .await?"
+
+
 @pytest.mark.parametrize("original,replacement", (
-    ("Box::pin(PreparedStartup::prepare(config, genesis)).await?", "Box::pin(PreparedStartup::prepare(config, genesis)).await.unwrap()"),
-    ("Box::pin(PreparedStartup::prepare(config, genesis)).await?", "Box::pin(PreparedStartup::prepare(other_config, genesis)).await?"),
+    (DAEMON_AWAITED_PREPARE, f"{DAEMON_PINNED_PREPARE}.await.unwrap()"),
+    ("            config,", "            other_config,"),
+    ("            genesis,", "            other_genesis,"),
+    ("runtime_deps.sumeragi_pq_finality.as_deref()", "None"),
     ("            prepared,", "            other_prepared,"),
     ("            runtime_deps,", "            other_runtime_deps,"),
     ("            musubi_publication_factory,", "            other_factory,"),
@@ -5659,10 +5738,14 @@ DAEMON_BOXED_ENTRY = "pub(crate) async fn start_with_runtime_deps("
 
 
 @pytest.mark.parametrize("original,replacement", (
-    ("Box::pin(PreparedStartup::prepare(config, genesis))", "PreparedStartup::prepare(config, genesis)"),
+    (DAEMON_PINNED_PREPARE, DAEMON_PREPARE_CALL),
     ("Box::pin(Self::activate_with_runtime_deps(", "Self::activate_with_runtime_deps("),
-    ("Box::pin(PreparedStartup::prepare(config, genesis)).await?", "Box::pin(PreparedStartup::prepare(config, genesis))"),
-    ("Box::pin(PreparedStartup::prepare(config, genesis)).await?", "Box::pin(PreparedStartup::prepare(config, genesis)).await.ok()"),
+    (DAEMON_AWAITED_PREPARE, DAEMON_PINNED_PREPARE),
+    (DAEMON_AWAITED_PREPARE, f"{DAEMON_PINNED_PREPARE}.await.ok()"),
+    ("runtime_deps.sumeragi_pq_finality.as_deref()", "None"),
+    ("runtime_deps.sumeragi_pq_finality.as_deref()", "other.sumeragi_pq_finality.as_deref()"),
+    ("runtime_deps.sumeragi_pq_finality.as_deref()", "other_runtime_deps.sumeragi_pq_finality.as_deref()"),
+    ("runtime_deps.sumeragi_pq_finality.as_deref()", "runtime_deps.sumeragi_pq_finality.take().as_deref()"),
     ("let prepared = Box::pin", "return Err(fake_error); let prepared = Box::pin"),
     ("let prepared = Box::pin", "let prepared = if false { Box::pin"),
     ("let prepared = Box::pin", "let prepared = other_prepare(); let _unused = Box::pin"),
@@ -5689,7 +5772,7 @@ def test_daemon_boxed_startup_rejects_changed_handoff(
     changed = item.replace(original, ("/* " + original + " */" if retain_comment else "") + replacement, 1)
     # Removing the activation Box requires removing its matching close parenthesis.
     if original == "Box::pin(Self::activate_with_runtime_deps(":
-        changed = changed.replace("        ))\n        .await", "        )\n        .await", 1)
+        changed = changed.replace("        ))\n        .await\n", "        )\n        .await\n", 1)
     daemon = daemon.replace(item, changed, 1)
     with pytest.raises(RuntimeError, match="propagate original preparation"):
         guard.require_threshold_signer_startup_readiness(runtime_deps, daemon)
@@ -5756,6 +5839,8 @@ def test_beacon_borrow_is_required_by_executed_beacon_guard() -> None:
     ("parent_result: context.parent_result", "parent_result: other.parent_result"),
     ("if self.prepared.as_ref() != Some(&source)", "if false"),
     ("return Err(NativeBeaconError::Context);", "return Ok(ControlWitness::empty());"),
+    ("*original == source", "true"),
+    ("self.pq_election == Some(source)", "true"),
     ("let pulse = match &self.active", "return Ok(ControlWitness::empty()); let pulse = match &self.active"),
     ("None => None", "None => Some(foreign_pulse)"),
     ("Some(active.finalized.ok_or(NativeBeaconError::AwaitingShares {\n                height: context.height,\n            })?)", "active.finalized"),

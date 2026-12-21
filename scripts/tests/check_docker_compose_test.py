@@ -14,11 +14,31 @@ WORKFLOWS = ROOT / ".github/workflows"
 
 
 class ComposeCandidateTest(unittest.TestCase):
-    def run_smoke(self, mode="", *, prepare=False):
+    def run_smoke(self, mode="", *, prepare=False, documented=False):
         with tempfile.TemporaryDirectory() as temp:
             tmp = Path(temp)
             runner = tmp / "runner scratch"
             runner.mkdir()
+            revision = "a" * 40
+            image = f"iroha-compose-candidate:{revision}" if documented else "candidate:123"
+            directory = tmp / "prepared localnet"
+            options = ["--prepare", str(directory)] if prepare else []
+            command = [str(SCRIPT), *options, image]
+            if documented:
+                readme = (ROOT / "crates/irohad/README.md").read_text()
+                section = readme.split("\n### Docker\n", 1)[1].split("\n### ", 1)[0]
+                command = ["bash", "-c", section.split("```bash\n", 1)[1].split("```", 1)[0]]
+                (tmp / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+                (tmp / "defaults").symlink_to(ROOT / "defaults", target_is_directory=True)
+                git = tmp / "git"
+                git.write_text("""#!/bin/sh
+case "$*" in
+  'rev-parse --verify HEAD^{commit}') echo "$REVISION" ;;
+  "archive --format=tar $REVISION") echo "archive $REVISION" ;;
+  *) exit 99 ;;
+esac
+""")
+                git.chmod(0o700)
             docker = tmp / "docker"
             docker.write_text(r'''#!/usr/bin/env python3
 from pathlib import Path
@@ -28,10 +48,24 @@ out = Path(os.environ["RUNNER_TEMP"]).parent
 with (out / "docker.log").open("a") as stream:
     print(json.dumps(args), file=stream)
 mode = os.getenv("STUB_FAILURE")
-if args[0] == "run":
+image = os.environ["EXPECTED_IMAGE"]
+revision = os.environ["REVISION"]
+if args[:2] == ["buildx", "build"]:
+    assert args[2:5] == ["--load", "--tag", image] and args[-1] == "-"
+    assert sys.stdin.read() == f"archive {revision}\n"
+    assert args[5:-1:2] == ["--build-arg"] * 4
+    assert set(args[6:-1:2]) == {
+        "IROHA_RUST_BUILDER_IMAGE=" + os.environ["IROHA_RUST_BUILDER_IMAGE"],
+        "IROHA_RUNTIME_IMAGE=" + os.environ["IROHA_RUNTIME_IMAGE"],
+        f"IROHA_GIT_COMMIT_HASH={revision}", f"VERGEN_GIT_SHA={revision}",
+    }
+elif args[:2] == ["image", "inspect"]:
+    assert args[2:] == ["--format", '{{ index .Config.Labels "org.opencontainers.image.revision" }}', image]
+    print("0" * 40 if mode == "wrong-revision" else revision)
+elif args[0] == "run":
     assert "--pull=never" in args and args[args.index("--network")+1] == "none"
     scratch = Path(args[args.index("--mount")+1].split("src=")[1].split(",dst=")[0])
-    assert args[args.index("--entrypoint")+1:args.index("--entrypoint")+3] == ["kagami", "candidate:123"]
+    assert args[args.index("--entrypoint")+1:args.index("--entrypoint")+3] == ["kagami", image]
     assert args[args.index("--peers")+1] == "4"
     bundle = scratch / "localnet"
     if "localnet" in args:
@@ -48,13 +82,19 @@ if args[0] == "run":
             print("stale")
     else:
         assert "--seed" not in args and "--healthcheck" in args
-        assert args[args.index("--image")+1] == "candidate:123"
+        assert args[args.index("--image")+1] == image
+        if mode == "roster":
+            sys.exit(74)
         (scratch / "compose.yml").write_text("generated")
 elif args[0] == "compose":
     if args[1:] == ["version"]:
         sys.exit(0)
     if args.count("-f") == 1:
         assert args[-2:] == ["config", "--quiet"]
+        for key, file in [("SIGNED", "signed.nrt"), ("PUBLIC_KEY", "public_key"),
+                          ("EXPECTED_HASH", "expected_hash")]:
+            path = Path(os.environ[f"IROHA_GENESIS_{key}_FILE"])
+            assert path.is_file() and path.name == f"genesis.{file}"
         for i in range(4):
             config = Path(os.environ[f"IROHA_PEER{i}_CONFIG_FILE"])
             assert config.is_file() and config.name == f"peer{i}.toml"
@@ -71,15 +111,17 @@ else:
     sys.exit(99)
 ''')
             docker.chmod(0o700)
-            directory = tmp / "prepared localnet"
-            options = ["--prepare", str(directory)] if prepare else []
             if mode == "existing":
                 directory.mkdir()
                 (directory / "compose.yml").write_text("keep this")
             result = subprocess.run(
-                [str(SCRIPT), *options, "candidate:123"], cwd=tmp, text=True, capture_output=True,
+                command, cwd=tmp, text=True, capture_output=True,
                 timeout=30, env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}",
                                  "RUNNER_TEMP": str(runner), "STUB_FAILURE": mode,
+                                 "REVISION": revision, "EXPECTED_IMAGE": image,
+                                 "IROHA_RUST_BUILDER_IMAGE": "rust@sha256:" + "b" * 64,
+                                 "IROHA_RUNTIME_IMAGE": ("runtime" if mode == "unpinned"
+                                                         else "runtime@sha256:" + "c" * 64),
                                  "SOURCE_ROOT": str(ROOT)},
             )
             log = tmp / "docker.log"
@@ -106,6 +148,24 @@ else:
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(any(call[0] == "run" for call in calls))
 
+    def test_daemon_readme_builds_and_checks_the_same_candidate(self):
+        result, calls = self.run_smoke(documented=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls[0][:2], ["buildx", "build"])
+        self.assertEqual(calls[1][:2], ["image", "inspect"])
+        self.assertEqual(sum("--print" in call for call in calls), 3)
+        self.assertIn("up", calls[-2])
+        self.assertIn("down", calls[-1])
+
+    def test_daemon_readme_stops_on_unpinned_base_or_revision_mismatch(self):
+        for mode, count, error in (("unpinned", 0, "runtime base image"),
+                                   ("wrong-revision", 2, "Image revision mismatch")):
+            with self.subTest(mode=mode):
+                result, calls = self.run_smoke(mode, documented=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertEqual(len(calls), count)
+
     def test_all_snapshots_then_prepared_startup(self):
         result, calls = self.run_smoke()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -115,7 +175,7 @@ else:
         self.assertIn("down", calls[-1])
 
     def test_incomplete_bundle_or_snapshot_drift_cannot_launch(self):
-        for failure in ("peer3.toml", "snapshot"):
+        for failure in ("peer3.toml", "snapshot", "roster"):
             with self.subTest(failure):
                 result, calls = self.run_smoke(failure)
                 self.assertNotEqual(result.returncode, 0)
@@ -127,6 +187,22 @@ else:
         self.assertIn("logs", calls[-2])
         self.assertIn("down", calls[-1])
         self.assertEqual(calls[-3][:7], calls[-1][:7])
+
+    def test_compose_workflow_covers_image_and_localnet_inputs(self):
+        body = (WORKFLOWS / "pr_docker_compose.yml").read_text()
+        paths = body.split("    paths:\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        for path in (
+            "Dockerfile", ".dockerignore", "scripts/docker_entrypoint.sh",
+            "scripts/validate_release_image_bases.py", "scripts/check_docker_compose.sh",
+            "crates/iroha_swarm/**", "crates/iroha_kagami/src/swarm.rs",
+            "crates/iroha_kagami/src/swarm/**", "crates/iroha_kagami/src/localnet.rs",
+            "crates/iroha_deploy/src/localnet.rs", "crates/iroha_deploy/src/localnet/**",
+        ):
+            with self.subTest(path=path):
+                self.assertIn(f"      - {path}", paths)
+        for test in ("docker_entrypoint_test.py", "check_docker_compose_test.py"):
+            self.assertIn(f"      - scripts/tests/{test}", paths)
+            self.assertIn(f"unittest discover -s scripts/tests -p {test}", body)
 
     def test_build_revision_matches_checked_source(self):
         for name in ("publish", "publish_dev", "publish_custom", "publish_xx", "pr_docker_compose"):

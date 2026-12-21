@@ -485,11 +485,10 @@ require the explicitly approved OVH target.
 ## Build and release qualification
 
 Fresh combined Core, node, workspace and SDK qualification remains open.
-The [native bridge dependency check](crates/connect_norito_bridge/src/bridge_tail_tests.rs)
-rejects the direct `iroha` client dependency used by the
-[native payment workflow](crates/connect_norito_bridge/README.md#native-payments).
-The bridge and SDK owners need to reconcile payment session and recovery
-ownership with the client-free bridge requirement.
+The [mobile payment owner](crates/iroha_mobile_payment/src/lib.rs) holds online
+sessions, recovery and receipt verification. The C and JNI adapters share its
+handle API. The distributed library includes the Rust SDK through this owner.
+Same-source mobile packaging and device qualification remain open.
 
 The [Stock checkpoint addition](specs/runtime_upgrades.md#release-additions)
 keeps replay bytes in a distinct instruction and session table. Its governed

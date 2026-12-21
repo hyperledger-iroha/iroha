@@ -624,7 +624,7 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
 
 test("bundle targets retain canonical module ownership and accurate byte inventories", async () => {
   const expected = new Map([
-    ["toriiClient.js", { modules: 203 }],
+    ["toriiClient.js", { modules: 204 }],
     // Game payouts also validate the destination's native account and controller.
     ["transactionCodec.js (browser)", { modules: 112 }],
     ["nexusApp.js (browser)", { modules: 126 }],
@@ -686,7 +686,27 @@ test("bundle targets retain canonical module ownership and accurate byte invento
         `${target.label} must retain exactly one retail fee assessment validator`,
       );
     }
+    const draftValidator = "src/subscriptionInstructions.js";
+    assert.deepEqual(
+      Object.keys(result.metafile.inputs).filter((input) =>
+        /(?:^|[/\\])subscriptionInstructions\.js$/u.test(input),
+      ),
+      target.label === "toriiClient.js" ? [draftValidator] : [],
+      `${target.label} must preserve the subscription draft validator boundary`,
+    );
     if (target.label === "toriiClient.js") {
+      assert.ok(
+        result.metafile.inputs["src/subscriptionResponses.js"]?.imports.some(
+          ({ path, kind }) => path === draftValidator && kind === "import-statement",
+        ),
+        "subscription responses must validate the unsigned instruction draft",
+      );
+      assert.ok(
+        splitMetrics.eagerOutputs.some(
+          (output) => result.metafile.outputs[output].inputs[draftValidator]?.bytesInOutput > 0,
+        ),
+        "the Torii client must include subscription draft validation in its eager bundle",
+      );
       for (const owner of [
         "src/kagemushaWalletRead.js",
         "src/sccpRead.js",

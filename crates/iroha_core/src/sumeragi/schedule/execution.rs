@@ -268,9 +268,8 @@ pub fn authenticate_successor_context(
             .map_err(|error| error.map_rejection(ScheduleError::Epoch))?
     };
     #[cfg(not(all(test, sumeragi_core_mutation = "HC139")))]
-    let instance = crate::sumeragi::certified_chain::CertifiedChain::new(state)
-        .map_err(|error| error.map_rejection(ScheduleError::from))?
-        .instance();
+    let instance = crate::sumeragi::certified_chain::authenticated_instance(state)
+        .map_err(|error| error.map_rejection(ScheduleError::from))?;
     compare_successor_context(state, header, expected, &parent, instance)
 }
 

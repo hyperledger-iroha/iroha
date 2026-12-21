@@ -478,6 +478,53 @@ fn physical_credential_backing_refusal_refunds_pairing_and_keeps_original_pool()
 }
 
 #[test]
+fn funded_parent_workers_borrow_exact_committee_and_join_before_return() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (members, signers) = fixture();
+    let demand = FundedBlsCommittee::allocation_demand(&members).unwrap();
+    let budget = AllocationBudget::new(demand);
+    let mut funded = FundedBlsCommittee::admit(&members, &budget).unwrap();
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
+    assert!(funded.availability_workers().is_none());
+    let data = message(1);
+    let other = message(2);
+    let signature = signers[0].sign(&data).unwrap();
+    let proposer = signers[0].public_key();
+    let original = std::ptr::from_ref(funded.lookup(proposer).unwrap());
+    funded.set_availability_pool(Some(Arc::clone(&pool)));
+    budget.set_limit_bytes(0);
+    let workers = funded.availability_workers().unwrap();
+    let verifier: &dyn Crypto = &funded;
+    assert!(std::ptr::addr_eq(verifier, workers));
+    let seen = [const { AtomicUsize::new(0) }; 65];
+    workers.for_each_row(seen.len(), &|index| {
+        assert!(pool.current_thread_index().is_some());
+        assert!(workers.availability_workers().is_none());
+        let valid = index % 9 != 3;
+        let bytes = if valid { &data } else { &other };
+        assert_eq!(workers.verify(proposer, bytes, &signature), valid);
+        seen[index].fetch_add(1, Ordering::Relaxed);
+    });
+    assert!(seen.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+    assert_eq!(budget.reserved_bytes(), demand);
+    assert!(funded.belongs_to(&budget));
+    assert_eq!(
+        original,
+        std::ptr::from_ref(funded.lookup(proposer).unwrap())
+    );
+    funded.set_availability_pool(None);
+    assert!(funded.availability_workers().is_none());
+    assert!(funded.verify(proposer, &data, &signature));
+    drop(funded);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn funded_individual_verification_matches_fresh_key_parsing_without_allocating() {
     let (members, signers) = fixture();
     let demand = FundedBlsCommittee::allocation_demand(&members).unwrap();

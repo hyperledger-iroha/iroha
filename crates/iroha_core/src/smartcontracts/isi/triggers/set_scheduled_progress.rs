@@ -88,6 +88,116 @@ fn billing_one_shot_matches_once_at_the_later_of_registration_and_due_time() {
 }
 
 #[test]
+fn billing_overflow_moves_only_the_due_interval_and_preserves_attempts() {
+    use iroha_torii_shared::subscriptions::SUBSCRIPTION_BILLING_PROGRAM;
+
+    let set = Set::default();
+    let mut bill = action(80, None, Repeats::Exactly(1));
+    bill.executable = Executable::Ivm(IvmBytecode::from_compiled(
+        SUBSCRIPTION_BILLING_PROGRAM.to_vec(),
+    ));
+    bill.metadata
+        .insert("__registered_at_ms".parse().unwrap(), Json::new(100_u64));
+    bill.metadata.insert(
+        super::super::BILLING_DEFERRED_AT_MS.parse().unwrap(),
+        Json::new(140_u64),
+    );
+    install(&set, "z_bill", bill);
+    let mut ordinary = action(140, None, Repeats::Exactly(1));
+    ordinary
+        .metadata
+        .remove(super::super::progress::DECLARATION_KEY);
+    ordinary
+        .metadata
+        .remove(super::super::progress::REMAINING_KEY);
+    install(&set, "a_ordinary", ordinary);
+    let id: TriggerId = "z_bill".parse().unwrap();
+    let view = set.view();
+    assert_eq!(view.next_scheduled_progress_at_ms(140, 3), Some(141));
+    let matches = |from, to| {
+        let event = TimeEvent {
+            interval: TimeInterval::new_since_to(
+                Duration::from_millis(from),
+                Duration::from_millis(to),
+            ),
+        };
+        view.match_time_event(event, 3, to, 1).collect::<Vec<_>>()
+    };
+    assert!(matches(100, 140).is_empty());
+    assert!(matches(140, 140).is_empty());
+    assert_eq!(matches(140, 141), [id.clone()]);
+    assert!(matches(141, 500).is_empty());
+    assert_eq!(view.next_scheduled_progress_at_ms(141, 4), None);
+    let stored = view.time_triggers().get(&id).unwrap();
+    assert_eq!(super::super::progress::remaining(&stored.metadata), 1_024);
+    assert_eq!(stored.repeats, Repeats::Exactly(1));
+    assert!(stored.retry_state.is_none());
+}
+
+#[test]
+fn billing_overflow_boundary_is_committed_and_restored_with_its_action() {
+    use invocation_identity::time_trigger_use_v1;
+    use iroha_torii_shared::subscriptions::SUBSCRIPTION_BILLING_PROGRAM;
+
+    let set = Set::default();
+    let id: TriggerId = "bill".parse().unwrap();
+    let mut bill = action(80, None, Repeats::Exactly(1));
+    bill.executable = Executable::Ivm(IvmBytecode::from_compiled(
+        SUBSCRIPTION_BILLING_PROGRAM.to_vec(),
+    ));
+    bill.metadata
+        .insert("__registered_at_ms".parse().unwrap(), Json::new(100_u64));
+    install(&set, "bill", bill);
+    let commitments = |set: &Set| {
+        let view = set.view();
+        view.validate_world_contract_rows().unwrap();
+        (
+            hash_world_action(view.time_triggers().get(&id).unwrap()).unwrap(),
+            time_trigger_use_v1(&view, &id, 3).unwrap().action_hash,
+        )
+    };
+    let original = commitments(&set);
+    let mark = |value: Json| {
+        let mut block = set.block();
+        let mut tx = block.transaction();
+        tx.inspect_by_id_mut(&id, |action| {
+            action.metadata_mut().insert(
+                super::super::BILLING_DEFERRED_AT_MS.parse().unwrap(),
+                value.clone(),
+            );
+        })
+        .unwrap();
+        tx.apply();
+        block.commit();
+    };
+    mark(Json::new(140_u64));
+    let deferred = commitments(&set);
+    assert_ne!(original.0, deferred.0);
+    assert_ne!(original.1, deferred.1);
+    let encoded = SetDto::from(&set).encode().unwrap();
+    let restored = Set::try_from(SetDto::decode(&encoded).unwrap()).unwrap();
+    assert_eq!(commitments(&restored), deferred);
+    assert_eq!(
+        restored.view().next_scheduled_progress_at_ms(140, 3),
+        Some(141)
+    );
+    #[cfg(feature = "json")]
+    {
+        let snapshot: Set = json::from_json(&json::to_json(&set).unwrap()).unwrap();
+        assert_eq!(commitments(&snapshot), deferred);
+        snapshot.block_and_revert().commit();
+        assert_eq!(commitments(&snapshot), original);
+    }
+    for invalid in [Json::new(100_u64), Json::new(false)] {
+        mark(invalid);
+        assert!(set.view().validate_world_contract_rows().is_err());
+        assert!(Set::try_from(SetDto::from(&set)).is_err());
+        #[cfg(feature = "json")]
+        assert!(json::from_json::<Set>(&json::to_json(&set).unwrap()).is_err());
+    }
+}
+
+#[test]
 fn late_registration_does_not_revive_unrelated_one_shots() {
     let set = Set::default();
     let mut other = action(10, None, Repeats::Exactly(1));

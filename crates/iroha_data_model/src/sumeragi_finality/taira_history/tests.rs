@@ -250,3 +250,30 @@ fn restored_lane_proposal_matches_its_actual_commit_only() {
         .into_history();
     assert!(history.advance(&merged).is_err());
 }
+
+#[test]
+fn startup_header_cursor_descends_both_original_chains_only_after_success() {
+    let genesis = proof(1);
+    let origin = TairaOriginV1::authenticate(&genesis).unwrap();
+    let instance = origin.instance();
+    let mut history = origin.into_history();
+    let parent = history.advance_with_source_anchor(&proof(2)).unwrap();
+    let tip = history.advance_with_source_anchor(&proof(3)).unwrap();
+    let mut cursor = tip.header_cursor();
+    assert!(cursor.read_previous(&proof(2)).is_err());
+    let mut corrupt = proof(3);
+    *corrupt.block_wire.last_mut().unwrap() ^= 1;
+    assert!(cursor.read_previous(&corrupt).is_err());
+    let third = cursor.read_previous(&proof(3)).unwrap();
+    assert_eq!(third.instance, instance);
+    assert_eq!(third.height, 3);
+    assert_eq!(third.parent_hash.0, parent.core_hash());
+    assert_eq!(third.parent_result.0, parent.result());
+    assert!(cursor.read_previous(&proof(3)).is_err());
+    let mut wrong = proof(2);
+    wrong.committee.swap(0, 1);
+    assert!(cursor.read_previous(&wrong).is_err());
+    let second = cursor.read_previous(&proof(2)).unwrap();
+    assert_eq!((second.instance, second.height), (instance, 2));
+    assert!(cursor.read_previous(&genesis).is_err());
+}

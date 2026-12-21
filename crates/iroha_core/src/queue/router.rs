@@ -841,6 +841,17 @@ fn evaluate_policy_plan_with_catalog_and_world_at_opt<W: WorldReadOnly>(
     let matched_rule = first_matching_rule(&policy.rules, |rule| {
         rule_matches_with_world(rule, tx, dataspace_catalog, world, ledger_time_ms)
     })?;
+    if let Some(target) = direct_global_transfer_target(tx, world, ledger_time_ms) {
+        return resolve_policy_routing_plan(
+            policy,
+            matched_rule,
+            target,
+            lane_catalog,
+            dataspace_catalog,
+            Some(tx),
+            autoscale_range,
+        );
+    }
     if let Some(plan) = native_amx_fx_routing_plan_with_world(
         tx,
         matched_rule,
@@ -1694,6 +1705,59 @@ fn asset_balance_operation_dataspace_target(
         .into_iter()
         .map(Some),
     ))
+}
+
+/// A single typed global transfer has exactly one concrete scope and no private
+/// participants. The same source is also the authority, so no account placement
+/// can override that coordinator. This projection holds only for this World read.
+///
+/// Keep all potentially fallible reads on the full path. In particular, SNS can
+/// defer even when its result would not affect the global balance route. A
+/// persisted scope directory never enters SNS, and without a directory an
+/// account with neither a label nor bound aliases has no SNS lookup to perform.
+/// UAID membership and directory qualification cannot defer.
+fn direct_global_transfer_target(
+    tx: &dyn TransactionRoutingView,
+    world: &impl WorldReadOnly,
+    ledger_time_ms: Option<u64>,
+) -> Option<TransactionDataspaceTarget> {
+    let Executable::Instructions(instructions) = tx.executable()? else {
+        return None;
+    };
+    let [only] = instructions.as_ref() else {
+        return None;
+    };
+    let TransferBox::Asset(transfer) = only.as_any().downcast_ref::<TransferBox>()? else {
+        return None;
+    };
+    if !norito::core::unmetered_encode_root()
+        || norito::core::effective_decode_flags().is_some()
+        || tx.authority_opt() != Some(&transfer.source.account)
+        || tx
+            .metadata()
+            .is_some_and(|metadata| metadata.get(AMX_POLICY_METADATA_KEY).is_some())
+    {
+        return None;
+    }
+    let global = global_balance_route_if_present(world, &transfer.source.definition)?;
+    if ledger_time_ms.is_some() {
+        for id in [&transfer.source.account, &transfer.destination] {
+            if world.account_scope_directory().get(id).is_none()
+                && world.accounts().get(id).is_some_and(|account| {
+                    account.as_ref().label().is_some()
+                        || world.account_aliases_by_account().get(id).is_some()
+                })
+            {
+                return None;
+            }
+        }
+    }
+    Some(TransactionDataspaceTarget {
+        dataspace_id: global.dataspace_id,
+        coordinator_route: true,
+        has_universal_target: true,
+        participants: BTreeSet::new(),
+    })
 }
 
 /// Resolve one balance transfer's concrete scopes and coordinator from the same reads.
@@ -3099,6 +3163,12 @@ pub fn native_execution_target<W: WorldReadOnly>(
         return Ok(NativeExecutionTarget {
             dataspace: contract_address_dataspace_target(&call.contract_address),
             global: false,
+        });
+    }
+    if let Some(target) = direct_global_transfer_target(tx, world, Some(ledger_time_ms)) {
+        return Ok(NativeExecutionTarget {
+            dataspace: target.dataspace_id,
+            global: target.coordinator_route,
         });
     }
     let mut target = transaction_dataspace_routing_target_info_with_world(
@@ -7497,10 +7567,20 @@ fn trigger_executable_transaction_target_needs_state(executable: &Executable) ->
     }
 }
 fn instruction_transaction_dataspace_target_needs_state(instruction: &dyn Instruction) -> bool {
+    // Every transfer needs the live definition or ownership scope, including
+    // transfers whose signed balance scope happens to be universal.
+    let any = instruction.as_any();
+    if let Some(transfer) = any.downcast_ref::<TransferBox>() {
+        return match transfer {
+            TransferBox::Domain(_)
+            | TransferBox::AssetDefinition(_)
+            | TransferBox::Asset(_)
+            | TransferBox::Nft(_) => true,
+        };
+    }
     if fee_sponsor_enrollment_program(instruction).is_some() {
         return true;
     }
-    let any = instruction.as_any();
     if any.is::<iroha_data_model::isi::retail_daily_limit::RetailMonetaryMovementV1>() {
         return true;
     }
@@ -7622,14 +7702,6 @@ fn instruction_transaction_dataspace_target_needs_state(instruction: &dyn Instru
                 | RemoveKeyValueBox::AssetDefinition(_)
                 | RemoveKeyValueBox::Nft(_)
         );
-    }
-    if let Some(transfer) = any.downcast_ref::<TransferBox>() {
-        return match transfer {
-            TransferBox::Domain(_)
-            | TransferBox::AssetDefinition(_)
-            | TransferBox::Asset(_)
-            | TransferBox::Nft(_) => true,
-        };
     }
     if let Some(mint) = any.downcast_ref::<MintBox>() {
         return matches!(mint, MintBox::Asset(_));

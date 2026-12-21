@@ -349,7 +349,7 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
         })
     }
 
-    fn read_original(&mut self) -> Result<(), ExecutionAttemptError<ChainReadError>> {
+    pub(super) fn read_original(&mut self) -> Result<(), ExecutionAttemptError<ChainReadError>> {
         if self.delivered {
             return Err(self.unavailable().into());
         }

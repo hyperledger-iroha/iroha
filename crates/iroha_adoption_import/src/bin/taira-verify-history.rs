@@ -21,6 +21,8 @@ use iroha_data_model::sumeragi_finality::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[path = "taira-verify-history/migration.rs"]
 mod migration;
+#[path = "taira-verify-history/receipts.rs"]
+mod receipts;
 const LIMIT: usize = MAX_FINALITY_BLOCK_BYTES + 1024 * 1024;
 
 fn proof(root: &Path, height: u64) -> Result<SumeragiFinalityProof> {
@@ -162,12 +164,14 @@ fn digest(value: &str) -> Result<[u8; 32]> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if let [flag, rest @ ..] = args.as_slice()
-        && flag == "--migration"
-    {
-        return migration::run(rest);
+    if let [flag, rest @ ..] = args.as_slice() {
+        match flag.as_str() {
+            "--migration" => return migration::run(rest),
+            "--export-receipts" => return receipts::run(rest),
+            _ => {}
+        }
     }
-    let usage = "usage: taira-verify-history DIRECTORY HEIGHT BLOCK_HASH_HEX RESULT_HEX [--encoding-boundary FOUNDATION_HEIGHT FOUNDATION_HASH CURRENT_DIRECTORY CURRENT_HASH CURRENT_RESULT NEW_FILE]";
+    let usage = "usage: taira-verify-history DIRECTORY HEIGHT BLOCK_HASH_HEX RESULT_HEX [--encoding-boundary FOUNDATION_HEIGHT FOUNDATION_HASH CURRENT_DIRECTORY CURRENT_HASH CURRENT_RESULT NEW_FILE]\n       taira-verify-history --export-receipts ...\n       taira-verify-history --migration ...";
     let [root, height, hash, result, options @ ..] = args.as_slice() else {
         return Err(usage.into());
     };

@@ -192,6 +192,14 @@ def find(fns: list[Fn], method: str, first: str, path: str) -> Fn:
     return hits[0]
 
 
+def scheduler_constructor(fns: list[Fn]) -> Fn:
+    """Match the scheduler by its full MIR signature independently of source offsets."""
+    new = find(fns, "new", "u64", "exec.rs")
+    if new.params != [(1, "u64"), (2, "Backoff"), (3, "ExecutionRegistrations")] or new.ret != "ExecSched":
+        raise Unsupported("ExecSched::new")
+    return new
+
+
 # ================================================================ places
 
 
@@ -1696,16 +1704,14 @@ def generate_all(mir: str) -> tuple[str, str]:
     )
     take = find(fns, "take_events", f"&mut {EXEC}", "exec.rs")
     take_term, _ = run(an, take, kinds, "exec", finish_take, selfsym, exec_state())
-    new = [f for f in fns if f.name.endswith(">::new") and "driver/exec.rs:577:" in f.name]
-    if len(new) != 1 or new[0].params[0] != (1, "u64"):
-        raise Unsupported("ExecSched::new")
-    new_term, _ = run(an, new[0], kinds, "pure", finish_new, {1: Sym("val", "applied", "U64")}, {})
+    new = scheduler_constructor(fns)
+    new_term, _ = run(an, new, kinds, "pure", finish_new, {1: Sym("val", "applied", "U64")}, {})
     if "none" in take_term.split() or "none" in new_term.split():
         raise Unsupported("take_events or new without a normal return")
 
     sites = sorted(set(wd.sites))
     now = "now" if re.search(r"\bnow\b", done_term) else "_now"
-    head = program_header(fns, facts, sites, [done, irr[0], commit, take, new[0]])
+    head = program_header(fns, facts, sites, [done, irr[0], commit, take, new])
     program = f"""{head}
 namespace Sumeragi.CompiledExecQueueProgram
 
@@ -1912,14 +1918,14 @@ def generate_stage(fns: list[Fn], tags, exec_layout, kernel_layout, qc_fields) -
                              {**selfsym, 2: Sym("val", "block", "Body"), 3: Sym("val", "qc", "Qc")}, exec_state())
         take = find(fns, "take_events", f"&mut {EXEC}", "exec.rs")
         take_term, _ = run(an, take, kinds, "exec", finish_take, selfsym, exec_state())
-        new = [f for f in fns if f.name.endswith(">::new") and "driver/exec.rs:577:" in f.name]
-        new_term, _ = run(an, new[0], kinds, "pure", finish_new, {1: Sym("val", "applied", "U64")}, {})
+        new = scheduler_constructor(fns)
+        new_term, _ = run(an, new, kinds, "pure", finish_new, {1: Sym("val", "applied", "U64")}, {})
         if ws.sites:
             raise Unsupported(f"commit_step summarises modelled state at {ws.sites}")
         sites = sorted(set(wd.sites))
         now = "now" if re.search(r"\bnow\b", done_term) else "_now"
         listing = "\n".join(f"* bb{n}: {what}" for n, what in sites)
-        compiled = "\n".join(f"* `{f.name}`" for f in (done, step, commit, take, new[0]))
+        compiled = "\n".join(f"* `{f.name}`" for f in (done, step, commit, take, new))
         checks = "\n".join(f"* {x}" for x in facts)
         fields = "\n".join(f"  {n} : {t}" for n, t in (
             ("running", "Option Running"), ("commits", "List Commit"), ("applied", "UInt64"),

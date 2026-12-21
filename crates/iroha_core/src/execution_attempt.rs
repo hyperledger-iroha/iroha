@@ -595,27 +595,11 @@ pub fn crypto_public_key_decode_deferred(error: &norito::Error) -> Option<Execut
         .map(|original| ExecutionDeferral::CryptoImplementationUnavailable(original).into())
 }
 
-/// The I105 converter uses one code for its symbol bound and a failed heap
-/// reservation. Neither establishes absence. Only this boundary gives the
-/// fieldless error that meaning. JSON arithmetic overflow stays intrinsic.
-pub(crate) fn i105_address_refusal(
-    error: iroha_data_model::account::address::AccountAddressError,
-) -> Option<ExecutionDeferred> {
-    if matches!(
-        error,
-        iroha_data_model::account::address::AccountAddressError::DecodeResourceLimit
-    ) {
-        Some(ExecutionDeferral::ActiveMemoryCapacity.into())
-    } else {
-        account_address_refusal(error)
-    }
-}
-
 /// Classify an account-address parser refusal with the one Norito rule.
 ///
 /// A missing key parser, allocator refusal or limit of a live enclosing scope defers.
 /// Every other failure returns `None` and is the caller's completed outcome,
-/// including `DecodeResourceLimit` (checked-arithmetic overflow without recorded fields) and a
+/// including `DecodeResourceLimit` (the I105 symbol bound or checked arithmetic overflow) and a
 /// limit no live scope sets, which every node reaches from the same literal.
 pub(crate) fn account_address_refusal(
     error: iroha_data_model::account::address::AccountAddressError,

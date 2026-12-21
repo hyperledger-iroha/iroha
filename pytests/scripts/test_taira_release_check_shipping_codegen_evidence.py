@@ -19,8 +19,12 @@ SPEC.loader.exec_module(gate)
 
 
 class ShippingCodegenEvidenceTests(unittest.TestCase):
-    shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
-    binaries = ("iroha3d", "iroha", "iroha3d_taira", "sorafs-node", "kagami")
+    shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami", "attachment-sanitizer",
+                "taira-connect", "taira-broker", "sorafs-governance", "sorafs-signer")
+    # The network harness also needs the standard daemon alongside the release.
+    binaries = ("iroha3d", "iroha", "iroha3d_taira", "sorafs-node", "kagami",
+                "attachment_sanitizer", "iroha-taira-connect", "taira_bootle_lantern_broker",
+                "sorafs_governance_dag", "sorafs_external_software_signer")
 
     @staticmethod
     def library(name, features, *, test=False):
@@ -55,15 +59,17 @@ class ShippingCodegenEvidenceTests(unittest.TestCase):
         return result, shipping, cargo, isolate
 
     def test_required_build_verifies_all_shipping_binaries_and_protected_libraries(self):
+        self.assertEqual(gate.shipping_harnesses(SCRIPT.parent.parent), self.shipping)
         _, shipping, cargo, isolate = self.build(self.events())
         shipping.assert_called_once_with(Path("/frozen"))
         isolate.assert_called_once()
         command = cargo.call_args.args[0]
         self.assertEqual(command[command.index("--manifest-path") - 1], "build")
         self.assertNotIn("check", command)
-        self.assertNotIn("--features", command)
-        self.assertEqual({command[index + 1] for index, arg in enumerate(command) if arg == "--bin"},
-                         set(self.binaries))
+        self.assertEqual([command[index + 1] for index, arg in enumerate(command) if arg == "--features"],
+                         ["irohad/external-software-signer-bin"])
+        self.assertEqual(tuple(command[index + 1] for index, arg in enumerate(command) if arg == "--bin"),
+                         self.binaries)
         self.assertEqual(cargo.call_args.kwargs["pass_fds"], (77,))
 
     def test_missing_library_evidence_fails_before_artifact_publication(self):
@@ -116,9 +122,11 @@ class ShippingCodegenEvidenceTests(unittest.TestCase):
         next(event for event in events if event["target"]["name"] == "iroha_core")["profile"]["test"] = True
         with self.assertRaisesRegex(gate.CheckError, "non-production library profile"):
             self.build(events)
-        events = [event for event in self.events() if event["target"]["name"] != "kagami"]
-        with self.assertRaisesRegex(gate.CheckError, "every required executable artifact"):
-            self.build(events)
+        for missing in self.binaries:
+            events = [event for event in self.events() if event["target"]["name"] != missing]
+            with self.subTest(missing=missing), \
+                 self.assertRaisesRegex(gate.CheckError, "every required executable artifact"):
+                self.build(events)
 
     def test_explicit_settlement_route_control_fixture_build_is_not_default_shipping_evidence(self):
         event = self.binary("iroha3d")
