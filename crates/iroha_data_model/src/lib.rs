@@ -77,6 +77,8 @@ pub mod content_policy;
 pub mod contract_state_proof;
 /// Data availability ingest, manifest, and governance types.
 pub mod da;
+/// Governed owner-scoped physical route for deployment to a restricted data space.
+pub mod deployment_route_policy;
 /// Domain metadata and registration structures.
 pub mod domain;
 /// Common error types surfaced by the data model.

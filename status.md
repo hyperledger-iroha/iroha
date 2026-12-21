@@ -146,9 +146,12 @@ a World-only root and from an older snapshot on a keyed root, and reaches the un
 original's complete State. A pool or allocator refusal while building the cold image defers
 startup instead of failing replay. Kura learns a history boundary from committed State
 only on a keyed root, so a World-only root's committed anchor or floor never forbids its
-only restart, replay from genesis. HEAD cannot restart the current Taira chain: it is a
-World-only root whose configured upgrade checkpoint forbids that replay.
-Recovery requires a governed transition that preserves the ledger.
+only restart, replay from genesis. Taira's accepted schedule at 17,150 selected keyed State for
+17,169. The accepted successor at 17,173 names that keyed predecessor. Verify the
+current selection against the live runtime before recovery. The archived chain through
+22,443 still uses predecessor certificates throughout. Strict recovery requires a
+governed transition with two certified successors in the new format and a signed
+keyed snapshot. See [the archive requirements](docs/source/sumeragi_pq_archive.md).
 A four-validator test uses keyed State, native node drivers,
 in-memory transport and separate Strict stores. It requires a restarted seat to vote,
 then restores all four seats from older local snapshots and extends the certified
@@ -418,14 +421,17 @@ lifecycle-witness and release qualification remain open.
 
 Taira is live on chain `fc56984b-2be7-431d-840e-21514d1883f0`, network
 `hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774`, with four
-validators and the nginx edge on one OVH Linux x86_64 host. On 2026-12-17
-the public `/status` reported build `bda9ddc0cd`, wire schema `2af8e6be…` and
-22,323 blocks. Readiness and MCP discovery passed. The candidate's basic
+validators and the nginx edge on one OVH Linux x86_64 host. On 2026-12-21 all
+four seats reported build `bda9ddc0cd` at 22,443. The offline importer verified
+the full chain, all 24,611 receipts and four signatures on the same snapshot.
+The published World authenticated at that tip covers 22,442. The transition
+requires the next certified decision to bind the published World at 22,443.
+The candidate's basic
 doctor rejected the live faucet policy's 52-character authority. The
 [account format](specs/account_id_commitment.md#24-text-forms) requires 69 or
 70 characters for the `test` prefix. Ledger recovery and release qualification remain open.
-When last read (2026-11-09, height 12565) its selection was `f4f73c12…`, the repaired
-SoraFS selection; the binary each unit runs awaits the deployment owner's confirmation.
+The runtime boundary and selection endpoints require authentication.
+Recheck the live selections before servicing the validators.
 Units 1-3 keep SoraFS data on `/data`. Stopping one unit takes the others' network time
 unhealthy and blocks writes for about 25 minutes. Idle chains create no empty blocks.
 The [Taira cutover decision](specs/account_id_commitment.md#92-owner-decision-and-taira)

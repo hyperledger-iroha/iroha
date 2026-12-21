@@ -660,7 +660,11 @@ the network, retained directories and
 completed predecessor receipts. Keep that record outside Git. Use this procedure
 only when the new daemon can replay the installed history. See the
 [account ID cutover](../../status.md#deployment-state) before selecting a candidate.
-The current cutover requires the [signed public reset](../../configs/soranexus/taira/README.md#public-reset).
+The [Taira preservation decision](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
+requires a governed account transition on the original chain. Do not use a
+reset for this deployment. [Verify the archived decisions](stock_replay.md#check-the-original-taira-archive)
+and the [authorized handoff](sumeragi_pq_archive.md#offline-monetary-migration-check)
+separately. A successful archive check alone cannot authorize a switch.
 
 From the `optimizations` checkout, supply an existing deployment record, the
 completed [preparation](#local-taira-release-preparation) result and a new output

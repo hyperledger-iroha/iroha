@@ -225,6 +225,30 @@ store alone. Historical transactions remain opaque to current transaction
 queries. Existing restrictions on isolated FASTPQ replay below the
 history boundary still apply.
 
+#### Offline monetary migration check
+
+After a separately authorized transition, verify the handoff on each
+validator's local copies. The archive must end at A above the original
+foundation at 5,527. The disjoint current directory holds A+1 and A+2 in
+the original current format. Pin each block and execution result independently.
+
+```sh
+taira-verify-history --migration "$ARCHIVE" "$A" "$A_BLOCK" "$A_RESULT" "$RECEIPTS_TSV" \
+  verify-handoff "$CURRENT" "$A1_BLOCK" "$A1_RESULT" "$A2_BLOCK" "$A2_RESULT" \
+  "$LOCAL_EVIDENCE" "$LOCAL_EVIDENCE_SHA256" "$TARGET_HISTORY" "$CERTIFICATE"
+```
+
+Use canonical Norito `TairaMigrationEvidenceV1` and its independently
+recorded SHA-256 from local reconciliation. Keep these separate from the
+four-seat `TairaMigrationCertificateV1`. The verifier recomputes the four
+receipt and index commitments from the authenticated archive and compares
+the entire independently exported target `RetainedHistoryV1`. The local
+evidence producer must authenticate both snapshots, recompute the published
+roots, reconcile monetary rows and application obligations, and check
+the release and its authorization. A staged source copy cannot serve as
+target readback. A successful check reports the boundary digest only.
+Signing, installation and commissioning are separate operations.
+
 #### Publisher commissioning
 
 Use `iroha3d_pq enroll-taira` with the enrollment arguments above, supplying

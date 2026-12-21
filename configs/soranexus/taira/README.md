@@ -12,10 +12,12 @@ not present the local harness below as a public-network join procedure.
 
 ## Update an existing testnet
 
-**Check history compatibility first.** The [account ID cutover](../../../status.md#deployment-state)
-requires a fresh Taira genesis under the [signed reset procedure](#public-reset). The updater
-preserves the existing ledger, signing custody, genesis and committed catalog.
-It cannot perform the cutover.
+**Check history compatibility first.** The [Taira decision](../../../specs/account_id_commitment.md#92-owner-decision-and-taira)
+requires preserving the signed genesis, full ledger, NPoS elections and historical
+signatures. The updater retains custody and the committed catalog. It can install
+a history-compatible release. The account change requires a separately authorized
+[migration](../../../docs/source/sumeragi_pq_archive.md#offline-monetary-migration-check).
+Keep the incumbent running until the transition and recovery have been verified.
 
 For a compatible candidate, [prepare the signed Linux release](../../../docs/source/taira_release.md)
 and run this from the `optimizations` checkout with a fresh output path under a

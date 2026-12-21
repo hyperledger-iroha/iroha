@@ -6,6 +6,7 @@
 //! instead of collapsing metrics to the primary lane.
 use iroha_data_model::NetworkId;
 use iroha_executor_data_model::isi::multisig::{MultisigProposalId, MultisigProposalNonce};
+mod deployment_route;
 mod settlement_atomic;
 mod settlement_pair;
 
@@ -886,6 +887,18 @@ fn evaluate_policy_plan_with_catalog_and_world_at_opt<W: WorldReadOnly>(
         world,
         ledger_time_ms,
     )?;
+    // Only refine the selected generic matcher. Earlier explicit rules, including
+    // governance, retain precedence and the immutable policy remains untouched.
+    let scoped_rule = deployment_route::refine(
+        matched_rule,
+        &target,
+        lane_catalog,
+        dataspace_catalog,
+        tx,
+        world,
+        ledger_time_ms,
+    )?;
+    let matched_rule = scoped_rule.as_ref().or(matched_rule);
     apply_authority_dataspace_target(
         &mut target,
         authority_dataspace_target_with_world(Some(world), tx, ledger_time_ms)?,
@@ -7497,6 +7510,10 @@ fn trigger_executable_transaction_target_needs_state(executable: &Executable) ->
     }
 }
 fn instruction_transaction_dataspace_target_needs_state(instruction: &dyn Instruction) -> bool {
+    // An eligible deployment requires the root selection and committed owner.
+    if deployment_route::requires_world(instruction) {
+        return true;
+    }
     if fee_sponsor_enrollment_program(instruction).is_some() {
         return true;
     }
