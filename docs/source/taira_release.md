@@ -667,15 +667,19 @@ and the [authorized handoff](sumeragi_pq_archive.md#offline-monetary-migration-c
 separately. A successful archive check alone cannot authorize a switch.
 
 For a governed encoding transition, use `python3 scripts/taira_update.py handoff --help`.
-The four offline commands use the same independently pinned native verifier
+The offline commands use the same independently pinned native verifier
 and absolute paths. Copy a hard-linked Cargo binary into a private directory
 as a regular single-link file and verify its approved digest. Each command
 takes `--verifier`, `--verifier-sha256`, `--archive`, `--height`, `--block`,
 `--result` and `--receipts`. Use the phase's `--help` for the additional inputs.
 
-1. Run `stage` to reproduce the source inventory. Preserve the original foundation at 5,527.
+1. Run `stage` to reproduce the source inventory and `consensus` to reproduce
+   `pre-execution-npos.norito`. Preserve the original foundation at 5,527.
 2. Run `prepare` independently on each seat with the certified successors,
-   local evidence and an independent readback from restored storage.
+   local evidence and the independently restored `LOCAL/target-history.norito`.
+   Keep the original exports for both snapshots, Worlds, obligations, assets
+   and release authorization in that same reviewed directory. The verifier
+   reconstructs the evidence and compares the NPoS schedule before use.
 3. Once the authorized signing process has produced four signatures, pass
    them to `assemble` in the source finalizing committee's order.
 4. Run `verify` separately on every seat against its own originals. Retain

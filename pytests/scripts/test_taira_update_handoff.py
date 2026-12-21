@@ -46,6 +46,8 @@ class HandoffTests(unittest.TestCase):
         head = ["--migration", self.archive, "22443", "1"*64, "2"*64, self.table]
         stage = self.parse("stage", *self.common, "--output", self.out)
         self.assertEqual(handoff.arguments(stage), [*head, "stage-history", self.out])
+        consensus = self.parse("consensus", *self.common, "--output", self.out)
+        self.assertEqual(handoff.arguments(consensus), [*head, "stage-consensus", self.out])
         for phase in ("prepare", "assemble", "verify"):
             sigs = self.signatures if phase == "assemble" else []
             opts = ["--signatures", *sigs] if sigs else []
@@ -109,7 +111,7 @@ class HandoffTests(unittest.TestCase):
             [sys.executable, "-B", SCRIPTS / "taira_update.py", "handoff", "--help"],
             text=True,
         )
-        self.assertIn("stage,prepare,assemble,verify", help_text)
+        self.assertIn("stage,consensus,prepare,assemble,verify", help_text)
         self.assertNotIn("--deploy", help_text)
 
 

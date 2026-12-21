@@ -483,8 +483,12 @@ Each validator authenticates both snapshot payloads, recomputes the
 published roots, reconciles the controller mappings, monetary rows and
 application obligations, and checks release and governance authorization.
 Use the resulting canonical Norito `TairaMigrationEvidenceV1` with its
-independent SHA-256 and the exported `RetainedHistoryV1` from the restored
-target. A staged copy of the source history cannot attest to target readback.
+independent SHA-256. Set `TARGET_HISTORY` to `$LOCAL/target-history.norito`
+beside the restored exports listed above. Run the updater's `consensus`
+phase with a fresh output path for `$LOCAL/pre-execution-npos.norito`.
+Every seat compares the schedule with the authenticated archive and
+reconstructs the evidence from its own exports before preparing a
+statement, assembling signatures or verifying the resulting certificate. A staged copy of the source history cannot attest to target readback.
 Each invocation rechecks the four commitments against the original receipts,
 the target history and the certified successors.
 
