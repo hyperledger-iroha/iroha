@@ -133,13 +133,43 @@ pub(super) enum Access {
     Results,
 }
 
-/// One allocation.
+/// A fork retains the same address indices and allocation contents.
+/// Copy only an allocation that this path subsequently writes. A fresh
+/// address table still belongs to each path, including speculative arms.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Region {
+pub(super) struct Region(Rc<Allocation>);
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Allocation {
     pub(super) list: Option<PrivateList>,
     pub(super) access: Access,
     pub(super) bytes: i64,
     pub(super) words: BTreeMap<i64, Word>,
+}
+
+impl Region {
+    pub(super) fn new(access: Access, bytes: i64) -> Self {
+        Self(Rc::new(Allocation {
+            list: None,
+            access,
+            bytes,
+            words: BTreeMap::new(),
+        }))
+    }
+}
+
+impl std::ops::Deref for Region {
+    type Target = Allocation;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
+    }
+}
+
+impl std::ops::DerefMut for Region {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Rc::make_mut(&mut self.0)
+    }
 }
 
 /// A table of consecutive words in caller memory.
@@ -188,6 +218,29 @@ pub(super) struct Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forked_allocations_detach_only_on_write() {
+        let mut left = vec![
+            Region::new(Access::Heap, 16),
+            Region::new(Access::ReadOnly, 8),
+        ];
+        left[0].words.insert(0, Word::Const(12));
+        let mut right = left.clone();
+        assert!(Rc::ptr_eq(&left[0].0, &right[0].0));
+        right[0].words.insert(0, Word::Const(20));
+        assert_eq!(left[0].words.get(&0), Some(&Word::Const(12)));
+        assert_eq!(right[0].words.get(&0), Some(&Word::Const(20)));
+        assert!(!Rc::ptr_eq(&left[0].0, &right[0].0));
+        assert!(Rc::ptr_eq(&left[1].0, &right[1].0));
+        left[1].access = Access::Results;
+        assert_eq!(right[1].access, Access::ReadOnly);
+        right[0].words.insert(0, Word::Const(12));
+        assert_eq!(left[0], right[0]);
+        right.push(Region::new(Access::Heap, 8));
+        assert_eq!(left.len(), 2);
+    }
+
     use kotodama_verify::term::Arena;
 
     #[test]

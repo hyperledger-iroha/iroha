@@ -22,6 +22,12 @@ where
     fn tick(&mut self) {
         (self.0)(Work::Tick);
     }
+    fn forward(&mut self) -> FreshBacklog {
+        FreshBacklog::Idle
+    }
+    fn fresh_backlog(&self) -> FreshBacklog {
+        FreshBacklog::Idle
+    }
     fn incoming(
         &mut self,
         message: &RetainedGossip<Arc<TransactionGossip>>,
@@ -39,7 +45,21 @@ fn start<F>(
 where
     F: for<'a> FnMut(Work<'a>) + Send + 'static,
 {
-    super::start(period, messages, shutdown, CompletedHandler(handle))
+    super::start(
+        schedule(period),
+        messages,
+        shutdown,
+        CompletedHandler(handle),
+    )
+}
+
+/// The production schedule shape with an admission wake nobody notifies.
+fn schedule(period: Duration) -> Schedule {
+    Schedule {
+        period,
+        linger: Duration::from_millis(5),
+        fresh: Arc::new(Notify::new()),
+    }
 }
 
 // Every physical executor control invokes the production worker directly.
@@ -591,6 +611,12 @@ async fn shutdown_cancels_actual_refused_source_without_retry_or_rejection() {
     }
     impl Handler for RefuseAndStop {
         fn tick(&mut self) {}
+        fn forward(&mut self) -> FreshBacklog {
+            FreshBacklog::Idle
+        }
+        fn fresh_backlog(&self) -> FreshBacklog {
+            FreshBacklog::Idle
+        }
         fn incoming(
             &mut self,
             message: &RetainedGossip<Arc<TransactionGossip>>,
@@ -622,7 +648,7 @@ async fn shutdown_cancels_actual_refused_source_without_retry_or_rejection() {
     sender.send(message).await.unwrap();
     supervisor.monitor(
         super::start(
-            Duration::from_secs(60),
+            schedule(Duration::from_secs(60)),
             receiver,
             stop.clone(),
             RefuseAndStop {
@@ -669,6 +695,12 @@ async fn assert_periodic_retry_keeps_original_source(with_attachment: bool, lazy
     }
     impl Handler for RetryOriginal {
         fn tick(&mut self) {}
+        fn forward(&mut self) -> FreshBacklog {
+            FreshBacklog::Idle
+        }
+        fn fresh_backlog(&self) -> FreshBacklog {
+            FreshBacklog::Idle
+        }
         fn incoming(
             &mut self,
             message: &RetainedGossip<Arc<TransactionGossip>>,
@@ -745,7 +777,7 @@ async fn assert_periodic_retry_keeps_original_source(with_attachment: bool, lazy
     sender.send(message).await.unwrap();
     supervisor.monitor(
         super::start(
-            Duration::from_millis(250),
+            schedule(Duration::from_millis(250)),
             receiver,
             stop.clone(),
             RetryOriginal {
@@ -947,4 +979,137 @@ fn actual_lazy_gost_decode_preserves_capability_outcome_and_source_ownership() {
     }
     let error = norito::decode_canonical::<TransactionEntrypoint>(&unknown).unwrap_err();
     assert!(crate::execution_attempt::crypto_public_key_decode_deferred(&error).is_none());
+}
+
+#[test]
+fn a_stream_of_admissions_cannot_postpone_an_armed_forward() {
+    let linger = Duration::from_millis(5);
+    let first = Instant::now();
+    let armed = forward_deadline(None, FreshBacklog::Linger, first, linger);
+    assert_eq!(armed, Some(first + linger));
+    let later = first + Duration::from_millis(3);
+    assert_eq!(
+        forward_deadline(armed, FreshBacklog::Linger, later, linger),
+        armed,
+        "a stream of admissions cannot postpone an armed forward"
+    );
+    assert_eq!(
+        forward_deadline(armed, FreshBacklog::Ready, later, linger),
+        Some(later),
+        "a full wire batch leaves without lingering"
+    );
+    assert_eq!(
+        forward_deadline(armed, FreshBacklog::Idle, later, linger),
+        None
+    );
+}
+
+/// Admissions whose backlog the test sets; every forward clears it and reports its time.
+struct FreshHandler {
+    backlog: Arc<std::sync::Mutex<FreshBacklog>>,
+    ticks: Arc<AtomicUsize>,
+    forwards: mpsc::UnboundedSender<Instant>,
+}
+impl Handler for FreshHandler {
+    fn tick(&mut self) {
+        self.ticks.fetch_add(1, Ordering::SeqCst);
+    }
+    fn forward(&mut self) -> FreshBacklog {
+        *self.backlog.lock().unwrap() = FreshBacklog::Idle;
+        let _ = self.forwards.send(Instant::now());
+        FreshBacklog::Idle
+    }
+    fn fresh_backlog(&self) -> FreshBacklog {
+        *self.backlog.lock().unwrap()
+    }
+    fn incoming(
+        &mut self,
+        _message: &RetainedGossip<Arc<TransactionGossip>>,
+    ) -> Result<(), ExecutionDeferred> {
+        Ok(())
+    }
+}
+
+/// Run a worker with a one-minute tick, wake it once with `backlog` waiting, and return
+/// how long after the wake the forward pass ran and how many ticks ran by then.
+async fn forward_after_wake(linger: Duration, backlog: FreshBacklog) -> (Option<Duration>, usize) {
+    let mut supervisor = Supervisor::new();
+    let shutdown = supervisor.shutdown_signal();
+    let (_sender, receiver) = mpsc::channel(1);
+    let waiting = Arc::new(std::sync::Mutex::new(FreshBacklog::Idle));
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let (forwards, mut forwarded) = mpsc::unbounded_channel();
+    let wake = Arc::new(Notify::new());
+    supervisor.monitor(
+        super::start(
+            Schedule {
+                period: Duration::from_secs(60),
+                linger,
+                fresh: Arc::clone(&wake),
+            },
+            receiver,
+            shutdown.clone(),
+            FreshHandler {
+                backlog: Arc::clone(&waiting),
+                ticks: Arc::clone(&ticks),
+                forwards,
+            },
+        )
+        .expect("valid multithreaded gossip worker"),
+    );
+    let running = tokio::spawn(supervisor.start());
+    // The interval's first tick fires at start; the wake, not a tick, must forward.
+    timeout(Duration::from_secs(5), async {
+        while ticks.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the first tick runs at start");
+    *waiting.lock().unwrap() = backlog;
+    let woke = Instant::now();
+    wake.notify_one();
+    let delay = timeout(Duration::from_secs(10), forwarded.recv())
+        .await
+        .ok()
+        .flatten()
+        .map(|at| at.duration_since(woke));
+    let ticked = ticks.load(Ordering::SeqCst);
+    shutdown.send();
+    timeout(Duration::from_secs(5), running)
+        .await
+        .expect("worker stops")
+        .expect("supervisor task")
+        .expect("clean shutdown");
+    (delay, ticked)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_wake_forwards_before_the_next_tick() {
+    let (delay, ticks) = forward_after_wake(Duration::from_millis(5), FreshBacklog::Linger).await;
+    assert!(
+        delay.is_some(),
+        "an admission wake forwards before the next tick"
+    );
+    assert_eq!(ticks, 1, "the forward is not a periodic tick");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_wire_batch_forwards_without_lingering() {
+    let (delay, _) = forward_after_wake(Duration::from_secs(60), FreshBacklog::Ready).await;
+    assert!(
+        delay.is_some(),
+        "a full wire batch leaves without lingering"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lingering_admissions_wait_for_companions() {
+    let linger = Duration::from_millis(200);
+    let (delay, _) = forward_after_wake(linger, FreshBacklog::Linger).await;
+    let delay = delay.expect("a lingering admission still forwards");
+    assert!(
+        delay >= linger,
+        "an admission below one wire batch waits {linger:?} for companions, left after {delay:?}"
+    );
 }

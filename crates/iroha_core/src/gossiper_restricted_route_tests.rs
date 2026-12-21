@@ -71,6 +71,7 @@ pub(super) fn restricted_gossip_fixture() -> (TransactionGossiper, GossipRoute) 
             Vec::new();
             defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS.get() as usize
         ],
+        forwarded: Vec::new(),
         peer_recently_sent: BTreeMap::new(),
         peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
         last_drop_count: iroha_p2p::network::subscriber_queue_full_count(),

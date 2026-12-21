@@ -65,74 +65,86 @@ fn branch_taken(op: u8, holds: bool) -> bool {
     matches!(op, control::BEQ | control::BLT | control::BLTU) == holds
 }
 
+/// Locate the two starts of a forward conditional. A direct C10
+/// branch falls through to the adjacent word. A longer branch can
+/// instead skip one unlinked jump. This only supplies scheduling hints.
+/// Neither successor is assumed taken or removed from the trace.
+fn forward_arms(code: &[Op], at: usize) -> Option<(usize, usize)> {
+    let Op::Branch {
+        target: Some(target),
+        ..
+    } = *code.get(at)?
+    else {
+        return None;
+    };
+    let (left, right) = match code.get(at + 1)? {
+        Op::Jump {
+            link: 0,
+            target: Some(other),
+        } if target == at + 2 => (target, *other),
+        _ => (at + 1, target),
+    };
+    (left < right && right < code.len()).then_some((left, right))
+}
+
+/// A short-circuit row guard materializes the flag in two instructions.
+/// Count from the arm, since a direct branch has no intervening jump.
+/// Both arms must still execute to this point with compatible frames.
+fn row_guard_meeting(code: &[Op], at: usize, end: usize) -> bool {
+    forward_arms(code, at).is_some_and(|(left, _)| end == left + 2)
+        && matches!(code.get(end), Some(Op::Branch { .. }))
+}
+
 /// A literal selector can steer an entire loop. Keeping its two paths
 /// avoids rediscovering the same choice through arithmetic in each helper.
 /// This is only a scheduling hint. Execute every instruction on both paths.
 fn literal_selector(code: &[Op], at: usize) -> bool {
-    let Some(
-        [
-            Op::Branch {
-                target: Some(left), ..
-            },
-            Op::Jump {
-                link: 0,
-                target: Some(right),
-            },
-            Op::LiteralPointer { rd, .. },
-        ],
-    ) = code.get(at..at + 3)
-    else {
+    let Some((left, right)) = forward_arms(code, at) else {
         return false;
     };
-    *left == at + 2
-        && matches!(
-            code.get(*right..),
-            Some([Op::LiteralPointer { rd: other, .. },
-                Op::Jump { link: 0, target: Some(end) }, ..])
-                if rd == other && *end == at + 3
-        )
+    matches!(
+        (&code[left], &code[right..]),
+        (Op::LiteralPointer { rd, .. },
+         [Op::LiteralPointer { rd: other, .. },
+          Op::Jump { link: 0, target: Some(end) }, ..])
+            if rd == other && *end == left + 1
+    )
 }
 
 /// A short-circuit branch whose literal arm supplies the next test.
 /// Recognizing a pattern only chooses between two exhaustive schedules.
 fn boolean_selector(code: &[Op], at: usize) -> bool {
-    let Some(
-        [
-            Op::Branch {
-                target: Some(left), ..
-            },
-            Op::Jump {
-                link: 0,
-                target: Some(right),
-            },
-            Op::Immediate {
-                rd,
-                rs1: 0,
-                imm: literal @ (0 | 1),
-                ..
-            },
-            Op::Immediate {
-                rd: out,
-                rs1,
-                imm: 0,
-                ..
-            },
-            Op::Branch { lhs, rhs: 0, .. },
-        ],
-    ) = code.get(at..at + 5)
+    let Some((left, right)) = forward_arms(code, at) else {
+        return false;
+    };
+    let [
+        Op::Immediate {
+            rd,
+            rs1: 0,
+            imm: literal @ (0 | 1),
+            ..
+        },
+        Op::Immediate {
+            rd: out,
+            rs1,
+            imm: 0,
+            ..
+        },
+        Op::Branch { lhs, rhs: 0, .. },
+        ..,
+    ] = &code[left..]
     else {
         return false;
     };
-    if *left != at + 2 || rd != rs1 || lhs != out || *right <= at + 4 {
+    let test = left + 2;
+    if rd != rs1 || lhs != out || right <= test {
         return false;
     }
-    let Some(rest) = code.get(*right..) else {
-        return false;
-    };
+    let rest = &code[right..];
     let Some(length) = rest
         .iter()
         .take(24)
-        .position(|op| matches!(op,Op::Jump{link:0,target:Some(end)} if *end == at+4))
+        .position(|op| matches!(op,Op::Jump{link:0,target:Some(end)} if *end == test))
     else {
         return false;
     };
@@ -149,7 +161,7 @@ fn boolean_selector(code: &[Op], at: usize) -> bool {
             .iter()
             .any(|op| matches!(op, Op::Jump { link: 1, .. }))
             || matches!(
-                code.get(at + 6..at + 9),
+                forward_arms(code, test).and_then(|(next, _)| code.get(next..next + 3)),
                 Some([
                     Op::Immediate {
                         rs1: 0,
@@ -277,12 +289,7 @@ impl Path {
     }
 
     pub(super) fn allocate(&mut self, access: Access, bytes: i64) -> usize {
-        self.regions.push(Region {
-            access,
-            list: None,
-            bytes,
-            words: BTreeMap::new(),
-        });
+        self.regions.push(Region::new(access, bytes));
         self.regions.len() - 1
     }
 }
@@ -1188,7 +1195,7 @@ impl<'m, 'p> Executor<'m, 'p> {
         match space {
             Space::Stack => trap("memory outside the frame is written"),
             Space::Region(region) => {
-                let region = &mut path.regions[region];
+                let region = &mut *path.regions[region];
                 if region.access != Access::Heap {
                     return unsupported("host memory is written");
                 }
@@ -2446,12 +2453,7 @@ mod tests {
             Access::Arguments,
             Access::Results,
         ] {
-            let regions = [Region {
-                access,
-                list: None,
-                bytes: 16,
-                words: BTreeMap::new(),
-            }];
+            let regions = [Region::new(access, 16)];
             let shift = |start, delta: i64| {
                 add(
                     &Word::Const(delta.cast_unsigned()),

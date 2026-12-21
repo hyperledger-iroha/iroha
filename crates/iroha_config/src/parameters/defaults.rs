@@ -1069,7 +1069,7 @@ pub mod network {
         /// Home profile soft cap for inbound connections.
         pub const HOME_MAX_INCOMING: usize = 12;
     }
-    /// Interval between transaction gossip batches.
+    /// Interval between periodic transaction gossip ticks, which send due resends.
     pub const TRANSACTION_GOSSIP_PERIOD: Duration = Duration::from_secs(1);
     /// Number of gossip ticks to wait before re-sending the same transactions.
     pub const TRANSACTION_GOSSIP_RESEND_TICKS: NonZeroU32 = nonzero!(3u32);

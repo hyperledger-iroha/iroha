@@ -832,9 +832,27 @@ splitting.
 
 If that pass again exceeds the path limit on a source retry without loop
 break joins, a final bytecode pass can split short-circuit selectors before
-their selected value reaches a loop. It may follow nested calls when
+their selected value reaches a loop. The selector and local meeting
+heuristics recognize both a direct C10 branch around the fallthrough
+arm and a branch over an unlinked jump. For a row scan the verifier
+can propose the branch two instructions after the first arm starts
+as a meeting point. Counting from the arm accounts for the optional
+jump. Those patterns only guide scheduling. The executor checks the actual instructions and the
+original branch condition. This also applies to a guard around two
+index updates. Both paths must reach the proposed end and retain
+compatible frames. During a repeated dispatch, a short path to a
+shared exit can start on either edge of the branch. The executor
+defers that path with its own guard and executes it independently
+if the join succeeds. In the repeated dispatch pass, two literal
+arms assigning the same register can meet immediately after the
+selection. A later numeric comparison then operates on the selected
+scalar, including on a first iteration with no surrounding merge.
+The verifier may follow nested calls when
 looking for a meeting point, and stop a read join at that instruction in
-the same frame. Both arms still execute. A root scratch slot written on
+the same frame. A nested store join stops at an earlier enclosing
+continuation in the same frame. Both arms still execute. Forks share
+immutable allocations until the first write, which detaches the
+allocation for that path. A root scratch slot written on
 only one side becomes unreadable on both. Any local load or argument read
 of such a slot is unsupported until a store replaces it. Result tables,
 caller frames and existing allocations still have to agree. Checks inside
@@ -862,9 +880,15 @@ decisions broadens the source execution. All source outcomes and checks
 under those weaker assumptions are still compared with the actual
 bytecode path. For each failure pair the verifier can try an implication
 using only a clause and facts contradicting its alternatives. Every
-selected premise must occur in that pair's full assumptions. Proof reuse
-requires identical premises and goal. If a shorter proof fails, the
-comparison restores both full paths for counterexample search.
+selected premise must occur in that pair's full assumptions. An exact
+repeat can reuse its proof. For row scans with at least 64 premises,
+the verifier also indexes the last 16 checked results from such attempts
+with at most 512 retained premises. A hit requires the same goal and
+every retained premise in the current attempt. Both keys belong to the
+same report position and append-only arena. The kernel rechecks a
+trimmed proof before indexing it. The comparison restores both full paths
+before acting on a counterexample. A fallback supplies no premise to a
+later candidate.
 
 The bytecode clause index belongs to one comparison and its append-only
 arena. The verifier indexes each distinct fact once, keeping candidates
@@ -889,6 +913,10 @@ executions and discharge goals every eight paths in the original order.
 An evicted prefix is recomputed if needed. Each aspect keeps its proved
 implications, open claims and certificate output across batches. The
 shared term arena and proof output can still grow with the workload.
+When collecting the base terms of decided atoms the prover visits each
+map once across all lookups and sums. Both children of a conditional
+map contribute their store keys. Shared prefixes need only one visit
+because this step collects a set of terms.
 
 If the short arithmetic pass overflows the path limit after at least half
 of the instruction budget is spent, the verifier goes directly to the final

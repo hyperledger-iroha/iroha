@@ -26,9 +26,9 @@ fn regular(path: &Path, limit: usize) -> Result<File> {
 
 fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    let file = regular(path,limit)?;
+    let file = regular(path, limit)?;
     let size = file.metadata()?.len();
-    file.take(limit as u64+1).read_to_end(&mut bytes)?;
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 != size || bytes.len() > limit {
         return Err("migration input changed".into());
     }
@@ -56,20 +56,28 @@ struct Source {
     inventory: RetainedHistory,
 }
 
-fn authenticate(root: &Path, last: u64, block: [u8;32], result: [u8;32], table: &Path) -> Result<Source> {
+fn authenticate(
+    root: &Path,
+    last: u64,
+    block: [u8; 32],
+    result: [u8; 32],
+    table: &Path,
+) -> Result<Source> {
     directory(root)?;
     if last < 2 || last.checked_add(2).is_none() {
         return Err("invalid predecessor height".into());
     }
-    let tip = proof(root,last)?;
-    if <[u8;32]>::from(Hash::from(tip.block_header.hash())) != block {
+    let tip = proof(root, last)?;
+    if <[u8; 32]>::from(Hash::from(tip.block_header.hash())) != block {
         return Err("wrong source block".into());
     }
-    let inventory = RetainedHistory::read(BufReader::new(regular(table,HISTORY_LIMIT)?),last)?;
-    let mut audit = inventory.audit(&proof(root,1)?)?;
+    let inventory = RetainedHistory::read(BufReader::new(regular(table, HISTORY_LIMIT)?), last)?;
+    let mut audit = inventory.audit(&proof(root, 1)?)?;
     for height in 2..last {
-        let p = proof(root,height)?;
-        audit.advance(&p).map_err(|e|format!("height {height}: {e}"))?;
+        let p = proof(root, height)?;
+        audit
+            .advance(&p)
+            .map_err(|e| format!("height {height}: {e}"))?;
     }
     let before_last = audit.history().clone();
     audit.advance(&tip)?;
@@ -78,19 +86,39 @@ fn authenticate(root: &Path, last: u64, block: [u8;32], result: [u8;32], table: 
         return Err("source execution result differs".into());
     }
     directory(root)?;
-    Ok(Source {before_last,anchor,inventory})
+    Ok(Source {
+        before_last,
+        anchor,
+        inventory,
+    })
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {
     let usage = "usage: taira-verify-history --migration ARCHIVE A A_BLOCK A_RESULT RECEIPTS.tsv stage-history NEW_FILE";
-    let [root,height,hash,result,table,action,output] = args else {return Err(usage.into())};
-    if action != "stage-history" {return Err(usage.into())}
+    let [root, height, hash, result, table, action, output] = args else {
+        return Err(usage.into());
+    };
+    if action != "stage-history" {
+        return Err(usage.into());
+    }
     let last = height.parse()?;
-    let source = authenticate(Path::new(root),last,digest(hash)?,digest(result)?,Path::new(table))?;
+    let source = authenticate(
+        Path::new(root),
+        last,
+        digest(hash)?,
+        digest(result)?,
+        Path::new(table),
+    )?;
     let inventory = &source.inventory;
     let path = Path::new(output);
     publish(path, &inventory.to_bytes()?)?;
-    inventory.verify_readback(&read(path,HISTORY_LIMIT)?)?;
-    println!("height={} external={} all={} commitments={:?}",last,inventory.external_index().len(),inventory.receipts().len(),inventory.commitments().map(hex::encode));
+    inventory.verify_readback(&read(path, HISTORY_LIMIT)?)?;
+    println!(
+        "height={} external={} all={} commitments={:?}",
+        last,
+        inventory.external_index().len(),
+        inventory.receipts().len(),
+        inventory.commitments().map(hex::encode)
+    );
     Ok(())
 }

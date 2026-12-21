@@ -263,7 +263,7 @@ impl Executor<'_, '_> {
         at: i64,
         w: &Word,
     ) -> Stepped<()> {
-        let r = &mut path.regions[i];
+        let r = &mut *path.regions[i];
         let Some(shape) = &mut r.list else {
             return unsupported("bad conditional allocation");
         };

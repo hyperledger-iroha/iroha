@@ -8,7 +8,7 @@ mod anonymous_ballots;
 mod payload_leases;
 mod pending_order;
 mod sumeragi_wake;
-use pending_order::{PendingOrderEntry, PendingOrderIndex};
+use pending_order::{GossipList, PendingOrderEntry, PendingOrderIndex};
 pub(crate) use sumeragi_wake::SumeragiQueueRegistration;
 use sumeragi_wake::SumeragiQueueReservation;
 use sumeragi_wake::SumeragiQueueWake;
@@ -135,7 +135,7 @@ use std::{
 };
 use thiserror::Error;
 use tokio::{
-    sync::watch,
+    sync::{Notify, watch},
     time::{MissedTickBehavior, interval},
 };
 pub(crate) mod policy_route;
@@ -533,6 +533,9 @@ pub struct Queue {
     pressure_age_budget_ms: AtomicU64,
     /// Optional wake handle for the Sumeragi worker when new transactions are enqueued.
     sumeragi_wake: parking_lot::Mutex<Option<SumeragiQueueWake>>,
+    /// Wakes the transaction gossiper when admissions join the fresh gossip list. One stored
+    /// permit coalesces every admission published while the gossiper is busy.
+    fresh_gossip_wake: Arc<Notify>,
     sumeragi_start_ticket: AtomicU64,
     /// Observe the actual native worker's completed EMPTY answer, never a timer or hint.
     #[cfg(test)]
@@ -3478,6 +3481,7 @@ impl Queue {
                 backpressure_tx,
                 pressure_age_budget_ms: AtomicU64::new(Self::default_pressure_age_budget_ms()),
                 sumeragi_wake: parking_lot::Mutex::new(None),
+                fresh_gossip_wake: Arc::new(Notify::new()),
                 sumeragi_start_ticket: AtomicU64::new(0),
                 #[cfg(test)]
                 empty_native_payloads: AtomicUsize::new(0),
@@ -4207,8 +4211,38 @@ impl Queue {
         self.pending_order.lock().gossip_len() != 0
     }
 
-    /// Sample up to `n` transactions from one message-sized window of scheduled admissions.
+    /// Number of admissions waiting for their first offer to peers.
+    pub(crate) fn fresh_gossip_len(&self) -> usize {
+        self.pending_order.lock().fresh_gossip_len()
+    }
+
+    /// The gossiper's admission wake: notified after admissions join the fresh gossip list.
+    pub(crate) fn fresh_gossip_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.fresh_gossip_wake)
+    }
+
+    /// Sample up to `n` transactions from one message-sized window of scheduled admissions,
+    /// fresh admissions before due resends.
     pub fn gossip_batch(&self, n: u32, state_view: &StateView) -> Vec<GossipBatchEntry> {
+        self.gossip_batch_from(&GossipList::ALL, n, state_view)
+    }
+
+    /// Sample up to `n` admissions not yet offered to any peer, leaving due resends to the
+    /// periodic tick.
+    pub(crate) fn fresh_gossip_batch(
+        &self,
+        n: u32,
+        state_view: &StateView,
+    ) -> Vec<GossipBatchEntry> {
+        self.gossip_batch_from(&[GossipList::Fresh], n, state_view)
+    }
+
+    fn gossip_batch_from(
+        &self,
+        lists: &[GossipList],
+        n: u32,
+        state_view: &StateView,
+    ) -> Vec<GossipBatchEntry> {
         if self.admission_faulted() {
             return Vec::new();
         }
@@ -4217,6 +4251,7 @@ impl Queue {
         #[cfg(not(feature = "telemetry"))]
         let backpressure_telemetry: Option<&StateTelemetry> = None;
         self.gossip_batch_inner(
+            lists,
             n,
             |hash, tracked| {
                 if self.is_expired(tracked.as_accepted()) {
@@ -4246,6 +4281,7 @@ impl Queue {
     /// copied. Committed inputs met by the sample are retired in one cleanup pass.
     fn gossip_batch_inner<F, R>(
         &self,
+        lists: &[GossipList],
         n: u32,
         mut entry_state: F,
         mut resolve_immutable_routing: R,
@@ -4267,7 +4303,10 @@ impl Queue {
             return Vec::new();
         }
         let mut slots = [0; WINDOW];
-        let window = self.pending_order.lock().gossip_window(&mut slots);
+        let window = self
+            .pending_order
+            .lock()
+            .gossip_window_of(lists, &mut slots);
         let mut batch = Vec::with_capacity(window.len().min(n as usize));
         let mut committed = Vec::new();
         for &incarnation in window {
@@ -4739,6 +4778,15 @@ impl Queue {
         let mut pending = self.pending_order.lock();
         for incarnation in admissions {
             pending.schedule_gossip(incarnation);
+        }
+    }
+
+    /// Return admissions a forward pass could not fit in its frame to the fresh list, so
+    /// they still leave before the next tick. Retired admissions are ignored.
+    pub(crate) fn requeue_fresh_gossip_admissions(&self, admissions: Vec<u64>) {
+        let mut pending = self.pending_order.lock();
+        for incarnation in admissions {
+            pending.schedule_fresh_gossip(incarnation);
         }
     }
 
@@ -5625,9 +5673,14 @@ impl Queue {
         }
         #[cfg(not(feature = "telemetry"))]
         let _ = (telemetry, teu_backlog);
-        self.pending_order
-            .lock()
-            .schedule_gossip(notification.incarnation);
+        {
+            let mut pending = self.pending_order.lock();
+            if cfg!(all(test, sumeragi_core_mutation = "HC1023")) {
+                pending.schedule_gossip(notification.incarnation);
+            } else {
+                pending.schedule_fresh_gossip(notification.incarnation);
+            }
+        }
         if let Some(hash) = notification.signed_transaction_hash {
             let _ = self.events_sender.send(
                 TransactionEvent {
@@ -5651,6 +5704,10 @@ impl Queue {
             len = self.queued_len(),
             "Transaction queue length after admission"
         );
+        // Fresh admissions leave at once instead of waiting for the next gossip tick.
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1025")) {
+            self.fresh_gossip_wake.notify_one();
+        }
         self.wake_sumeragi();
     }
     /// Push transaction into queue.

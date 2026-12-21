@@ -94,8 +94,299 @@ fn short_circuit_requires_a_real_common_test() {
 }
 
 #[test]
-fn only_an_overwrite_makes_a_partial_spill_readable() {
+fn direct_c10_selectors_keep_the_same_join_and_both_successors() {
+    let branch = |target| Op::Branch {
+        op: control::BNE,
+        lhs: 10,
+        rhs: 0,
+        target: Some(target),
+    };
+    let literal = |rd| Op::LiteralPointer { rd, index: 0 };
+    let imm = |rd, rs1| Op::Immediate {
+        op: arithmetic::ADDI,
+        rd,
+        rs1,
+        imm: 0,
+    };
+    let mut code = [
+        literal(11),
+        Op::Syscall(syscalls::SYSCALL_INT_EQ),
+        branch(6),
+        imm(5, 0),
+        imm(10, 5),
+        branch(7),
+        jump(5),
+        Op::Halt,
+    ];
+    assert_eq!(forward_arms(&code, 2), Some((3, 6)));
+    assert!(boolean_selector(&code, 2));
+    assert!(row_guard_meeting(&code, 2, 5));
+    assert!(!row_guard_meeting(&code, 2, 6));
+    let mut paired = [
+        branch(2),
+        jump(5),
+        imm(5, 0),
+        imm(10, 5),
+        branch(6),
+        jump(4),
+        Op::Halt,
+    ];
+    assert!(row_guard_meeting(&paired, 0, 4));
+    assert!(!row_guard_meeting(&paired, 0, 3));
+    paired[4] = Op::Halt;
+    assert!(!row_guard_meeting(&paired, 0, 4));
+    assert!(!row_guard_meeting(&paired, usize::MAX, 4));
+    code[6] = jump(4);
+    assert!(!boolean_selector(&code, 2));
+    assert!(literal_selector(
+        &[branch(3), literal(2), Op::Halt, literal(2), jump(2)],
+        0
+    ));
+    assert!(!literal_selector(
+        &[branch(3), literal(2), Op::Halt, literal(4), jump(2)],
+        0
+    ));
+    assert_eq!(
+        forward_arms(&[branch(2), jump(3), Op::Halt, Op::Halt], 0),
+        Some((2, 3))
+    );
+    assert_eq!(forward_arms(&[branch(2), jump(3)], 0), None);
+    assert_eq!(forward_arms(&[branch(0), Op::Halt], 0), None);
+    assert_eq!(forward_arms(&code, usize::MAX), None);
+}
+
+#[test]
+fn repeated_exit_keeps_the_guarded_path_on_either_edge() {
     run_with_compiler_stack(|| {
+        let (program, bytes) = compiled(
+            "seiyaku Scratch { view fn one() authorize(anyone) -> int { 1 } }",
+            CompilerOptions::default(),
+        );
+        let TypedItem::Function(f) = &program.items[0];
+        let mut image = Image::load(&bytes).expect("admitted");
+        for taken in [false, true] {
+            for op in [control::BNE, control::BEQ] {
+                // The arm of the outer branch at 1 can either join at
+                // 6 or leave through a shared backward target at 0.
+                image.code = vec![
+                    Op::Halt,
+                    Op::Branch {
+                        op: control::BEQ,
+                        lhs: 1,
+                        rhs: 0,
+                        target: Some(6),
+                    },
+                    Op::Branch {
+                        op,
+                        lhs: 3,
+                        rhs: 0,
+                        target: Some(4),
+                    },
+                    jump(if taken { 6 } else { 0 }),
+                    jump(if taken { 0 } else { 6 }),
+                    Op::Halt,
+                    Op::Halt,
+                    jump(0),
+                    jump(0),
+                    jump(0),
+                ];
+                let mut machine = Machine::new(&program, effectful_functions(&program));
+                machine.execute_exactly();
+                let state = machine.exact_entry(f).expect("initial");
+                machine.join_effects = true;
+                machine.repeated_calls = true;
+                let test = machine.arena.bool_var("outer");
+                let leave = machine.arena.bool_var("leave");
+                let yes = machine.arena.not(test);
+                let mut path = root_path(state, test);
+                path.at = 1;
+                path.set(3, Word::Bool(leave));
+                let mut exec = Executor::new(&mut machine, &image);
+                let mut checks = Vec::new();
+                let mut waiting = Vec::new();
+                let joined = exec
+                    .join_return(&path, yes, &mut 0, &mut checks, &mut waiting)
+                    .expect("common continuation");
+                assert_eq!(joined.at, 6);
+                assert!(checks.is_empty());
+                assert_eq!(waiting.len(), 1);
+                let (mut other, _) = waiting.pop().unwrap();
+                assert_eq!(other.at, 2);
+                assert_eq!(other.forks.len(), 2);
+                assert_eq!(other.forks[0], test);
+                let next = match exec.step(&mut other, image.code[2]) {
+                    Ok(Flow::Next) => 3,
+                    Ok(Flow::Jump(pc)) => pc,
+                    _ => panic!("the saved guard must resolve the branch"),
+                };
+                assert_eq!(next, if taken { 4 } else { 3 });
+                other.at = next;
+                assert!(matches!(
+                    exec.step(&mut other, image.code[next]),
+                    Ok(Flow::Jump(0))
+                ));
+            }
+        }
+    })
+    .expect("compiler stack");
+}
+
+#[test]
+fn repeated_dispatch_tests_the_selected_integer() {
+    run_with_compiler_stack(|| {
+        use super::super::image::Literal;
+        use iroha_primitives::numeric_abi::IntValueV1;
+        let (program, bytes) = compiled(
+            "seiyaku Scratch { view fn one() authorize(anyone) -> int { 1 } }",
+            CompilerOptions::default(),
+        );
+        let mut image = Image::load(&bytes).expect("admitted");
+        image.literals = ["1", "2"]
+            .map(|value| Literal::Pointer {
+                kind: PointerType::Int,
+                payload: IntValueV1::try_new(value.parse().expect("integer"))
+                    .expect("fits")
+                    .encode_frame()
+                    .expect("canonical"),
+            })
+            .to_vec();
+        let branch = |lhs, target| Op::Branch {
+            op: control::BEQ,
+            lhs,
+            rhs: 0,
+            target: Some(target),
+        };
+        image.code = vec![
+            branch(1, 6),
+            Op::LiteralPointer { rd: 10, index: 0 },
+            Op::LiteralPointer { rd: 11, index: 1 },
+            Op::Syscall(syscalls::SYSCALL_INT_EQ),
+            branch(10, 5),
+            Op::Halt,
+            Op::LiteralPointer { rd: 10, index: 1 },
+            jump(2),
+        ];
+        let TypedItem::Function(f) = &program.items[0];
+        let mut machine = Machine::new(&program, effectful_functions(&program));
+        machine.execute_exactly();
+        let state = machine.exact_entry(f).expect("initial");
+        machine.join_effects = true;
+        machine.repeated_calls = true;
+        let open = machine.arena.bool_var("open");
+        let closed = machine.arena.not(open);
+        let expected = machine.arena.ite(open, Poly::int(1), Poly::int(2));
+        let test = machine.arena.eq(&expected, &Poly::int(2));
+        let path = root_path(state, open);
+        let mut exec = Executor::new(&mut machine, &image);
+        exec.selectors = true;
+        let mut joined = exec
+            .join_store(&path, closed, &mut 0)
+            .expect("literal join");
+        assert_eq!(joined.at, 2);
+        assert_eq!(
+            joined.registers[10],
+            Word::scalar(PointerType::Int, expected)
+        );
+        for pc in 2..4 {
+            assert!(matches!(
+                exec.step(&mut joined, image.code[pc]),
+                Ok(Flow::Next)
+            ));
+            joined.at += 1;
+        }
+        assert_eq!(joined.registers[10], Word::Bool(test));
+        assert!(joined.forks.is_empty());
+    })
+    .expect("compiler stack");
+}
+
+#[test]
+fn nested_selector_meets_before_the_enclosing_guard() {
+    run_with_compiler_stack(|| {
+        let (program, bytes) = compiled(
+            "seiyaku Scratch { view fn one() authorize(anyone) -> int { 1 } }",
+            CompilerOptions::default(),
+        );
+        let mut image = Image::load(&bytes).expect("admitted");
+        let branch = |lhs, target| Op::Branch {
+            op: control::BEQ,
+            lhs,
+            rhs: 0,
+            target: Some(target),
+        };
+        let literal = |imm| Op::Immediate {
+            op: arithmetic::ADDI,
+            rd: 6,
+            rs1: 0,
+            imm,
+        };
+        // At 1 both arms set r6. The outer edge 0 -> 8 bypasses
+        // the selector and also resumes at 4. The guard at 5 must
+        // observe the value chosen at the enclosing join.
+        image.code = vec![
+            branch(1, 8),
+            branch(3, 6),
+            literal(1),
+            jump(4),
+            Op::Immediate {
+                op: arithmetic::ADDI,
+                rd: 8,
+                rs1: 6,
+                imm: 0,
+            },
+            branch(8, 9),
+            literal(0),
+            jump(4),
+            jump(4),
+            Op::Halt,
+        ];
+        let TypedItem::Function(f) = &program.items[0];
+        let mut machine = Machine::new(&program, effectful_functions(&program));
+        machine.execute_exactly();
+        let state = machine.exact_entry(f).expect("initial");
+        machine.join_effects = true;
+        machine.repeated_calls = true;
+        let outer = machine.arena.bool_var("outer");
+        let inner = machine.arena.bool_var("inner");
+        let yes = machine.arena.not(outer);
+        let select = machine.arena.not(inner);
+        let mut path = root_path(state, outer);
+        path.set(3, Word::Bool(inner));
+        path.set(6, Word::Const(2));
+        path.set(8, Word::Const(42));
+        let mut exec = Executor::new(&mut machine, &image);
+        exec.selectors = true;
+        let mut local = path.clone();
+        local.at = 1;
+        assert_eq!(
+            exec.join_store(&local, select, &mut 0).expect("guard").at,
+            5
+        );
+        let bounded = exec
+            .join_store_to(&local, select, &mut 0, Some(4))
+            .expect("bounded join");
+        assert_eq!(bounded.at, 4);
+        assert_eq!(bounded.registers[8], Word::Const(42));
+        let mut checks = Vec::new();
+        let mut waiting = Vec::new();
+        let merged = exec
+            .join_return(&path, yes, &mut 0, &mut checks, &mut waiting)
+            .expect("same outer continuation");
+        assert_eq!(merged.at, 4);
+        assert_eq!(merged.registers[8], Word::Const(42));
+        assert!(checks.is_empty() && waiting.is_empty());
+    })
+    .expect("compiler stack");
+}
+
+#[test]
+fn only_an_overwrite_makes_a_partial_spill_readable() {
+    partial_spill(false);
+    partial_spill(true);
+}
+
+fn partial_spill(direct: bool) {
+    run_with_compiler_stack(move || {
         let (program, bytes) = compiled(
             "seiyaku Scratch { view fn one() authorize(anyone) -> int { 1 } }",
             CompilerOptions::default(),
@@ -125,6 +416,21 @@ fn only_an_overwrite_makes_a_partial_spill_readable() {
                 target: Some(3),
             },
         ];
+        if direct {
+            // The direct target skips a fallthrough copy and the spill.
+            image.code[0] = Op::Branch {
+                op: control::BNE,
+                lhs: 1,
+                rhs: 0,
+                target: Some(4),
+            };
+            image.code[1] = Op::Immediate {
+                op: arithmetic::ADDI,
+                rd: 3,
+                rs1: 3,
+                imm: 0,
+            };
+        }
         let TypedItem::Function(f) = &program.items[0];
         let mut machine = Machine::new(&program, effectful_functions(&program));
         machine.execute_exactly();
