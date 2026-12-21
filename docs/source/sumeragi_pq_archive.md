@@ -365,6 +365,14 @@ tables require an empty native default and must respect runtime selection.
 Core checks individual storage codecs before attempting the combined
 cold read. The process discards the reconstructed bytes.
 
+The contract reader verifies signed manifests against their scoped artifact
+IDs. The privacy reader reconciles root heads and provenance before and after
+rollback. Runtime records must preserve the frozen support window, signed
+attestations, decision chronology and selection undo data. The reader checks
+attestations against the committee authenticated for A+1. This check cannot
+establish historical membership. A missing scope, unsupported signature or
+missing window blocks the review.
+
 The only output file is `state-review.json`. A successful command means
 the report was written and read back. Any `diagnostic` or `rejected` field
 blocks further use. Consult `field_codes` for each affected store. Multiple

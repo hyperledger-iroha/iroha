@@ -2,6 +2,10 @@
 //! never trust roots supplied by a party collecting signatures.
 #[path = "migration/producer.rs"]
 mod producer;
+// Exercise signed change-set and undo checks in the lightweight verifier tests too.
+#[cfg(all(test, not(feature = "native-successor")))]
+#[path = "migration/producer/native/runtime.rs"]
+mod runtime;
 use super::{
     File, Hash, OpenOptions, Path, Read, Result, SumeragiFinalityProof, Write, digest, proof,
 };

@@ -875,10 +875,15 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
             .next()
             .ok_or("missing escrow")?
             .account();
-        let committee = rows.consensus.schedule
+        let committee = rows
+            .consensus
+            .schedule
             .ready(g.height.checked_add(1).ok_or("invalid donor height")?)
             .map_err(|_| "missing authenticated committee")?
-            .epoch.committee.iter().map(|seat| seat.validator.public_key().clone())
+            .epoch
+            .committee
+            .iter()
+            .map(|seat| seat.validator.public_key().clone())
             .collect::<Vec<_>>();
         let review = reconstruct::check(
             &donor,
