@@ -59,6 +59,51 @@ fn projects_each_accepted_action_and_only_the_predecessor_escrow() -> Check<()> 
 }
 
 #[test]
+fn bootstrap_binds_both_the_enacted_profile_and_the_certified_time() -> Check<()> {
+    use SccpGovernanceActionV1::{ActivateLightClientProfile, InitializeLightClient};
+    let (one, _) = FIRST.decode(REGISTRATION)?;
+    let (two, _) = SECOND.decode(ACTIVATION)?;
+    let [
+        ActivateLightClientProfile(v1),
+        ActivateLightClientProfile(v2),
+        _,
+    ] = one.actions.as_slice()
+    else {
+        return Err("registration order");
+    };
+    let [InitializeLightClient(init), _] = two.actions.as_slice() else {
+        return Err("initialization order");
+    };
+    let [stale, recorded] = [v1, v2].map(|action| SccpLcProfileRefV1 {
+        version: action.version,
+        profile_hash: action.profile_hash,
+    });
+    assert_eq!(bootstrap(init, recorded)?.0, 103_522_129);
+    // V1 is compiled and authentic, but its signing set already expired at H21669.
+    assert_eq!(
+        bootstrap(init, stale),
+        Err("historical TON bootstrap verification failed")
+    );
+    let mut changed = recorded;
+    changed.profile_hash[0] ^= 1;
+    assert_eq!(
+        bootstrap(init, changed),
+        Err("historical TON profile unavailable or mismatched")
+    );
+    assert_eq!(
+        bootstrap(
+            init,
+            SccpLcProfileRefV1 {
+                version: 1,
+                ..recorded
+            }
+        ),
+        Err("historical TON profile unavailable or mismatched")
+    );
+    Ok(())
+}
+
+#[test]
 fn no_substitute_proposal_or_bootstrap_can_enter() -> Check<()> {
     assert!(project(ACTIVATION, REGISTRATION).is_err());
     assert!(project(&REGISTRATION[1..], ACTIVATION).is_err());
@@ -72,6 +117,13 @@ fn no_substitute_proposal_or_bootstrap_can_enter() -> Check<()> {
             }
         )
     ));
+    let SccpGovernanceActionV1::ActivateLightClientProfile(v2) = &one.actions[1] else {
+        return Err("profile order");
+    };
+    let recorded = SccpLcProfileRefV1 {
+        version: v2.version,
+        profile_hash: v2.profile_hash,
+    };
     let mut changed = REGISTRATION.to_vec();
     changed[119] ^= 1;
     assert!(project(&changed, ACTIVATION).is_err());
@@ -81,10 +133,10 @@ fn no_substitute_proposal_or_bootstrap_can_enter() -> Check<()> {
         return Err("initialization order");
     };
     init.bootstrap.bytes[0] ^= 1;
-    assert!(bootstrap(init).is_err());
+    assert!(bootstrap(init, recorded).is_err());
     init.bootstrap.bytes[0] ^= 1;
     init.expected = SccpLcInitExpectationV1::Unusable;
-    assert!(bootstrap(init).is_err());
+    assert!(bootstrap(init, recorded).is_err());
     Ok(())
 }
 

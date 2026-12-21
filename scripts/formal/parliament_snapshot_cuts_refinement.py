@@ -77,7 +77,9 @@ MODULE = """
         ) -> Result<World, StateRestoreError> {
             let ivm = IVM::new(0);
             let map = SnapshotJsonMap::parse_admitted(input, "world", canonical_world_field_order(), budget)?;
-            parse_world_for_chain(budget, map, &IvmSeed { ivm: &ivm, _marker: PhantomData }, None)
+            parse_world_for_chain(
+                budget, map, &IvmSeed { ivm: &ivm, _marker: PhantomData $(,)? }, None $(,)?
+            )
         }
     }
 """

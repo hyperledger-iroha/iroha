@@ -7,7 +7,7 @@ use super::{
 };
 use iroha_data_model::{
     ValidationFail,
-    asset::AssetId,
+    asset::{AssetDefinitionId, AssetId},
     block::{
         BlockHeader, BlockSignatures, SignedBlock,
         builder::BlockBuilder,
@@ -20,11 +20,11 @@ use iroha_data_model::{
     },
     sumeragi_finality::test_fixtures::NativeFinalityFixture,
     transaction::{
-        FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder, TransactionResult,
-        error::TransactionRejectionReason, fee_metered_bytes,
+        FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction, TransactionBuilder,
+        TransactionResult, error::TransactionRejectionReason, fee_metered_bytes,
     },
 };
-use iroha_model_base::topology::DataSpaceId;
+use iroha_model_base::topology::{DataSpaceId, LaneId};
 use iroha_primitives::numeric::Quantity;
 use std::time::Duration;
 
@@ -68,6 +68,41 @@ fn claim_records(binding: &ValidationFeeTreasuryPayoutBindingV1) -> Vec<Vec<FeeE
     after_retry.recorded_at_height = 20;
     records.push(vec![after_retry]);
     records
+}
+
+fn authority_burn(
+    tx: &SignedTransaction,
+    currency: AssetDefinitionId,
+    lane_id: LaneId,
+    height: u64,
+) -> NexusFeeReceipt {
+    NexusFeeReceipt {
+        version: NexusFeeReceipt::VERSION,
+        source_id: *tx.hash_as_entrypoint().as_ref(),
+        dataspace_id: DataSpaceId::UNIVERSAL,
+        lane_id,
+        block_height: height,
+        debit_source: FeeDebitSource::Account(tx.authority().clone()),
+        fee_asset_id: currency,
+        program_revision: None,
+        lease_id: None,
+        fee_amount: Quantity::one(),
+        settlement: NexusFeeSettlementV1::Burn,
+        schedule: NexusFeeScheduleInputs {
+            tx_bytes_len: fee_metered_bytes(tx).unwrap().try_into().unwrap(),
+            instruction_count: tx
+                .instructions()
+                .explicit_instructions()
+                .count()
+                .try_into()
+                .unwrap(),
+            gas_used: 0,
+            base_fee: Quantity::one(),
+            per_byte_fee: Quantity::zero(),
+            per_instruction_fee: Quantity::zero(),
+            per_gas_unit_fee: Quantity::zero(),
+        },
+    }
 }
 
 fn claim_block(
@@ -167,28 +202,12 @@ fn claim_block(
             Ok(Vec::new())
         });
         if charge {
-            result.set_nexus_fee_receipt(Some(NexusFeeReceipt {
-                version: NexusFeeReceipt::VERSION,
-                source_id: *tx.hash_as_entrypoint().as_ref(),
-                dataspace_id: DataSpaceId::UNIVERSAL,
-                lane_id: binding.validator_lane_id,
-                block_height: height,
-                debit_source: FeeDebitSource::Account(account_id),
-                fee_asset_id: currency,
-                program_revision: None,
-                lease_id: None,
-                fee_amount: Quantity::one(),
-                settlement: NexusFeeSettlementV1::Burn,
-                schedule: NexusFeeScheduleInputs {
-                    tx_bytes_len: fee_metered_bytes(&tx).unwrap().try_into().unwrap(),
-                    instruction_count: 1,
-                    gas_used: 0,
-                    base_fee: Quantity::one(),
-                    per_byte_fee: Quantity::zero(),
-                    per_instruction_fee: Quantity::zero(),
-                    per_gas_unit_fee: Quantity::zero(),
-                },
-            }));
+            result.set_nexus_fee_receipt(Some(authority_burn(
+                &tx,
+                currency,
+                binding.validator_lane_id,
+                height,
+            )));
         }
         builder.push_transaction(tx);
         results.push(result);

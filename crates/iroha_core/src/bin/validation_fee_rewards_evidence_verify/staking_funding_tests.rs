@@ -5,11 +5,14 @@ use iroha_data_model::{
     NetworkId,
     governance::types::{ProposalKind, ValidationFeePolicyProposal},
     isi::Transfer,
-    transaction::SignedTransaction,
     validation_fee::*,
 };
 use iroha_model_base::metadata::Metadata;
 use iroha_primitives::json::Json;
+
+#[path = "staking_fee_tests.rs"]
+mod staking_fee_tests;
+use staking_fee_tests::BondCase;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum Revenue {
@@ -17,6 +20,7 @@ enum Revenue {
     EarlyMaintenance,
     DelayedMaintenance,
     Payment,
+    Bond(BondCase),
     RetailOverage,
     WrongAccountCommitment,
     MissingPayment,
@@ -37,11 +41,14 @@ fn payment(
 ) -> (SignedTransaction, RetailFeeAssessmentV1) {
     let source = account(6);
     let asset = policy.policy.ds_asset_id.clone();
-    let retail = revenue == Revenue::RetailOverage;
+    let retail = matches!(
+        revenue,
+        Revenue::RetailOverage | Revenue::Bond(BondCase::Overage | BondCase::Included)
+    );
     // Ten ten-cent overage charges or one one-dollar institutional payment fee.
     let count = if retail { 10 } else { 1 };
     let mut state = RetailFeeAccountStateV1::enroll(source.clone(), at, 0).unwrap();
-    if retail {
+    if retail && revenue != Revenue::Bond(BondCase::Included) {
         state.payments_used = 50;
     }
     let mut commitment = state.state_commitment(policy.policy_hash, retail).unwrap();
@@ -71,6 +78,9 @@ fn payment(
         intent_hash: request.intent_hash().unwrap(),
         expires_at_ms: at + 10_000,
     };
+    if let Revenue::Bond(case) = revenue {
+        return staking_fee_tests::payment_with_bond(case, &policy.policy, at, request, assessment);
+    }
     let mut metadata = Metadata::default();
     metadata.insert(
         RETAIL_FEE_ASSESSMENT_METADATA_KEY.parse().unwrap(),
@@ -184,15 +194,34 @@ fn funded_window_for(
     if matches!(
         revenue,
         Revenue::Payment
+            | Revenue::Bond(_)
             | Revenue::RetailOverage
             | Revenue::WrongAccountCommitment
             | Revenue::MissingPayment
             | Revenue::DifferentAssessment
     ) {
-        collection_time = month + 1_000;
+        collection_time = if revenue == Revenue::Bond(BondCase::InactivePrice) {
+            month - 1
+        } else {
+            month + 1_000
+        };
         let (source, mut assessment) = payment(network, &pricing, collection_time, revenue);
-        if revenue == Revenue::DifferentAssessment {
+        if matches!(
+            revenue,
+            Revenue::DifferentAssessment | Revenue::Bond(BondCase::DifferentAssessment)
+        ) {
             assessment.intent_hash[0] ^= 1;
+        }
+        if let Revenue::Bond(case) = revenue {
+            // Only the combined qualification needs a conversion or subsequent claims.
+            if case != BondCase::Paid {
+                rows.truncate(1);
+            }
+            if case == BondCase::Included {
+                receipt.scheduled_minor = 0;
+                receipt.collected_minor = 0;
+                rows[0] = vec![fixture::custody(&binding, 16, Default::default())];
+            }
         }
         receipt.kind = RetailFeeReceiptKindV1::Payment;
         receipt.payment_count = assessment.qualifying_payments;
@@ -265,9 +294,14 @@ fn funded_window_for(
             && let Some(tx) = tx.take()
         {
             let mut builder = BlockBuilder::new(header);
+            let result = if let Revenue::Bond(case) = revenue {
+                staking_fee_tests::payment_result(&tx, &binding, case)
+            } else {
+                TransactionResult::from(Ok(vec![]))
+            };
             builder.push_transaction(tx);
             let mut block = builder.build(BlockSignatures::default());
-            NativeFinalityFixture::install_network_results(&mut block, vec![Ok(vec![])]);
+            NativeFinalityFixture::install_transaction_results(&mut block, [result]);
             return block;
         }
         claim_block(chain, header, &binding, Case::Valid, fees)

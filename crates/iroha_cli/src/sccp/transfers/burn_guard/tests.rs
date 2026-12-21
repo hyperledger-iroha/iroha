@@ -292,6 +292,18 @@ fn ton_bound_uses_original_stake_retention_minus_the_active_profile_margin() {
         set_bytes: SccpLcSetDataV1::Ton(epoch).to_frame().unwrap(),
     };
     let client = light_client(SccpNetworkV1::TonMainnet);
+    let testnet = light_client(SccpNetworkV1::TonTestnet);
+    let mut original = epoch.clone();
+    original.stake_held_for = 1_800;
+    let mut testnet_set = set(original.clone());
+    testnet_set.set_bytes = SccpLcSetDataV1::TonTestnet(original).to_frame().unwrap();
+    let selected = profiles.with_ton(iroha_sccp::light_client::profile::TON_TESTNET_V2);
+    assert!(weak_subjectivity_bound(profiles, &testnet, &testnet_set).is_err());
+    assert!(weak_subjectivity_bound(&selected, &client, &testnet_set).is_err());
+    assert_eq!(
+        weak_subjectivity_bound(&selected, &testnet, &testnet_set).unwrap(),
+        603_000_000
+    );
     assert_eq!(
         weak_subjectivity_bound(profiles, &client, &set(epoch.clone())).unwrap(),
         100_000_000 - profiles.ton.freshness_margin_ms

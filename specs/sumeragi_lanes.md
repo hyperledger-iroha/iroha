@@ -793,6 +793,17 @@ a native lane identifier. Execution source identity and output custody retain th
 and incarnation. Neither a catalog-order choice nor a sibling lane in the same data space
 substitutes for the selected application profile.
 
+A Global root that activates the `deployment_route_policy_v1` Parameter definition
+installs the all-zero disabled value. A subsequent authorized parameter change can
+bind one nonzero data space ID, restricted physical lane and SNS ownership generation.
+At the first matching unscoped universal `smartcontract::deploy` rule only, the
+physical planner specializes that rule for an all-native first-install batch whose
+grant owner, active root lease and exact root `admin` account alias agree with the
+authority at the ledger time. Every instruction must target that same data space.
+Older selections, disabled values and other bodies keep the original ordered policy.
+The native lane, committee, manifest, signature, namespace permissions and execution
+checks remain independent. Clear the value before retiring the definition.
+
 The configured genesis signature authenticates bootstrap inputs before execution. Each input
 carries a private admission capability bound to its exact header, transaction hash and position,
 usable only while committed history is empty. This capability exempts that input from runtime

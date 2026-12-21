@@ -125,10 +125,8 @@ fn weak_subjectivity_bound(
     let profile = profiles
         .ton_for(client.params.network)
         .ok_or_else(|| eyre!("missing TON profile"))?;
-    u64::from(epoch.stake_held_for)
-        .checked_mul(1000)
-        .and_then(|held| held.checked_sub(profile.freshness_margin_ms))
-        .filter(|bound| *bound > 0)
+    profile
+        .freshness_after_round_ms(epoch.stake_held_for)
         .ok_or_else(|| eyre!("TON retained stake does not cover its freshness margin"))
 }
 

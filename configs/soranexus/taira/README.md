@@ -12,6 +12,10 @@ not present the local harness below as a public-network join procedure.
 
 ## Update an existing testnet
 
+The [Taira deployment decision](../../../specs/account_id_commitment.md#92-owner-decision-and-taira)
+allows this command to **start a new testnet** if all four validators confirm
+the same replay incompatibility.
+
 ```sh
 make deploy-taira
 ```
@@ -22,13 +26,16 @@ observation and transfer records. It verifies all nine executables and checks
 replay on private ledger copies before stopping validators. Repeating an
 installed release verifies it. Compatible releases retain the existing chain.
 
-The same command generates a signed `full_inrou` genesis on a provisioned
-empty installation or when all four validators confirm the same replay
-incompatibility. A reset starts a new testnet and archives the original
-signed history for BPNG recovery. The old payments stay on the old network.
-Probe errors, missing history and mixed results stop deployment.
-See [update and recovery](../../../docs/source/taira_release.md#updating-an-initialized-testnet)
-for the lower-level updater and retained attempts.
+The controller generates a signed `full_inrou` genesis for a new testnet,
+including a provisioned empty installation. On replacement it archives the
+original signed history for BPNG recovery. Existing payments and balances
+stay on the old network. Probe errors, missing history and mixed results
+stop deployment.
+
+To keep the original network, use the [lower-level updater](../../../docs/source/taira_release.md#lower-level-updater-and-recovery)
+with the same `--expected-signer` used for preparation. It stops before
+changing services if replay fails. Continuing that ledger across the account
+change requires a separately governed [handoff](../../../docs/source/taira_release.md#offline-handoff-for-the-original-network).
 
 ## Feature coverage on a fresh network
 

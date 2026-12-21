@@ -209,6 +209,21 @@ ordinary signature, size and admission checks. The work stamp commits to the
 233,418-byte authorization and canonical context. The window is a board
 decision. It adds no field to the signerless envelope.
 
+The [verification schedule](../scripts/parliament_ballot_verifier_schedule.py)
+charges five codec refusals through the last reachable operation and
+separates 26 typed worker outcomes. An admitted vote keeps its whole
+debit, even on a late proof rejection. A maximum candidate vote still has
+2,750,672 AES input blocks. Of 356,584 calls, 337,451 encrypt eight blocks
+directly in the output and 19,133 use scratch for a short tail. The latter
+copy at most 778,822 output bytes. The lift transposes 214,016 eight-by-eight
+bit tiles. Counter order and transcript inputs stay unchanged.
+
+The backend makes at most 19,237 allocation attempts. The bounds for the
+buddy tree are 1,460,392 byte reads and 614,936 byte writes. The smallest
+seat count bounds the tree depth and the largest bounds product storage.
+Charging the full trace covers each prefix through first refusal. Fatal
+publication is separate. The acquisition count places no bound on lock retries.
+
 For each live buddy block retain an upper bound on its end. Let H be the
 maximum of those ends and a fixed bound on all live frontend allocations.
 A request rounded to B bytes has a free aligned block by offset
@@ -227,6 +242,36 @@ The roster regression checks all 998 vote sizes. Only the product vector
 changes size. Its ten rounded block sizes yield the same sufficient prefix
 for each row. The 65,536-byte block first appears at 820 seats and raises
 the maximum end bound by 65,536 bytes at the stated retained prefixes.
+
+The model also charges named owners at 18 stages before and after proof
+verification. It enumerates frame growth at all 998 roster sizes, allowing
+the old and new buffers to overlap. Under the stated layout and allocation
+assumptions, these owners use at most 1,756,080 requested bytes and
+1,839,424 rounded bytes outside the backend on the canonical path.
+During verification the named owners, three hook allocations and backend
+use at most 5,544,832 rounded bytes together. The following are separate
+sufficient conditions under full quota and no interleaved allocations
+from outside the backend during its trace.
+
+- If excluded frontend blocks end by byte 17,751,552 throughout a normal
+  canonical call, the accounted owners keep backend entry within 20 MiB.
+- For the wider prevalidation inputs, divide the initially empty heap into
+  256 KiB bins. Allow 29 named and 51 additional live blocks including a
+  new request. Each must fit one bin including alignment. At least one of
+  the first 80 bins is vacant before each frontend allocation. Leftmost
+  placement keeps the owners within 20 MiB. Reallocations, diagnostics
+  and cleanup must satisfy the same premise.
+- For the backend alone, four free aligned 2 MiB regions anywhere in the
+  arena suffice. At most three whole regions are requested. The smaller
+  trace fits in one further region. Eleven typed owners occupy at most
+  eleven regions. All remaining owners, including hooks, must occupy at
+  most one additional region in this argument.
+
+The actual excluded allocations still require evidence. The
+[worker measurements](../docs/validation/parliament_ballot_resource_bindings_20261221/optimized/README.md)
+separate executable TLS from loader, destructor registration and runtime
+storage. The compiled stack analysis leaves unresolved calls and exceptional
+paths. None of the subtotals proves whole-call completion.
 
 The worker records the greatest routed buddy-block end over the charged
 interval. That includes backend allocations. A larger observed end alone

@@ -280,6 +280,21 @@ Reproduce the earlier four-job runs with `CARGO_BUILD_JOBS=4` and
 `_RJEM_MALLOC_CONF` unset. Treat each scheduling configuration as a separate
 experiment. Offline builds require the locked dependencies in Cargo's cache.
 
+To measure consistency under load, repeat the entire subshell with a fresh
+target each time. Start each pair without a CPU-load threshold. Record every
+attempt and compare the slowest command and the largest compiler process
+against the budgets. Keep the paired results separate from standalone cold
+builds and warm checks.
+
+The harness uses the daemon library's portable defaults, including SIMD.
+On Apple targets Core requests the same `libc` traits as the harness's Unix
+process library. The release bundle uses SHA-2's digest interface without
+enabling its extra I/O adapter. These selections let Cargo reuse the shared
+dependencies while the model, Core and Torii still build with test fixtures
+only in the harness. Check both feature graphs with
+`python3 -m pytest scripts/tests/daemon_nexus_reuse_test.py` using an offline
+cache populated for `aarch64-apple-darwin`.
+
 Report the second build as a follow-on. Compare Cargo units by profile, features
 and dependency artifacts. A package can compile again under the same name.
 Use the emitted test executable with `--list` and then `--exact` to check actual

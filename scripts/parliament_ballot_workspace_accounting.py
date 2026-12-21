@@ -12,9 +12,11 @@ from pathlib import Path
 
 if __package__:
     from . import parliament_ballot_arena_backend as backend
+    from . import parliament_ballot_envelope_accounting as wire
     from .parliament_ballot_arena_model import Buddy, HEAP_BYTES, MIN_BLOCK, block_bytes
 else:
     import parliament_ballot_arena_backend as backend
+    import parliament_ballot_envelope_accounting as wire
     from parliament_ballot_arena_model import Buddy, HEAP_BYTES, MIN_BLOCK, block_bytes
 
 WORKER = "crates/iroha_parliament_ballot/examples/canonical_resource_probe/"
@@ -30,16 +32,29 @@ FILES = (
 )
 # Recheck the native layout, routing interval, exit semantics and allocator
 # placement policy before accepting different worker or trace sources.
-REVIEWED = "5d5aefd61c56406feeaba430eb6ccd238ae5341f5e2c32f1c28a60ef38c26cd0"
+REVIEWED = "10d71cdb8b114029608bed2c7de45bebdcf4e21bcf87d7b12953e8ec88c34efe"
 CONTROL = 64 << 10
 FATAL_HEADER_BYTES = 4 * 8  # memory_entry/fatal.rs::Control and supervisor HEADER (=4Q)
 LIMIT = 64 << 20
+# wire.report pins the typed model, context, stamp and validation path. The
+# backend inventory includes the proof statement, public instance and list.
+# Also bind the width calculations, collection reservations and bond backing.
+TYPED_FILES = (
+    "scripts/parliament_ballot_envelope_accounting.py",
+    "crates/norito/src/core/collection.rs", "crates/norito/src/core/exact_byte_vec.rs",
+    "crates/iroha_data_model/src/governance/anonymous_ballot/outcome.rs",
+    "crates/iroha_data_model/src/parameter/parliament_lifecycle.rs",
+    "Cargo.toml", "crates/iroha_primitives/Cargo.toml",
+    *(f"vendor/num-bigint-0.5.1/src/{name}.rs"
+      for name in ("big_digit", "bigint", "biguint", "biguint/convert")),
+)
+TYPED_REVIEWED = "29af2dbfb80bcb0db916110719dd4ede4e9acb154b43c934a2e03ee31102f678"
 
 
-def source_digest(repo: Path) -> str:
+def source_digest(repo: Path, files: tuple[str, ...] = FILES) -> str:
     """Bind the workers and models separately from the proof crate inventory."""
     digest = hashlib.sha256()
-    for name in FILES:
+    for name in files:
         digest.update(name.encode() + b"\0" + hashlib.sha256((repo / name).read_bytes()).digest())
     return digest.hexdigest()
 
@@ -134,11 +149,317 @@ def largest_sufficient_prefix(events: list[dict]) -> int:
     return low * MIN_BLOCK
 
 
+def typed_retained(repo: Path) -> dict:
+    """Heap owners crossing proof::verify on the candidate vote path.
+
+    Only complete canonical inputs can reach this point. The worker borrows
+    its two copies into cold(). One Arc holds the scoped context, and cloning
+    the Arc for scope lookup retains the same allocation. Its derived list,
+    VoteStatement.list and VotePublic.list have distinct storage. The stamp
+    projection, descriptor and message frames have already dropped. Profile,
+    namespace, mu and proof context are inline or borrowed.
+
+    For the 64-bit target, pad each field independently to a multiple of 16.
+    Under ordinary Rust field alignment and no extra padding, this upper
+    bound is independent of the compiler's field order. Each nested record
+    starts with a multiple of 16 available, so induction applies at every
+    depth. The report records the target assumptions separately from wire
+    widths. These are layout bounds, not measured sizes.
+    """
+    if source_digest(repo, TYPED_FILES) != TYPED_REVIEWED:
+        raise ValueError("typed frontend sources changed, review retained owners")
+    widths = wire.report(repo)
+    scalar = 16
+    vector = 32  # pointer, length, capacity
+    # Quantity wraps Numeric. BigDigits is either an inline Option<u64> or
+    # a Vec, plus at most a discriminant. Also charge Sign and Numeric.scale.
+    quantity = max(2 * scalar, vector) + 3 * scalar
+    sortition = 6 * scalar + quantity
+    lifecycle = 9 * scalar
+    binding = 64 + (3 + 6) * scalar  # profile, notice/window/difficulty, capacity
+    policy = scalar + vector + sortition + lifecycle + binding + 8 * scalar
+    body = 3 * 32 + scalar  # network, governance and election IDs, role
+    arc = {
+        "strong_and_weak_counts": 2 * scalar,
+        "scope_and_body_id": 64 + 32,
+        "authenticated_context": body + 5 * 64 + scalar + vector + policy,
+        "encoded_context": vector + scalar,
+        "proof_parts": 2 * 64 + vector,
+    }
+    # Norito reserves both decoded Vecs from empty with try_reserve.
+    # RawVec's minimum capacity of four for these types is below either
+    # maximum. The positive integral bond has at most two native u64 digits.
+    # A one-digit BigUint can store its value inline.
+    roster = 1000 * 128
+    requested = {
+        "owned_envelope": widths["envelope_bytes"],
+        "owned_context": widths["context_max_bytes"],
+        "context_commitments": roster,
+        "required_bodies": 10 * 4 * scalar,  # two enums and two u16 fields per body
+        "bond_digits": 2 * 8,
+        "encoded_context": widths["context_max_bytes"],
+        "proof_list": roster,
+        "scoped_context_arc": sum(arc.values()),
+        "envelope_proof_box": widths["envelope_decode"]["proof_copy_nominal_bytes"],
+        "vote_statement_list": roster,
+        "vote_public_concat": roster,
+    }
+    blocks = {name: block_bytes(size, 16) for name, size in requested.items()}
+    return {
+        "source_sha256": TYPED_REVIEWED, "wire_source_sha256": widths["source_sha256"],
+        "scoped_context_arc_inline_upper_bytes": arc,
+        "requested_upper_bytes": requested, "buddy_upper_bytes": blocks,
+        "sum_requested_upper_bytes": sum(requested.values()),
+        "sum_buddy_upper_bytes": sum(blocks.values()),
+        "premises": [
+            "The backend trace's Rust allocation policy applies. The proof Box copies exactly "
+            "the borrowed slice. Vec::try_reserve from empty uses the larger of the count "
+            "and the type's minimum capacity.",
+            "Assume 64-bit words, three-word Vec, Arc with two count words and inline data, "
+            "and 128-byte Commitment wrapping its byte array. Fields have alignment at most "
+            "16, with only alignment padding. Each scalar or enum tag receives 16 bytes, "
+            "including all four fields of each RequiredBodyPolicyV1.",
+        ],
+        "exclusions": [
+            "Panic hooks, codec controls, runtime and TLS allocations are outside the typed sum.",
+            "Scratch before backend entry, validity-result construction, errors and native "
+            "stack are separate. This subtotal cannot establish the whole-call peak.",
+        ],
+    }
+
+
+def vote_frame_growth() -> list[int]:
+    """Componentwise maxima of all F_VOTE RawVec requests over admitted rosters.
+
+    Each field makes two writes, first its u32 length and then its bytes.
+    Enumerate rather than substituting the longest frame into a doubling
+    allocator. A shorter write can leave less spare capacity for a later one.
+    Charge every superseded buffer as if still live, covering realloc overlap.
+    """
+    maxima = []
+    for seats in range(3, 1001):
+        fields = (64, 64, 64, 2, 128 * seats, 128, 64, 1, 64)
+        parts = (2, len(b"PARL/MU/VOTE/v1"), 2) + tuple(n for width in fields for n in (4, width))
+        events, _, _ = backend.vec_trace(parts, "frame", backend.BALLOT + "vote.rs")
+        requests = [e["size"] for e in events if e["op"] == "alloc"]
+        maxima.extend([0] * (len(requests) - len(maxima)))
+        for i, size in enumerate(requests):
+            maxima[i] = max(maxima[i], size)
+    return maxima
+
+
+def canonical_phases(retained: dict, widths: dict) -> dict:
+    """Bound the named vote owners on both sides of the proof backend.
+
+    H bounds the *addresses* of every excluded block throughout the call.
+    A leftmost allocation of a B-byte buddy increases the highest live end
+    by less than 2B, including alignment. Sum that charge over all requests
+    in a phase, in any order. When a phase creates a retained owner, carry
+    its full end bound. Otherwise the earlier owners have not moved and we
+    can discard the scratch end. Releases never add to the bound. The
+    backend returns with no live owners, so its scratch end does not
+    propagate to result construction.
+
+    Named owners in a phase are charged together, even where their Rust
+    lifetimes are disjoint. This covers prefixes of the normal canonical
+    path under the stated premises, excluding additional failure work.
+
+    A separate address-independent bound widens both caller inputs and
+    the unvalidated context collections to their raw admission limits.
+    Divide the arena into 256 KiB bins. Any buddy no larger than one bin
+    intersects exactly one. Starting from an empty arena, if at most 80
+    such owners are live including a new request, at least one of the
+    first 80 bins is vacant immediately before that request. Leftmost
+    allocation and eager coalescing keep all owners within 20 MiB by
+    induction. The backend can then run under its existing end bound.
+    It returns an unchanged frontend, so the argument resumes on exit.
+    """
+    sizes = retained["requested_upper_bytes"]
+    roster = sizes["proof_list"]
+    # Two Arc count words plus the boxed trait object, the forwarding Arc
+    # capture and Norito's capture of the previous boxed hook (hook_scope.rs
+    # and install_decode_panic_hook). Treat all three as live through exit.
+    hooks = {"original_hook_arc": 48, "forwarding_hook": 16, "decode_hook": 16}
+    # The two decode scopes each construct an Arc of three u64 counters.
+    # A planned SequenceSpan has two usize offsets. Use the retained model's
+    # per-field padding even for these two plain integer fields.
+    counters = [5 * 16] * 2
+    spans = [1000 * 2 * 16, 10 * 2 * 16]
+    profile = [e["size"] for e in backend.profile_trace("candidate") if e["op"] == "alloc"]
+    # Enc(body) and its BodyContext copy. Enc(policy) has a two-byte
+    # length prefix inside the largest context. Subtract the header and
+    # every other field before adding the standalone header.
+    body = wire._record(32, wire.HASH_ID, wire.HASH_ID, 4)
+    others = wire._record(body, 64, 64, 64, 2, 8 + 1000 * wire._field(128), 64, 64)
+    policy = widths["context_max_bytes"] - others - 2
+    if wire._field(policy - wire.HEADER) != policy - wire.HEADER + 2:
+        raise ValueError("unexpected embedded policy length prefix")
+    scope = [wire.HEADER + 32, wire.HEADER + wire.HASH_ID, wire.HEADER + wire.HASH_ID]
+    # ValidBlockBallot moves the proof Box. Charge network, scope, vote,
+    # nullifier, auth, profile, nonce, box pointer and envelope digest.
+    valid = 32 + 64 + 16 + 128 + 64 + 64 + 32 + 16 + 64
+    stages = [
+        ("input_copies", ["owned_envelope", "owned_context"], []),
+        ("context_decode", [*hooks, "context_commitments", "required_bodies", "bond_digits"],
+         counters + spans),
+        ("context_profile", [], profile),
+        ("body_digest", [], [wire.HEADER + body] * 2),
+        ("sealed_list_projection", ["proof_list"], [roster]),
+        ("list_digest", [], [roster]),
+        ("policy_hash", [], [policy]),
+        ("scope", [], scope * 2),  # Enc and OpaqueField copies
+        ("checked_context", ["encoded_context", "scoped_context_arc"], []),
+        ("envelope_decode", ["envelope_proof_box"], counters),
+        # authorization() clones the proof. Stamp payload and work each
+        # reserve a pair of u32 field lengths, with no context copy.
+        ("stamp", [], [sizes["envelope_proof_box"], widths["authorization_bytes"], 8, 8]),
+        ("vote_statement", ["vote_statement_list"], [roster]),
+        ("vote_validation", [], [roster]),
+        ("vote_profile", [], profile),
+        ("vote_authorization", [], [roster]),
+        ("vote_public", ["vote_public_concat"], []),
+        ("vote_message", [], [roster, *vote_frame_growth()]),
+        ("after_backend", [], [4, valid]),  # envelope digest length and boxed validity
+    ]
+    owners = {**sizes, **hooks}
+    # The decoder caps each collection at 1000 with 1010 elements in
+    # aggregate. Bound both by 1000 independently. The 512-byte native
+    # BigInt limit applies before Quantity and integral-bond checks.
+    unvalidated = {"owned_envelope": wire.ENVELOPE_CAP, "owned_context": wire.CONTEXT_CAP,
+                   "required_bodies": 1000 * 4 * 16, "bond_digits": 512}
+    raw = dict(unvalidated)
+    bin_bytes = block_bytes(wire.ENVELOPE_CAP, 16)
+    live = set()
+    phases = {}
+    end = 0
+    for phase, new, scratch in stages:
+        if live.intersection(new) or len(new) != len(set(new)):
+            raise ValueError("typed owner charged twice")
+        live.update(new)
+        blocks = sum(block_bytes(owners[key], 16) for key in new)
+        temporary = sum(block_bytes(n, 16) for n in scratch)
+        high = end + 2 * (blocks + temporary)
+        if new:
+            end = high
+        # Entering context_profile implies successful context validation.
+        # The envelope can still have its full admission width until stamp.
+        if phase == "context_profile":
+            raw = {"owned_envelope": wire.ENVELOPE_CAP}
+        if phase == "stamp":
+            raw = {}
+        requests = [raw.get(name, owners[name]) for name in live]
+        requests.extend(counters + [1000 * 2 * 16] * 2 if phase == "context_decode" else scratch)
+        if max(requests) > bin_bytes:
+            raise ValueError("frontend request exceeds one bin")
+        phases[phase] = {
+            "new_owners": new, "scratch_requests_upper_bytes": scratch,
+            "requested_upper_bytes": sum(owners[key] for key in live) + sum(scratch),
+            "buddy_upper_bytes": sum(block_bytes(owners[key], 16) for key in live) + temporary,
+            "including_prevalidation": {
+                "owner_count_upper": len(requests), "requested_upper_bytes": sum(requests),
+                "buddy_upper_bytes": sum(block_bytes(n, 16) for n in requests),
+            },
+            "end_above_excluded_prefix_upper_bytes": high,
+            "retained_end_above_excluded_prefix_upper_bytes": end,
+        }
+    if live != set(owners):
+        raise ValueError("typed owner missing from phase accounting")
+    # Fit the carried end into the candidate's 20 MiB backend premise, and
+    # check the heap separately at every earlier and later scratch peak.
+    peak = max(p["end_above_excluded_prefix_upper_bytes"] for p in phases.values())
+    excluded = min((20 << 20) - end, HEAP_BYTES - peak)
+    named_count = max(p["including_prevalidation"]["owner_count_upper"] for p in phases.values())
+    extra = (20 << 20) // bin_bytes - named_count
+    if excluded < 0 or extra < 0:
+        raise ValueError("insufficient suffix for typed owner bound")
+    return {
+        "phase_order": list(phases), "phases": phases, "hook_requested_upper_bytes": hooks,
+        "outside_backend_requested_upper_bytes": max(p["requested_upper_bytes"] for p in phases.values()),
+        "outside_backend_buddy_upper_bytes": max(p["buddy_upper_bytes"] for p in phases.values()),
+        "backend_entry_requested_upper_bytes": sum(owners.values()),
+        "backend_entry_buddy_upper_bytes": sum(block_bytes(n, 16) for n in owners.values()),
+        "backend_entry_end_above_excluded_prefix_upper_bytes": end,
+        "sufficient_excluded_prefix_bytes": excluded,
+        "alternative_bin_bound": {
+            "bin_bytes": bin_bytes, "prefix_bytes": 20 << 20,
+            "raw_owner_widths": unvalidated, "raw_sequence_span_bytes_each": 1000 * 2 * 16,
+            "named_live_count_upper": named_count, "excluded_live_count_allowed": extra,
+            "premise": "Instead of a bound on excluded addresses, assume an initially empty "
+                       "arena. All additional allocations fit one bin each and stay within the "
+                       "excluded live count at every step including realloc overlap, decoder "
+                       "errors and cleanup. No other allocations interleave with the backend.",
+        },
+        "premises": [
+            "Canonical structural widths, typed_retained layouts and the backend allocation policy "
+            "apply. Arc and Box captures have ordinary 64-bit layout. Each exact Enc output "
+            "reserves its final length. The two planned Vecs have one span per element.",
+            "All excluded requests succeed and their blocks end at or below the sufficient "
+            "excluded prefix. No additional allocations interleave with the backend trace. "
+            "Use the full arena quota and normal cleanup.",
+        ],
+        "exclusions": [
+            "Further codec and numeric scratch, runtime, TLS, platform hook internals and "
+            "stack usage remain outside this calculation. Their addresses are unproved.",
+            "Only including_prevalidation and the alternative bin bound cover the wider raw "
+            "collections and inputs. The excluded owner count, diagnostics and abnormal exits "
+            "are unproved.",
+        ],
+    }
+
+
+def scattered_placement(events: list[dict], retained_blocks: list[int]) -> dict:
+    """Sufficient initially free regions, independent of typed owner addresses.
+
+    Use regions as large as the largest request after buddy rounding. Reserve
+    one initially free region per whole-region request plus one for smaller
+    requests. For any prefix of the trace, consider just the initially free
+    regions never touched by a whole-region request so far, in address order.
+    Concatenating them preserves every smaller block's alignment. The ordinary
+    end recurrence on the small trace bounds placements in that projection:
+    an allocation outside it only adds a conservative owner to the recurrence.
+    Before each whole request at least two such regions remain, and all small
+    occupants within the projection fit the first. Thus a whole region is
+    available. After the last whole request at least one remains for scratch.
+    """
+    placement(events, 0)
+    region = max(block_bytes(e["size"], e["align"]) for e in events if e["op"] == "alloc")
+    if region <= block_bytes(960, 16) or any(
+        block_bytes(b, 16) != b or b > region for b in retained_blocks
+    ):
+        raise ValueError("unsupported scattered placement geometry")
+    small = []
+    whole = []
+    live = set()
+    for e in events:
+        if e["op"] == "alloc" and block_bytes(e["size"], e["align"]) == region:
+            whole.append(e["id"])
+            live.add(e["id"])
+        elif e["op"] == "free" and e["id"] in live:
+            live.remove(e["id"])
+        else:
+            small.append(e)
+    end = placement(small, 0)["max_block_end_upper_bound"]
+    required = len(whole) + 1
+    extra = HEAP_BYTES // region - required - len(retained_blocks)
+    if end > region or extra < 0:
+        raise ValueError("insufficient free regions for scattered placement proof")
+    return {
+        "region_bytes": region, "whole_region_allocations": whole,
+        "small_trace_end_upper_bytes": end, "initially_free_regions_required": required,
+        "typed_regions_upper": len(retained_blocks), "additional_occupied_regions_allowed": extra,
+        "premise": "At backend entry all other live owners, including hooks and codec controls, "
+                   "together occupy at most the additional allowed regions outside typed regions. "
+                   "Full quota, no interleaved allocations and the normal backend trace apply.",
+    }
+
+
 def report(repo: Path) -> dict:
     """Compose verified source traces and the guarded native mapping."""
     if source_digest(repo) != REVIEWED:
         raise ValueError("workspace source changed, review storage and worker lifetimes")
     sources = backend.source_inventory(repo)
+    retained = typed_retained(repo)
+    phases = canonical_phases(retained, wire.report(repo))
     cases = []
     for row in backend.ROWS:
         for role in backend.WITNESS_BITS:
@@ -153,12 +474,27 @@ def report(repo: Path) -> dict:
                 cases.append({"row": row, "role": role, "accel": accel,
                               "isolated_backend": replay, "with_frontend": placement(trace, prefix),
                               "largest_sufficient_prefix_bytes": largest_sufficient_prefix(trace)})
+                if row == "candidate" and role == "vote":
+                    cases[-1]["canonical_backend_phase"] = {
+                        "with_hooks_requested_upper_bytes":
+                            phases["backend_entry_requested_upper_bytes"] + replay["peak_requested_bytes"],
+                        "with_hooks_buddy_upper_bytes":
+                            phases["backend_entry_buddy_upper_bytes"] + replay["peak_block_bytes"],
+                        "typed_plus_backend_requested_upper_bytes":
+                            retained["sum_requested_upper_bytes"] + replay["peak_requested_bytes"],
+                        "typed_plus_backend_buddy_upper_bytes":
+                            retained["sum_buddy_upper_bytes"] + replay["peak_block_bytes"],
+                        "scattered_placement": scattered_placement(
+                            trace, list(retained["buddy_upper_bytes"].values())),
+                    }
     return {
         "source_sha256": REVIEWED, "backend_source_sha256": sources["aggregate_sha256"],
         "reservation_max": partition(CONTROL), "workspace_limit": LIMIT,
         "minimum_block_bytes": MIN_BLOCK, "provider_box_bytes": 960,
         "provider_block_bytes": block_bytes(960, 16), "simultaneous_provider_boxes": 1,
         "cases": cases, "assumptions": backend.trace_assumptions()["rust_allocation_policy"],
+        "canonical_vote_retained": retained,
+        "canonical_vote_phases": phases,
         "canonical_vote_lifetimes": [
             "Bounded caller borrows outlive join. Admission charges both actual lengths before copying.",
             "Both owned copies survive typed decode, context construction and all verifier returns.",

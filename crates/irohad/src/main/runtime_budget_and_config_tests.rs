@@ -148,6 +148,7 @@ fn runtime_reconciliation_keeps_read_only_key_config_bytes_mode_and_inode() -> e
             world_payout_export_output: None,
             ironwood_context_export_request: None,
             ironwood_context_export_output: None,
+            fee_evidence: Default::default(),
             require_genesis_inrou_deployment_authority: None,
             trace_config: false,
             config_blake3: None,

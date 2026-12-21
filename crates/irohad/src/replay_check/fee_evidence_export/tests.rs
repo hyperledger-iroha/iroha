@@ -1,0 +1,237 @@
+//! The trust source and evidence source each replay the original signed blocks independently.
+
+use super::*;
+use crate::replay_check::tests::{replay_certified_fixture, store_config, tree};
+use clap::Parser as _;
+use iroha_core::{
+    query::native_receipts::fee_evidence_window_proof_bounded,
+    sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+};
+use iroha_data_model::fee_evidence::FeeEvidenceWindowProofV1;
+
+#[test]
+fn independent_anchor_and_window_require_exclusive_complete_replay_arguments() {
+    let digest = "ab".repeat(32);
+    let anchor = [
+        "--fee-evidence-anchor-range",
+        "2:3",
+        "--fee-evidence-output",
+        "/out",
+    ];
+    let window = [
+        "--fee-evidence-anchor",
+        "/anchor",
+        "--fee-evidence-anchor-sha256",
+        &digest,
+        "--fee-evidence-output",
+        "/out",
+    ];
+    let parse = |args: &[&str]| {
+        crate::Args::try_parse_from(
+            ["iroha3d", "--check-replay"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    assert!(parse(&anchor).is_ok());
+    assert!(parse(&window).is_ok());
+    assert!(crate::Args::try_parse_from(["iroha3d"].into_iter().chain(anchor)).is_err());
+    for incomplete in [
+        &anchor[..2],
+        &anchor[2..],
+        &window[..4],
+        &window[2..],
+        &[&window[..2], &window[4..]].concat(),
+    ] {
+        assert!(parse(incomplete).is_err());
+    }
+    for extra in [
+        &window[..4],
+        &["--check-storage"],
+        &["--rehearse-taira-keyed-state"],
+        &[
+            "--export-runtime-checkpoint",
+            "2",
+            "--runtime-checkpoint-output",
+            "/other",
+        ],
+        &[
+            "--world-payout-export-request",
+            "/input",
+            "--world-payout-export-output",
+            "/other",
+        ],
+        &[
+            "--ironwood-context-export-request",
+            "/input",
+            "--ironwood-context-export-output",
+            "/other",
+        ],
+    ] {
+        assert!(parse(&[&anchor[..], extra].concat()).is_err());
+    }
+    for bad in [
+        "1:2",
+        "2:2",
+        "3:2",
+        "02:3",
+        "2:03",
+        "2:3:4",
+        "2:65538",
+        "2:18446744073709551616",
+    ] {
+        assert!(range(bad).is_err(), "{bad}");
+    }
+    assert_eq!(range("2:65537").unwrap(), (2, 65537));
+    for bad in ["ab", &"AB".repeat(32), &"gg".repeat(32)] {
+        assert!(pin(bad).is_err());
+    }
+}
+
+#[test]
+fn empty_store_never_publishes_an_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let parent = iroha_fs::PrivateDirectory::open_or_create(root.join("private")).unwrap();
+    let output = parent.path().join("empty");
+    let options = Options {
+        fee_evidence_anchor_range: Some((2, 3)),
+        ..Options::default()
+    };
+    let before = tree(&root);
+    assert!(
+        options
+            .run(&store_config(&root), false, &output, None)
+            .is_err()
+    );
+    assert!(!output.exists());
+    assert_eq!(tree(&root), before);
+}
+
+#[test]
+fn separate_replays_export_exact_pinned_canonical_window_and_refuse_changes() {
+    let (chain, trusted, report, _) =
+        replay_certified_fixture(TestChainConfig::new(World::new(), 1_000), 4);
+    let original = tree(&chain.kura().store_root());
+    let source = MatchedReplay {
+        state: trusted.as_ref(),
+        report: &report,
+        tip_height: chain.height(),
+        genesis_hash: chain.genesis().hash(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let parent = iroha_fs::PrivateDirectory::open_or_create(root.join("private")).unwrap();
+    let output = parent.path().join("anchor");
+    let mut options = Options {
+        fee_evidence_anchor_range: Some((2, 5)),
+        ..Options::default()
+    };
+    assert!(options.prepare(&source).is_err());
+    options.fee_evidence_anchor_range = Some((2, 3));
+    let prepared = options.prepare(&source).unwrap();
+    let manifest = prepared.publish(&parent, &output).unwrap();
+    assert!(
+        prepared.publish(&parent, &output).is_err(),
+        "must never overwrite"
+    );
+    let file = output.join("trust-anchor.nrt");
+    let bytes = std::fs::read(&file).unwrap();
+    let anchor: FeeEvidenceTrustAnchorV1 = norito::decode_canonical(&bytes).unwrap();
+    assert_eq!(anchor.network_id, chain.network_id());
+    assert_eq!(anchor.opening_block_hash(), chain.committed(2).block_hash());
+    assert_eq!(anchor.closing_block_hash, chain.committed(3).block_hash());
+    let digest = iroha_crypto::sha256(&bytes);
+    assert_eq!(
+        manifest
+            .get("file")
+            .unwrap()
+            .get("sha256")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+        hex::encode(digest)
+    );
+
+    // Independently execute the same signed history in a pristine second State.
+    let mut config = TestChainConfig::new(World::new(), 1_000);
+    config.clock_bootstrap_in_genesis = true;
+    let destination = CertifiedTestChain::prepare(config).unwrap();
+    for height in 1..=chain.height() {
+        destination
+            .kura
+            .store_block(chain.committed(height).block().clone())
+            .unwrap();
+    }
+    let replay = replay_check::check_replay(
+        ReplayCheckInputs {
+            state: Arc::clone(&destination.state),
+            source_lanes: chain.kura().store_root().join("lanes"),
+            genesis_account: chain.genesis_account().clone(),
+            consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+        },
+        &mut |_, _| {},
+    )
+    .unwrap();
+    let peer = MatchedReplay {
+        state: destination.state.as_ref(),
+        report: &replay,
+        ..source
+    };
+    let mut options = Options {
+        fee_evidence_anchor: Some(file),
+        fee_evidence_anchor_sha256: Some([0; 32]),
+        ..Options::default()
+    };
+    assert!(
+        options
+            .prepare(&peer)
+            .err()
+            .unwrap()
+            .contains("SHA-256 mismatch")
+    );
+    options.fee_evidence_anchor_sha256 = Some(digest);
+    let prepared = options.prepare(&peer).unwrap();
+    let output = parent.path().join("window");
+    let manifest = prepared.publish(&parent, &output).unwrap();
+    assert_eq!(
+        manifest
+            .get("supplied_anchor_sha256")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+        hex::encode(digest)
+    );
+    let bytes = std::fs::read(output.join("proof.nrt")).unwrap();
+    assert_eq!(
+        manifest
+            .get("file")
+            .unwrap()
+            .get("sha256")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+        hex::encode(iroha_crypto::sha256(&bytes))
+    );
+    let proof: FeeEvidenceWindowProofV1 = norito::decode_canonical(&bytes).unwrap();
+    proof.verify(&anchor).unwrap();
+    assert_eq!(proof.blocks.len(), 2);
+    assert!(
+        proof
+            .blocks
+            .iter()
+            .all(|block| block.evidence.records.is_empty() && block.registry.is_none())
+    );
+    let view = peer.state.view();
+    assert_eq!(
+        fee_evidence_window_proof_bounded(&view, &anchor, bytes.len()).unwrap(),
+        proof
+    );
+    for maximum in [0, 1, bytes.len() - 1] {
+        assert!(fee_evidence_window_proof_bounded(&view, &anchor, maximum).is_err());
+    }
+    let mut wrong = anchor;
+    wrong.closing_block_hash = chain.committed(4).block_hash();
+    assert!(fee_evidence_window_proof(&view, &wrong).is_err());
+    assert_eq!(tree(&chain.kura().store_root()), original);
+}

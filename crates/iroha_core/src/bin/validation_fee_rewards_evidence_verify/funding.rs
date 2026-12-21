@@ -2,9 +2,10 @@
 //! Only consume blocks already authenticated by the complete-window verifier.
 
 use iroha_data_model::{
+    NetworkId,
     fee_evidence::{FeeEvidenceFinalizedBlockV1, FeeEvidencePayloadV1, FeeEvidenceTrustAnchorV1},
     sumeragi_finality::VerifiedSumeragiBlock,
-    transaction::TransactionEntrypoint,
+    transaction::{SignedTransaction, TransactionEntrypoint},
     validation_fee::{
         RETAIL_FEE_ASSESSMENT_METADATA_KEY, RETAIL_FEE_QUOTE_TTL_MS, RetailFeeAccountStateV1,
         RetailFeeAssessmentV1, RetailFeeReceiptKindV1, RetailFeeReceiptV1, ValidationFeePolicyV1,
@@ -98,21 +99,11 @@ impl Funding {
                     continue;
                 };
                 let index = u32::try_from(index).map_err(|_| "payment index overflow")?;
-                if tx.network_id() == Some(&anchor.network_id)
-                    && tx.authority() == &receipt.account_id
-                    && tx.verify_signature().is_ok()
+                if signed_payment_matches(tx, receipt, &anchor.network_id)
                     && verified
                         .block()
                         .network_output_at(index)
                         .is_some_and(|(_, output)| output.result.is_ok())
-                    && tx
-                        .metadata()
-                        .get(RETAIL_FEE_ASSESSMENT_METADATA_KEY)
-                        .and_then(|value| {
-                            norito::json::from_str::<RetailFeeAssessmentV1>(value.get()).ok()
-                        })
-                        .as_ref()
-                        == receipt.assessment.as_ref()
                 {
                     self.credit(receipt)?;
                 }
@@ -147,7 +138,24 @@ impl Funding {
     }
 }
 
-fn payment_matches(
+/// The caller joins this signed carrier to the payment receipt by transaction hash.
+pub(super) fn signed_payment_matches(
+    tx: &SignedTransaction,
+    receipt: &RetailFeeReceiptV1,
+    network: &NetworkId,
+) -> bool {
+    tx.network_id() == Some(network)
+        && tx.authority() == &receipt.account_id
+        && tx.verify_signature().is_ok()
+        && tx
+            .metadata()
+            .get(RETAIL_FEE_ASSESSMENT_METADATA_KEY)
+            .and_then(|value| norito::json::from_str::<RetailFeeAssessmentV1>(value.get()).ok())
+            .as_ref()
+            == receipt.assessment.as_ref()
+}
+
+pub(super) fn payment_matches(
     receipt: &RetailFeeReceiptV1,
     policy: &ValidationFeePolicyV1,
     at_ms: u64,

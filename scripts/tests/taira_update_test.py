@@ -34,6 +34,8 @@ ROOT = Path(renderer.__file__).resolve().parents[1]
 runner.ROOT = ROOT
 GUEST_FILE = SCRIPTS / 'taira_update_guest.py'
 OPERATION = 'update-' + '1' * 32
+SIGNER = 'D' * 40
+TREE = 'e' * 40
 CAPACITY_SOURCE = (SCRIPTS / 'taira_disk_capacity.py').read_bytes()
 
 
@@ -65,14 +67,23 @@ def deployment():
           'local_plan_sha256':'c'*64}}
 
 
+def current_deployment():
+    value = deployment()
+    value.update(schema='taira.runtime-deployment.v2', config_filename='config.toml',
+                 kura_hash_journal='storage/kura/blocks/canonical/blocks.hashes')
+    value['current'].update(kind='completed-update', plan_schema='taira.daemon-update.plan.v2',
+                            result_schema='taira.daemon-update.result.v2')
+    return value
+
+
 def installed_unit(role):
     raw=renderer.render(role, '/fixture/retained/key', '/fixture/retained/seed').encode()
     old=f'/srv/taira/{role}/current/bin/iroha3d_taira'.encode()
     return raw.replace(old, deployment()['current']['daemon'].encode(), 1)
 
 
-def fixture():
-    value=deployment()
+def fixture(value=None):
+    value = deployment() if value is None else value
     build={'commit':'a'*40, 'target':'x86_64-unknown-linux-gnu', 'profile':'release',
         'environment_sha256':'e'*64,
         'jobs':6, 'source_unchanged':True, 'toolchain_unchanged':True,
@@ -90,7 +101,7 @@ def fixture():
 def plan_for(build=None, prior=None, value=None, failed_start=None):
     global guest
     if build is None or prior is None:
-        default_build,default_prior=fixture()
+        default_build,default_prior=fixture(value)
         build=default_build if build is None else build
         prior=default_prior if prior is None else prior
     guest=fresh_guest()
@@ -176,8 +187,10 @@ def failed_chain_fixture(directory, commits=('a', 'c'), historical_second=False)
     return build, prior, chain, entries
 
 
-def local_inputs(directory):
-    build,prior=fixture();value=deployment()
+def local_inputs(directory, *, historical=False):
+    value = deployment() if historical else current_deployment()
+    build, prior = fixture(value)
+    build.update(signer_fingerprint=SIGNER, tree=TREE)
     root=Path(directory).resolve()
     prior_path=root/'prior.json';prior_raw=json.dumps(prior).encode();prior_path.write_bytes(prior_raw)
     value['current'].update(local_plan=str(prior_path),local_plan_sha256=runner.sha(prior_raw))
@@ -310,7 +323,7 @@ class CoordinatorTests(unittest.TestCase):
 
     def test_cli_failed_start_uses_installed_units_without_promoting_failed_health(self):
         with tempfile.TemporaryDirectory() as temporary:
-            value, build, descriptor, result = local_inputs(temporary)
+            value, build, descriptor, result = local_inputs(temporary, historical=True)
             prior = json.loads(Path(value['current']['local_plan']).read_bytes())
             failed, records = failed_fixture(value, prior)
             reference = write_failed_reference(descriptor.parent / 'failed', records)
@@ -2354,7 +2367,7 @@ class FailedStartChainTests(unittest.TestCase):
 
     def test_same_artifact_cli_plans_a_fresh_operation_without_building_or_contacting_host(self):
         with tempfile.TemporaryDirectory() as temporary:
-            value, build, descriptor, result = local_inputs(temporary)
+            value, build, descriptor, result = local_inputs(temporary, historical=True)
             prior = json.loads(Path(value['current']['local_plan']).read_bytes())
             failed, records = failed_fixture(value, prior)
             reference = write_failed_reference(Path(temporary) / failed['operation'], records)
@@ -2739,11 +2752,61 @@ class DeploymentLockTests(unittest.TestCase):
 
 
 class ArtifactPreparationPhaseTests(unittest.TestCase):
+    def test_source_pin_and_exact_tree_checked_before_transfer(self):
+        signer, tree = 'D' * 40, 'a' * 40
+        build = dict(fixture()[0], signer_fingerprint=signer, tree=tree)
+        record = {'schema': 'taira.runtime-deployment.v2'}
+        ok = subprocess.CompletedProcess([], 0, (tree + '\n').encode())
+        with patch.object(runner.subprocess, 'run', return_value=ok) as verify:
+            for value in (None, 'B' * 40):
+                with self.assertRaisesRegex(RuntimeError, 'expected-signer'):
+                    runner.check_release_input(build, record, value, installing=True)
+            verify.assert_not_called()
+            runner.check_release_input(build, record, signer, installing=True)
+            command = verify.call_args.args[0]
+            self.assertEqual(command[:3], [sys.executable, '-IBS', '-c'])
+            self.assertEqual(command[-2:], [build['commit'], signer])
+            self.assertEqual(verify.call_args.kwargs['cwd'], runner.ROOT)
+            with self.assertRaisesRegex(RuntimeError, 'prepared tree'):
+                runner.check_release_input(dict(build, tree='b' * 40), record, signer, installing=True)
+            for status, body in ((1, ok.stdout), (0, b''), (0, ok.stdout + ok.stdout)):
+                verify.return_value = subprocess.CompletedProcess([], status, body)
+                with self.assertRaisesRegex(RuntimeError, 'signed preparation verification failed'):
+                    runner.check_release_input(build, record, signer, installing=True)
+
+    def test_legacy_mutation_refused_before_ssh(self):
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            _, _, descriptor, result = local_inputs(folder, historical=True)
+            argv = cli_argv(descriptor, result, descriptor.parent / 'attempt')[:-1]
+            stack.enter_context(patch.object(runner.subprocess, 'check_output', return_value='optimizations'))
+            stack.enter_context(patch.object(runner.retry, 'validate_ssh'))
+            remote = stack.enter_context(patch.object(runner.subprocess, 'run'))
+            for mode in ('--deploy', '--apply-prepared', '--prepare-artifacts'):
+                with patch.object(sys, 'argv', argv + [mode]), self.assertRaisesRegex(RuntimeError, 'v2 deployment'):
+                    runner.main()
+            plan = descriptor.parent / 'historical.json'
+            plan.write_text(json.dumps(plan_for()))
+            args = SimpleNamespace(plan=plan, plan_sha256=runner.sha(plan.read_bytes()))
+            with self.assertRaisesRegex(RuntimeError, 'only v2 update plans'):
+                runner.apply_plan(args)
+            remote.assert_not_called()
+
+    def test_failed_start_chain_is_offline_only(self):
+        args = cli_argv('/deployment', '/result', '/output')[:-1] + ['--failed-start-chain', '/chain']
+        for mode in ('--deploy', '--apply-prepared'):
+            with self.subTest(mode=mode), patch.object(sys, 'argv', args + [mode]), \
+                 patch.object(runner, 'read_public') as read, patch.object(runner.subprocess, 'run') as remote:
+                with self.assertRaisesRegex(RuntimeError, 'offline review with --plan-only'):
+                    runner.main()
+                read.assert_not_called()
+                remote.assert_not_called()
+
     def test_deploy_stages_one_plan_and_verifies_before_apply(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            verify_tree = stack.enter_context(patch.object(runner, 'signed_preparation_tree', return_value=TREE))
             deployment_record, build, descriptor, result = local_inputs(directory)
             output = descriptor.parent / 'attempt'
-            argv = cli_argv(descriptor, result, output)[:-3] + ['--deploy']
+            argv = cli_argv(descriptor, result, output)[:-3] + ['--deploy', '--expected-signer', SIGNER]
             stack.enter_context(patch.object(sys, 'argv', argv))
             stack.enter_context(patch.object(runner.subprocess, 'check_output', return_value='optimizations'))
             stack.enter_context(patch.object(runner.retry, 'validate_ssh'))
@@ -2752,6 +2815,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
             events = []
 
             def admission(plan, phase, path):
+                verify_tree.assert_called_once_with(build['commit'], SIGNER)
                 events.append(phase)
                 return admission_for(plan, phase)
 
@@ -2790,6 +2854,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
 
     def test_preview_digest_binds_the_exact_plan_before_transfer(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            stack.enter_context(patch.object(runner, 'signed_preparation_tree', return_value=TREE))
             _, _, descriptor, result = local_inputs(directory)
             preview = descriptor.parent / 'preview.json'
             output = descriptor.parent / 'attempt'
@@ -2801,7 +2866,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
                 runner.main()
             receipt = json.loads(printed.getvalue())
             self.assertEqual(receipt['plan_sha256'], runner.sha(preview.read_bytes()))
-            argv = cli_argv(descriptor, result, output)[:-3] + ['--operation', receipt['operation'],
+            argv = cli_argv(descriptor, result, output)[:-3] + ['--expected-signer', SIGNER, '--operation', receipt['operation'],
                 '--expect-plan-sha256', receipt['plan_sha256']]
             with patch.object(sys, 'argv', argv + ['--apply-prepared']), \
                  patch.object(runner, 'apply_plan') as apply:
@@ -2855,10 +2920,11 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
     def test_failed_stage_never_dispatches_apply(self):
         with tempfile.TemporaryDirectory() as directory:
             _, _, descriptor, result = local_inputs(directory)
-            argv = cli_argv(descriptor, result, descriptor.parent/'attempt')[:-1] + ['--deploy']
+            argv = cli_argv(descriptor, result, descriptor.parent/'attempt')[:-1] + ['--deploy', '--expected-signer', SIGNER]
             with patch.object(sys, 'argv', argv), \
                  patch.object(runner.subprocess, 'check_output', return_value='optimizations'), \
                  patch.object(runner.retry, 'validate_ssh'), \
+                 patch.object(runner, 'signed_preparation_tree', return_value=TREE), \
                  patch.object(runner, 'prepare_artifacts', side_effect=RuntimeError('no transfer')), \
                  patch.object(runner.subprocess, 'run') as dispatch:
                 with self.assertRaisesRegex(RuntimeError, 'no transfer'):
@@ -2877,11 +2943,12 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
                         runner.main()
                     remote.assert_not_called(); observation.assert_not_called()
             clean = ['taira_update.py', '--prepare-artifacts', '--deployment', str(descriptor),
-                '--prepared-result', str(result), '--operation', OPERATION,
+                '--prepared-result', str(result), '--expected-signer', SIGNER, '--operation', OPERATION,
                 '--output', str(descriptor.parent/'prepared-output')]
             with patch.object(sys, 'argv', clean), redirect_stdout(io.StringIO()), \
                  patch.object(runner.subprocess, 'check_output', return_value='optimizations'), \
                  patch.object(runner.retry, 'validate_ssh', return_value=['approved']), \
+                 patch.object(runner, 'signed_preparation_tree', return_value=TREE), \
                  patch.object(runner, 'prepare_artifacts', return_value={}) as prepare, \
                  patch.object(runner, 'make_plan') as plan, patch.object(runner, 'apply_plan') as apply:
                 runner.main()
@@ -2940,7 +3007,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
 
 class StorageAdmissionTests(unittest.TestCase):
     def setUp(self):
-        self.plan = plan_for()
+        self.plan = plan_for(value=current_deployment())
 
     def test_only_typed_pre_stop_decision_gets_a_distinct_unsuccessful_status(self):
         import taira_constants
@@ -3045,7 +3112,7 @@ class StorageAdmissionTests(unittest.TestCase):
         self.assertFalse(any(row['label'].startswith('candidate artifact')
                              for row in shared['guest_plan']['allocations']))
         paths = (self.plan['deployment']['runtime_root'],
-                 '/etc/systemd/system', self.plan['deployment']['state_root'])
+                 '/etc/systemd/system', self.plan['deployment']['state_root'], self.plan['deployment']['config_root'])
         separate = admission_for(self.plan, 'apply', inspect=lambda path:
                                  self.filesystem(path, device=paths.index(str(path)) + 1))
         self.assertEqual(len(separate['guest_capacity']['filesystems']), len(paths))

@@ -2,12 +2,17 @@
 
 from collections import Counter
 from copy import deepcopy
+import json
+import os
 from pathlib import Path
 import struct
+import subprocess
 
 import pytest
 
+import check_parliament_ballot_canonical_resources as canonical
 import parliament_ballot_envelope_accounting as wire
+import parliament_ballot_memory_supervisor as supervisor
 import parliament_ballot_registration_accounting as registration
 import parliament_ballot_verifier_schedule as schedule
 
@@ -111,6 +116,212 @@ def test_copy_debit_and_recheck_cover_valid_and_malformed_inputs(cases):
             schedule._worker(lengths, caps)
 
 
+def test_first_refusal_preserves_admission_and_cannot_return_a_proof_verdict(cases):
+    paths = cases["candidate", "vote"]["paths"]
+    for path in paths:
+        worker = path["diagnostic_worker"]
+        admit = worker["fatal_admission"]
+        refusal = worker["first_arena_refusal"]
+        assert admit["published_state"] == supervisor.ADMITTED
+        assert admit["relaxed_charge_stores"] == 2 and refusal["charge_rewrites"] == 0
+        assert refusal["failed_request_tree_byte_reads"] == 1
+        assert refusal["failed_request_tree_byte_writes"] == refusal["fatal_allocations"] == 0
+        assert not refusal["destructor_completion_assumed"]
+        assert refusal["fatal_acquire_loads"] == 2 and refusal["fatal_release_state_stores"] == 1
+        size = worker["admitted_copy_bytes_max"]
+        slot = bytearray(os.sysconf("SC_PAGESIZE"))
+        child = subprocess.CompletedProcess([], refusal["exit_code"], "", "")
+        for state in (refusal["published_state"], admit["published_state"]):
+            supervisor.HEADER.pack_into(slot, 0, supervisor.MAGIC, state, 1, size)
+            result = supervisor.finish(child, bytes(slot), size)
+            if state == supervisor.EXHAUSTED:
+                value = json.loads(result.stdout)
+                assert value["outcome"] == "resource_exhausted" and result.returncode == 73
+                assert value["charged_units"] == 1 and value["charged_bytes"] == size
+            else:
+                assert result.returncode == refusal["invalid_control_exit_code"] == 74
+    assert paths[0]["diagnostic_worker"]["canonical_recovered_unwind"] is None
+    recovery = paths[1]["diagnostic_worker"]["canonical_recovered_unwind"]
+    assert recovery["take_hook_calls"] == recovery["set_hook_calls"] == 2
+    assert recovery["payload_drops"] == 1 and recovery["outcome"] == "verification_panic"
+
+
+def test_named_outcomes_cover_all_canonical_control_shapes(cases):
+    """Exercise the control generator and accounting only, without starting a worker."""
+    entry = cases["candidate", "vote"]["paths"][1]
+    limits = entry["diagnostic_worker"]["outcome_bounds"]
+    calls = []
+    for context_size in (1352, 65963, 130995):
+        calls.extend(canonical.cases(bytes(233455), bytes(context_size), "valid", "other"))
+    calls.extend(canonical.cases(bytes(233455), bytes(130995), "late-invalid", "other"))
+    assert len(calls) == 55
+    for call in calls:
+        limit = limits[call.stage or call.outcome]
+        assert limit["exit_code"] == call.code
+        charged = call.code not in (2, 3)
+        assert limit["charged_units"] == int(charged)
+        assert limit["charged_and_copy_bytes_max"] >= (sum(call.lengths) if charged else 0)
+        if not charged:
+            assert limit["charged_and_copy_bytes_max"] == limit["bounded_decodes"] == 0
+        if call.code not in (0, 73) and call.stage != "proof":
+            assert limit["aes_blocks"] == limit["backend_hash_calls"] == 0
+    assert limits["context_decode"]["initial_crc64_bytes"] == 163840 - 40
+    assert limits["context_decode"]["charged_and_copy_bytes_max"] == 425984
+    assert limits["context_decode"]["frontend_hash_calls"] == 0
+    assert limits["context_network"]["initial_crc64_bytes"] == 130995 - 40
+    assert limits["envelope_decode"]["initial_crc64_bytes"] == 130995 + 262144 - 80
+    assert limits["envelope_network"]["initial_crc64_bytes"] == 364450 - 80
+    assert limits["proof"]["charged_and_copy_bytes_max"] == 364450
+    for stage in ("verification_unavailable", "verification_panic", "resource_exhausted"):
+        assert limits[stage]["charged_and_copy_bytes_max"] == 425984
+        assert limits[stage]["keccak_f1600"] == limits["complete"]["keccak_f1600"]
+
+
+def test_rejection_hash_order_and_full_charge_for_late_invalid(cases):
+    case = cases["candidate", "vote"]
+    entry = case["paths"][1]
+    limits = entry["diagnostic_worker"]["outcome_bounds"]
+    # Pre-stamp work comprises profile, body, list, policy and scope.
+    scoped = 620 + 4 + 2 + 2 + 3 + 1780 + 9 + 5
+    assert limits["envelope_scope"]["keccak_f1600"] == scoped
+    assert limits["stamp"]["keccak_f1600"] == scoped + 5062 + 2
+    assert limits["proof_length"]["keccak_f1600"] == scoped + 5062 + 2 + 1780
+    assert limits["proof"]["aes_blocks"] == limits["complete"]["aes_blocks"] == 2750672
+    assert limits["proof"]["backend_hash_calls"] == limits["complete"]["backend_hash_calls"] == 743
+    assert limits["proof"]["keccak_f1600"] + (233455 + 4 + 16 + 4) // 72 + 1 == (
+        limits["complete"]["keccak_f1600"]) == 26021
+    hashes = entry["frontend_hashes"].copy()
+    hashes[-2], hashes[-1] = hashes[-1], hashes[-2]
+    with pytest.raises(ValueError, match="hash order"):
+        schedule._canonical_vote_outcomes(entry["adapter"], hashes, case["backend"])
+
+
+@pytest.mark.parametrize("row,trees,leaves,grind,opening", [
+    ("candidate", 33, 17 * 256 + 16 * 128, 8, 229),
+    ("comparator", 22, 8 * 4096 + 14 * 2048, 6, 225),
+])
+def test_codecs_stop_before_provider_construction(cases, row, trees, leaves, grind, opening):
+    backend = cases[row, "vote"]["backend"]
+    prefixes = backend["codec_refusal_prefixes"]
+    assert prefixes == cases[row, "registration"]["backend"]["codec_refusal_prefixes"]
+    assert prefixes["invalid_length"] == {"proof_length_checks": 1, "field_width_lookups": 18}
+    assert prefixes["counter_out_of_range"]["field_width_lookups"] == 28
+    assert "correction_row_visits" not in prefixes["counter_out_of_range"]
+    assert prefixes["grinding_bits_set"]["challenge_bit_tests"] == grind
+    assert "allocation_requests" not in prefixes["grinding_bits_set"]
+    assert "padding_byte_tests" not in prefixes["opening_too_large"]
+    late = prefixes["nonzero_opening_padding"]
+    assert late["padding_byte_tests"] == 32 * opening and late["challenge_bit_tests"] == 256
+    assert late["mark_child_reads"] == 2 * (leaves - 1)
+    assert late["mark_leaf_and_parent_writes"] == trees + leaves - 1
+    trace = schedule.workspace.backend.backend_trace(row, "vote")
+    assert [event["op"] for event in trace[:4]] == ["alloc", "alloc", "free", "free"]
+    assert late["allocation_requests"] == late["normal_return_releases"] == 2
+    assert late["requested_bytes"] == sum(event["size"] for event in trace[:2])
+    changed = deepcopy(backend)
+    changed["bounded_loops"]["mark_hidden_parent_visits"] += 1
+    with pytest.raises(ValueError, match="refusal bounds"):
+        schedule._codec_refusal_prefixes(row, changed)
+
+
+def test_provider_receipt_and_workspace_dependency_edges(monkeypatch):
+    source = schedule._provider_inputs(ROOT)
+    assert source["compile_only"] and not source["compiled_call_graph_verified"]
+    assert len(source["targets_and_modes"]) == 8
+    assert source["probe_packages"]["cipher"] == "0.5.2"
+    original = Path.read_text
+    for before, after in [('version = "0.5.2"\nsource', 'version = "0.5.99"\nsource'),
+                          (' "cipher",\n "cpubits",', ' "other",\n "cpubits",')]:
+        def changed(file, *args, **kwargs):
+            value = original(file, *args, **kwargs)
+            return value.replace(before, after) if file == ROOT / "Cargo.lock" else value
+
+        monkeypatch.setattr(Path, "read_text", changed)
+        with pytest.raises(ValueError, match="provider layout .* changed"):
+            schedule._provider_inputs(ROOT)
+
+
+def test_each_provider_slice_starts_a_new_tail():
+    for size in range(1, 9):
+        modes = schedule._provider_dispatch([int(size == n) for n in range(1, 9)], 1)
+        assert set(modes) == {"soft_u64", "aarch64_aes", "x86_aes", "x86_vaes256", "x86_vaes512"}
+        for name, width, broadcast in (("soft_u64", 4, 0), ("aarch64_aes", 8, 0),
+                                       ("x86_aes", 8, 0), ("x86_vaes256", 30, 480),
+                                       ("x86_vaes512", 64, 960)):
+            mode = modes[name]
+            left = size
+            full = 0
+            while left >= width:
+                left -= width
+                full += 1
+            assert mode["parallel_calls"] == full
+            assert mode["tail_calls"] == 1 and mode["tail_single_calls"] == left
+            assert mode["key_broadcast_output_bytes"] == broadcast
+            assert mode["forward_key_schedule_calls"] == 1
+            assert mode["inverse_key_schedule_calls"] == int(width != 4)
+            assert mode["lane_rounds"] == 14 * (size + (3 * left if width == 4 else 0))
+            assert mode["tail_scratch_init_bytes"] == (64 * left if width == 4 else 0)
+    for batches, count in (([0], 1), ([-1] * 8, 1), ([True] * 8, 1), ([0] * 8, 1)):
+        with pytest.raises(ValueError, match="workload"):
+            schedule._provider_dispatch(batches, count)
+
+
+def test_eight_blocks_can_be_an_in_place_batch_or_a_short_copy():
+    for width in (113, 127, 128, 129, 256):
+        # One internal node, one leaf, one VOLE expansion.
+        sizes = (64, 144, width)
+        prg = {
+            "aes256_input_blocks_upper_bound": sum(len(range(0, size, 16)) for size in sizes),
+            "encrypt_slice_calls_upper_bound": sum(len(range(0, size, 128)) for size in sizes),
+            "aes256_provider_constructions_upper_bound": len(sizes),
+            "expanded_output_bytes_upper_bound": sum(sizes),
+        }
+        result = schedule._prg_costs({"prg": prg}, 2, 1, width)
+        assert result["output_piece_copies"] == (2 if width in (128, 256) else 3)
+        assert result["output_copy_bytes"] == 80 + width % 128
+        assert result["full_batches_in_place"] == 1 + width // 128
+        assert result["block_array_init_and_zeroize_bytes_each"] == 128 * result["output_piece_copies"]
+        assert result["in_place_output_bytes"] + result["output_copy_bytes"] == sum(sizes)
+
+
+@pytest.mark.parametrize("row", ["candidate", "comparator"])
+@pytest.mark.parametrize("role", ["registration", "vote"])
+def test_tree_work_bounds_all_backend_refusal_prefixes(cases, row, role):
+    backend = cases[row, role]["backend"]
+    totals = backend["diagnostic_arena"]
+    constructors = backend["prg_detail"]["provider_drops"]
+    assert totals["provider_box_drop_zeroize_bytes"] == 960 * constructors
+    for seats in (3, 4, 500, 1000):
+        trace = schedule.workspace.backend.backend_trace(row, role, seats)
+        reads = writes = requests = 0
+        for event in trace:
+            if event["op"] == "free":
+                continue
+            n = 1
+            if event["op"] == "repeat_restoring":
+                n, event = event["max"], event["body"][0]
+            # Charge complete release for each successful prefix owner.
+            # A failed request can only read the root and writes nothing.
+            assert reads + 1 <= totals["tree_byte_reads"] and writes <= totals["tree_byte_writes"]
+            size = 32 << 20
+            requests += n
+            reads += n
+            writes += 2 * n
+            while size // 2 >= max(64, event["size"], event["align"]):
+                size //= 2
+                reads += n * (1 + 2 + 2)
+                writes += n * (1 + 1)
+        assert requests == totals["allocation_attempts"] == totals["releases"]
+        assert totals["arena_lock_acquisitions"] == 3 * requests
+        assert reads <= totals["tree_byte_reads"] and writes <= totals["tree_byte_writes"]
+        if seats == 3:
+            assert reads == totals["tree_byte_reads"] and writes == totals["tree_byte_writes"]
+    with pytest.raises(ValueError, match="counts"):
+        schedule._arena_costs(row, role, constructors - 1, 960)
+    with pytest.raises(ValueError, match="layout"):
+        schedule._arena_costs(row, role, constructors, 959)
+
+
 def test_canonical_vote_outer_norito_passes(cases):
     adapter = cases["candidate", "vote"]["paths"][1]["adapter"]
     seal = registration.seal(1000, 10, 17)
@@ -168,17 +379,40 @@ def test_backend_batches_crt_control_and_arithmetic(cases, row, depths, gates, r
     tau = len(depths)
     width = (ell + 10 * max(depths) + 7) // 8
     batches = Counter()
+    direct = tails = copied = 0
     for length, count in ((64, sum(leaf_counts) - 1), (144, revealed), (width, revealed)):
         for offset in range(0, length, 128):
-            batches[len(range(0, min(128, length - offset), 16))] += count
-    assert backend["prg_detail"]["encrypt_calls_by_slice_length_1_to_8"] == [batches[n] for n in range(1, 9)]
-    assert backend["prg_detail"]["provider_drops"] == sum(leaf_counts) - 1 + 2 * revealed
-    assert backend["prg_detail"]["output_piece_copies"] == sum(n * k for n, k in batches.items())
+            chunk = min(128, length - offset)
+            batches[len(range(0, chunk, 16))] += count
+            if chunk == 128:
+                direct += count
+            else:
+                tails += count
+                copied += chunk * count
+    prg = backend["prg_detail"]
+    assert prg["encrypt_calls_by_slice_length_1_to_8"] == [batches[n] for n in range(1, 9)]
+    assert prg["provider_drops"] == sum(leaf_counts) - 1 + 2 * revealed
+    assert prg["full_batches_in_place"] == direct and prg["in_place_output_bytes"] == 128 * direct
+    assert prg["output_piece_copies"] == tails and prg["output_copy_bytes"] == copied
+    assert prg["block_array_init_and_zeroize_bytes_each"] == 128 * tails
+    assert prg["fill_bits_last_byte_masks"] == revealed
+    blocks = sum(n * k for n, k in batches.items())
+    assert prg["logical_aes256_encryption_rounds"] == 14 * blocks
+    assert prg["fixslice_soft_lane_rounds_upper_bound"] == 14 * (
+        blocks + 3 * sum((n % 4) * k for n, k in batches.items()))
     if row == "candidate":
-        assert backend["prg_detail"]["output_piece_copies"] == (1872026 if role == "registration" else 2750672)
+        assert blocks == (1872026 if role == "registration" else 2750672)
     else:
         assert len(item["paths"]) == 1
     crt = backend["crt_and_vole"]
+    tiles = len(range(0, ell, 8)) * len(range(0, 256, 8))
+    assert crt["transpose_tiles"] == crt["transpose_le_u64_decodes_and_encodes_each"] == tiles
+    assert crt["transpose_byte_reads_and_writes_each"] == ell * 32
+    assert crt["transpose_input_index_products_and_sums_each"] == ell * 32
+    swaps = len((7, 14, 28)) * tiles
+    assert crt["transpose_u64_masks"] == swaps
+    assert crt["transpose_u64_shifts"] == 2 * swaps
+    assert crt["transpose_u64_xors"] == 3 * swaps
     assert crt["modulus_degree_calls"] == sum(len(depths[:i]) + 1 for i in range(tau))
     assert crt["modulus_reads"] == crt["modulus_degree_calls"] + tau
     assert crt["matrix_vector_output_zero_words"] == (gates + 63) // 64 + 21 * 4
@@ -196,6 +430,12 @@ def test_backend_batches_crt_control_and_arithmetic(cases, row, depths, gates, r
     assert backend["codec_and_tree"]["counter_evaluations"] == 1
     assert backend["codec_and_tree"]["grinding_retries"] == 0
     assert backend["codec_and_tree"]["proof_payload_bytes"] == schedule.front.PROOF_BYTES[row, role]
+    field, relation = backend["field"], backend["relation"]
+    assert field["degree_operand_option_tests"] == (
+        relation["constraint_system_additions"] + relation["multiplications"])
+    assert field["degree_alignment_comparisons"] == relation["constraint_system_additions"]
+    assert field["stream_error_checks"] == relation["constraints"] + ell + 1
+    assert field["stream_first_error_writes"] == 1
     control = backend["relation_control"]
     nonlinear = sum(sum([1600] * 23 + [out]) for out in outputs)
     selectors = 1000 if role == "vote" else 0
@@ -252,6 +492,10 @@ def test_inconsistent_work_and_non_candidate_adapters_refused(cases):
     schedule.MODEL, schedule.FRONT, schedule.BALLOT + "context.rs", "crates/iroha_zkp_vole/src/vole.rs",
     "crates/norito/src/core/encode_frames.rs", "scripts/prepare_parliament_ballot_memory_entry.py",
     "crates/iroha_parliament_ballot/examples/canonical_resource_probe/workspace.rs",
+    "crates/iroha_parliament_ballot_proof/examples/memory_entry/fatal.rs",
+    "crates/iroha_parliament_ballot_proof/examples/resource_contract/arena.rs",
+    "crates/iroha_parliament_ballot/examples/canonical_resource_probe/hook_scope.rs",
+    "vendor/aes/src/backends/soft.rs", "crates/iroha_zkp_vole/src/prg.rs",
 ])
 def test_refuses_changed_implementation_or_formula(path, monkeypatch):
     original = Path.read_bytes

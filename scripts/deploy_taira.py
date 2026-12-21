@@ -210,7 +210,7 @@ def local(script, arguments, attempt, phase):
     need(child.returncode == 0, f"{phase} failed. Check {output}")
 
 
-def update_existing(record, candidate, attempt):
+def update_existing(record, candidate, attempt, *, signer):
     """Supply generated observations and invoke the maintained all-binary updater."""
     args = ["--deployment", attempt / "deployment.json"]
     extra = []
@@ -229,8 +229,9 @@ def update_existing(record, candidate, attempt):
         retry.write_public_bytes(path, body)
         extra.extend(("--retained-renderer", path))
     progress(f"Staging and verifying all binaries, then updating four validators. Log in {attempt / 'update.log'}")
-    outcome = local("taira_update.py", [*args, "--deploy", "--prepared-result", candidate.result,
-                                      "--output", attempt / "update", *extra], attempt, "update")
+    outcome = local("taira_update.py", [*args, "--deploy", "--expected-signer", signer,
+                                       "--prepared-result", candidate.result,
+                                       "--output", attempt / "update", *extra], attempt, "update")
     if outcome == update.INCOMPATIBLE_EXIT:
         # A process status alone (including an SSH failure) never authorizes a reset.
         output = attempt / "update"
@@ -347,7 +348,7 @@ def deploy(args):
              "the running Taira release does not match this deployment")
         progress("This exact Taira release is already installed")
     elif not fresh:
-        decision = update_existing(record, candidate, attempt)
+        decision = update_existing(record, candidate, attempt, signer=profile["signer"])
         if decision is not None:
             progress(f"All four validators confirmed incompatible history ({decision['reason']}). "
                      "Replacing the Taira testnet and retaining the old signed transactions.")

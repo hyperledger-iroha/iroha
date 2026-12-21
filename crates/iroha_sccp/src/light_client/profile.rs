@@ -358,6 +358,10 @@ impl BscChainProfileV1 {
 
 /// Margin subtracted from a TON epoch's `utime_until + stake_held_for` (ms): one hour.
 pub const TON_FRESHNESS_MARGIN_MS: u64 = 3_600_000;
+/// TON testnet V2 extension committed by Taira Parliament at height 18,071.
+pub const TON_TESTNET_FRESHNESS_EXTENSION_MS: u64 = 604_800_000;
+/// Only the V2 profile commits these additional bytes. V1 preimages stay fixed.
+const TON_FRESHNESS_EXTENSION_TAG: &[u8] = b"SCCP/LC/TON/EXTENSION/V1";
 /// Last TON mainnet time (ms) profile version 1 supports (2027-06-30T00:00:00Z).
 pub const TON_MAINNET_SUPPORTED_UNTIL_MS: u64 = 1_814_313_600_000;
 /// Hard bound on key-block hops in one TON advance.
@@ -375,6 +379,8 @@ pub struct TonChainProfileV1 {
     pub zerostate_file_hash: [u8; 32],
     /// Margin subtracted from an epoch's end of stake lock (ms).
     pub freshness_margin_ms: u64,
+    /// Extension committed by the selected testnet verifier. Zero for V1.
+    freshness_extension_ms: u64,
     /// Last supported block time (ms); later blocks fail closed.
     pub supported_until_ms: u64,
 }
@@ -394,6 +400,7 @@ pub const TON_MAINNET: TonChainProfileV1 = TonChainProfileV1 {
         0x0f, 0x6e,
     ],
     freshness_margin_ms: TON_FRESHNESS_MARGIN_MS,
+    freshness_extension_ms: 0,
     supported_until_ms: TON_MAINNET_SUPPORTED_UNTIL_MS,
 };
 
@@ -416,10 +423,16 @@ pub const TON_TESTNET: TonChainProfileV1 = TonChainProfileV1 {
         0x0c, 0xe8,
     ],
     freshness_margin_ms: TON_FRESHNESS_MARGIN_MS,
+    freshness_extension_ms: 0,
     supported_until_ms: 1_814_313_600_000,
 };
+/// TON testnet V2. Only the extension differs from the original profile.
+pub const TON_TESTNET_V2: TonChainProfileV1 = TonChainProfileV1 {
+    freshness_extension_ms: TON_TESTNET_FRESHNESS_EXTENSION_MS,
+    ..TON_TESTNET
+};
 /// Compiled TON testnet versions in activation order.
-pub const TON_TESTNET_VERSIONS: &[TonChainProfileV1] = &[TON_TESTNET];
+pub const TON_TESTNET_VERSIONS: &[TonChainProfileV1] = &[TON_TESTNET, TON_TESTNET_V2];
 
 impl TonChainProfileV1 {
     /// TON network whose global ID, zerostate and signing sets this profile binds.
@@ -435,10 +448,34 @@ impl TonChainProfileV1 {
         self
     }
 
-    /// Canonical fixed-layout bytes committed by the policy hash.
+    /// Taira time (ms) from which an epoch valid until `valid_until` (s) whose stake is held
+    /// for `stake_held_for` (s) is stale: `(valid_until + stake_held_for) · 1000 −
+    /// freshness_margin_ms + freshness_extension_ms`. Every TON consumer (signature checks,
+    /// bootstrap, usability, wallets, keepers) uses this one rule.
+    #[must_use]
+    pub fn stale_from_ms(&self, valid_until: u32, stake_held_for: u32) -> u64 {
+        (u64::from(valid_until) + u64::from(stake_held_for))
+            .saturating_mul(1000)
+            .saturating_sub(self.freshness_margin_ms)
+            .saturating_add(self.freshness_extension_ms)
+    }
+
+    /// How long (ms) an epoch holding stake for `stake_held_for` (s) stays fresh after its own
+    /// `valid_until`: `stake_held_for · 1000 + freshness_extension_ms − freshness_margin_ms`, or
+    /// `None` when that is not positive. Such an epoch is stale no later than the moment the
+    /// next key block can exist, so a light client could never advance past it.
+    #[must_use]
+    pub fn freshness_after_round_ms(&self, stake_held_for: u32) -> Option<u64> {
+        (u64::from(stake_held_for) * 1000)
+            .saturating_add(self.freshness_extension_ms)
+            .checked_sub(self.freshness_margin_ms)
+            .filter(|window| *window > 0)
+    }
+
+    /// The immutable V1 profile bytes followed by the tagged extension for V2.
     #[must_use]
     pub fn policy_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(130);
+        let mut out = Vec::with_capacity(162);
         out.extend_from_slice(b"SCCP/LC/PROFILE/TON/V1");
         out.extend_from_slice(
             &self
@@ -456,6 +493,10 @@ impl TonChainProfileV1 {
             out.extend_from_slice(&u64::try_from(bound).unwrap_or(u64::MAX).to_be_bytes());
         }
         out.extend_from_slice(&MAX_SOURCE_FUTURE_MS.to_be_bytes());
+        if self.freshness_extension_ms != 0 {
+            out.extend_from_slice(TON_FRESHNESS_EXTENSION_TAG);
+            out.extend_from_slice(&self.freshness_extension_ms.to_be_bytes());
+        }
         out
     }
 
@@ -1021,10 +1062,7 @@ mod tests {
         ethereum: &EXTENDED_ETHEREUM,
         bsc: &EXTENDED_BSC,
         ton: &EXTENDED_TON,
-        ton_testnet: &[
-            TON_TESTNET,
-            TON_TESTNET.with_supported_until_ms(TON_MAINNET_SUPPORTED_UNTIL_MS + 1),
-        ],
+        ton_testnet: TON_TESTNET_VERSIONS,
     };
 
     #[test]
@@ -1051,6 +1089,68 @@ mod tests {
     }
 
     #[test]
+    fn taira_ton_v2_matches_the_enacted_hash_and_exact_bootstrap_deadline() {
+        let network = SccpNetworkV1::TonTestnet;
+        let catalog = SccpLcProfileCatalogV1::compiled();
+        let expected = [
+            0xd2, 0x1c, 0x18, 0x06, 0xc4, 0x17, 0xed, 0xca, 0xaa, 0xda, 0x6b, 0xc7, 0xf5, 0x83,
+            0xaf, 0x28, 0x53, 0xea, 0x2d, 0xdf, 0x3b, 0xb8, 0x53, 0x1c, 0x7c, 0x42, 0xf5, 0x29,
+            0x32, 0xca, 0x57, 0x95,
+        ];
+        assert_eq!(catalog.profile_hash(network, 2), Some(expected));
+        assert_eq!(catalog.profile_hash(network, 3), None);
+        assert_eq!(catalog.profile_hash(SccpNetworkV1::TonMainnet, 2), None);
+        let v2 = SccpLcProfileRefV1 {
+            version: 2,
+            profile_hash: expected,
+        };
+        let selected = catalog.genesis().with(network, v2);
+        assert_eq!(
+            catalog.resolve(&selected),
+            Ok(GENESIS_PROFILES.with_ton(TON_TESTNET_V2))
+        );
+        assert_eq!(catalog.resolve(&catalog.genesis()), Ok(GENESIS_PROFILES));
+        assert!(
+            catalog
+                .resolve(&catalog.genesis().with(
+                    network,
+                    SccpLcProfileRefV1 {
+                        version: 2,
+                        profile_hash: TON_TESTNET.profile_hash()
+                    }
+                ))
+                .is_err()
+        );
+        assert_eq!(TON_MAINNET.policy_bytes().len(), 130);
+        assert_eq!(TON_TESTNET.policy_bytes().len(), 130);
+        assert_eq!(TON_TESTNET_V2.policy_bytes().len(), 162);
+        assert!(
+            TON_TESTNET_V2
+                .policy_bytes()
+                .starts_with(&TON_TESTNET.policy_bytes())
+        );
+        // Exact config from the key block registered at 21,669.
+        assert_eq!(
+            TON_TESTNET_V2.stale_from_ms(1_796_959_755, 1_800),
+            1_797_562_755_000
+        );
+        assert_eq!(
+            TON_TESTNET.stale_from_ms(1_796_959_755, 1_800),
+            1_796_957_955_000
+        );
+        assert_eq!(
+            TON_MAINNET.stale_from_ms(1_796_959_755, 1_800),
+            1_796_957_955_000
+        );
+        assert_eq!(
+            TON_TESTNET_V2.freshness_after_round_ms(1_800),
+            Some(603_000_000)
+        );
+        assert_eq!(TON_TESTNET.freshness_after_round_ms(1_800), None);
+        assert_eq!(TON_MAINNET.freshness_after_round_ms(3_600), None);
+    }
+
+    #[test]
     fn versions_are_append_only_and_numbered_from_one() {
         let compiled = SccpLcProfileCatalogV1::compiled();
         assert_eq!(compiled, COMPILED_CATALOG);
@@ -1066,10 +1166,7 @@ mod tests {
             compiled.profile_hash(SccpNetworkV1::EthereumMainnet, 1),
             Some(ETHEREUM_MAINNET.profile_hash())
         );
-        assert_eq!(
-            GENESIS_PROFILES, LATEST_PROFILES,
-            "one version per network today"
-        );
+        assert_eq!(GENESIS_PROFILES.with_ton(TON_TESTNET_V2), LATEST_PROFILES);
         assert_eq!(*SccpChainProfilesV1::latest(), LATEST_PROFILES);
         assert_eq!(compiled.resolve(&compiled.genesis()), Ok(GENESIS_PROFILES));
 

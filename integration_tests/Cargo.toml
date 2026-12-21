@@ -141,7 +141,9 @@ sorafs_car = { workspace = true, features = ["da-ipa"] }
 iroha_wallet = { workspace = true }
 iroha_private_settlement = { workspace = true }
 kotodama_lang = { workspace = true }
-irohad_lib = { path = "../crates/irohad", default-features = false, features = ["daemon"] }
+# Exercise the daemon's portable defaults, including its runtime SIMD dispatch.
+# Test-only executor and WebSocket features stay on the edges below.
+irohad_lib = { path = "../crates/irohad" }
 zeroize = { workspace = true }
 iroha_torii = { workspace = true, default-features = false, features = ["node-api", "ws_integration_tests"] }
 iroha_service_model = { workspace = true }

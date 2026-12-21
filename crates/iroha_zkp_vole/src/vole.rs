@@ -573,19 +573,36 @@ impl<'t> Layout<'t> {
             .apply_to_byte_columns(&mut lifted, &columns, width)?;
         drop(columns);
         let mut rows = Zeroizing::new(vec![0u8; rows_len]);
-        for (position, column) in lifted.chunks_exact(width).enumerate() {
-            let (byte, shift) = (position / 8, position % 8);
-            // Eight rows per column byte; `rows` ends after `ell / 8` groups.
-            for (group, bits) in rows.chunks_exact_mut(8 * lb).zip(column.iter()) {
-                for (offset, row) in group.chunks_exact_mut(lb).enumerate() {
-                    if let Some(slot) = row.get_mut(byte) {
-                        *slot |= ((bits >> offset) & 1) << shift;
-                    }
+        // Both dimensions are multiples of eight. Read one byte from each
+        // of eight columns and write one complete byte in each of eight rows.
+        // Stop at ell, leaving the mask bits at the end of each column out.
+        for (byte, columns) in lifted.chunks_exact(8 * width).enumerate() {
+            for (index, group) in rows.chunks_exact_mut(8 * lb).enumerate() {
+                let tile = std::array::from_fn(|i| columns[i * width + index]);
+                for (row, value) in group.chunks_exact_mut(lb).zip(transpose_tile(tile)) {
+                    row[byte] = value;
                 }
             }
         }
         Ok(rows)
     }
+}
+
+/// Transpose an 8 by 8 bit tile, least-significant bit first. At each
+/// stage swap one bit of the row index with the same bit of the column
+/// index. The offsets and masks are independent of the column values.
+#[inline]
+fn transpose_tile(columns: [u8; 8]) -> [u8; 8] {
+    let mut x = u64::from_le_bytes(columns);
+    for (shift, mask) in [
+        (7, 0x00aa_00aa_00aa_00aa),
+        (14, 0x0000_cccc_0000_cccc),
+        (28, 0x0000_0000_f0f0_f0f0),
+    ] {
+        let swap = (x ^ (x >> shift)) & mask;
+        x ^= swap ^ (swap << shift);
+    }
+    x.to_le_bytes()
 }
 
 /// The prover's side of `VOLECommit`: the result of [`commit`].
@@ -1504,6 +1521,48 @@ mod tests {
             .expect("shape");
         assert_eq!([shifted[0] ^ values[0], shifted[1] ^ values[1]], image);
         assert_eq!(&shifted[2..], &values[2..]);
+    }
+
+    #[test]
+    fn transpose_tile_routes_every_bit_and_preserves_combined_bits() {
+        for column in 0..8 {
+            for row in 0..8 {
+                let mut input = [0u8; 8];
+                let mut expected = [0u8; 8];
+                input[column] = 1 << row;
+                expected[row] = 1 << column;
+                assert_eq!(transpose_tile(input), expected);
+            }
+        }
+        let tile = [0, 0xff, 0x23, 0xae, 0xd5, 0x11, 0x81, 0x42];
+        assert_eq!(transpose_tile(transpose_tile(tile)), tile);
+    }
+
+    #[test]
+    fn lift_matches_scalar_transpose_with_trailing_mask_bits() {
+        for set in [&FAEST_128F, &FAEST_192F, &FAEST_256F] {
+            let params = row(set, 520);
+            let tables = params.vole().crt_tables().expect("embedded");
+            let layout = Layout::new(&params, tables).expect("matching tables");
+            let width = layout.width;
+            let columns = Zeroizing::new(
+                (0..layout.n_delta * width)
+                    .map(|i| u8::try_from((i * 109 + 3 * (i / width)) % 251).expect("byte"))
+                    .collect::<Vec<_>>(),
+            );
+            let mut lifted = vec![0u8; layout.level.bits() * width];
+            tables
+                .w_crt()
+                .apply_to_byte_columns(&mut lifted, &columns, width)
+                .expect("shape");
+            let rows = layout.lift(columns).expect("valid");
+            assert_eq!(rows.len(), layout.ell * layout.lb);
+            for (i, row) in rows.chunks_exact(layout.lb).enumerate() {
+                for (j, column) in lifted.chunks_exact(width).enumerate() {
+                    assert_eq!(bit(row, j), bit(column, i), "row {i}, column {j}");
+                }
+            }
+        }
     }
 
     #[test]

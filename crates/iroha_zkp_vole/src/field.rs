@@ -503,6 +503,7 @@ macro_rules! binary_field {
             type Output = Self;
 
             #[allow(clippy::suspicious_arithmetic_impl)]
+            #[inline]
             fn add(mut self, rhs: Self) -> Self {
                 self += rhs;
                 self
@@ -511,6 +512,7 @@ macro_rules! binary_field {
 
         impl AddAssign for $name {
             #[allow(clippy::suspicious_op_assign_impl)]
+            #[inline]
             fn add_assign(&mut self, rhs: Self) {
                 for (limb, other) in self.0.iter_mut().zip(rhs.0) {
                     *limb ^= other;

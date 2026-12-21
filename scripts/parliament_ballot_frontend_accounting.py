@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REVIEWED_SOURCE_SHA256 = "9f996f4ad929bf165ebda71498183664ebe7da32476e1fe9deff8fec7deb6e06"
+REVIEWED_SOURCE_SHA256 = "7a9b4e45489c4aa1800f76ab2154838a45d85954bc788e7ac2ec91442feca06b"
 ROWS = {"candidate": (33, 10538), "comparator": (22, 10463)}
 PROOF_BYTES = {("candidate", "registration"): 160148, ("candidate", "vote"): 233012,
                ("comparator", "registration"): 109498, ("comparator", "vote"): 158074}

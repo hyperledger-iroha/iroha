@@ -28,7 +28,7 @@ SOURCE_DIRECTORIES = (ZKP, BALLOT, "vendor/aes/src/")
 # A changed pin requires reviewing the trace against the changed implementation.
 # Portable and accelerated field products use the same caller-owned limb
 # buffers. Native CPU detection remains subject to the native/TLS exclusion.
-REVIEWED_SOURCE_SHA256 = "73047ad3ba4b01ab305c35fcbb22e8d3cc129827589f1c0ea6d2d05717f5b00e"
+REVIEWED_SOURCE_SHA256 = "97ea0a5171cdf327e86a5cd2aec1be60060328cfc91976c67fed064f30b519aa"
 RUST_SOURCE_SHA256: dict[str, str] = {
     "alloc/alloc.rs": "3949baaebc3310d1a88a097d3b31b02445bfcad74b196ea4f6ea776de368ab97",
     "alloc/raw_vec/mod.rs": "cda0e96514e65a55b8ed559b02b7bc5f2dcb7854695a501ac0b03b0eeab0361c",
@@ -193,9 +193,9 @@ def backend_trace(row: str, role: str, seats: int = 3, accel: bool = False,
     alloc("bavc.hidden", 2 * tau, 2, ZKP + "bavc.rs:1111")
     free("bavc.keys", "bavc.marks")
 
-    alloc("selector", 32, 8, ZKP + "vole.rs:1023")
+    alloc("selector", 32, 8, ZKP + "vole.rs:1040")
     alloc("columns", delta * width, 1, ZKP + "vole.rs:456-459")
-    alloc("shares", 320, 8, ZKP + "vole.rs:1027")
+    alloc("shares", 320, 8, ZKP + "vole.rs:1044")
     for instance, depth in enumerate(d["depths"]):
         name = f"convert.{instance}"
         alloc(name + ".stack", depth * width, 1, ZKP + "vole/convert.rs:90")
@@ -204,17 +204,17 @@ def backend_trace(row: str, role: str, seats: int = 3, accel: bool = False,
                   ZKP + "vole/convert.rs:92-99",
                   "Verifier skips leaf0 and expands each remaining N_i-1 leaves with a temporary Prg; hidden index changes the seed slot, not allocation count/order.")
         free(name + ".stack", name + ".current")
-    alloc("commitment", 64, 1, ZKP + "vole.rs:1058")
+    alloc("commitment", 64, 1, ZKP + "vole.rs:1075")
     # Explicit drop(opened): completed Reconstruction fields drop in declaration order.
     free("bavc.offsets", "bavc.com", "bavc.seeds", "bavc.hidden")
-    alloc("delta.words", 32, 8, ZKP + "vole.rs:1061")
-    alloc("delta", 32, 1, ZKP + "vole.rs:1063")
+    alloc("delta.words", 32, 8, ZKP + "vole.rs:1078")
+    alloc("delta", 32, 1, ZKP + "vole.rs:1080")
     alloc("labels.heads", delta * 32, 1, ZKP + "vole.rs:522")
     alloc("labels", gates * 32, 1, ZKP + "vole.rs:532")
     free("labels.heads")
-    alloc("gates", 10 * d["gate_words"] * 8, 8, ZKP + "vole.rs:1067")
-    alloc("gamma", d["gate_words"] * 8, 8, ZKP + "vole.rs:1083")
-    alloc("row", d["gate_words"] * 8, 8, ZKP + "vole.rs:1085")
+    alloc("gates", 10 * d["gate_words"] * 8, 8, ZKP + "vole.rs:1084")
+    alloc("gamma", d["gate_words"] * 8, 8, ZKP + "vole.rs:1099")
+    alloc("row", d["gate_words"] * 8, 8, ZKP + "vole.rs:1101")
     alloc("q_masks", 320, 1, ZKP + "vole.rs:543")
     alloc("mask.tree", 32, 8, ZKP + "vole.rs:544")
     alloc("mask.gate", 32, 8, ZKP + "vole.rs:545")

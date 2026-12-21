@@ -25,7 +25,7 @@ SLOPE = Fraction(2_750_672 + 65_536, 740)
 # The current review preserves the logical PRG-input/hash-dispatch schedule.
 # Provider bytes remain guarded custody inputs, not a provider-cost certificate.
 # See docs/validation/parliament_ballot_request_accounting_20261104.
-REVIEWED_SOURCE_SHA256 = "c128cdad36ddc77c38bf8b99f13edb2e7e2d33e244b10bb56742982601d22888"
+REVIEWED_SOURCE_SHA256 = "f9e4fcae5cd13a77cc4d09dde211e6363805555cd053a5345df410c53394d5ca"
 
 
 def source_inventory(root: Path) -> dict[str, str]:

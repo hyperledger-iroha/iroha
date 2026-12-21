@@ -661,6 +661,11 @@ The Parliament driver retries a status read at most three times on typed
 `status_state_busy` contention. It uses only a fresh clock and height, honors
 retry hints up to one second and stops on longer hints or other errors. No
 signed action is repeated by this read retry.
+The harness captures four signed State row batches at one certified height.
+HTTP 429 on that read discards the partial set and backs off within the eight
+capture rounds. A retry hint over ten seconds stops the read. Each request
+uses a fresh nonce, and each returned proof must verify against the selected
+schema and the genesis-authenticated decision.
 
 The single-genesis fixture installs the ballot family and G3 together. It then
 requires separate public findings, jury votes, G3 schedules and validator

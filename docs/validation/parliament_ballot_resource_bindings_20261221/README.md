@@ -32,6 +32,13 @@ independent review date.
 
 ## Local observations
 
+The [optimized verifier measurements](optimized/README.md) compare the
+same proofs and public stamps after in-place AES batches, tiled transpose
+and inlining of degree checks and field additions. The comparison retains
+the 14 original misses and an additional intermediate miss. The
+[resource contract](../../../specs/parliament_ballot_resource_contract.md)
+records the separate placement assumptions and unresolved native paths.
+
 The [refreshed inventory](inventory/README.md) binds the subsequent
 lockfile and JSON schema edits. Its runner also checks reported Cargo
 features and local source hashes before and after measurement. Both sets

@@ -15,6 +15,8 @@
 //! rejection. A focused five-process case qualifies the same double-sign on a voter that stays
 //! bonded. Every validator boot and its original required broker must close successfully. Its
 //! genuine Parliament pulse consumes current credentials while the next committee remains pending.
+//! A four-voter network charges a self-bond in both XOR and a separate pipeline gas
+//! asset. It checks an unfunded attempt, the paid transfer, and every restarted peer.
 //! No staking reward can exist on these fresh networks, and the scenarios assert that none can be
 //! claimed: funded conversion needs an enacted retail policy, thirty days of notice from its
 //! enactment block and a closed Honiara earning month, which is an aged-network gate.
@@ -114,12 +116,18 @@ struct NativeProviderManifest {
 #[cfg(unix)]
 #[path = "support/committee_equivocation.rs"]
 mod committee_equivocation;
+#[cfg(unix)]
+#[path = "support/committee_fee_replay.rs"]
+mod committee_fee_replay;
 #[path = "support/committee_parliament.rs"]
 mod committee_parliament;
 #[path = "support/committee_slashing.rs"]
 mod committee_slashing;
 #[path = "support/committee_staking.rs"]
 mod committee_staking;
+#[cfg(unix)]
+#[path = "support/committee_staking_gas.rs"]
+mod committee_staking_gas;
 #[path = "support/committee_staking_history.rs"]
 mod committee_staking_history;
 #[path = "support/committee_status.rs"]
@@ -3551,6 +3559,13 @@ fn committee_runtime_owns_the_scenario_slot_before_network_startup() -> Result<(
         ));
         Ok(())
     })
+}
+
+#[test]
+#[cfg(unix)]
+fn staking_self_bond_charges_separate_gas_asset_and_preserves_custody_after_restart() -> Result<()>
+{
+    run_on_qualification_runtime("npos-staking-gas", committee_staking_gas::run)
 }
 
 #[test]

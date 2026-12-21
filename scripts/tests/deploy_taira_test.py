@@ -168,8 +168,11 @@ class Controller(unittest.TestCase):
             self.assertIn("StrictHostKeyChecking=yes", record["guest_ssh"]["argv"])
             if phase == "observe":
                 self.assertIn("--observe-installation", arguments)
+                self.assertNotIn("--expected-signer", arguments)
                 return
             self.assertIn("--deploy", arguments)
+            self.assertEqual(arguments.count("--expected-signer"), 1)
+            self.assertEqual(arguments[arguments.index("--expected-signer") + 1], self.profile["signer"])
             self.assertIn(self.candidate.result, arguments)
             self.assertIn(attempt / "observed/observation.json", arguments)
             path = attempt / "update"

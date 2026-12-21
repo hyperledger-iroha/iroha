@@ -243,7 +243,9 @@ rustix = { version = "1.1.4", features = ["fs", "process", "time"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 # APFS can allocate zero-filled extensions. F_PUNCHHOLE releases their full pages.
-libc = "0.2.177"
+# Match the trait implementations required by nix in the Unix test harness.
+# Otherwise Cargo rebuilds the libc dependency chain after the daemon build.
+libc = { version = "0.2.177", features = ["extra_traits"] }
 
 [dev-dependencies]
 # Actual native verification cancellation and scratch-budget ownership controls.

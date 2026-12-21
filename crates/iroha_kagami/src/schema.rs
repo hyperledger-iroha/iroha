@@ -1,7 +1,7 @@
 use super::*;
 use crate::tui;
 use iroha_genesis::RawGenesisTransaction;
-use iroha_schema::{IntoSchema, MetaMap, Metadata};
+use iroha_schema::{IntoSchema, MetaMap};
 use std::{fs::File, path::PathBuf};
 #[derive(ClapArgs, Debug, Clone)]
 pub struct Args {
@@ -29,51 +29,20 @@ impl<T: Write> RunArgs<T> for Args {
 }
 fn validate_schema(map: &MetaMap) {
     for (owner_id, entry) in map.iter() {
-        let check = |referenced, context: std::fmt::Arguments<'_>| {
+        entry.metadata.for_each_reference(|referenced, context| {
             assert!(
                 map.get_entry(referenced).is_some(),
                 "Schema entry {} ({owner_id:?}) references missing {context} type {referenced:?}",
                 entry.type_name,
             );
-        };
-        match &entry.metadata {
-            Metadata::Struct(fields) => {
-                for field in &fields.declarations {
-                    check(field.ty, format_args!("field `{}`", field.name));
-                }
-            }
-            Metadata::Tuple(tuple) => {
-                for (index, &ty) in tuple.types.iter().enumerate() {
-                    check(ty, format_args!("tuple field {index}"));
-                }
-            }
-            Metadata::Enum(variants) => {
-                for variant in &variants.variants {
-                    if let Some(ty) = variant.ty {
-                        check(ty, format_args!("enum variant `{}`", variant.tag));
-                    }
-                }
-            }
-            Metadata::FixedPoint(fixed) => check(fixed.base, format_args!("fixed-point base")),
-            Metadata::Array(array) => check(array.ty, format_args!("array element")),
-            Metadata::Vec(vector) => check(vector.ty, format_args!("Vec element")),
-            Metadata::Map(map) => {
-                check(map.key, format_args!("map key"));
-                check(map.value, format_args!("map value"));
-            }
-            Metadata::Option(ty) => check(*ty, format_args!("Option value")),
-            Metadata::Result(result) => {
-                check(result.ok, format_args!("Result ok"));
-                check(result.err, format_args!("Result err"));
-            }
-            Metadata::Bitmap(bitmap) => check(bitmap.repr, format_args!("bitmap repr")),
-            Metadata::Int(_) | Metadata::Float(_) | Metadata::String | Metadata::Bool => {}
-        }
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use iroha_schema::Metadata;
+
     use super::*;
 
     #[test]

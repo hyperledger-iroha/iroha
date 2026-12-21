@@ -35,6 +35,7 @@ mod panic_recovery;
 mod peers_gossiper_topology_sync;
 /// `--check-replay`: replay a copy of the stopped node's store with this build.
 mod replay_check;
+pub use replay_check::fee_evidence_export::Options as FeeEvidenceExportArgs;
 mod runtime_checkpoint_delivery;
 /// Platform-fixed local runtime-provider broker used by the stock launcher.
 mod runtime_provider_broker;
@@ -1014,6 +1015,9 @@ pub struct StartupArgs {
     /// Fresh restricted directory under the original operator's private evidence parent.
     #[arg(long, value_name = "NEW_DIRECTORY", requires_all = ["check_replay", "ironwood_context_export_request"])]
     pub ironwood_context_export_output: Option<PathBuf>,
+    /// Offline, operator-only finality anchors and authenticated fee windows.
+    #[command(flatten)]
+    pub fee_evidence: FeeEvidenceExportArgs,
     /// Require this registered account to retain `SoraCloud` deployment authority
     /// after executing the exact signed genesis during offline validation.
     #[arg(long, value_name = "ACCOUNT_ID", requires = "check_config")]
@@ -8764,6 +8768,14 @@ fn run_main_with_config_guard(
         );
     }
     if args.startup.check_replay {
+        if let Some(output) = &args.startup.fee_evidence.fee_evidence_output {
+            return args.startup.fee_evidence.run(
+                &config,
+                pq_runtime.is_some(),
+                output,
+                args.config.as_deref(),
+            );
+        }
         if let Some(selection) = args.startup.recover_stock_row {
             let output = args.startup.stock_row_output.as_deref().ok_or_else(|| {
                 Report::new(MainError::CheckReplay).attach("Stock recovery output is required")
@@ -13711,6 +13723,7 @@ mod tests {
                     world_payout_export_output: None,
                     ironwood_context_export_request: None,
                     ironwood_context_export_output: None,
+                    fee_evidence: Default::default(),
                     require_genesis_inrou_deployment_authority: None,
                     trace_config: false,
                     config_blake3: None,
@@ -13814,6 +13827,7 @@ mod tests {
                     world_payout_export_output: None,
                     ironwood_context_export_request: None,
                     ironwood_context_export_output: None,
+                    fee_evidence: Default::default(),
                     require_genesis_inrou_deployment_authority: None,
                     trace_config: false,
                     config_blake3: None,

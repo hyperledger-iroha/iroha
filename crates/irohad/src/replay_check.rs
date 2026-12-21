@@ -35,6 +35,7 @@ use iroha_core::{
 use norito::derive::{JsonDeserialize, JsonSerialize};
 use std::num::NonZeroUsize;
 
+pub(crate) mod fee_evidence_export;
 pub(crate) mod stock_row;
 mod taira_compatibility;
 pub use taira_compatibility::TairaReplayCompatibilityV1;

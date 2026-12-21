@@ -11,19 +11,20 @@ use super::{JsonSerialize, Map, Number, Value};
 
 impl JsonSerialize for MetaMap {
     fn json_serialize(&self, out: &mut String) {
-        let mut sorted = Map::new();
+        let mut sorted = BTreeMap::new();
         let mut duplicates = BTreeMap::new();
         for (_, entry) in self.iter() {
             // Transparent wrappers can refer to different Rust types while
             // exposing the same name. Compare only after resolving references.
             let value = metadata_to_value(self, &entry.metadata);
-            match sorted.entry(entry.type_name.clone()) {
+            let name = entry.type_name.as_str();
+            match sorted.entry(name) {
                 Entry::Vacant(slot) => {
                     slot.insert(value);
                 }
                 Entry::Occupied(slot) if slot.get() != &value => {
                     duplicates
-                        .entry(entry.type_name.as_str())
+                        .entry(name)
                         .or_insert_with(|| vec![slot.get().clone()])
                         .push(value);
                 }
@@ -34,7 +35,7 @@ impl JsonSerialize for MetaMap {
             duplicates.is_empty(),
             "Duplicate type names: {duplicates:#?}"
         );
-        Value::Object(sorted).json_serialize(out);
+        sorted.json_serialize(out);
     }
 }
 

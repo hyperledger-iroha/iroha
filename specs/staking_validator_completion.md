@@ -371,7 +371,8 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
 - The disposable scenarios in
   `integration_tests/tests/sumeragi_npos_committee_transition.rs` define pools of
   five, eight and eleven candidates, missing incumbent keys, missing target
-  custody, and real-XOR 4→7→4 transitions. Run all six with
+  custody, real-XOR 4→7→4 transitions and a four-seat self-bond with a
+  separate gas asset. Run all seven with
   `python3 scripts/validator_staking_network.py` from the chosen checkout.
   The runner builds the daemon, ceremony, broker and harness with the locked
   dependencies and requires an exact passing result for every named case.
@@ -382,9 +383,15 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   harness tolerates a change to lock-file change time alone when another
   application opens a lease. It still verifies the original file, private
   permissions, owner, link count, length and modification time.
-  The scenarios use the native finality journal
-  and restart all peers while provisioning pending credentials. Setup without
-  an actual network fails the qualification. Every genesis signs one staking
+  The gas case starts with insufficient gas funds despite adequate free XOR.
+  After funding the operator it checks the two signed limits, principal in
+  escrow, the XOR burn and the gas receiver's credit. All four peers must
+  agree on balances and issuance after restart. Two stopped validators then
+  export the independent anchor and fee proof described below. The proof
+  must contain no retail payment receipt, reward allocation or paid claim.
+  The committee scenarios use the native finality journal and restart peers
+  while provisioning pending credentials. Setup without an actual network
+  fails the qualification. The slashing scenarios sign one staking
   policy with a slash sink distinct from the stake escrow and a one-tenth slash
   fraction. In the complete rotation a departing seven-seat voter schedules its
   full bond for release and its operator then double-signs (below); the
@@ -560,7 +567,7 @@ node's own certificates (certificates are per node, `specs/sumeragi.md` §12.7):
 | Staking under the enacted validation-fee policy | `RetailMonthlyAllowance` covers calendar maintenance, included payments, overage and institutional per-payment fees. Certified-chain fixtures pair signed nominations with institutional and retail payments, including stale quotes, rollback and replay. TODO: qualify payer bounds and distinct fee-asset custody on peers after enactment, including retail allowances, bounded claims and multisig/proved overlays. Staking principal cannot satisfy a fee obligation. | Core/native execution and fees |
 | Production liveness | Complete the original Validate-to-Apply owner, admitted resources, durable publication and autonomous lane runner together. TODO: qualify silent authors, saturation, final-transaction progress and retirement/restart cuts, with named deterministic regressions and mutation controls. | Core/Sumeragi, Queue, Kura and formal owners |
 | Reward allocation | Funded canonical-XOR conversion preserves validator service-count gross rewards and automatically divides them using historical eligible stake and commission cohorts. TODO: qualify monthly funding, multiple nominator claims and restart together on an authentically aged real network; the reward gate below rules out a fresh disposable network. | Core finalized service, fee conversion and staking custody |
-| Network qualification | The paid rotation covers nomination and self-bond exits, a slash during unbonding, withdrawal of the remainder, Parliament sortition, all-seat restarts, replay rejection and refusal of an unfunded claim. The retention cases cover five, eight and eleven candidates, withheld incumbent and target custody, readiness renewal and replay. TODO: qualify faults, DA, formal and workspace gates on the same candidate as the six peer scenarios. | Integration, release and subsystem owners |
+| Network qualification | The paid rotation covers nomination and self-bond exits, a slash during unbonding, withdrawal of the remainder, Parliament sortition, all-seat restarts, replay rejection and refusal of an unfunded claim. The retention cases cover five, eight and eleven candidates, withheld incumbent and target custody, readiness renewal and replay. The gas case checks a second asset and cross-peer replay. TODO: qualify faults, DA, formal and workspace gates on the same candidate as the seven peer scenarios. | Integration, release and subsystem owners |
 
 The current fee owners are `iroha_data_model::validation_fee`,
 `iroha_core::retail_fee` and the common numeric-asset mutation path. The native
@@ -585,6 +592,44 @@ a certified window pinned to the original chain. All 51 successful payment
 receipts must match the original wallet history and the paid rejection must
 leave a gap at its block height. The policy, enrollment and contracts use
 component fixtures. Network qualification still requires actual enactment.
+
+### Fee evidence from stopped peers
+
+Use two independently operated, stopped stores from the same network. Choose
+inclusive heights with `2 <= OPENING < CLOSING`. For funded rewards the opening
+must precede pricing enactment. The closing block must include or follow the
+rejected claim retry. Each store must retain the original evidence and replay
+at least one block through its stored tip. Use fresh absolute output directories
+under a private parent outside both nodes' configuration and storage paths.
+
+```sh
+iroha3d --config "$TRUSTED_CONFIG" --check-replay \
+  --fee-evidence-anchor-range "$OPENING:$CLOSING" --fee-evidence-output "$TRUSTED"
+iroha3d --config "$PEER_CONFIG" --check-replay \
+  --fee-evidence-anchor "$TRUSTED/trust-anchor.nrt" \
+  --fee-evidence-anchor-sha256 "$ANCHOR_SHA256" --fee-evidence-output "$WINDOW"
+validation_fee_rewards_evidence_verify --network-id "$NETWORK_ID" \
+  --trust-anchor "$TRUSTED/trust-anchor.nrt" --trust-anchor-sha256 "$ANCHOR_SHA256" \
+  --proof "$WINDOW/proof.nrt" --proof-sha256 "$PROOF_SHA256" \
+  --require-staking-fees --require-staking-funding \
+  --pool-artifact "$POOL" --pool-sha256 "$POOL_SHA256" \
+  --wrapper-artifact "$WRAPPER" --wrapper-sha256 "$WRAPPER_SHA256"
+```
+
+Each exporter writes a `manifest.json` identifying the file, size, SHA-256,
+network and both certified endpoints. Obtain the expected network ID and
+anchor digest independently of the proof producer. Pin the proof and both
+release artifacts before verification. Use lowercase hex for all digests.
+
+For an active pricing policy before the first conversion, use
+`--require-staking-fees` alone with the network, anchor, proof and their pins.
+The verifier requires a successful post-opening signed bond and direct payment
+in the same transaction. The payment legs must reproduce the signed assessment.
+The signer pays both a capped XOR burn and a positive institutional fee or
+retail overage in the policy's separate asset. A free included payment, gas
+transfer or bond alone cannot qualify. The check reports
+`signed_staking_bond_with_distinct_paid_validation_fee`. The funding check
+independently follows the earning month's collections and claims.
 
 ### Real-network reward gate
 

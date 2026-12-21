@@ -3,8 +3,8 @@
 //! The parent authenticates both ordered row batches and the original Parliament
 //! decisions. Only the two pinned proposal preimages can enter this projection.
 //! No mutable state, execution hook, profile choice or authorization leaves it.
-//! The second profile's implementation is unavailable. Opening the key block
-//! and matching the recorded effects does not establish its admission rules.
+//! Verify the bootstrap with the recorded V2 profile at the certified time.
+//! Historical replay grants no live profile selection or governance permission.
 
 use std::collections::BTreeMap;
 
@@ -28,7 +28,11 @@ use iroha_data_model::{
     sumeragi_finality::{KeyedStateRowsV1, keyed_state::StateKeyV1},
 };
 use iroha_sccp::{
-    light_client::{SccpLcBootstrapDataV1, profile::TON_TESTNET, state::state_hash},
+    light_client::{
+        SccpLcBootstrapDataV1, initialize_light_client_with_profiles,
+        profile::{COMPILED_CATALOG, SccpLcProfileRefV1, TON_TESTNET},
+        state::{SccpLcMemoryStateV1, state_hash},
+    },
     ton_canonical_boc_single_root_hash_v1, ton_header_key_block_v1,
     ton_masterchain_generation_time_seconds,
 };
@@ -174,7 +178,10 @@ fn advance(counters: &mut [u64; 2], proposal: &SccpGovernanceProposalV1) -> Chec
     Ok(())
 }
 
-fn bootstrap(init: &SccpInitializeLightClientActionV1) -> Check<(u32, u64)> {
+fn bootstrap(
+    init: &SccpInitializeLightClientActionV1,
+    profile: SccpLcProfileRefV1,
+) -> Check<(u32, u64)> {
     if init.network != TON
         || init.expected != SccpLcInitExpectationV1::Absent
         || init.params.network != TON
@@ -188,9 +195,8 @@ fn bootstrap(init: &SccpInitializeLightClientActionV1) -> Check<(u32, u64)> {
     let SccpLcBootstrapDataV1::TonTestnet(ton) = frame else {
         return Err("historical TON bootstrap chain");
     };
-    // These native openings do not select a light-client profile. In
-    // particular the current genesis V1 rules cannot replace the absent V2
-    // verifier, whose epoch/freshness rules are outside this projection.
+    // Preserve the independent header and configuration openings before
+    // checking the native epoch and freshness rules.
     let time = ton_masterchain_generation_time_seconds(TON, ton.block_id, &ton.header_proof)
         .map_err(|_| "historical TON masterchain proof")?;
     let time_ms = u64::from(time) * 1_000;
@@ -200,6 +206,34 @@ fn bootstrap(init: &SccpInitializeLightClientActionV1) -> Check<(u32, u64)> {
         || time_ms > ACTIVATE_MS
     {
         return Err("historical TON key block, configuration frame or timestamp");
+    }
+
+    // Only the TON entry is read by this bootstrap. Resolve the exact
+    // version and hash from the first decision, never the latest version.
+    let selected = COMPILED_CATALOG.genesis().with(TON, profile);
+    let profiles = COMPILED_CATALOG
+        .resolve(&selected)
+        .map_err(|_| "historical TON profile unavailable or mismatched")?;
+    let initial = initialize_light_client_with_profiles(
+        &profiles,
+        &SccpLcMemoryStateV1::new(),
+        TON,
+        init.expected,
+        &init.params,
+        &init.bootstrap,
+        ACTIVATE_MS,
+    )
+    .map_err(|_| "historical TON bootstrap verification failed")?;
+    let head = initial.light_client.head;
+    let seqno = u64::from(ton.block_id.seqno);
+    if !matches!(initial.sets.as_slice(), [set] if set.set_id == seqno)
+        || head.latest_set_id != seqno
+        || head.latest_finalized.source_height != seqno
+        || head.latest_finalized.block_hash != ton.block_id.root_hash
+        || head.latest_finalized.source_time_ms != time_ms
+        || head.last_progress_taira_ms != ACTIVATE_MS
+    {
+        return Err("historical TON bootstrap result mismatch");
     }
     Ok((ton.block_id.seqno, time_ms))
 }
@@ -270,7 +304,11 @@ fn project(first: &[u8], second: &[u8]) -> Check<Projection> {
     );
 
     advance(&mut counters, &two)?;
-    let (bootstrap_seqno, bootstrap_time_ms) = bootstrap(init)?;
+    let recorded = SccpLcProfileRefV1 {
+        version: v2.version,
+        profile_hash: v2.profile_hash,
+    };
+    let (bootstrap_seqno, bootstrap_time_ms) = bootstrap(init, recorded)?;
     if live.network != TON
         || live.revision != revision.revision
         || revision.activation != SccpRouteActivationV1::Staged
