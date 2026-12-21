@@ -195,6 +195,26 @@ def bind_edge_route(args):
                       'host_contacted': False, 'runtime_mutated': False}))
 
 
+def signed_preparation_tree(commit, signer):
+    """Keep updater modules outside the release controller's restricted interpreter."""
+    code = """
+import sys
+from pathlib import Path
+root = Path.cwd()
+sys.path.insert(0, str(root / 'scripts'))
+import taira_release
+print(taira_release.verify_signed_source(root, sys.argv[1], sys.argv[2]))
+"""
+    need(isinstance(commit, str) and re.fullmatch('[0-9a-f]{40}', commit)
+         and isinstance(signer, str), 'expected exact source and signer')
+    result = subprocess.run([sys.executable, '-IBS', '-c', code, commit, signer],
+                            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=120, check=False)
+    need(result.returncode == 0 and re.fullmatch(rb'[0-9a-f]{40}\n', result.stdout),
+         'signed preparation verification failed; check the commit, key and controller sources')
+    return result.stdout.decode('ascii').strip()
+
+
 def check_release_input(build, deployment, signer, *, installing):
     """Bind the prepared tree to the independent preparation key before host contact."""
     if installing:
@@ -204,8 +224,7 @@ def check_release_input(build, deployment, signer, *, installing):
              'native stopped-owner maintenance requires a v2 deployment; review v1 history offline')
     need(signer and signer == build.get('signer_fingerprint'),
          'use the independently selected --expected-signer from signed preparation')
-    import taira_release
-    tree = taira_release.verify_signed_source(ROOT, build['commit'], signer)
+    tree = signed_preparation_tree(build['commit'], signer)
     need(tree == build.get('tree'), 'prepared tree differs from the signed source')
 
 

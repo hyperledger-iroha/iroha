@@ -2733,22 +2733,26 @@ class DeploymentLockTests(unittest.TestCase):
 
 class ArtifactPreparationPhaseTests(unittest.TestCase):
     def test_source_pin_and_exact_tree_checked_before_transfer(self):
-        import taira_release
         signer, tree = 'D' * 40, 'a' * 40
         build = dict(fixture()[0], signer_fingerprint=signer, tree=tree)
         record = {'schema': 'taira.runtime-deployment.v2'}
-        with patch.object(taira_release, 'verify_signed_source', return_value=tree) as verify:
+        ok = subprocess.CompletedProcess([], 0, (tree + '\n').encode())
+        with patch.object(runner.subprocess, 'run', return_value=ok) as verify:
             for value in (None, 'B' * 40):
                 with self.assertRaisesRegex(RuntimeError, 'expected-signer'):
                     runner.check_release_input(build, record, value, installing=True)
             verify.assert_not_called()
             runner.check_release_input(build, record, signer, installing=True)
-            verify.assert_called_once_with(runner.ROOT, build['commit'], signer)
+            command = verify.call_args.args[0]
+            self.assertEqual(command[:3], [sys.executable, '-IBS', '-c'])
+            self.assertEqual(command[-2:], [build['commit'], signer])
+            self.assertEqual(verify.call_args.kwargs['cwd'], runner.ROOT)
             with self.assertRaisesRegex(RuntimeError, 'prepared tree'):
                 runner.check_release_input(dict(build, tree='b' * 40), record, signer, installing=True)
-            verify.side_effect = taira_release.PrepareError('unverified source')
-            with self.assertRaisesRegex(RuntimeError, 'unverified source'):
-                runner.check_release_input(build, record, signer, installing=True)
+            for status, body in ((1, ok.stdout), (0, b''), (0, ok.stdout + ok.stdout)):
+                verify.return_value = subprocess.CompletedProcess([], status, body)
+                with self.assertRaisesRegex(RuntimeError, 'signed preparation verification failed'):
+                    runner.check_release_input(build, record, signer, installing=True)
 
     def test_legacy_mutation_refused_before_ssh(self):
         with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
