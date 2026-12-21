@@ -10736,8 +10736,8 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
         ballot_fields, TABLES,
         "ballot State outside the anonymous family's tables: classify its corpus, roster and result commitments"
     );
-    // The node depends on the ballot crate without features; its tests add the fixed-tape
-    // fixtures, whose only tags are the `PARL/TEST/*` test uses classified above.
+    // Core's SIMD feature forwards arithmetic acceleration only. Its tests
+    // separately add the fixed-tape fixtures with the PARL/TEST/* tags above.
     let manifest = source("crates/iroha_core/Cargo.toml");
     assert_eq!(
         manifest
@@ -10745,11 +10745,27 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
             .filter(|line| line.contains("iroha_parliament_ballot"))
             .collect::<Vec<_>>(),
         [
+            r#"simd = ["iroha_primitives/simd-accel", "iroha_core_privacy/simd", "iroha_parliament_ballot/accel"]"#,
             "iroha_parliament_ballot = { workspace = true }",
             "iroha_parliament_ballot = { workspace = true, features = [\"test-fixtures\"] }",
         ],
         "the node's ballot-crate dependency changed: {REVIEW}"
     );
+    for (package, feature) in [
+        (
+            "iroha_parliament_ballot",
+            "iroha_parliament_ballot_proof/accel",
+        ),
+        ("iroha_parliament_ballot_proof", "iroha_zkp_vole/accel"),
+        ("iroha_zkp_vole", "aes/hardware"),
+    ] {
+        let manifest = source(&format!("crates/{package}/Cargo.toml"));
+        let expected = format!(r#"accel = ["{feature}"]"#);
+        assert!(
+            manifest.lines().any(|line| line == expected),
+            "{package} acceleration changed: {REVIEW}"
+        );
+    }
     let node_sources: Vec<(String, String)> = rust_sources(&["crates/iroha_core/src"])
         .into_iter()
         .filter(|path| !is_test_source(path))

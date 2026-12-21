@@ -250,6 +250,66 @@ fn check_replay_authenticates_signed_genesis_before_replay_and_never_writes() {
 }
 
 #[test]
+fn replay_history_conflict_requires_the_specific_refusal_and_durable_identities() {
+    let root = tempfile::tempdir().unwrap();
+    let config = store_config(root.path());
+    populate_store(&config, 3);
+    let kura = open_store_read_only(&config).unwrap();
+    let hash = |height| {
+        kura.get_durable_block_hash(NonZeroUsize::new(height).unwrap())
+            .unwrap()
+    };
+    let network = NetworkId::from_genesis_hash(hash(1));
+    let checkpoint = UpgradeCheckpointV1 {
+        height: 2,
+        block_hash: hash(2),
+    };
+    let required = TryReadSnapshotError::NativeExecutionReplayRequired;
+    let conflict = replay_history_conflict(&required, &kura, network, checkpoint, 3).unwrap();
+    let json = norito::json::to_json(&conflict).unwrap();
+    let value: norito::json::Value = norito::json::from_str(&json).unwrap();
+    let text = |key: &str| value.get(key).unwrap().as_str().unwrap();
+    assert_eq!(text("outcome"), "incompatible");
+    assert_eq!(text("reason"), "history_boundary_requires_genesis_replay");
+    assert_eq!(text("network_id"), network.to_string());
+    assert_eq!(value.get("tip_height").unwrap().as_u64(), Some(3));
+    assert_eq!(
+        text("tip_hash"),
+        crate::compatibility_probe::hex_hash(hash(3))
+    );
+    assert_eq!(value.get("boundary_height").unwrap().as_u64(), Some(2));
+    assert_eq!(
+        text("boundary_hash"),
+        crate::compatibility_probe::hex_hash(hash(2))
+    );
+    assert!(value.get("selection_id").is_none());
+    assert!(value.get("missing_definition").is_none());
+    for error in [
+        TryReadSnapshotError::NotFound,
+        TryReadSnapshotError::SignatureInvalid("fixture".into()),
+        TryReadSnapshotError::SuccessorRequired { snapshot_height: 3 },
+        TryReadSnapshotError::NonCanonicalSnapshotPayload,
+    ] {
+        assert!(replay_history_conflict(&error, &kura, network, checkpoint, 3).is_none());
+    }
+    for height in [0, 2, 4] {
+        assert!(replay_history_conflict(&required, &kura, network, checkpoint, height).is_none());
+    }
+    let other = NetworkId::from_genesis_hash(hash(2));
+    assert!(replay_history_conflict(&required, &kura, other, checkpoint, 3).is_none());
+    let first = UpgradeCheckpointV1 {
+        height: 1,
+        block_hash: hash(1),
+    };
+    assert!(replay_history_conflict(&required, &kura, network, first, 3).is_none());
+    let foreign = UpgradeCheckpointV1 {
+        block_hash: hash(3),
+        ..checkpoint
+    };
+    assert!(replay_history_conflict(&required, &kura, network, foreign, 3).is_none());
+}
+
+#[test]
 fn reports_project_the_core_verdict_and_roundtrip_through_norito_json() {
     let diverged = ReplayCheckReportV1::from_core(
         9,

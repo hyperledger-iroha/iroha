@@ -8386,7 +8386,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             period_ms: None,
         };
         use crate::smartcontracts::isi::triggers::{
-            TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY, progress,
+            BILLING_DEFERRED_AT_MS, TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY, progress,
         };
 
         // A renewal is a new registration. The callback cannot carry forward
@@ -8395,6 +8395,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         for key in [
             TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY,
             "__registered_at_ms",
+            BILLING_DEFERRED_AT_MS,
             progress::DECLARATION_KEY,
             progress::REMAINING_KEY,
         ] {

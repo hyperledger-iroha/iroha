@@ -7,6 +7,7 @@ on:
     paths:
       - "crates/iroha_fs/**"
       - "crates/iroha/**"
+      - "crates/iroha_payment/**"
       - "crates/iroha_release_bundle/**"
       - "crates/iroha_test_network/**"
       - "integration_tests/**"
@@ -373,7 +374,8 @@ jobs:
           else
             python -m pip install --require-hashes --only-binary=:all: -r python/iroha_python/requirements-ci.lock
           fi
-          export IROHA_NATIVE_SOURCE_DELIVERY_TEST_HELPER="$(python -c 'import os; from pathlib import Path; print(Path("target/debug/iroha_native_source_delivery" + (".exe" if os.name == "nt" else "")).resolve(), end="")')"
+          delivery_helper="$(python -c 'import os; from pathlib import Path; print(Path("target/debug/iroha_native_source_delivery" + (".exe" if os.name == "nt" else "")).resolve(), end="")')"
+          export IROHA_NATIVE_SOURCE_DELIVERY_TEST_HELPER="$delivery_helper"
           python -m pytest -q \
             scripts/tests/python_native_source_delivery_test.py \
             scripts/tests/python_native_delivery_gate_contract_test.py \
@@ -427,8 +429,10 @@ jobs:
           fi
           unset PKG_CONFIG_PATH LD_LIBRARY_PATH CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
           unset CARGO_UNSTABLE_SPARSE_REGISTRY CARGO_REGISTRIES_CRATES_IO_PROTOCOL
-          export IROHA_TEST_PROCESS_BRIDGE_LIBRARY="$(python -c 'import os; from pathlib import Path; print((Path("target/debug") / ("iroha_process_bridge.dll" if os.name == "nt" else "libiroha_process_bridge.so")).resolve(), end="")')"
-          export IROHA_TEST_PROVENANCE_EMITTER="$(python -c 'import os; from pathlib import Path; print(Path("target/debug/examples/provenance_fixture" + (".exe" if os.name == "nt" else "")).resolve(), end="")')"
+          bridge_library="$(python -c 'import os; from pathlib import Path; print((Path("target/debug") / ("iroha_process_bridge.dll" if os.name == "nt" else "libiroha_process_bridge.so")).resolve(), end="")')"
+          export IROHA_TEST_PROCESS_BRIDGE_LIBRARY="$bridge_library"
+          provenance_emitter="$(python -c 'import os; from pathlib import Path; print(Path("target/debug/examples/provenance_fixture" + (".exe" if os.name == "nt" else "")).resolve(), end="")')"
+          export IROHA_TEST_PROVENANCE_EMITTER="$provenance_emitter"
           python -m pytest -q --junitxml=target/platform-native/release-process-python.xml \
             pytests/scripts/test_release_entry_owner.py \
             pytests/scripts/test_release_bridge_admission.py \
@@ -498,16 +502,18 @@ jobs:
         # reconstruction alone cannot establish a process restart.
         run: |
           set -euo pipefail
-          cargo test --locked -p iroha --lib -- workflow:: config::private_key_file::tests:: \
-            --test-threads=1 --format=pretty --color=never 2>&1 | tee target/platform-workflow/sdk.log
+          cargo test --locked -p iroha --lib -- config::private_key_file::tests:: \
+            --test-threads=1 --format=pretty --color=never 2>&1 | tee target/platform-workflow/iroha.log
+          cargo test --locked -p iroha_payment --lib -- workflow:: \
+            --test-threads=1 --format=pretty --color=never 2>&1 | tee target/platform-workflow/iroha_payment.log
           python - <<'PYTHON'
           from pathlib import Path
           import sys
-          from scripts.windows_native_consumers import sdk_suite, verify_result
+          from scripts.windows_native_consumers import sdk_suites, verify_result
 
-          suite = sdk_suite(windows=sys.platform == "win32")
-          log = Path("target/platform-workflow/sdk.log")
-          verify_result(suite, log.read_text(encoding="utf-8", errors="replace"))
+          for suite in sdk_suites(windows=sys.platform == "win32"):
+              log = Path("target/platform-workflow") / f"{suite.package}.log"
+              verify_result(suite, log.read_text(encoding="utf-8", errors="replace"))
           PYTHON
       - name: Retain actual SDK runtime results
         if: always()
@@ -629,7 +635,8 @@ jobs:
             python -m zipfile -e "$archive" .
             test "$(./kubo/ipfs.exe version --number | tr -d '\r')" = "${KUBO_VERSION#v}"
           )
-          export SORAFS_KUBO_BIN="$(cygpath -w "$install_dir/kubo/ipfs.exe")"
+          kubo_bin="$(cygpath -w "$install_dir/kubo/ipfs.exe")"
+          export SORAFS_KUBO_BIN="$kubo_bin"
           log=target/platform-consumers/sorafs_node-kubo.log
           cargo test --locked --color=never -p sorafs_node --lib -- --ignored --exact --test-threads=1 \
             governance_service::tests::real_kubo_publication_ipns_restart_and_tamper_lane \

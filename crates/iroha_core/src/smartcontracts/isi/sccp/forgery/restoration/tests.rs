@@ -479,11 +479,11 @@ fn authenticated_pending_carrier_retries_original_pool_without_double_consumptio
     let mut calls = [0usize; 3];
     let mut pending_identity = None;
     let result = read.poll_for_test::<Error>(|source, instance| {
-        let h = source.block().header().height().get();
+        let h = source.header().height().get();
         calls[usize::try_from(h - 1).unwrap()] += 1;
         if h == 3 {
             pending_identity = Some((
-                source.block().hash(),
+                source.header().hash(),
                 source.core(),
                 source.result(),
                 source.delta().as_ptr(),
@@ -511,11 +511,11 @@ fn authenticated_pending_carrier_retries_original_pool_without_double_consumptio
     assert!(reducer.facts.offences.view().is_empty());
     drop(occupied.take());
     read.poll_for_test::<Error>(|source, instance| {
-        let h = source.block().header().height().get();
+        let h = source.header().height().get();
         assert_eq!(h, 3, "authenticated predecessors are not consumed again");
         assert_eq!(
             Some((
-                source.block().hash(),
+                source.header().hash(),
                 source.core(),
                 source.result(),
                 source.delta().as_ptr()
@@ -555,7 +555,14 @@ fn ordinary_history_is_streamed_without_height_sized_carrier_residency() {
                 .checked_add(source.archive_source_bytes_for_test())
                 .unwrap();
             block_volume = block_volume
-                .checked_add(source.block().canonical_wire_identity().unwrap().0)
+                .checked_add(
+                    source
+                        .current()
+                        .expect("native block")
+                        .canonical_wire_identity()
+                        .unwrap()
+                        .0,
+                )
                 .unwrap();
             Ok(())
         })
@@ -586,7 +593,7 @@ fn ordinary_history_is_streamed_without_height_sized_carrier_residency() {
     let mut actual_archive_volume = 0usize;
     let mut observed_extra = 0usize;
     read.poll_for_test::<Error>(|source, instance| {
-        assert_eq!(source.block().header().height().get(), consumed + 1);
+        assert_eq!(source.header().height().get(), consumed + 1);
         actual_archive_volume = actual_archive_volume
             .checked_add(source.archive_source_bytes_for_test())
             .unwrap();
@@ -755,9 +762,9 @@ fn installed_record_and_partial_delta_retry_without_readmitting_the_submit() {
     let mut identity = None;
     let refused = read
         .poll_for_test::<Error>(|source, instance| {
-            if source.block().header().height().get() == 3 {
+            if source.header().height().get() == 3 {
                 identity = Some((
-                    source.block().hash(),
+                    source.header().hash(),
                     source.core(),
                     source.result(),
                     source.delta().as_ptr(),
@@ -791,11 +798,11 @@ fn installed_record_and_partial_delta_retry_without_readmitting_the_submit() {
     let mut retries = 0;
     read.poll_for_test::<Error>(|source, instance| {
         retries += 1;
-        assert_eq!(source.block().header().height().get(), 3);
+        assert_eq!(source.header().height().get(), 3);
         assert_eq!(
             identity,
             Some((
-                source.block().hash(),
+                source.header().hash(),
                 source.core(),
                 source.result(),
                 source.delta().as_ptr()
@@ -946,7 +953,7 @@ fn successful_submit_cannot_restore_without_its_original_penalty_policy() {
     let mut reducer = SccpRestore::new(state, 3, &budget).unwrap();
     let refused = read
         .poll_for_test::<Error>(|source, instance| {
-            if source.block().header().height().get() == 3 {
+            if source.header().height().get() == 3 {
                 // Negative internal-fact mutation only: the source remains genuinely signed.
                 // No snapshot policy or protocol default may replace this missing original fact.
                 assert_eq!(reducer.delay, Some(2));

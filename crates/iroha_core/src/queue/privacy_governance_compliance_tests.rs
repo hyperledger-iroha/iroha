@@ -301,7 +301,12 @@ async fn lane_compliance_policy_blocks_transactions() {
         .lane_manifest_admission_snapshot(
             LaneId::SINGLE,
             DataSpaceId::UNIVERSAL,
-            &BTreeSet::from([LaneId::SINGLE]),
+            &ManifestEligibility {
+                lane: LaneId::SINGLE,
+                dataspace: DataSpaceId::UNIVERSAL,
+                lanes: BTreeSet::from([LaneId::SINGLE]),
+                verified: Default::default(),
+            },
         )
         .expect("actual current manifest cut");
     let registry =
@@ -371,7 +376,12 @@ async fn lane_compliance_policy_blocks_transactions() {
         .lane_manifest_admission_snapshot(
             LaneId::SINGLE,
             DataSpaceId::UNIVERSAL,
-            &BTreeSet::from([LaneId::SINGLE]),
+            &ManifestEligibility {
+                lane: LaneId::SINGLE,
+                dataspace: DataSpaceId::UNIVERSAL,
+                lanes: BTreeSet::from([LaneId::SINGLE]),
+                verified: Default::default(),
+            },
         )
         .expect("actual manifest cut after revocation");
     let registry =

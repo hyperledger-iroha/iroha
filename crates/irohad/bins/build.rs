@@ -8,6 +8,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {
-        println!("cargo:rustc-link-arg-bin=iroha3d=/STACK:8388608");
+        for daemon in ["iroha3d", "iroha3d_pq"] {
+            println!("cargo:rustc-link-arg-bin={daemon}=/STACK:8388608");
+        }
     }
 }

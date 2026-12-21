@@ -6414,8 +6414,22 @@
         {
           "stage": "queue",
           "path": "crates/iroha_core/src/queue.rs",
-          "contains": ".saturating_add(TX_RETAINED_OVERHEAD_BYTES)",
-          "count": 2
+          "contains": ".saturating_add(TX_RETAINED_OVERHEAD_BYTES)"
+        },
+        {
+          "stage": "queue",
+          "path": "crates/iroha_core/src/queue.rs",
+          "contains": ".saturating_mul(TX_RETAINED_OVERHEAD_BYTES)"
+        },
+        {
+          "stage": "queue",
+          "path": "crates/iroha_core/src/queue.rs",
+          "contains": "Self::retained_byte_cost_floor_for_transactions(incoming.get())"
+        },
+        {
+          "stage": "queue",
+          "path": "crates/iroha_core/src/queue.rs",
+          "contains": "retained_bytes.saturating_add(byte_floor) > self.max_retained_bytes.get()"
         }
       ],
       "tests": [
@@ -16781,7 +16795,7 @@
         "why": "Keep the already inventoried authenticated snapshot payload default under its exact module owner, independent of unrelated same-name SCCP imports. Other configuration modules retain their complete scopes."
       },
       {
-        "path": "crates/iroha/src/client/native_payment/session.rs",
+        "path": "crates/iroha_payment/src/client/native_payment/session.rs",
         "kind": "const",
         "comparisons": true
       },
@@ -16983,14 +16997,24 @@
               "MAX": "PqVoteCollectorV1::MAX_FRAME_BYTES",
               "MAX_FRAME_BYTES": "4096"
             }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/pq/publisher/handoff.rs",
+            "symbols": [
+              "MAX_PLAN_BYTES"
+            ],
+            "exprs": {
+              "MAX_PLAN_BYTES": "PqFinalityPublisherV1::MAX_TRANSITIONS * 128 * 1024"
+            }
           }
         ]
       },
       {
-        "reason": "The PQ archive limits replica directories, single vote frames, cached quorum bundles and archived decisions for local publication and replay. A decision wraps one block subject to block.finality_proof_max_block_bytes. MAX_QUORUM caps decoded vote counts at 21 before independent verification of the native proof and the exact ML-DSA quorum for that committee. A rejected archive input conveys no authority and cannot alter native execution.",
+        "reason": "The PQ archive limits replica directories, single vote frames, cached quorum bundles and archived decisions for local publication and replay. The native proof includes one block subject to block.finality_proof_max_block_bytes and a committee and certificate allowance. An archived decision can also carry one bounded public beacon frame. MAX_QUORUM caps decoded vote counts at 21 before independent verification of the native proof and the exact ML-DSA quorum for that committee. A rejected archive input conveys no authority and cannot alter native execution.",
         "path": "crates/iroha_core/src/sumeragi/finality/pq/archive.rs",
         "symbols": [
           "MAX_QUORUM",
+          "MAX_NATIVE_BYTES",
           "MAX_BYTES",
           "MAX_MIRRORS",
           "FRAME_BYTES",
@@ -16998,7 +17022,8 @@
         ],
         "exprs": {
           "MAX_QUORUM": "2 * MAX_FAULTS_PER_HEIGHT + 1",
-          "MAX_BYTES": "MAX_FINALITY_BLOCK_BYTES + 1024 * 1024",
+          "MAX_NATIVE_BYTES": "MAX_FINALITY_BLOCK_BYTES + 1024 * 1024",
+          "MAX_BYTES": "Self::MAX_NATIVE_BYTES + MAX_FREEZE_BYTES",
           "MAX_MIRRORS": "MAX_VALIDATORS_PER_HEIGHT",
           "FRAME_BYTES": "PqVoteCollectorV1::MAX_FRAME_BYTES",
           "QUORUM_BYTES": "128 * 1024"
@@ -17565,15 +17590,17 @@
       },
       {
         "path": "crates/iroha_core/src/state.rs",
-        "reason": "Committed-State capacity of one product (VPN settlement receipts, the standalone election ballot corpus, threshold-key lifecycle state). Each bounds that product's own State; the product tasks (P.8, C.4) own them.",
+        "reason": "The VPN settlement receipt history, standalone election ballot corpus and threshold-key lifecycle each have their own State capacity (P.8, C.4). The lifecycle base covers ordinary transcripts. The larger ML-DSA beacon allowance accounts for signed publications and roster keys at maximum committee size. Transaction and block budgets apply independently.",
         "symbols": [
           "VPN_SETTLED_RECEIPT_HISTORY_LIMIT",
+          "LIFECYCLE_BASE_BYTES",
           "THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1",
           "MAX_STANDALONE_ELECTION_BALLOTS_V1"
         ],
         "exprs": {
           "VPN_SETTLED_RECEIPT_HISTORY_LIMIT": "24",
-          "THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1": "4 * 1024 * 1024",
+          "LIFECYCLE_BASE_BYTES": "4 * 1024 * 1024",
+          "THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1": "ml_dsa_beacon_public_state_bytes(iroha_data_model::sumeragi::epoch::MAX_VALIDATORS)",
           "MAX_STANDALONE_ELECTION_BALLOTS_V1": "1_000"
         }
       },
@@ -17750,12 +17777,12 @@
       },
       {
         "path": "crates/iroha_config/src/parameters/defaults.rs",
-        "reason": "Local storage budgets of a Nexus node (the cap on filesystem headroom reserved from automatic storage sizing, hot WSV memory, the enforcement scan interval, the pending evidence peer-key pool) and the retry and backlog limits of its relay worker: process-local pools and schedules that the consensus-policy digest leaves out. Exhausting one defers local work.",
+        "reason": "A Nexus node sizes its filesystem headroom, hot WSV memory, enforcement interval and pending evidence pool locally. The evidence pool uses the larger complete plan across BLS and ML-DSA committees. These settings stay outside the consensus-policy digest. Exhaustion defers local work.",
         "symbols": [
           "AUTO_STORAGE_HEADROOM_MAX_BYTES",
           "BUDGET_ENFORCE_INTERVAL_BLOCKS",
           "MAX_WSV_MEMORY_BYTES",
-          "CONSENSUS_EVIDENCE_PENDING_PEER_KEYS_MAX_BYTES"
+          "CONSENSUS_EVIDENCE_PENDING_MAX_BYTES"
         ],
         "module": [
           "pub mod nexus {"
@@ -17764,7 +17791,7 @@
           "AUTO_STORAGE_HEADROOM_MAX_BYTES": "64 * 1024 * 1024 * 1024",
           "BUDGET_ENFORCE_INTERVAL_BLOCKS": "10",
           "MAX_WSV_MEMORY_BYTES": "Bytes(8 * 1024 * 1024 * 1024)",
-          "CONSENSUS_EVIDENCE_PENDING_PEER_KEYS_MAX_BYTES": "4 * 31 * iroha_data_model::sumeragi_lanes::MAX_LANE_CUSTODY_SIGNERS * CONSENSUS_EVIDENCE_PENDING_PEER_KEY_BYTES"
+          "CONSENSUS_EVIDENCE_PENDING_MAX_BYTES": "{ let bls = CONSENSUS_EVIDENCE_PENDING_PLAN_BYTES + EVIDENCE_RECORDS * iroha_data_model::sumeragi_lanes::MAX_LANE_CUSTODY_SIGNERS * CONSENSUS_EVIDENCE_PENDING_BLS_KEY_BYTES; let ml_dsa = EVIDENCE_RECORDS * iroha_model_base::topology::MAX_VALIDATORS_PER_HEIGHT * (core::mem::size_of::<ConsensusPenaltyPendingEntry>() + CONSENSUS_EVIDENCE_PENDING_ML_DSA_KEY_BYTES); if bls > ml_dsa { bls } else { ml_dsa } }"
         }
       },
       {
@@ -22375,15 +22402,17 @@
         ]
       },
       {
-        "reason": "The global threshold beacon: the threshold derived from the partial slots, the heights one install-range signing call covers and the byte and session ceilings of a consensus-threshold credential, with the committee provisioning evidence an operator verifies offline. They bound the beacon ceremony's own records, not a transaction, proof or block payload.",
+        "reason": "Global beacon provisioning bounds the threshold derived from partial slots, the heights per install-range signature, the JSON ceremony bundle and install instruction, and the operator's offline committee evidence. Credential custody allows space for active and pending transcripts and separately caps the session count. These limits apply to ceremony records independently of block and transaction admission.",
         "files": [
           {
             "path": "crates/iroha_core/src/beacon/ceremony.rs",
             "symbols": [
-              "GLOBAL_BEACON_INSTALL_RANGE_MAX_HEIGHTS_V1"
+              "GLOBAL_BEACON_INSTALL_RANGE_MAX_HEIGHTS_V1",
+              "MAX_GLOBAL_BEACON_CEREMONY_JSON_BYTES_V1"
             ],
             "exprs": {
-              "GLOBAL_BEACON_INSTALL_RANGE_MAX_HEIGHTS_V1": "64"
+              "GLOBAL_BEACON_INSTALL_RANGE_MAX_HEIGHTS_V1": "64",
+              "MAX_GLOBAL_BEACON_CEREMONY_JSON_BYTES_V1": "32 * 1024 * 1024 + 6 * crate::state::THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1"
             }
           },
           {
@@ -22393,7 +22422,7 @@
               "MAX_CONSENSUS_THRESHOLD_CREDENTIAL_SESSIONS_V1"
             ],
             "exprs": {
-              "MAX_CONSENSUS_THRESHOLD_CREDENTIAL_BYTES_V1": "16 * 1024 * 1024",
+              "MAX_CONSENSUS_THRESHOLD_CREDENTIAL_BYTES_V1": "2 * crate::state::THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1",
               "MAX_CONSENSUS_THRESHOLD_CREDENTIAL_SESSIONS_V1": "64"
             }
           },
@@ -24993,6 +25022,22 @@
         ]
       },
       {
+        "reason": "Local scheduling thresholds for comparing a transfer sequence against its canonical frame. The serial path uses the same typed entry writers. The shared worker slot grants no additional decode capacity or change in admissible inputs.",
+        "files": [
+          {
+            "path": "crates/iroha_data_model/src/block/prepared_signatures/payload_comparison.rs",
+            "symbols": [
+              "MIN_BYTES",
+              "MIN_ENTRIES"
+            ],
+            "exprs": {
+              "MIN_BYTES": "128 * 1024",
+              "MIN_ENTRIES": "256"
+            }
+          }
+        ]
+      },
+      {
         "reason": "Minimum size for overlapping two parent projections with the owning decode. Smaller inputs perform the same ordered checks serially. The threshold grants no decode or storage capacity.",
         "files": [
           {
@@ -25021,15 +25066,23 @@
         ]
       },
       {
-        "reason": "The envelope grain and two-grain dispatch point choose local scheduling. Every signed input retains its admission, time, route and signature checks. A short block still runs the same ordered executor.",
+        "reason": "The two-grain dispatch point selects local scheduling. Every signed input retains its admission, time, route and signature checks. A short block still runs the same ordered executor.",
         "path": "crates/iroha_core/src/state/output_network.rs",
         "symbols": [
-          "ADMISSION_GRAIN",
           "PARALLEL_INPUTS"
         ],
         "exprs": {
-          "ADMISSION_GRAIN": "32",
           "PARALLEL_INPUTS": "2 * ADMISSION_GRAIN"
+        }
+      },
+      {
+        "reason": "Terms of excluded limits for local admission scheduling include the minimum number of signed inputs per Rayon chunk. The dispatch threshold requires two such chunks.",
+        "path": "crates/iroha_core/src/state/output_network.rs",
+        "symbols": [
+          "ADMISSION_GRAIN"
+        ],
+        "exprs": {
+          "ADMISSION_GRAIN": "32"
         },
         "term_of": {
           "ADMISSION_GRAIN": [
@@ -29012,6 +29065,20 @@
         }
       },
       {
+        "reason": "The minimum batch size selects parallel preparation of the same external entrypoint identities. A shorter batch follows the ordered commitment validator directly. The gate, accepted input count and parent checks are unchanged.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/sumeragi/certified_chain/state_certificate/parent_service_inputs.rs",
+            "symbols": [
+              "MIN_INPUTS"
+            ],
+            "exprs": {
+              "MIN_INPUTS": "128"
+            }
+          }
+        ]
+      },
+      {
         "reason": "The native proof reader prepays the typed schedule graphs retained across decoder stages. Three slots are the committed schedule shape. The per-committee allowance uses the existing validator, key and proof bounds. Live capacities are checked at each stage exit and the original graph pool, outer counters and intrinsic decoders remain in force.",
         "files": [
           {
@@ -29035,7 +29102,7 @@
         ]
       },
       {
-        "reason": "The native query authority bound uses the original committee constructor's BTree, credential Arc, compact and core keys and pairing backing for up to 31 validators. The existing finality request pool prepays two authorities and a separate inventory for the signed-genesis epoch, target and gap outcomes and both three-slot prefix schedules. Actual epoch vector and PoP capacities must fit the authority bound after native validation. The 48-byte constant is the fixed canonical BLS-normal compressed public-key width. maximum_query_committee_layout_matches_original_constructor_and_inherited_refusal compares this derived layout with the genuine original constructor and refuses one byte short in its inherited counter.",
+        "reason": "The native query authority reserves the larger of the 31-member ML-DSA and BLS layouts, including pairing storage for BLS. Both layouts count the committee map, credential allocations and retained keys. The existing finality request pool prepays two authorities and a separate inventory for the signed-genesis epoch, target and gap outcomes and both three-slot prefix schedules. Actual epoch vector and PoP capacities must fit the authority bound after native validation. The BLS key encoding is fixed at 48 bytes. maximum_query_committee_layout_matches_original_constructor_and_inherited_refusal compares this derived layout with the genuine original constructor and refuses one byte short in its inherited counter.",
         "files": [
           {
             "path": "crates/iroha_core/src/sumeragi/crypto.rs",
@@ -29623,6 +29690,203 @@
         "exprs": {
           "PRICED_RESPONSE_MAX_BYTES_V1": "4 * 1024 * 1024 + 1024"
         }
+      },
+      {
+        "reason": "Each PQ beacon slot has separate canonical frames for the public freeze table and its reconstruction rows. Successive native control witnesses bind the freeze marker and the derived draw. Verification checks the external evidence independently of transaction, block and proof payload budgets.",
+        "path": "crates/iroha_data_model/src/sumeragi_finality/pq_beacon.rs",
+        "symbols": [
+          "MAX_FREEZE_BYTES",
+          "MAX_OPENING_BYTES"
+        ],
+        "exprs": {
+          "MAX_FREEZE_BYTES": "6 * 1024 * 1024",
+          "MAX_OPENING_BYTES": "512 * 1024"
+        }
+      },
+      {
+        "reason": "The Taira monetary migration certificate carries the independently reproduced plan and four signatures between validators. Its encoding limit applies only to that certificate.",
+        "path": "crates/iroha_data_model/src/sumeragi_finality/taira_history/migration.rs",
+        "symbols": [
+          "MAX_CERTIFICATE"
+        ],
+        "exprs": {
+          "MAX_CERTIFICATE": "8192"
+        }
+      },
+      {
+        "reason": "The operator-authenticated transparent settlement benchmark on an instrumented daemon accepts a bounded JSON selector of exact balance buckets. These caps apply to a diagnostic read outside transaction submission and private proof verification.",
+        "path": "crates/iroha_torii/src/private_settlement_transparent.rs",
+        "symbols": [
+          "MAX_BUCKETS",
+          "MAX_BYTES"
+        ],
+        "exprs": {
+          "MAX_BUCKETS": "2 * 16 + 1",
+          "MAX_BYTES": "8192"
+        }
+      },
+      {
+        "reason": "The KAGEMUSHA redemption ledger decodes one outstanding balance, positive-bucket count or payment attribution from a bounded State row. This limit concerns that internal record alone.",
+        "path": "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs",
+        "symbols": [
+          "MAX_ROW"
+        ],
+        "exprs": {
+          "MAX_ROW": "2048"
+        }
+      },
+      {
+        "reason": "The two keyed State changes use a bounded JSON recipe from authenticated genesis. The runtime reads this founding parameter separately from later transactions and proofs.",
+        "path": "crates/iroha_core/src/runtime/keyed_state/genesis.rs",
+        "symbols": [
+          "MAX_BYTES"
+        ],
+        "exprs": {
+          "MAX_BYTES": "1_024"
+        }
+      },
+      {
+        "reason": "Local replay receipt retention limits explicit session subscriptions and automatic selections separately. The automatic scan also caps visits to touched rows and marks the selection incomplete when truncated. These limits affect proof export after execution only.",
+        "path": "crates/iroha_core/src/state/keyed_state/game_session_retention.rs",
+        "symbols": [
+          "MAX_SESSIONS",
+          "MAX_VISITS"
+        ],
+        "exprs": {
+          "MAX_SESSIONS": "64",
+          "MAX_VISITS": "1024"
+        }
+      },
+      {
+        "reason": "PQ beacon participants bound each recipient registration and dealer delivery. Create-only storage separately bounds the sent record and the vault holding the encrypted rows. These ceremony records are exchanged and retained outside transaction and block payloads.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/sumeragi/pq_beacon/ceremony.rs",
+            "symbols": [
+              "MAX_RECIPIENT_BYTES",
+              "MAX_DELIVERY_BYTES"
+            ],
+            "exprs": {
+              "MAX_RECIPIENT_BYTES": "8 * 1024",
+              "MAX_DELIVERY_BYTES": "64 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/pq_beacon/ceremony/storage.rs",
+            "symbols": [
+              "MAX_SENT_BYTES",
+              "MAX_VAULT_BYTES"
+            ],
+            "exprs": {
+              "MAX_SENT_BYTES": "MAX_DELIVERY_BYTES + 8192",
+              "MAX_VAULT_BYTES": "MAX_SENT_BYTES + MAX_VALIDATORS * (transport::ENVELOPE_BYTES + 32)"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Only the authenticated PQ beacon topic uses these packet and outer network frame ceilings. The packet carries a contiguous chunk of one ceremony object. FREEZE marks the first packet kind still requested after the freeze height. CHUNK fixes the fragment width. Block propagation and transaction gossip have separate message types.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/lib.rs",
+            "symbols": [
+              "PQ_BEACON_MAX_FRAME"
+            ],
+            "exprs": {
+              "PQ_BEACON_MAX_FRAME": "sumeragi::pq_beacon::live::MAX_PACKET_BYTES + 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/pq_beacon/live.rs",
+            "symbols": [
+              "MAX_PACKET_BYTES"
+            ],
+            "exprs": {
+              "MAX_PACKET_BYTES": "64 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/pq_beacon/live/wire.rs",
+            "symbols": [
+              "FREEZE",
+              "CHUNK"
+            ],
+            "exprs": {
+              "FREEZE": "5",
+              "CHUNK": "48 * 1024"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Committee geometry bounds the coefficient count of one PQ beacon dealer-to-recipient row. This record belongs to beacon provisioning outside block and transaction transport.",
+        "path": "crates/iroha_core/src/sumeragi/pq_beacon/transport.rs",
+        "symbols": [
+          "MAX_COEFFICIENTS"
+        ],
+        "exprs": {
+          "MAX_COEFFICIENTS": "(MAX_VALIDATORS - 1) / 3 + 1"
+        }
+      },
+      {
+        "reason": "Terms of excluded limits for PQ beacon delivery determine the vault space per recipient. A padded row uses fixed-width coefficients. A nonce, that row and a tag form the authenticated body. The capsule and body size the stored envelope.",
+        "path": "crates/iroha_core/src/sumeragi/pq_beacon/transport.rs",
+        "symbols": [
+          "COEFFICIENT_BYTES",
+          "ROW_BYTES",
+          "NONCE_BYTES",
+          "BODY_BYTES",
+          "ENVELOPE_BYTES"
+        ],
+        "exprs": {
+          "COEFFICIENT_BYTES": "48",
+          "ROW_BYTES": "2 + MAX_COEFFICIENTS * COEFFICIENT_BYTES",
+          "NONCE_BYTES": "12",
+          "BODY_BYTES": "NONCE_BYTES + ROW_BYTES + 16",
+          "ENVELOPE_BYTES": "KEM.ciphertext_len() + BODY_BYTES"
+        },
+        "term_of": {
+          "COEFFICIENT_BYTES": [
+            "crates/iroha_core/src/sumeragi/pq_beacon/transport.rs: ROW_BYTES"
+          ],
+          "ROW_BYTES": [
+            "crates/iroha_core/src/sumeragi/pq_beacon/transport.rs: BODY_BYTES"
+          ],
+          "NONCE_BYTES": [
+            "crates/iroha_core/src/sumeragi/pq_beacon/transport.rs: BODY_BYTES"
+          ],
+          "BODY_BYTES": [
+            "crates/iroha_core/src/sumeragi/pq_beacon/transport.rs: ENVELOPE_BYTES"
+          ],
+          "ENVELOPE_BYTES": [
+            "crates/iroha_core/src/sumeragi/pq_beacon/ceremony/storage.rs: MAX_VAULT_BYTES"
+          ]
+        }
+      },
+      {
+        "reason": "The phone-control input holds one plus sign and at most fifteen digits in local memory cleared on drop. The input has no ledger encoding.",
+        "path": "crates/iroha_crypto/src/ram_lfe/phone_control.rs",
+        "symbols": [
+          "MAX_BYTES"
+        ],
+        "exprs": {
+          "MAX_BYTES": "PHONE_CONTROL_V1_NUMBER_BYTES"
+        }
+      },
+      {
+        "reason": "Terms of excluded limits for phone control describe the cleared local buffer. Its width supplies the maximum E.164 input length.",
+        "path": "crates/iroha_crypto/src/ram_lfe/phone_control.rs",
+        "symbols": [
+          "PHONE_CONTROL_V1_NUMBER_BYTES"
+        ],
+        "exprs": {
+          "PHONE_CONTROL_V1_NUMBER_BYTES": "16"
+        },
+        "term_of": {
+          "PHONE_CONTROL_V1_NUMBER_BYTES": [
+            "crates/iroha_crypto/src/ram_lfe/phone_control.rs: MAX_BYTES"
+          ]
+        }
       }
     ],
     "literals": {
@@ -29649,6 +29913,17 @@
               "sites": {
                 "tail_len > SLOT_BYTES / 8": 1,
                 "bytes.len() >= 512 * 1024": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The available worker count selects whether a fully gated proposal prepares identities in parallel. Both paths perform ordered validation on the original inputs.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/certified_chain/state_certificate/parent_service_inputs.rs",
+              "sites": {
+                "pool.current_num_threads() < 2": 1
               }
             }
           ]
@@ -30236,6 +30511,21 @@
               "sites": {
                 "pin.generation < 2": 1,
                 "pin.start_height < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/runtime/keyed_state/genesis.rs",
+              "sites": {
+                "heights[0] < 3": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/state/keyed_state/game_session_retention.rs",
+              "sites": {
+                "height < 2": 1,
+                "cut.tip.height() < 2": 1,
+                "tip.height() >= 2": 1,
+                "tip.height() < 2": 1
               }
             }
           ]
@@ -31681,7 +31971,7 @@
           ]
         },
         {
-          "reason": "Committee and epoch geometry of the first release (specs/sumeragi.md, section 1): a voting committee has 3f + 1 members with f from 1 to 10, so at least 4 and at most 31, and an epoch has at least three blocks. They are the structure of the protocol, fixed with it. The wire ceiling of a signer set is the listed transport.max_committee_size (1,024), far above them. The fault bound f is written `(n - 1) / 3` where a readiness quorum of n - f is counted. The native cadence of a SoraFS authority term grid applies the same three-block epoch minimum.",
+          "reason": "Under specs/sumeragi.md section 1, a voting committee has 3f + 1 members with f from 1 to 10, so at least 4 and at most 31, and an epoch has at least three blocks. The wire ceiling of a signer set is the listed transport.max_committee_size (1,024), far above them. The fault bound f is written `(n - 1) / 3` where a readiness quorum of n - f is counted. The native cadence of a SoraFS authority term grid applies the same three-block epoch minimum. The installation estimate and roster check use the same committee range. A beacon row carries f + 1 coefficients and identifies a zero-based seat. The first PQ beacon epoch needs four heights to freeze after genesis. The upgrade rehearsal reports insufficient support beyond f missing members.",
           "files": [
             {
               "path": "crates/iroha_core/src/beacon/ceremony.rs",
@@ -31705,7 +31995,8 @@
               "path": "crates/iroha_data_model/src/sumeragi/epoch.rs",
               "sites": {
                 "length < 3": 1,
-                "(4..=MAX_VALIDATORS).contains(&n)": 1
+                "(4..=MAX_VALIDATORS).contains(&n)": 1,
+                "length < 4": 1
               }
             },
             {
@@ -31725,12 +32016,6 @@
               "path": "crates/iroha_data_model/src/sumeragi/epoch/generation.rs",
               "sites": {
                 "(4..=MAX_VALIDATORS).contains(&n)": 1
-              }
-            },
-            {
-              "path": "crates/iroha_data_model/src/sumeragi_finality/test_fixtures.rs",
-              "sites": {
-                "(4..=31).contains(&committee_seats)": 1
               }
             },
             {
@@ -31767,6 +32052,26 @@
               "path": "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs",
               "sites": {
                 "(4..=31).contains(&count)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/state.rs",
+              "sites": {
+                "(4..=iroha_data_model::sumeragi::epoch::MAX_VALIDATORS).contains(&n)": 1,
+                "(4..=iroha_data_model::sumeragi::epoch::MAX_VALIDATORS).contains(&ordered_roster.len())": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/epoch_election/upgrade_rehearsal.rs",
+              "sites": {
+                "missing.len() > (committee.len() - 1) / 3": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/pq_beacon/transport.rs",
+              "sites": {
+                "(2..=MAX_COEFFICIENTS).contains(&count)": 1,
+                "usize::from(seat) <= 3 * (count - 1)": 1
               }
             }
           ]
@@ -33337,6 +33642,19 @@
           ]
         },
         {
+          "reason": "After two service windows, a rotating leader can adopt one doubling supported by every recent batch, two consecutive affordable services and measured headroom. These tests only size optional local proposals.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/executor/proposal_sizing.rs",
+              "sites": {
+                "count >= 2 * HISTORY": 1,
+                "self.samples[(self.next + HISTORY - 2) % HISTORY].1 < budget": 1,
+                "t < budget - budget / 4": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "Local sizing restricts a fitted increase after two misses inside that projection when all eight batches used at least three quarters of the hint. A size corroborated across turns is limited by two current service rates and twice the local cap. Neither rule changes validation or committed limits.",
           "files": [
             {
@@ -33552,7 +33870,7 @@
           "reason": "The native payment client caps the local genesis pins file at one MiB before Norito JSON decoding. This input configures local trust and carries no ZK proof or witness.",
           "files": [
             {
-              "path": "crates/iroha/src/client/native_payment/session.rs",
+              "path": "crates/iroha_payment/src/client/native_payment/session.rs",
               "sites": {
                 "bytes.len() > 1024 * 1024": 1
               }
@@ -33569,7 +33887,7 @@
               }
             },
             {
-              "path": "crates/iroha/src/client/native_payment/session.rs",
+              "path": "crates/iroha_payment/src/client/native_payment/session.rs",
               "sites": {
                 "retained_decisions.get() < 3": 1
               }
@@ -34167,31 +34485,57 @@
           ]
         },
         {
-          "reason": "The PQ verifier seeds its prefix at genesis. A retained quorum witness, signing intent, key transition or archive delivery requires a successor at height two or later. These comparisons select history and bound no work.",
+          "reason": "The PQ verifier seeds its prefix at genesis. A retained quorum witness, signing intent, key transition or archive delivery requires a successor at height two or later. These comparisons select history and bound no work. The Taira archive starts after genesis and ends at the pinned last archived height. Migration checkpoints, publisher assignments and beacon replay likewise select post-genesis history.",
           "files": [
             {
               "path": "crates/iroha_data_model/src/sumeragi_finality/pq.rs",
               "sites": {
-                "proof.height() >= 2": 1
+                "proof.height() >= 2": 1,
+                "(2..=pins.last_archived).contains(&height)": 2
               }
             },
             {
               "path": "crates/iroha_core/src/sumeragi/finality/pq.rs",
               "sites": {
                 "vote.height < 2": 1,
-                "height >= 2": 1
+                "height >= 2": 1,
+                "height < 2": 1
               }
             },
             {
               "path": "crates/iroha_core/src/sumeragi/finality/pq/archive.rs",
               "sites": {
-                "height < 2": 4
+                "height < 2": 7
               }
             },
             {
               "path": "crates/iroha_core/src/sumeragi/finality/pq/publisher.rs",
               "sites": {
                 "height < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/sumeragi_finality/taira_history/boundary.rs",
+              "sites": {
+                "height >= 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/kura/taira_history.rs",
+              "sites": {
+                "checkpoint.height < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/pq/publisher/handoff.rs",
+              "sites": {
+                "h < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/pq_beacon/inbox.rs",
+              "sites": {
+                "target < 2": 1
               }
             }
           ]
@@ -34227,6 +34571,132 @@
                 "self.event_proof.audit_path().len() > 32": 1,
                 "self.transaction.entrypoint_proof().audit_path().len() > 32": 1,
                 "self.transaction.output_proof().audit_path().len() > 32": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A voting upgrade selects an election at E, prepares at E+1 and activates at E+2. The checks prevent overlapping orders and premature activation. They govern election timing.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/sumeragi/epoch/authorization.rs",
+              "sites": {
+                "self.epoch >= 3": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs",
+              "sites": {
+                "old.selection_epoch.saturating_add(2) > epoch": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Native genesis execution needs the actual second decision as its anchor. Push replay pairs the first two heights, then carries only verified post-genesis predecessors. The journal must be able to hold that pair. Durable carrier reads use this same minimum prefix when deriving logical work and byte totals from the independent Kura frame limit. These checks govern history reconstruction outside submission and do not grant memory credit.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/push/parked_worker.rs",
+              "sites": {
+                "target >= 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_torii/src/push.rs",
+              "sites": {
+                "target_height.min(2)": 1,
+                "height >= 2": 1,
+                "index >= 2": 1,
+                "authoritative_height >= 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/tx.rs",
+              "sites": {
+                ".max(2)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/native_journal/pages.rs",
+              "sites": {
+                "max_height < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The offline validation fee evidence verifier accepts payment counts from 1 through 1,000 per receipt and requires funded claims by a validator and two distinct nominators from one conversion. These conditions apply to the evidence sample.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/bin/validation_fee_rewards_evidence_verify/funding.rs",
+              "sites": {
+                "(1..=1000).contains(&count)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/bin/validation_fee_rewards_evidence_verify.rs",
+              "sites": {
+                "group.nominators.len() >= 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The local PQ publisher checks provisioned replica capacity and a reserved public-key list before attaching an owner directory for live transition plans. These checks do not select a validator set or alter a quorum.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/pq/publisher/handoff.rs",
+              "sites": {
+                "replicas > 31": 1,
+                "reserved.len() > 33": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The funded penalty builder checks the remaining allocation charge slots for a peer key, quantity and final vector backing before retaining one slash action. This local accounting invariant does not set a limit on evidence or transactions.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/penalties/funded_actions.rs",
+              "sites": {
+                "3 > self .charges .capacity() .saturating_sub(self.charges.as_slice().len())": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The PQ beacon inbox advances ordinary decisions until two heights before the boundary. Packet validation requires a boundary late enough to freeze after genesis. Both checks select the beacon phase.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/pq_beacon/inbox.rs",
+              "sites": {
+                "remaining > 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/pq_beacon/live/wire.rs",
+              "sites": {
+                "p.boundary < 4": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The PQ beacon transfer worker expires idle assemblies and checks recent transfer progress. Within a tick it caps messages from each peer and shares the historical read allowance across senders. These are local delivery schedules for separate beacon records.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/pq_beacon/live/wire.rs",
+              "sites": {
+                "now.saturating_duration_since(last) >= Duration::from_secs(8)": 1,
+                "now.saturating_duration_since(self.progress) < Duration::from_secs(8)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/pq_beacon/live.rs",
+              "sites": {
+                "*public_reads >= 4": 1,
+                "*count >= 12": 1,
+                "historical < 4": 1
               }
             }
           ]

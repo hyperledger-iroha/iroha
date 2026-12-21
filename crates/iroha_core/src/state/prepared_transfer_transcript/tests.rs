@@ -37,6 +37,69 @@ fn delta() -> TransferDeltaTranscript {
 }
 
 #[test]
+fn inline_sources_match_ordered_capture_for_all_block_and_child_states() {
+    let state = state();
+    let mut block = state.block(header());
+    let tx = block.transaction();
+    let hash = Hash::new(b"signed input");
+    let capture = |call, space, fragment| {
+        tx.fastpq_source_context
+            .capture_transcript(
+                Some(call),
+                call,
+                None,
+                Some(DataSpaceId::new(space)),
+                fragment,
+            )
+            .unwrap()
+    };
+    let first = Ok(capture(hash, 7, 4));
+    let earlier = Ok(capture(hash, 7, 2));
+    let other = Ok(capture(Hash::new(b"different input"), 7, 6));
+    let conflict = Ok(capture(hash, 8, 4));
+    let refused = Err(FastpqSourceCaptureError::ExecutionIdentityMismatch);
+    for observations in [
+        vec![],
+        vec![first],
+        vec![first, first],
+        vec![first, earlier],
+        vec![first, other, earlier],
+        vec![first, conflict, refused],
+        vec![first, refused, conflict],
+        vec![refused, first],
+    ] {
+        for initial in [None, Some(first), Some(conflict), Some(refused)] {
+            let mut base = FastpqSourceCaptureAccumulator::default();
+            if let Some(initial) = initial {
+                base.record(initial);
+            }
+            for seal in [false, true] {
+                let mut expected = base.clone();
+                if seal && expected.sources().is_ok() {
+                    expected.seal().unwrap();
+                }
+                let mut actual = expected.clone();
+                let mut ordered = FastpqSourceCaptureAccumulator::default();
+                let mut pending = PendingSources::default();
+                for &capture in &observations {
+                    ordered.record(capture);
+                    pending.record(capture);
+                    assert_eq!(pending.sources().as_ref(), ordered.sources());
+                }
+                if !observations.is_empty() && observations.iter().all(|capture| *capture == first)
+                {
+                    assert!(matches!(pending, PendingSources::One(_)));
+                }
+                expected.merge(ordered);
+                pending.merge_into(&mut actual);
+                assert_eq!(actual.sources(), expected.sources());
+                assert_eq!(actual.sealed_sources(), expected.sealed_sources());
+            }
+        }
+    }
+}
+
+#[test]
 fn preparation_finalizes_exact_transcript_without_staging_and_moves_its_storage() {
     let _suppression = crate::exec_witness::suppress_recording_for_current_thread();
     let state = state();

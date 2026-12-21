@@ -1,13 +1,17 @@
 """Independent boundary, fixture and loop checks for B6 resource accounting."""
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import struct
+import sys
 
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "check_parliament_ballot_resource_accounting.py"
+sys.path.insert(0, str(SCRIPT.parent))
 SPEC = importlib.util.spec_from_file_location("ballot_resource_accounting", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
@@ -34,6 +38,8 @@ def test_all_four_proof_lengths_and_actual_independent_fixtures():
     assert [case["proof_bytes"] for case in result["cases"]] == expected
     assert result["combined_input_cap"] == 425984
     assert result["cases"][1]["envelope_budget_after_fixed_crypto_fields"] == 28665
+    assert "Standalone" in result["cases_scope"]
+    assert result["production_inventory"]["wire_and_admission"]["envelope_headroom_bytes"] == 28689
 
 
 def test_exact_maximum_frame_inventory_is_not_a_production_envelope():
@@ -74,7 +80,13 @@ def test_completeness_request_fails_closed(capsys):
     data = json.loads(capsys.readouterr().out)
     assert not data["complete_certificate"]
     assert not data["profile_qualified"]
-    assert len(data["production_terms_remaining"]) == 5
+    assert data["production_terms_remaining"] == list(MODULE.OPEN_TERMS)
+    production = data["production_inventory"]
+    assert production["wire_and_admission"]["pair_max_bytes"] == 364450
+    assert production["registration_and_seal"]["context_max_bytes"] == 130995
+    assert len(production["verifier_schedule"]["cases"]) == 4
+    assert len(production["workspace"]["cases"]) == 8
+    assert not production["workspace"]["complete_workspace_certificate"]
     assert MODULE.main([]) == 0
 
 
@@ -204,9 +216,30 @@ def test_all_eight_shapes_lifetimes_and_fail_closed_source_binding(tmp_path):
         MODULE.reviewed_source_inventory(tmp_path)
 
 
-def test_provider_layout_receipt_checks_source_identity_and_target_uniqueness(tmp_path, monkeypatch):
-    import hashlib
+@pytest.mark.parametrize("name", [
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/iroha_zkp_vole/src/field.rs",
+    "crates/iroha_zkp_vole/src/field/accel.rs",
+    "crates/iroha_parliament_ballot_proof/src/lib.rs",
+])
+def test_resource_model_refuses_drift_in_each_reviewed_input(tmp_path, name):
+    reviewed = MODULE.reviewed_source_inventory(MODULE.ROOT)
+    assert name in reviewed["files"]
+    for relative in reviewed["files"]:
+        destination = tmp_path / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(MODULE.ROOT / relative, destination)
+    assert MODULE.reviewed_source_inventory(tmp_path) == reviewed
 
+    # Even an innocuous byte change requires a new source review.
+    changed = tmp_path / name
+    changed.write_bytes(changed.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="source changed"):
+        MODULE.reviewed_source_inventory(tmp_path)
+
+
+def test_provider_layout_receipt_checks_source_identity_and_target_uniqueness(tmp_path, monkeypatch):
     evidence = tmp_path / MODULE.PROVIDER_LAYOUT_RECEIPT.parent
     evidence.mkdir(parents=True)
     source = tmp_path / "provider.rs"
@@ -234,8 +267,6 @@ def test_provider_layout_receipt_checks_source_identity_and_target_uniqueness(tm
     "declared_alignment", "missing_target", "unexpected_target", "receipt",
 ])
 def test_provider_measurement_mutations_refuse_even_with_rebound_ir_hashes(tmp_path, monkeypatch, mutation):
-    import hashlib
-
     evidence = tmp_path / MODULE.PROVIDER_LAYOUT_RECEIPT.parent
     evidence.mkdir(parents=True)
     rows = []
@@ -288,3 +319,205 @@ def test_current_bindings_preserve_every_historical_numeric_case():
     assert current["standalone_symbolic_bounds"]["cases"] == historical["standalone_symbolic_bounds"]["cases"]
     assert not current["complete_certificate"]
     assert not current["profile_qualified"]
+
+
+@pytest.mark.parametrize("mode", ["portable", "accel"])
+def test_charged_peaks_and_timing_statement_ownership(mode):
+    """Compare the two observed boundaries without hiding the timing runner's Box."""
+    path = MODULE.ROOT / "docs/validation/parliament_ballot_resource_bindings_20261221/optimized/charged-peaks.json"
+    receipt = json.loads(path.read_bytes())
+    timing = json.loads((path.parent / "cold.json").read_bytes())
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == timing["charged_peaks_sha256"]
+    assert receipt["profile_qualified"] is receipt["complete_workspace_certificate"] is False
+    assert receipt["campaign_observations"] == 2 * receipt["campaign_pairs"] == 120
+    for relative, expected in receipt["worker_source_sha256"].items():
+        assert hashlib.sha256((MODULE.ROOT / relative).read_bytes()).hexdigest() == expected
+    model = MODULE.standalone_inventory(MODULE.ROOT)
+    assert model["sources"]["aggregate_sha256"] == receipt["source_sha256"]
+    schedules = {(c["row"], c["role"], c["seats"]): c["allocation"] for c in model["cases"]}
+    worker = receipt["workers"][mode]
+    if mode == "accel":
+        assert worker["timing_binary_sha256"] == timing["standalone"]["runner_sha256"]
+        assert worker["timing_records_sha256"] == timing["standalone"]["raw_sha256"]
+        assert worker["charged_binary_sha256"] == timing["charged_standalone"]["worker_sha256"]
+    assert len(worker["cases"]) == len(schedules) == 8
+    for sample in worker["cases"]:
+        row, role, seats = sample["row"], sample["role"], sample["seats"]
+        allocation = schedules.pop((row, role, seats))
+        limit = allocation["provider_specialized_requested_bytes_upper_bound"]
+        record = sample["charged_input_bytes"]
+        assert 0 < record <= allocation["canonical_exact_capacity_record_bytes_optional"]
+        peaks = sample["charged_worker_peaks"]
+        assert set(peaks) == {"valid", "late_invalid_coefficient"}
+        for peak in peaks.values():
+            assert record < peak <= record + limit
+            if row == "candidate" and role == "vote":
+                assert peak == record + limit
+        if row == "candidate":
+            assert sample["timing_calls"] == 62
+            layout = worker["statement_layout_bytes"][role]
+            assert layout == {"registration": 424, "vote": 480}[role]
+            assert sample["timing_incremental_peak"] == limit + layout
+    assert not schedules
+
+
+@pytest.mark.parametrize("mutation", ["context", "typed", "provider", "missing", "duplicate", "claim"])
+def test_cross_boundary_mismatches_refuse(monkeypatch, mutation):
+    import parliament_ballot_registration_accounting as registration
+    import parliament_ballot_workspace_accounting as workspace
+
+    if mutation in ("context", "typed"):
+        data = registration.report(MODULE.ROOT)
+        if mutation == "context":
+            data["context_max_bytes"] -= 1
+        else:
+            data["registration"]["body_context_frame_bytes"] -= 1
+        monkeypatch.setattr(registration, "report", lambda repo: data)
+    else:
+        data = workspace.report(MODULE.ROOT)
+        if mutation == "provider":
+            data["cases"][0]["with_frontend"]["provider_constructions_upper_bound"] -= 1
+        elif mutation == "missing":
+            data["cases"].pop()
+        elif mutation == "duplicate":
+            data["cases"].append(data["cases"][0])
+        else:
+            data["profile_qualified"] = True
+        monkeypatch.setattr(workspace, "report", lambda repo: data)
+    with pytest.raises(ValueError):
+        MODULE.production_inventory(MODULE.ROOT)
+
+
+@pytest.mark.parametrize("edition", ["inventory", "optimized/intermediate", "optimized"])
+def test_inventory_refresh_is_bound_to_its_sources_and_retains_timing_failures(edition):
+    """Require the current source inventory and recompute every accelerated timing verdict."""
+    import check_parliament_ballot_cold as cold
+
+    parent = MODULE.ROOT / "docs/validation/parliament_ballot_resource_bindings_20261221"
+    previous = json.loads((parent / "cold.json").read_bytes())
+    assert previous["charged_peaks_sha256"] == hashlib.sha256((parent / "charged-peaks.json").read_bytes()).hexdigest()
+    folder = parent / edition
+    current = json.loads((folder / "cold.json").read_bytes())
+    assert current["fixtures"] == previous["fixtures"]
+    assert not current["production_qualified"] and not current["independent_review"]
+    assert not current["complete_workspace_certificate"]
+    manifest = (folder / "runtime.sha256").read_bytes()
+    assert hashlib.sha256(manifest).hexdigest() == current["runtime_source_list_sha256"]
+    assert current["runtime_source_list_sha256"] != previous["runtime_source_list_sha256"]
+    assert current["charged_peaks_sha256"] == hashlib.sha256((folder / "charged-peaks.json").read_bytes()).hexdigest()
+    if edition == "optimized":
+        for line in manifest.decode().splitlines():
+            expected, relative = line.split("  ", 1)
+            assert hashlib.sha256((MODULE.ROOT / relative).read_bytes()).hexdigest() == expected
+        for relative, expected in current["tool_sha256"].items():
+            assert hashlib.sha256((MODULE.ROOT / relative).read_bytes()).hexdigest() == expected
+        encoded = (json.dumps(MODULE.report(), indent=2, sort_keys=True) + "\n").encode()
+        assert hashlib.sha256(encoded).hexdigest() == current["accounting_sha256"]
+    elif edition == "optimized/intermediate":
+        assert [run["misses"] for run in current["standalone_deploy_runs"]] == [
+            [], [["vote3", "cold_input_valid", 1, 253650875]], [],
+        ]
+    else:
+        # Bind the unmodified pre-optimization receipt, including the failed repetitions.
+        assert current["runtime_source_list_sha256"] == "112a0da77dbcca1ebc8bd0169eb61919d2e6e0b664aea144e7c400ddc8580783"
+        assert [len(r["misses"]) for r in current["standalone_deploy_runs"]] == [0, 3, 11]
+    samples = current["canonical_cold"]["observations"]
+    assert [name for name, _, _ in samples] == list(cold.FULL) * 31
+    assert all(0 < elapsed <= process for _, elapsed, process in samples)
+    for idx, key in enumerate(("cold_verification_ns", "supervised_ns"), 1):
+        assert cold.distribution([row[idx] for row in samples]) == current["canonical_cold"]["aggregate"][key]
+    below = max(row[1] for row in samples) < cold.LIMIT_NS
+    charged = current["charged_standalone"]["samples"]
+    assert len(charged) == 8
+    for sample in charged:
+        assert sample["observations"] == 31
+        assert (sample["maximum_ms"] < 250) is (sample["ge250ms"] == 0)
+        below &= sample["ge250ms"] == 0
+    deploy = current["standalone_deploy_runs"]
+    assert len(deploy) == 3 and len({item["timing_binary_sha256"] for item in deploy}) == 1
+    for item in [current["standalone"], *deploy]:
+        assert set(item["cases"]) == {"registration", "vote3", "vote500", "vote1000"}
+        misses = []
+        for name, shape in item["cases"].items():
+            for phase in ("cold_input_valid", "cold_input_late_invalid"):
+                series = shape[phase]["values_ns"]
+                assert len(series) == 31 and 0 < min(series) <= max(series) == shape[phase]["maximum_ns"]
+                misses.extend([name, phase, i, n] for i, n in enumerate(series) if n >= cold.LIMIT_NS)
+        assert sorted(misses) == sorted(item["misses"])
+        assert item["all_observed_cold_below_limit"] is (not misses)
+        below &= not misses
+    assert current["all_accelerated_calls_below_limit"] is below
+
+
+def test_optimized_deploy_repeats_the_same_proofs_including_every_previous_miss():
+    """Check all three full repeats, matching proof identities, counters and both verdicts."""
+    base = MODULE.ROOT / "docs/validation/parliament_ballot_resource_bindings_20261221"
+    before, after = [json.loads((base / name / "cold.json").read_bytes()) for name in ("inventory", "optimized")]
+    assert before["standalone_case_manifest_sha256"] == after["standalone_case_manifest_sha256"]
+    assert before["fixtures"] == after["fixtures"]
+    assert before["standalone"]["runner_sha256"] != after["standalone"]["runner_sha256"]
+    pairs = list(zip(before["standalone_deploy_runs"], after["standalone_deploy_runs"], strict=True))
+    assert len(pairs) == 3
+    matched = []
+    for index, (old, new) in enumerate(pairs):
+        assert old["timing_binary_sha256"] != new["timing_binary_sha256"]
+        assert old["source_id"] != new["source_id"]
+        assert not new["qualified"]
+        for name, phase, sample, ns in old["misses"]:
+            assert old["cases"][name][phase]["values_ns"][sample] == ns
+            elapsed = new["cases"][name][phase]["values_ns"][sample]
+            matched.append([index + 1, name, phase, sample, ns, elapsed])
+    assert len(matched) == 14
+    assert after["previous_deploy_misses_replayed"] == matched
+    intermediate = (base / "optimized/intermediate/cold.json").read_bytes()
+    assert hashlib.sha256(intermediate).hexdigest() == after["intermediate_receipt_sha256"]
+    trial = json.loads(intermediate)
+    assert trial["standalone_case_manifest_sha256"] == after["standalone_case_manifest_sha256"]
+    assert trial["fixtures"] == after["fixtures"]
+    replayed = []
+    for i, (old, new) in enumerate(zip(trial["standalone_deploy_runs"], after["standalone_deploy_runs"], strict=True)):
+        assert old["timing_binary_sha256"] != new["timing_binary_sha256"]
+        for name, phase, sample, ns in old["misses"]:
+            replayed.append([i + 1, name, phase, sample, ns, new["cases"][name][phase]["values_ns"][sample]])
+    assert len(replayed) == 1
+    assert after["intermediate_misses_replayed"] == replayed
+
+
+def test_compiled_worker_measurements_use_the_timed_builds():
+    """Tie each native observation to the mode, worker, audit and source calculations."""
+    folder = MODULE.ROOT / "docs/validation/parliament_ballot_resource_bindings_20261221/optimized"
+    timing = json.loads((folder / "cold.json").read_bytes())
+    charged = json.loads((folder / "charged-peaks.json").read_bytes())
+    tls = json.loads((folder / "worker-tls.json").read_bytes())
+    provider = json.loads((folder / "worker-provider.json").read_bytes())
+    source = MODULE.reviewed_source_inventory(MODULE.ROOT)
+    assert provider["proof_and_provider_sha256"] == source["aggregate_sha256"] == charged["source_sha256"]
+    assert provider["matched_source_files_per_build"] == len(source["files"])
+    assert not provider["actual_dispatch_verified"]
+    assert not tls["external_allocations_covered"] and not tls["complete_stack_certificate"]
+    modes = ("accel", "portable")
+    images = {f"canonical/{m}": timing["builds"][m]["build"]["worker_sha256"] for m in modes}
+    images.update({f"charged/{m}": charged["workers"][m]["charged_binary_sha256"] for m in modes})
+    assert len(set(images.values())) == 4
+    for receipt in (tls, provider):
+        assert receipt["inputs_unchanged"] and not receipt["worker_executed"]
+        assert not receipt["production_qualified"] and not receipt["profile_qualified"]
+        assert not receipt["independent_review"] and not receipt["complete_workspace_certificate"]
+        assert not receipt["complete_native_cost_certificate"]
+        assert set(receipt["workers"]) == set(images)
+        for tool, expected in receipt["tool_sha256"].items():
+            assert hashlib.sha256((SCRIPT.parent / tool).read_bytes()).hexdigest() == expected
+    for name, expected in images.items():
+        memory, path = tls["workers"][name], provider["workers"][name]
+        for key in ("binary_sha256", "build_record_sha256", "image_binding_sha256",
+                    "stack_audit_sha256", "worker_address", "worker_root"):
+            assert memory[key] == path[key]
+        assert memory["binary_sha256"] == expected
+        assert memory["initialized_bytes"] + memory["zero_fill_bytes"] == memory["template_bytes"]
+        canonical = name.startswith("canonical/")
+        assert memory["template_bytes"] == (6488 if canonical else 96)
+        assert memory["descriptor_bytes_separate"] == (336 if canonical else 168)
+        vote = path["ordinary_case_ceilings"]["candidate/vote"]
+        assert vote["indirect_encrypt_calls"] == 356584
+        assert vote["drop_byte_stores"] == 19133 * 960
+        assert vote["aese"] == (14 * 2750672 if name.endswith("/accel") else 0)

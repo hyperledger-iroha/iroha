@@ -159,6 +159,17 @@ fn taira_migration_rejects_early_source_and_archive_only_recovery() {
         Err(MigrationError::Source)
     );
     assert!(
+        TairaMigrationPlanV1::prepare_handoff(
+            &history,
+            &proof(2),
+            &proof(3),
+            &proof(3),
+            evidence(),
+        )
+        .is_err()
+    );
+    assert_eq!(history.tip().0, 1);
+    assert!(
         TairaMigrationCertificateV1::verify_handoff(
             &[],
             &history,

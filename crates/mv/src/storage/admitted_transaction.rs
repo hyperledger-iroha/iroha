@@ -73,6 +73,9 @@ where
     /// before returning. Empty ordered touch storage allocates nothing. Applying
     /// the transaction keeps its edits in this block; dropping it restores both
     /// original parent roots and preserves the parent's previous dirty state.
+    /// Both checkpoints advance their prepaid generations here. Only the
+    /// rollback cuts, touch set and cleanup guard wait for the first attempted edit.
+    #[inline]
     pub fn try_transaction_admitted(
         &mut self,
     ) -> Result<Transaction<'_, K, V, Prepaid<P>>, AdmittedStorageError> {
@@ -85,14 +88,14 @@ where
             .expect("original admitted block pool");
         self.failed = true;
         let OriginalWriters { revert, blocks } = self.writers.as_mut();
-        let blocks = match blocks.checkpoint() {
+        let blocks = match blocks.deferred_checkpoint() {
             Ok(blocks) => blocks,
             Err(error) => {
                 self.failed = false;
                 return Err(AdmittedStorageError::Planning(error));
             }
         };
-        let revert = match revert.checkpoint() {
+        let revert = match revert.deferred_checkpoint() {
             Ok(revert) => revert,
             Err(error) => {
                 drop(blocks);
@@ -110,10 +113,7 @@ where
             dirty,
             failed: false,
             allocation: Some(allocation),
-            changes: TransactionChanges::Admitted(
-                SortedTouches::new(),
-                ParentFailure::new(&mut self.failed),
-            ),
+            changes: TransactionChanges::Unopened(Some(&mut self.failed)),
         })
     }
 }
@@ -327,7 +327,7 @@ where
     ) -> impl DoubleEndedIterator<Item = TouchedEntry<'_, K, V>> + ExactSizeIterator {
         self.assert_admitted_operable();
         let current = self.blocks.as_ref().expect("original current checkpoint");
-        self.changes.admitted().iter().map(move |key| TouchedEntry {
+        self.changes.admitted_iter().map(move |key| TouchedEntry {
             key,
             before: current.get_before(key),
             after: current.get(key),
@@ -357,8 +357,34 @@ where
     /// Release transaction-local touch keys while both rollback guards are still
     /// armed. Only after both checkpoint applies and their cleanup succeed does
     /// the original parent become usable. This publishes no storage generation.
+    #[inline]
     pub fn apply(mut self) {
         self.assert_admitted_operable();
+        if let TransactionChanges::Unopened(parent) = &mut self.changes {
+            // Both original cursors passed their checks above. Each attempted
+            // edit arms the owning variant first, even on admission refusal.
+            // With no such loan neither checkpoint can own a displaced buffer,
+            // and the parent's dirty bit still equals the child's. As for
+            // edited children, keep the pair poisoned through count overflow.
+            let failed = parent.take().expect("original admitted parent");
+            *failed = true;
+            self.blocks
+                .take()
+                .expect("original current checkpoint")
+                .apply_reserved();
+            self.revert
+                .take()
+                .expect("original undo checkpoint")
+                .apply_reserved();
+            super::advance_unopened(failed, self.parent_applied_transactions);
+            *failed = false;
+            return;
+        }
+        self.apply_edited_admitted();
+    }
+
+    #[inline(never)]
+    fn apply_edited_admitted(mut self) {
         self.arm();
         drop(core::mem::replace(
             self.changes.admitted_mut(),

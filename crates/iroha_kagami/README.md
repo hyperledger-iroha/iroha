@@ -452,15 +452,14 @@ into the output directory.
 
 ## Iroha 3 Profiles
 
-- Run `cargo xtask kagami-profiles --xor-allocations-dir <ALLOCATIONS_DIR>` to emit operator-owned bundles for
-  `iroha3-dev` and `iroha3-nexus` under
-  `defaults/kagami/<profile>/`
-- Each generated bundle includes:
-  - `genesis.json`
-  - `verify.txt`
-  - `config.toml`
-  - `docker-compose.yml`
-  - `README.md`
+- Run `cargo xtask kagami-profiles --profile iroha3-dev --xor-allocations-dir <DIR> --genesis-creation-time-ms <MILLISECONDS> --out <PRIVATE_OUTPUT_DIR>`
+  with a nonzero creation time and an output directory outside the checkout.
+  For `iroha3-nexus`, change the profile and add
+  `--nexus-xor-asset-definition-id <BASE58>`. Supply a matching
+  `<profile>.json` in the allocations directory.
+- Each profile directory contains `genesis.json`, `genesis.signed.nrt`,
+  `genesis.public_key`, `genesis.expected_hash`, the `peerN.toml` validator
+  configs, `verify.txt`, `docker-compose.yml` and `README.md`.
 - Checked-in `genesis.template.json` files deliberately omit their consensus
   fingerprint and NPoS XOR pin and cannot be validated, signed, or used by a
   node. Materialize one explicitly with `kagami genesis materialize

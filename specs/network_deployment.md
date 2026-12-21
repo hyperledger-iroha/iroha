@@ -74,9 +74,8 @@ Approved decision (2026-10-26):
 |---|---|
 | Run a local network | [`kagami localnet up`](../README.md#run-a-local-network) retains the ledger. `scripts/deploy_localnet.sh --release --smoke-transfer` creates a disposable network. |
 | Prepare Docker Compose | [`bash scripts/check_docker_compose.sh --prepare DIR IMAGE`](../README.md#run-a-local-network) generates a private project from a local image. |
-| Build the complete Taira release | [`python3 scripts/taira_release.py prepare`](../docs/source/taira_release.md) captures all nine executables. Regression checks and guest rehearsals are separate diagnostics. |
-| Update a compatible Taira ledger | [`python3 scripts/taira_update.py`](../docs/source/taira_release.md#updating-an-initialized-testnet) accepts `--plan-only` for offline review or `--deploy` to stage, verify and install. |
-| Perform the [current Taira cutover](../status.md#deployment-state) | Follow the [signed public reset](../configs/soranexus/taira/README.md#public-reset) for fresh genesis. Select `full_inrou` to include guest workloads. |
+| Build and deploy Taira | [`make deploy-taira`](../docs/source/taira_release.md#deploy-taira) discovers the installation and deploys all nine programs. It preserves compatible history and generates signed genesis on vacant seats or confirmed incompatibility. The old signed history stays archived for BPNG recovery. |
+| Prepare only or inspect an update | [`scripts/taira_release.py prepare`](../docs/source/taira_release.md#local-taira-release-preparation) captures the binaries. [`scripts/taira_update.py`](../docs/source/taira_release.md#updating-an-initialized-testnet) supports separate planning, staging and recovery. |
 
 ### Proposed deployment engine
 

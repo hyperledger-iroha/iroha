@@ -29,6 +29,11 @@ and it refuses when the configured sumeragi-records directory or
 sumeragi-installation.log exists. The launcher refuses to start while a token
 sits beside existing history, and removes the token durably before it execs the
 daemon, so no restart repeats the assertion and no lost record store renews it.
+
+After restoring a record store, run --arm-storage-restored as root on the
+stopped validator before any restart. The launcher requests native quarantine
+while the marker remains in the live store. The daemon moves both together
+before signing. Never arm a fresh key on a restored node.
 """
 import argparse
 import ast
@@ -60,21 +65,54 @@ def armed_first_boot():
         raise RuntimeError("untrusted Taira validator state root")
     if not stat.S_ISREG(token.st_mode) or token.st_uid != os.geteuid() or token.st_mode & 0o7777 != 0o600 or token.st_nlink != 1 or token.st_size != 0:
         raise RuntimeError("untrusted Taira first-boot token")
-    for history in sumeragi_history:
+    for history in (*sumeragi_history, state_root + "/storage-sumeragi-bodies"):
         try:
             os.lstat(history)
         except FileNotFoundError:
             continue
         raise RuntimeError("Taira first boot refused: Sumeragi safety history already exists")
+    with os.scandir(state_root) as entries:
+        if any(entry.name.startswith("sumeragi-records.quarantined-") for entry in entries):
+            raise RuntimeError("Taira first boot refused: Sumeragi safety history already exists")
     return (token.st_dev, token.st_ino)
+
+def storage_restore_intent():
+    # The daemon atomically moves this marker with the entire record store.
+    # Never unlink it here: a crash before quarantine must retry on restart.
+    try:
+        os.lstat(first_boot_staging)
+    except FileNotFoundError:
+        pass
+    else:
+        raise RuntimeError("Taira first-boot token publication is incomplete")
+    try:
+        records = os.lstat(sumeragi_history[0])
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(records.st_mode) or records.st_uid != os.geteuid() or records.st_mode & 0o022:
+        raise RuntimeError("untrusted Taira Sumeragi records directory")
+    try:
+        marker = os.lstat(restore_marker)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(marker.st_mode) or marker.st_uid != os.geteuid() or marker.st_mode & 0o7777 != 0o600 or marker.st_nlink != 1 or marker.st_size != 0:
+        raise RuntimeError("untrusted Taira storage-restored marker")
+    return (records.st_dev, records.st_ino, marker.st_dev, marker.st_ino, marker.st_ctime_ns)
 
 def sync_state_root():
     root_fd = os.open(state_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0))
-    try: os.fsync(root_fd)
+    try:
+        root = os.fstat(root_fd)
+        if root.st_uid != os.geteuid() or root.st_mode & 0o022:
+            raise RuntimeError("untrusted Taira validator state root")
+        os.fsync(root_fd)
     finally: os.close(root_fd)
 
-# Refuse an unusable first boot before any signer copy exists.
+# A preceding daemon may have renamed the store but failed its parent sync.
+# Finish that sync before treating an absent marker as a normal start.
+sync_state_root()
 first_boot = armed_first_boot()
+restore = storage_restore_intent()
 first_boot_consumed = False
 
 def stage_signer(source_path, target_fd, expected_size, label):
@@ -156,15 +194,19 @@ try:
     if global_beacon_credential is not None:
         stage_signer(global_beacon_credential, 200, None, "global-beacon credential")
     launch_argv = cmd
+    if armed_first_boot() != first_boot:
+        raise RuntimeError("Taira first-boot token changed while staging")
+    if storage_restore_intent() != restore:
+        raise RuntimeError("Taira storage-restored marker changed while staging")
     if first_boot is not None:
-        if armed_first_boot() != first_boot:
-            raise RuntimeError("Taira first-boot token changed while staging")
         # Consume the token durably before the daemon exists: no later start,
         # even one that finds no safety history, repeats the assertion.
         os.unlink(first_boot_token)
         first_boot_consumed = True
         sync_state_root()
         launch_argv = cmd + ['--sumeragi-assert-fresh-key']
+    elif restore is not None:
+        launch_argv = cmd + ['--sumeragi-storage-restored']
     os.execv(cmd[0], launch_argv)
 finally:
     # Successful foreground exec never returns. Failed staging/exec must not
@@ -194,6 +236,8 @@ ROLES = tuple(f"taira-validator-{index}" for index in range(1, 5))
 CONFIG_FILES = ("config.toml", "beacon.toml")
 STATE_ROOT_PARENT = "/var/lib/taira"
 FIRST_BOOT_TOKEN = "sumeragi-first-boot"
+FIRST_BOOT_STAGING = ".sumeragi-first-boot.next"
+RESTORE_MARKER = "sumeragi-storage-restored"
 # `[sumeragi] records_dir` and `installation_log` of the native Taira validator
 # config (`iroha taira public-reset materialize-validator-config`), inside the
 # validator state root.
@@ -422,8 +466,10 @@ def launcher(role, runtime_key, global_beacon_credential=None, *,
         raise ValueError("config file must be config.toml or beacon.toml")
     runtime_key = checked_path(runtime_key, "signer input")
     state_root, first_boot_token, sumeragi_history = first_boot_paths(role, state_root)
+    first_boot_staging = state_root + "/" + FIRST_BOOT_STAGING
+    restore_marker = sumeragi_history[0] + "/" + RESTORE_MARKER
     paths = (runtime_key, runtime_key + ".fd198",
-             first_boot_token, *sumeragi_history)
+             first_boot_token, first_boot_staging, restore_marker, *sumeragi_history)
     if global_beacon_credential is not None:
         global_beacon_credential = checked_path(global_beacon_credential, "signer input")
         paths += (global_beacon_credential, global_beacon_credential + ".fd200")
@@ -437,6 +483,7 @@ def launcher(role, runtime_key, global_beacon_credential=None, *,
             + f"runtime_key = {runtime_key!r}\n"
             + f"global_beacon_credential = {global_beacon_credential!r}\n"
             + f"state_root = {state_root!r}\nfirst_boot_token = {first_boot_token!r}\n"
+            + f"first_boot_staging = {first_boot_staging!r}\nrestore_marker = {restore_marker!r}\n"
             + f"sumeragi_history = {sumeragi_history!r}\n"
             + f"cmd = {cmd!r}\n" + CUSTODY)
 
@@ -461,6 +508,53 @@ def render(role, runtime_key, global_beacon_credential=None, *, config_file="con
             "\n[Install]\nWantedBy=multi-user.target\n")
 
 
+def _publish_marker(directory, name, label):
+    """Publish an empty, exclusive owner-only marker in a pinned directory."""
+    try:
+        descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                             0o600, dir_fd=directory)
+    except FileExistsError:
+        raise RuntimeError(label + " already exists") from None
+    try:
+        os.fchmod(descriptor, 0o600)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.fsync(directory)
+
+
+def arm_storage_restored(role, *, state_root=None):
+    """Request native quarantine for the stopped validator's existing record store."""
+    root, _, history = first_boot_paths(role, state_root)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    parent = os.open(root, flags)
+    try:
+        owner = os.fstat(parent)
+        if owner.st_uid != os.geteuid() or owner.st_mode & 0o022:
+            raise RuntimeError("untrusted Taira validator state root")
+        for name in (FIRST_BOOT_TOKEN, FIRST_BOOT_STAGING):
+            try:
+                os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            raise RuntimeError("Taira storage restoration conflicts with a first-boot token")
+        records = os.open(SUMERAGI_HISTORY[0], flags, dir_fd=parent)
+        try:
+            store = os.fstat(records)
+            if store.st_uid != os.geteuid() or store.st_mode & 0o022:
+                raise RuntimeError("untrusted Taira Sumeragi records directory")
+            _publish_marker(records, RESTORE_MARKER, "storage-restored marker")
+            os.fsync(parent)
+            if (not os.path.samestat(owner, os.lstat(root))
+                    or not os.path.samestat(store, os.lstat(history[0]))):
+                raise RuntimeError("Taira records directory changed while arming")
+        finally:
+            os.close(records)
+    finally:
+        os.close(parent)
+    return history[0] + "/" + RESTORE_MARKER
+
+
 def arm_first_boot(role, *, state_root=None):
     """Create the one-shot token that makes the unit's next start assert the fresh key.
 
@@ -473,24 +567,20 @@ def arm_first_boot(role, *, state_root=None):
     info = os.lstat(root)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
         raise RuntimeError("validator state root must be a directory of this user that nobody else can write")
-    for path in history:
+    for path in (*history, root + "/storage-sumeragi-bodies", root + "/" + FIRST_BOOT_STAGING):
         try:
             os.lstat(path)
         except FileNotFoundError:
             continue
         raise RuntimeError("Sumeragi safety history already exists at " + path + "; this is not a first boot")
-    try:
-        descriptor = os.open(token, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-    except FileExistsError:
-        raise RuntimeError("first-boot token " + token + " already exists") from None
-    try:
-        os.fchmod(descriptor, 0o600)
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
     directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
-        os.fsync(directory)
+        if not os.path.samestat(info, os.fstat(directory)):
+            raise RuntimeError("validator state root changed while arming")
+        with os.scandir(directory) as entries:
+            if any(entry.name.startswith("sumeragi-records.quarantined-") for entry in entries):
+                raise RuntimeError("Sumeragi safety history already exists in quarantine")
+        _publish_marker(directory, FIRST_BOOT_TOKEN, "first-boot token " + token)
     finally:
         os.close(directory)
     return token
@@ -499,7 +589,9 @@ def arm_first_boot(role, *, state_root=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--role", choices=ROLES, required=True)
-    parser.add_argument("--arm-first-boot", action="store_true", help="Render nothing; as root on the stopped validator host, before the first start of its fresh state root, create the one-shot token that makes the next start pass --sumeragi-assert-fresh-key; refuses when Sumeragi safety history or a token exists")
+    arming = parser.add_mutually_exclusive_group()
+    arming.add_argument("--arm-first-boot", action="store_true", help="On a stopped validator before its first start, create the token for --sumeragi-assert-fresh-key. Refuse any existing safety history or token.")
+    arming.add_argument("--arm-storage-restored", action="store_true", help="On a stopped validator, mark restored records for native quarantine before signing. Requires an existing record store and no first-boot token.")
     parser.add_argument("--runtime-key", help="Required to render. Actual retained owner-0600, single-link, 71-byte signer path on the approved guest; never read here")
     parser.add_argument("--global-beacon-credential", help="Retained owner-0600, single-link native beacon credential on the approved guest; consumed launch copy at FD 200; omit only for initial key setup; never read here")
     parser.add_argument("--config-file", choices=CONFIG_FILES, help="Exact retained initial config (config.toml, the default) or authenticated beacon provider transition")
@@ -510,15 +602,19 @@ def main():
     rendering = {"--runtime-key": args.runtime_key,
                  "--global-beacon-credential": args.global_beacon_credential,
                  "--config-file": args.config_file, "--output": args.output}
-    if args.arm_first_boot:
+    if args.arm_first_boot or args.arm_storage_restored:
+        option, arm, operation = (
+            ("--arm-first-boot", arm_first_boot, "first boot") if args.arm_first_boot
+            else ("--arm-storage-restored", arm_storage_restored, "storage restoration")
+        )
         given = [flag for flag, value in rendering.items() if value is not None]
         given += [flag for flag, value in (("--amend-unit", args.amend_unit), ("--rate-config-receipt", args.rate_config_receipt)) if value is not None]
         if given:
-            parser.error("--arm-first-boot takes only --role, not " + ", ".join(given))
+            parser.error(option + " takes only --role, not " + ", ".join(given))
         try:
-            token = arm_first_boot(args.role)
+            token = arm(args.role)
         except (OSError, RuntimeError) as error:
-            parser.exit(1, f"{parser.prog}: first boot not armed: {error}\n")
+            parser.exit(1, f"{parser.prog}: {operation} not armed: {error}\n")
         print(token)
         return
     if args.amend_unit is not None or args.rate_config_receipt is not None:

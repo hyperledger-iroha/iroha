@@ -89,11 +89,10 @@ impl State {
             .and_then(std::num::NonZeroUsize::new)
             .and_then(|index| self.kura.get_block_hash(index))
             .ok_or_else(|| Error::Capture("snapshot certified successor is unavailable".into()))?;
-        if self.kura.taira_origin().is_some() {
-            // The pinned verifier cannot read Taira's pre-adoption archive. Tip
-            // restoration walked that archive, the current suffix and this exact
-            // certified successor, whose frame is still present here.
-            return Self::taira_snapshot_header(view, claim);
+        if self.kura.has_taira_archive() {
+            // Restore walked the archive and suffix. Recheck the original
+            // current pair before publication, even if Kura cached both bodies.
+            return Self::taira_snapshot_header(view, claim, successor_hash);
         }
         let chain = CertifiedChain::for_snapshot(
             self.chain_id_ref(),
@@ -169,25 +168,23 @@ impl State {
     fn taira_snapshot_header(
         view: &StateView<'_>,
         claim: RestoredKeyedClaim,
+        successor_hash: HashOf<BlockHeader>,
     ) -> Result<BlockHeader, WorldStateVerificationError> {
         use WorldStateVerificationError as Error;
-        let index = usize::try_from(claim.tip.height())
-            .ok()
-            .and_then(core::num::NonZeroUsize::new)
-            .ok_or_else(|| Error::Capture("invalid Taira snapshot height".into()))?;
-        let mut tip = None;
-        view.canonical_history()
-            .visit_executed_backwards_from_checkpoints(
-                index,
-                index,
-                |_, _| Ok(()),
-                |receipt| {
-                    tip = Some(receipt);
-                    Ok(core::ops::ControlFlow::Break(()))
-                },
-            )
-            .map_err(history_error)?;
-        let block = tip.ok_or_else(|| Error::Capture("missing Taira snapshot receipt".into()))?;
+        let (block, successor) =
+            CertifiedChain::certified_taira_snapshot_pair(view, successor_hash)
+                .map_err(history_error)?;
+        if successor
+            .committed()
+            .commitment()
+            .execution
+            .parent_world_state_root
+            != claim.certified
+        {
+            return Err(Error::Capture(
+                "restored Taira keyed State differs from its certified successor".into(),
+            ));
+        }
         if block.height() != claim.tip.height()
             || block.block_hash() != claim.tip.iroha_hash()
             || block.core_hash() != claim.tip.core_hash()
@@ -339,30 +336,39 @@ impl State {
         // The original worker replayed this exact result. At genesis the signed body
         // authenticates only the input, so matching the locally reproduced R is essential.
         // At later heights the native chain also verifies the CommitQC and its committee.
-        let chain = CertifiedChain::new(&view).map_err(history_error)?;
-        let block = if tip.height() == 1 {
-            chain.committed(1).map_err(history_error)?
-        } else if view.kura().checkpoint_prefix_height() == Some(tip.height() - 1) {
-            // The parent is a sealed portable checkpoint whose body and execution receipt the
-            // store omits. The portable native prefix verifies this actual successor frame,
-            // its header and its exact-quorum CommitQC against the sealed parent instead.
-            chain
-                .certified(tip.height())
+        let block = if view.kura().has_taira_archive() {
+            // Restoring the current snapshot already authenticated the archive.
+            // Recheck its authority and verify the final two current receipts
+            // without treating the archived genesis as a current signed body.
+            CertifiedChain::certified_taira_replay_tip(&view)
                 .map_err(history_error)?
                 .into_committed()
         } else {
-            // Native replay has already authenticated the prefix. The terminal QC
-            // can be independently checked from its original parent in bounded work.
-            let index = usize::try_from(tip.height())
-                .ok()
-                .and_then(std::num::NonZeroUsize::new)
-                .ok_or_else(|| {
-                    Error::Capture("keyed replay height exceeds host capacity".into())
-                })?;
-            chain
-                .certified_from_execution(index, |_, _| Ok(()))
-                .map_err(history_error)?
-                .into_committed()
+            let chain = CertifiedChain::new(&view).map_err(history_error)?;
+            if tip.height() == 1 {
+                chain.committed(1).map_err(history_error)?
+            } else if view.kura().checkpoint_prefix_height() == Some(tip.height() - 1) {
+                // The parent is a sealed portable checkpoint whose body and execution receipt the
+                // store omits. The portable native prefix verifies this actual successor frame,
+                // its header and its exact-quorum CommitQC against the sealed parent instead.
+                chain
+                    .certified(tip.height())
+                    .map_err(history_error)?
+                    .into_committed()
+            } else {
+                // Native replay has already authenticated the prefix. The terminal QC
+                // can be independently checked from its original parent in bounded work.
+                let index = usize::try_from(tip.height())
+                    .ok()
+                    .and_then(std::num::NonZeroUsize::new)
+                    .ok_or_else(|| {
+                        Error::Capture("keyed replay height exceeds host capacity".into())
+                    })?;
+                chain
+                    .certified_from_execution(index, |_, _| Ok(()))
+                    .map_err(history_error)?
+                    .into_committed()
+            }
         };
         if view.latest_block_hash() != Some(tip.iroha_hash())
             || block.block_hash() != tip.iroha_hash()
@@ -377,7 +383,6 @@ impl State {
         }
         let header = block.block().header();
         drop(block);
-        drop(chain);
         drop(view);
         self.verify_cold_publication(&cut, execution, header)
     }

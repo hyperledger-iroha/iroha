@@ -41,6 +41,7 @@ def observed(value, changes=None):
               'control_reserved_bytes': 64 << 10, 'fatal_control_reserved_bytes': page,
               'workspace_reserved_bytes': (41 << 20) + (64 << 10) + 3 * page,
               'heap_limit_bytes': 32 << 20, 'arena_peak_block_bytes': size + 128 if charged else 0,
+              'arena_max_block_end': ((size + 191) // 64) * 64 if charged else 0,
               'arena_peak_requested_bytes': size + 99 if charged else 0,
               'arena_live_exit_block_bytes': 0, 'arena_live_exit_requested_bytes': 0,
               'arena_allocations': 2 if charged else 0, 'arena_enforced': value.code != 3,
@@ -107,6 +108,9 @@ def test_expected_reports_and_fatal_results(name):
     {'arena_peak_requested_bytes': 136}, {'heap_limit_bytes': 127},
     {'arena_peak_requested_bytes': 0}, {'arena_allocations': 0},
     {'arena_live_exit_block_bytes': 1}, {'arena_live_exit_requested_bytes': 1},
+    {'arena_max_block_end': True}, {'arena_max_block_end': 128},
+    {'arena_max_block_end': 193}, {'arena_max_block_end': (32 << 20) + 64},
+    {'cold_verification_ns': 1000},
     {'arena_allocations': True}, {'arena_enforced': False},
 ])
 def test_contradictory_report_is_refused(changes):
@@ -155,3 +159,17 @@ def test_run_case_retains_raw_failures_and_passes_actual_lengths(tmp_path):
     assert campaign.strict_json((tmp_path / 'case/invocation.json').read_text())['input_lengths'] == [3, 4]
     with pytest.raises(FileExistsError):
         campaign.run_case(Path('/worker'), tmp_path / 'case', value, fixture(), 2)
+
+
+def test_cold_timing_must_be_requested_bounded_and_present(tmp_path):
+    timed = campaign.Case('original', b'abc', b'defg', ('--measure', 'cold'), 0, 'accepted', 'complete')
+    for change in ({}, {'cold_verification_ns': 0}, {'cold_verification_ns': True}):
+        with pytest.raises(ValueError, match='cold call'):
+            campaign.validate(timed, observed(timed, change))
+    for ns, valid in ((250_000_001, True), (500_000_001, False)):
+        result = observed(timed, {'cold_verification_ns': ns})
+        with patch.object(supervisor, 'run', return_value=result), patch.object(
+                campaign.time, 'monotonic', side_effect=[0.0, 0.5]):
+            verdict = campaign.run_case(Path('/worker'), tmp_path / str(ns), timed, fixture(), 2)
+        assert verdict['pass'] is valid
+        assert verdict['report']['cold_verification_ns'] == ns

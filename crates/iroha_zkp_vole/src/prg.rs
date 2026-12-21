@@ -225,24 +225,30 @@ impl Prg {
         let low = u32::from_le_bytes([i0, i1, i2, i3]);
         let high = u32::from_le_bytes([i12, i13, i14, i15]).wrapping_add(tweak);
 
-        let mut blocks = [Block::default(); BATCH_BLOCKS];
         let mut counter = 0u32;
-        for chunk in out.chunks_mut(BATCH_BLOCKS * BLOCK_BYTES) {
-            let used = chunk.len().div_ceil(BLOCK_BYTES);
-            for block in &mut blocks[..used] {
+        let mut encrypt = |blocks: &mut [Block]| {
+            for block in &mut *blocks {
                 block[..4].copy_from_slice(&low.wrapping_add(counter).to_le_bytes());
                 block[4..12].copy_from_slice(&middle);
                 block[12..].copy_from_slice(&high.to_le_bytes());
                 // At most 2^32 blocks are produced, so the wrap never repeats a block.
                 counter = counter.wrapping_add(1);
             }
-            self.cipher.encrypt(&mut blocks[..used]);
-            for (piece, block) in chunk.chunks_mut(BLOCK_BYTES).zip(&blocks) {
-                piece.copy_from_slice(&block[..piece.len()]);
-            }
+            self.cipher.encrypt(blocks);
+        };
+        // A full batch can be encrypted directly into the caller's buffer.
+        // Keep the same provider calls and counter order even across a wrap.
+        let (batches, tail) = out.as_chunks_mut::<{ BATCH_BLOCKS * BLOCK_BYTES }>();
+        for batch in batches {
+            let (blocks, _) = Block::slice_as_chunks_mut(batch);
+            encrypt(blocks);
         }
-        for block in &mut blocks {
-            block.as_mut_slice().zeroize();
+        if !tail.is_empty() {
+            let mut blocks = [Block::default(); BATCH_BLOCKS];
+            encrypt(&mut blocks[..tail.len().div_ceil(BLOCK_BYTES)]);
+            let bytes = Block::slice_as_flattened_mut(&mut blocks);
+            tail.copy_from_slice(&bytes[..tail.len()]);
+            bytes.zeroize();
         }
         Ok(())
     }
@@ -429,6 +435,36 @@ mod tests {
             tweaked[12..].copy_from_slice(&word.to_le_bytes());
             assert_eq!(output(&prg, &IV, tweak, 48), output(&prg, &tweaked, 0, 48));
             assert_ne!(output(&prg, &IV, tweak, 16), output(&prg, &IV, 0, 16));
+        }
+    }
+
+    #[test]
+    fn in_place_batches_and_every_short_tail_match_individual_portable_blocks() {
+        const BATCH: usize = BATCH_BLOCKS * BLOCK_BYTES;
+        for level in SecurityLevel::ALL {
+            let key = seed(level);
+            let portable = Prg::new_portable(&key).expect("valid seed");
+            let mut iv = IV;
+            let start = u32::MAX - 9;
+            iv[..4].copy_from_slice(&start.to_le_bytes());
+            let mut expected = Vec::new();
+            for index in 0..24 {
+                let mut block_iv = iv;
+                block_iv[..4].copy_from_slice(&start.wrapping_add(index).to_le_bytes());
+                expected.extend(output(&portable, &block_iv, u32::MAX, BLOCK_BYTES));
+            }
+            for generator in [Prg::new(&key).expect("valid seed"), portable] {
+                for len in 0..=3 * BATCH {
+                    // The borrowed output may start at any byte alignment.
+                    let mut buffer = [0xa5; 3 * BATCH + 2];
+                    generator
+                        .fill(&iv, u32::MAX, &mut buffer[1..=len])
+                        .expect("short");
+                    assert_eq!(&buffer[1..=len], &expected[..len]);
+                    assert_eq!(buffer[0], 0xa5);
+                    assert!(buffer[1 + len..].iter().all(|&byte| byte == 0xa5));
+                }
+            }
         }
     }
 

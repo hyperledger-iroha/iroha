@@ -1086,8 +1086,12 @@ WORKFLOWS: dict[str, tuple[str, ...]] = {
         '--source-commit "$source_commit"',
         '--source-date-epoch "$source_date_epoch"',
         'binary_suffix: ".exe"',
-        "find . -type f ! -name SHA256SUMS -print",
-        "done > SHA256SUMS",
+        'checksums="$(mktemp ../sorafs-cli-checksums.XXXXXX)"',
+        "find . -type f ! -name SHA256SUMS -print | LC_ALL=C sort | while IFS= read -r file; do",
+        'sha256sum -- "$file"',
+        'shasum -a 256 -- "$file"',
+        'done > "$checksums"',
+        'mv "$checksums" SHA256SUMS',
         "name: sorafs-cli-release-gate-${{ github.run_id }}",
         "path: artifacts/release-gate",
         "artifacts/release-gate/artifacts/sorafs-release/sorafs-release.spdx.json",
@@ -2585,8 +2589,11 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
                 '--target "$target" --target-dir "$native_root/cargo-target"',
                 "check_native_sdk_artifact.py record",
                 '--sdk c-jni --target "$target"',
-                'echo "IROHA_NATIVE_LIBRARY_PATH=$native_dir" >> "$GITHUB_ENV"',
-                'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen" >> "$GITHUB_ENV"',
+                '          {\n'
+                '            echo "IROHA_NATIVE_LIBRARY_PATH=$native_dir"\n'
+                '            echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen"\n'
+                '            echo "SORAFS_MOBILE_NATIVE_MANIFEST=$manifest"\n'
+                '          } >> "$GITHUB_ENV"\n',
                 'echo "MOBILE_SDK_ANDROID_ARTIFACT_DIR=$artifact_dir" >> "$GITHUB_ENV"',
                 "Require fresh exact-ABI JNI bridge in complete Kotlin and Java suites",
                 "working-directory: kotlin",

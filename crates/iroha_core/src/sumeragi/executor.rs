@@ -1539,7 +1539,12 @@ impl<'s> Worker<'s> {
                 let _ = reply.send(self.commit(&block, &qc));
             }
             Request::Replay(block, qc, reply) => {
-                let _ = reply.send(self.replay(&block, &qc));
+                let result = self.replay(&block, &qc);
+                // The buffered reply can wake a caller that immediately drops its
+                // source and reuses the original pool. Retire our request copies
+                // first, including on exact retries and refused replays.
+                drop((block, qc));
+                let _ = reply.send(result);
             }
             Request::ExecutedResult(block_hash, reply) => {
                 let _ = reply.send(self.executed_result(block_hash));
@@ -2315,6 +2320,7 @@ impl<'s> Worker<'s> {
                 &original_view,
                 proposal,
                 inputs.as_ref(),
+                pool.as_deref(),
             ) {
                 Ok(()) => {}
                 Err(super::certified_chain::ParentServiceError::Invalid(reason)) => {
@@ -3054,9 +3060,8 @@ impl<'s> Worker<'s> {
             crate::sumeragi::node::root_instance(genesis.block(), &view.chain_id().to_string())?
         };
         #[cfg(not(all(test, sumeragi_core_mutation = "HC139")))]
-        let instance = crate::sumeragi::certified_chain::CertifiedChain::new(&view)
-            .map_err(|error| error.map_rejection(|error| error.to_string()))?
-            .instance();
+        let instance = crate::sumeragi::certified_chain::authenticated_instance(&view)
+            .map_err(|error| error.map_rejection(|error| error.to_string()))?;
         let scheduled = view
             .world()
             .consensus_schedule()
@@ -4246,7 +4251,11 @@ impl<'s> Worker<'s> {
                 .as_mut()
                 .expect("prepared original assembly")
                 .1
-                .prepare_producer_copy(&current_view, &parent)
+                .prepare_producer_copy(
+                    &current_view,
+                    &parent,
+                    self.state.pipeline_parallelism().pool(),
+                )
                 .map_err(parent_service_preparation_error)?;
         }
         let assembly = Assembly {

@@ -34,7 +34,7 @@ select the execution, authorize a key transition or supply a trusted tip.
 
 ## Launch a native ML-DSA-65 validator
 
-Build `cargo build --locked --release -p irohad --bin iroha3d_pq` using
+Build `cargo build --locked --release -p irohad --features pq-launcher-bin --bin iroha3d_pq` using
 the normal release process. Run all commands for a validator from the same
 owner-controlled working directory on durable local storage. Use a different
 directory and operating-system account for each validator. The daemon uses
@@ -53,7 +53,10 @@ the usual reviewed release inputs. A minimal selection including both is
 
 The prebuilt directory and its authenticated provenance must match that
 inventory exactly. Map `iroha3d_pq` to `irohad` and `iroha-stock` to
-`iroha_cli`. The default inventory and aggregate release pipeline omit both.
+`iroha_cli`. Build those targets with `irohad/pq-launcher-bin` and
+`iroha_cli/stock-operator-bin`, respectively. The image builder requires
+the corresponding feature in the prebuilt provenance for each selected target.
+The default inventory and aggregate release pipeline omit both.
 The image starts `iroha3d` by default. Select `iroha3d_pq` or `iroha-stock`
 explicitly as the container command.
 
@@ -218,6 +221,19 @@ bytes. Include rejections, the latest block and anonymous inputs. The
 external replay index excludes the anonymous inputs. Keep the original
 transaction bytes and full execution outputs with the archive.
 
+Keep the [original signed ledger and NPoS elections](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
+Reconstruct the [source receipt table](../../crates/iroha_adoption_import/src/retained_history.rs)
+from the complete authenticated archive through A. Independently select the
+predecessor height, block hash and certified execution result. Use a new
+output file in a private directory.
+
+```sh
+taira-verify-history --export-receipts "$ARCHIVE_DIR" "$A" "$A_BLOCK_HEX" "$A_RESULT_HEX" "$RECEIPTS"
+```
+
+This checks original input and output commitments without executing retired
+actions.
+
 ```sh
 verify_taira_cut() {
   taira-verify-history --migration "$ARCHIVE_DIR" "$A" "$A_BLOCK_HEX" \
@@ -365,15 +381,20 @@ tables require an empty native default and must respect runtime selection.
 Core checks individual storage codecs before attempting the combined
 cold read. The process discards the reconstructed bytes.
 
-The contract reader verifies signed manifests against their scoped artifact
-IDs. The privacy reader reconciles root heads and provenance before and after
-rollback. Runtime records must preserve the frozen support window, signed
-attestations, decision chronology and selection undo data. The reader checks
-attestations against the committee authenticated for A+1. This check cannot
-establish historical membership. A missing scope, unsupported signature or
-missing window blocks the review.
+The reader checks each contract manifest's code hash against the scoped
+artifact ID and verifies the author's signature. It reconciles privacy
+root heads with the retained roots and their provenance before and after
+rollback.
 
-The only output file is `state-review.json`. A successful command means
+Runtime change sets must preserve their frozen support windows, signed
+attestations, decision chronology and selection undo data. The reader
+checks attestations against the committee authenticated for A+1. This
+check alone cannot establish membership at an earlier height. The five
+completed changes in the original donor lack frozen support windows and
+carry committee-bound signatures. These records block the review. The
+reader neither infers a window nor rewrites the signed payloads.
+
+By default the only output file is `state-review.json`. A successful command means
 the report was written and read back. Any `diagnostic` or `rejected` field
 blocks further use. Consult `field_codes` for each affected store. Multiple
 codes preserve the first conversion refusal and subsequent reader errors.
@@ -384,6 +405,72 @@ Even a clean read leaves `full_state`,
 `snapshot_created` and `upgrade_authorized` false. The authenticated
 execution journal, runtime authorization and two independently certified
 successors remain mandatory. Never use a review digest as a State root.
+
+For the two reviewed historical checkpoints the reader checks the exact
+terminal Parliament attempts, boards, registrations and enacted proposals
+against the signed archive. It also checks the route and light-client revision
+counters in both images. Those decisions remain in the original archive.
+The rehearsal excludes the completed records from the executable tables.
+It never registers their retired purpose as a current bootstrap authority.
+Retain the original archive and require independent approval of this
+projection before commissioning a successor.
+
+For adopted wallet loads, keep the signed receipt and its source opening
+together. The importer checks the original row bytes. Committed readers
+also require the commissioned Taira boundary, verified publications and a
+Global view on the original chain. A staging read grants no payment authority.
+
+##### Reviewing contract author signatures
+
+Code 919 means the historical signature verified but the mapped callback
+requires a different signing body. Run the same command with
+`--prepare-manifests` immediately before a new output directory to write
+`manifest-requests.json` alongside the rejected review. The request file
+contains private contract data. Keep it on the isolated host. Each key is
+the lower-case SHA-256 digest of the exact original row, including provenance.
+Each value contains `original_signer`, the projected `payload` and the
+canonical Norito signing frame in `payload_hex`.
+
+The original author must independently check the trigger authority, filters,
+artifact and remaining fields. Re-encode the typed
+`ContractManifestSignaturePayload` and compare every byte with the decoded
+frame before signing the frame. The importer has no signing credentials.
+
+The offline `taira-review-manifests` binary in `iroha_adoption_import`
+performs this comparison for a single author's request set. Use fresh
+destinations under a private directory. Keep the requests and frames on the
+isolated review host. Obtain the expected SHA-256 of `manifest-requests.json`
+from the independent native rehearsal. Confirm the displayed public key
+against the original author and the signing device. The digest alone cannot
+establish the author or the correctness of a new trigger.
+
+```sh
+taira-review-manifests prepare "$REQUEST_DIR" "$REQUEST_SHA256" "$REVIEW/frames"
+```
+
+Check the decoded bodies against the original manifests and the intended
+mapping. After the author approves each row, use their existing offline
+signing process on the exact contents of `frames/<row-digest>.norito`.
+Keep only the corresponding raw signatures in a separate private directory,
+each named `<row-digest>.sig`. Leave the original request directory intact.
+
+```sh
+taira-review-manifests collect "$REQUEST_DIR" "$REQUEST_SHA256" \
+  "$SIGNATURE_DIR" "$REVIEW/approvals"
+```
+
+The collector reconstructs the frames from the pinned requests, checks the
+complete signature set against the original public key and publishes
+`approvals/manifest-approvals.json`. It accepts no private keys. The source
+importer must still rebuild the mapped payloads from the authenticated donor.
+
+Keep approvals in a separate private directory containing only
+`manifest-approvals.json`, a canonical Norito JSON map from the same row
+digests to `ManifestProvenance` records with `signer` and `signature`.
+Repeat the review with `--manifest-approvals DIRECTORY` immediately before
+the new output directory. The verifier rejects missing or additional approvals,
+changed signers and signatures over other bytes. An author's approval
+does not install a runtime definition or certify a state transition.
 
 After independent native execution, `snapshot::taira_candidate::capture`
 checks the original signed source, the first two current certificates and
@@ -408,6 +495,76 @@ target exports from actual candidate storage. The following inputs are required.
 | `source-principals.norito`, `target-stakes.norito` | Original self-stakes and current shares including every liability start height |
 | `source-grants.norito`, `target-grants.norito` | Ordered account and permission tuples |
 | `source-*.bin`, `target-*.bin` | Exact preimages for `movements`, `authorities`, `wallet-rows` and `wallet-actions` |
+
+##### Prepare a release and its detached authorizations
+
+The `native-successor` build can prepare the two reviewed manifests. All
+three commands below repeat the authenticated archive walk. Give each
+command a fresh destination under a private parent. Use the donor payload
+SHA-256 obtained independently from the four verified snapshot attestations.
+
+```sh
+verify_taira_cut commission-source "$DONOR_SHA256" "$STAGING/source-review"
+```
+
+This writes `source-review.norito` and `pre-execution-npos.norito`. Compare the
+latter to the independent NPoS projection. The source review records the
+supplied snapshot digest and the committee that actually finalized A. It
+cannot establish possession of the donor or independently verify snapshot
+signatures. Never use it as a release or execution approval.
+
+After the governed changes are authorized, assemble the reviewed package
+in a separate private directory. The four files below are in review order.
+
+| File | Required content |
+|---|---|
+| `iroha3d_pq` | Exact independently reviewed validator executable |
+| `source.manifest` | Canonical Norito `BuildStatus` for that executable, including its commit, features, wire schema and target |
+| `runtime-selection.norito` | Canonical target `RootSelectionV1` |
+| `runtime-definitions.norito` | Canonical target `BTreeMap<DefinitionId, DefinitionDescriptorV1>` |
+
+Include the separate `release-review.sha256` inventory from the independent
+review. Each line contains the lowercase SHA-256 digest, two spaces and the
+filename above, terminated by LF. Verify the actual release and its provenance
+before approving these digests. An executable header, embedded version or
+matching inventory alone cannot establish what the binary will execute.
+
+Populate the local evidence directory as above, leaving the two manifests
+to be generated. Check the source and target roots independently against
+the execution and publication evidence. The request checks the target
+snapshot, installed controller store, keyed State, runtime closure and
+implementation support. It includes the reconciled history, monetary and
+stake commitments and pins the release and first target decision.
+
+```sh
+verify_taira_cut commission-request "$DONOR_SHA256" "$LOCAL" "$PACKAGE" \
+  "$FIRST_CURRENT_BLOCK_HEX" "$FIRST_CURRENT_RESULT_HEX" "$STAGING/approval-review"
+```
+
+Each of the four validators must reproduce and review the exact
+`commission-request.bin` bytes and `release-candidate.norito` independently.
+The approval request has its own signing domain. Supply the detached
+BLS-normal signatures over the complete request as raw files `0.sig`
+through `3.sig` in source committee order. Use an independent directory
+for this set. The importer never loads a private key.
+
+```sh
+verify_taira_cut commission-approve "$DONOR_SHA256" "$LOCAL" "$PACKAGE" \
+  "$FIRST_CURRENT_BLOCK_HEX" "$FIRST_CURRENT_RESULT_HEX" \
+  "$APPROVAL_SIGNATURES" "$STAGING/approved"
+```
+
+The verifier rebuilds the request and checks each signature against its
+authenticated slot. It writes `authorization.norito`, `release.norito`,
+`taira-migration-evidence.norito` and `migration-request.bin`. Use the
+two exact manifests in the independently checked local evidence inventory.
+Compare the regenerated evidence and statement below to the corresponding
+approved outputs. The ordinary migration signatures must cover the separate
+migration statement. Keep the two signature sets apart. This workflow cannot
+authorize new runtime rules, replace contract author approval, commission a
+voting transition or certify either successor block.
+
+##### Certify the migration
 
 Review the proposed A+1 block hash and result independently. Compute the
 following outputs privately. The tool consumes votes and attestations only
@@ -446,7 +603,7 @@ hashes and execution results independently from the reviewed transition.
 The output must be a new file outside live storage.
 
 ```sh
-cargo run --locked -p iroha_adoption_import --bin taira-verify-history -- \
+cargo run --locked -p iroha_adoption_import --features adoption-tools --bin taira-verify-history -- \
   "$ARCHIVE_DIR" "$A" "$A_BLOCK_HEX" "$A_RESULT_HEX" \
   --encoding-boundary "$F" "$F_BLOCK_HEX" "$CURRENT_DIR" \
   "$FIRST_CURRENT_BLOCK_HEX" "$FIRST_CURRENT_RESULT_HEX" "$NEW_PIN_FILE"
@@ -464,6 +621,52 @@ restoration verifies the complete prefix, committee history, current tip,
 predecessor and successor. The cold State reconstruction must reproduce the
 root certified by S+1. A missing source, a different boundary, a substitute
 snapshot or an attempt to replay from height one stops recovery.
+
+The Strict scan checks A+1 under the successor committee certified at A.
+Only a complete scan makes the archived decision at A available for
+parent-service verification. When S = A+1, that decision supplies the
+predecessor links, beacon and schedule for the current parent. Later
+parents use two current receipts. The executor checks the original signed
+instance against the commissioned foundation and journal, including the
+local genesis and A frame hashes. Different validators may retain different
+valid witnesses. A validator compares its frames to its own audited bytes.
+
+When the Core restart window crosses A, the node reads the original
+consensus headers in descending order from the audited decision at A.
+Each step checks both parent identities and the certified result. Core
+receives the full ascending window. Only the certified schedule at A
+selects the first current height. Archived headers grant no payload custody.
+
+Retain each validator’s original per-height `native-contexts` files alongside
+its Kura frames. Lane and SCCP recovery compare these projections to the
+ordered writes and lane state committed by the original decisions. Each
+validator must supply its own preimages. The public proofs alone cannot
+reconstruct them.
+
+The archived SCCP path accepts only a prefix with no direct
+`SubmitSccpForgeryEvidenceV1` instruction. It checks every original Network
+position, including rejected inputs, against the authenticated execution
+image. A submission, sealed input or unknown dispatch shape stops recovery.
+The original signed NPoS policy supplies the penalty delay. Restoration
+checks every committed SCCP delta, including the liability clock, generation
+records, offences and maximum, and compares both State cuts. Current
+transactions retain the full submission and penalty checks. If the archive
+contains a submission, preserve all records and stop before cutover.
+
+For an archived SCCP generation, each populated member must match the
+original lane, controller bytes and validator key from the four signed
+genesis registrations. Recovery verifies the original write before mapping
+the controller to its account commitment. It preserves unresolved members,
+key order and activation heights. The resulting row must pass the current
+generation checks. Any other roster or account representation stops the
+import. Verify the original generation preimages on all four restored
+copies before adopting the transition.
+
+Before publishing a restored snapshot the node reopens S and S+1 and
+verifies the successor's quorum, availability and parent State root.
+The final replay audit checks two current receipts above A and rebuilds
+the complete keyed State. Neither check decodes archived transactions as
+current transactions.
 
 The first current-format certificates and snapshot need a separately
 qualified transition. This code cannot produce them from a predecessor
@@ -502,8 +705,7 @@ committee order at A**. Use new output paths outside both proof directories.
 handoff_check() {
   action=$1
   shift
-  taira-verify-history --migration "$ARCHIVE" "$A" "$A_BLOCK" "$A_RESULT" "$RECEIPTS_TSV" \
-    "$action" "$CURRENT" "$A1_BLOCK" "$A1_RESULT" "$A2_BLOCK" "$A2_RESULT" \
+  verify_taira_cut "$action" "$CURRENT_DIR" "$A1_BLOCK" "$A1_RESULT" "$A2_BLOCK" "$A2_RESULT" \
     "$LOCAL_EVIDENCE" "$LOCAL_EVIDENCE_SHA256" "$TARGET_HISTORY" "$@"
 }
 handoff_check prepare-handoff "$NEW_SIGNING_BYTES"
@@ -516,6 +718,84 @@ Preparation exports an unsigned statement. Assembly writes the canonical
 certificate only after complete native verification. Each validator verifies
 the resulting certificate using its own local evidence. These commands never
 sign, commission or install a change.
+
+#### Check the handoff and the four restored stores
+
+After commissioning the isolated rehearsal copies, independently
+restore each validator's own isolated copy with the authenticated snapshot
+at A+1 and a certified successor. Keep the original Kura frames and
+commissioned `pq-finality/` directory on each copy. Use absolute paths to
+the reviewed launcher and copied configuration. Verify the configured
+store paths before replay. Set `RESTORED_DIR` to an absolute path without
+symlink components. Choose a new directory in an existing private parent
+outside the copy and configuration directory.
+
+```sh
+(cd "$VALIDATOR_COPY" && "$IROHA3D_TAIRA" --config "$CONFIG" --check-replay \
+  --export-taira-history "$RESTORED_DIR")
+verify_taira_cut readback-history "$RESTORED_DIR" "$NEW_READBACK"
+```
+
+Allow room for a full copy of the archived frames. On failure, use the
+reported private stage and destination paths to reconcile interrupted
+output before retrying. Never remove an `INCOMPLETE` marker by hand or
+consume a failed export. Keep the source stores intact.
+
+Run the importer only after successful replay. It checks the independently
+restored external transaction index through A in `membership.norito` and
+projects receipts from `1.wire` through `A.wire`, the original Kura frames
+read from that validator's copy. Each execution must match the corresponding
+authenticated proof. The importer checks both tables against the source
+before publishing the readback. Preserve each validator's report, inputs and
+collection record separately. A matching image alone cannot prove custody
+of a validator store or authorize installation.
+
+Recheck the certificate against this scan using the same decision and
+evidence pins.
+
+```sh
+TARGET_HISTORY="$NEW_READBACK" handoff_check verify-handoff "$NEW_CERTIFICATE"
+```
+
+Replay each stopped validator's copy with the same reviewed executable.
+Startup opens `pq-finality/taira-encoding.norito`, the two migration files
+and `pq-finality/taira-history/` relative to that copy's working directory.
+Keep the live stores offline from this process.
+
+The packaged Taira launcher runs this check without its inherited signer
+descriptors. Use absolute paths for the executable and copied configuration.
+
+```sh
+(cd "$VALIDATOR_COPY" && "$IROHA3D_TAIRA" --config "$CONFIG" --check-replay)
+```
+
+The standard `iroha3d` launcher also supports this offline check. Retain the
+final JSON line unchanged only after a successful exit. Compare the four
+files offline.
+
+```sh
+python3 -B scripts/check_taira_replay.py --pins "$PINS" "$R1" "$R2" "$R3" "$R4"
+```
+
+The trusted JSON object in `$PINS` must contain `source_revision` (40 lowercase
+hex digits), `build_fingerprint`, `last_archived`, `archived_block_hash`,
+`tip_height`, `tip_hash`, `tip_result`, `selection_id`, `active_execution_policy_hash`
+and `validators`. Heights are integers. Digests use 64 lowercase hex digits.
+Use independently reviewed build, boundary and certified tip values.
+Each of the four validator objects binds the commissioned `node_id`,
+`node_fingerprint` and `node_config_fingerprint` to the `report_sha256` recorded
+at collection, including the line terminator. Authenticate these records
+separately from the submitted reports.
+
+The [comparison](../../scripts/check_taira_replay.py) allows different snapshot
+heights S with A < S < tip. It requires the original foundation at 5,527,
+matching policy, build, selection, suffix inventory and certified tip.
+It checks the signed origin configuration fingerprint and recomputes the
+build fingerprint from the version and source revision. This fingerprint
+does not identify the platform, compiled features or executable bytes.
+SoraFS observations must agree when available. They grant no activation authority.
+Agreement cannot prove independent custody of the four stores, replace the
+governed migration or establish live readiness.
 
 #### Publisher commissioning
 

@@ -1,15 +1,12 @@
-//! Rebind only the outer authority of a stored trigger. Every other byte,
-//! including the executable, filter, registration evidence and rollback
-//! wrappers, must survive the native six-store decoder and writer unchanged.
+//! Rebind typed authority and event-selector identities. The executable,
+//! event masks, metadata outside Core's grantee field and every rollback
+//! wrapper must survive the native six-store decoder and writer unchanged.
 
 use super::TAIRA_DISCRIMINANT;
 use iroha_core::smartcontracts::isi::triggers::set::Set;
 use iroha_data_model::{
     account::{AccountId, address::ChainDiscriminantGuard},
-    events::{
-        data::DataEventFilter, execute_trigger::ExecuteTriggerEventFilter,
-        pipeline::PipelineEventFilterBox, time::TimeEventFilter,
-    },
+    events::{pipeline::PipelineEventFilterBox, time::TimeEventFilter},
 };
 use norito::json;
 use std::{collections::BTreeMap, ops::Range};
@@ -26,7 +23,7 @@ const ACTIONS: [&str; 4] = [
 
 // Keep absolute spans. A DOM round trip could change a signature's
 // preimage, the ordering of an instruction or the spelling of a number.
-fn fields(source: &str, span: Range<usize>) -> Checked<Fields> {
+pub(super) fn fields(source: &str, span: Range<usize>) -> Checked<Fields> {
     let raw = &source[span.clone()];
     let mut p = json::Parser::new(raw);
     let mut map = json::MapVisitor::new(&mut p).map_err(|_| 850u32)?;
@@ -53,7 +50,7 @@ fn fields(source: &str, span: Range<usize>) -> Checked<Fields> {
     Ok(result)
 }
 
-fn member(fields: &Fields, k: &str) -> Checked<Range<usize>> {
+pub(super) fn member(fields: &Fields, k: &str) -> Checked<Range<usize>> {
     fields.get(k).cloned().ok_or(856)
 }
 
@@ -62,7 +59,8 @@ fn action(
     store: &str,
     span: Range<usize>,
     addresses: &BTreeMap<String, String>,
-) -> Checked<(Range<usize>, String)> {
+    edits: &mut Vec<(Range<usize>, String)>,
+) -> Checked<()> {
     let row = fields(source, span)?;
     if row.len() != 7 {
         return Err(857);
@@ -78,12 +76,29 @@ fn action(
     if &account.to_string() != mapped {
         return Err(861);
     }
-    // Distinguish incompatible inner frames from malformed outer bindings.
-    // Never repair a historical filter or weaken its authority constraint.
-    let filter = &source[member(&row, "filter")?];
+    let span = member(&row, "filter")?;
+    let filter = &source[span.clone()];
+    if let Some(replacement) = filters::action(store, filter, addresses)? {
+        edits.push((span, replacement));
+    }
     match store {
         "data_triggers" => {
-            json::from_str::<DataEventFilter>(filter).map_err(|_| 862u32)?;
+            let meta = fields(source, member(&row, "metadata")?)?;
+            if let Some(grantee) = meta.get("__data_scope_authorization_grantee_v1") {
+                if &source[member(&meta, "__data_scope_authorization_v1")?] != "1" {
+                    return Err(908);
+                }
+                let old: String = json::from_str(&source[grantee.clone()]).map_err(|_| 908u32)?;
+                if json::to_json(&old).map_err(|_| 908u32)? != source[grantee.clone()] {
+                    return Err(908);
+                }
+                let mapped = addresses.get(&old).ok_or(908u32)?;
+                let id = AccountId::parse_encoded(mapped).map_err(|_| 908u32)?;
+                if &id.to_string() != mapped {
+                    return Err(908);
+                }
+                edits.push((grantee.clone(), json::to_json(&id).map_err(|_| 908u32)?));
+            }
         }
         "pipeline_triggers" => {
             json::from_str::<PipelineEventFilterBox>(filter).map_err(|_| 863u32)?;
@@ -91,12 +106,11 @@ fn action(
         "time_triggers" => {
             json::from_str::<TimeEventFilter>(filter).map_err(|_| 864u32)?;
         }
-        "by_call_triggers" => {
-            json::from_str::<ExecuteTriggerEventFilter>(filter).map_err(|_| 865u32)?;
-        }
+        "by_call_triggers" => {}
         _ => return Err(866),
     }
-    Ok((authority, json::to_json(&account).map_err(|_| 867u32)?))
+    edits.push((authority, json::to_json(&account).map_err(|_| 867u32)?));
+    Ok(())
 }
 
 /// Project each current and prior action under an authenticated account map.
@@ -128,7 +142,7 @@ pub(super) fn convert(raw: &str, addresses: &BTreeMap<String, String>) -> Checke
                     }
                     span = member(&undo, "value")?;
                 }
-                edits.push(action(raw, name, span, addresses)?);
+                action(raw, name, span, addresses, &mut edits)?;
             }
         }
     }
@@ -159,6 +173,8 @@ pub(super) fn convert(raw: &str, addresses: &BTreeMap<String, String>) -> Checke
     Ok(out)
 }
 
+#[path = "triggers/filters.rs"]
+pub(super) mod filters;
 #[cfg(test)]
 #[path = "triggers/tests.rs"]
 mod tests;

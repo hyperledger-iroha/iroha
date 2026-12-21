@@ -190,7 +190,7 @@ def validate(case: Case, result) -> dict:
     if (type(report.get('workspace_reserved_bytes')) is not int
             or report['workspace_reserved_bytes'] != sum(partition.values())):
         raise ValueError('workspace reservation sum differs')
-    names = ('heap_limit_bytes', 'arena_peak_block_bytes', 'arena_peak_requested_bytes',
+    names = ('arena_max_block_end', 'heap_limit_bytes', 'arena_peak_block_bytes', 'arena_peak_requested_bytes',
              'arena_live_exit_block_bytes', 'arena_live_exit_requested_bytes', 'arena_allocations')
     if any(type(report.get(key)) is not int or report[key] < 0 for key in names):
         raise ValueError('invalid arena counters')
@@ -198,6 +198,15 @@ def validate(case: Case, result) -> dict:
             <= report['heap_limit_bytes'] <= partition['heap_reserved_bytes']):
         raise ValueError('arena peak exceeds reservation')
     configured = dict(zip(case.options[::2], case.options[1::2]))
+    end = report['arena_max_block_end']
+    if (not report['arena_peak_block_bytes'] <= end <= partition['heap_reserved_bytes']
+            or end % 64 or bool(end) != bool(report['arena_allocations'])):
+        raise ValueError('arena occupied prefix contradicts live blocks or reservation')
+    if configured.get('--measure') == 'cold':
+        if type(report.get('cold_verification_ns')) is not int or report['cold_verification_ns'] <= 0:
+            raise ValueError('missing or invalid cold call measurement')
+    elif 'cold_verification_ns' in report:
+        raise ValueError('unsolicited timing in deterministic report')
     if report['heap_limit_bytes'] != int(configured.get('--heap-limit', 32 << 20)):
         raise ValueError('reported arena limit differs from invocation')
     if report['arena_live_exit_block_bytes'] or report['arena_live_exit_requested_bytes']:
@@ -228,13 +237,16 @@ def run_case(worker: Path, root: Path, case: Case, manifest: dict, timeout: floa
               'expected_exit': case.code, 'expected_outcome': case.outcome, 'expected_stage': case.stage})
     started = time.monotonic()
     result = supervisor.run(command, input_bytes=sum(case.lengths), timeout=timeout)
+    elapsed = time.monotonic() - started
     save_json(root / 'raw.json', result.supervisor_evidence)
     (root / 'stdout.txt').write_text(result.stdout)
     (root / 'stderr.txt').write_text(result.stderr)
-    verdict = {'case': case.name, 'elapsed_seconds': time.monotonic() - started,
+    verdict = {'case': case.name, 'elapsed_seconds': elapsed,
                'returncode': result.returncode, 'pass': False}
     try:
         verdict['report'] = validate(case, result)
+        if verdict['report'].get('cold_verification_ns', 0) > math.ceil(elapsed * 1e9):
+            raise ValueError('cold call exceeds total process time')
         verdict['pass'] = True
     except (ValueError, KeyError, TypeError) as error:
         verdict['failure'] = str(error)

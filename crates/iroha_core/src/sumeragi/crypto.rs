@@ -515,22 +515,31 @@ fn aggregate_signatures(sigs: &[Signature]) -> Result<AggregateSignature, Aggreg
     .map_err(|_| AggregationError::Refused)
 }
 
+// A verifier can borrow only its configured workers. In particular a caller
+// inside a Rayon job must not yield a job that can hold execution resources.
+fn can_fan_out(pool: Option<&rayon::ThreadPool>) -> bool {
+    pool.is_some_and(|pool| pool.current_num_threads() > 1)
+        && rayon::current_thread_index().is_none()
+}
+
+fn visit_rows(pool: Option<&rayon::ThreadPool>, count: usize, visit: &(dyn Fn(usize) + Sync)) {
+    use rayon::prelude::*;
+    if let Some(pool) = pool.filter(|pool| can_fan_out(Some(pool))) {
+        pool.install(|| (0..count).into_par_iter().for_each(visit));
+    } else {
+        (0..count).for_each(visit);
+    }
+}
+
 impl AvailabilityWorkers for BlsCrypto {
     fn for_each_row(&self, count: usize, visit: &(dyn Fn(usize) + Sync)) {
-        use rayon::prelude::*;
-
-        if let Some(pool) = &self.availability_pool {
-            pool.install(|| (0..count).into_par_iter().for_each(visit));
-        } else {
-            (0..count).for_each(visit);
-        }
+        visit_rows(self.availability_pool.as_deref(), count, visit);
     }
 }
 
 impl Crypto for BlsCrypto {
     fn availability_workers(&self) -> Option<&dyn AvailabilityWorkers> {
-        // Avoid yielding a caller's existing Rayon job while it may hold resources.
-        if self.availability_pool.is_some() && rayon::current_thread_index().is_none() {
+        if can_fan_out(self.availability_pool.as_deref()) {
             Some(self)
         } else {
             None

@@ -871,6 +871,12 @@ impl FeeEvidenceWindowProofV1 {
                 }
             }
         }
+        verify_registry_history(&self.blocks, &anchor.network_id)?;
+        verify_receipt_history(
+            self.blocks
+                .iter()
+                .map(|block| block.evidence.records.as_slice()),
+        )?;
         verify_conservation_records(
             self.blocks
                 .iter()
@@ -878,6 +884,187 @@ impl FeeEvidenceWindowProofV1 {
         )
     }
 }
+
+/// A wallet can be recovered under a new account. Its original wallet ID and
+/// receipt sequence still identify one chain. Each block retains the final head,
+/// even when multiple receipts arrived in a different state-key order.
+fn verify_receipt_history<'a>(
+    blocks: impl IntoIterator<Item = &'a [FeeEvidenceRecordV1]>,
+) -> Result<(), String> {
+    use crate::validation_fee::{retail_fee_receipt_chain_hash_v1, retail_fee_receipt_id_v1};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut last = BTreeMap::new();
+    for records in blocks {
+        let mut receipts: Vec<_> = records
+            .iter()
+            .filter_map(|record| match &record.payload {
+                FeeEvidencePayloadV1::RetailReceipt(receipt) => Some(receipt),
+                _ => None,
+            })
+            .collect();
+        receipts.sort_unstable_by_key(|r| r.sequence);
+        let mut changed = BTreeSet::new();
+        for r in receipts {
+            if r.receipt_id
+                != retail_fee_receipt_id_v1(
+                    &r.account_id,
+                    r.kind,
+                    r.billing_month_start_ms,
+                    r.source_transaction_hash,
+                    r.effective_at_ms,
+                )?
+            {
+                return Err("native fee receipt ID differs from its billing context".into());
+            }
+            // The first visible predecessor may predate the opening checkpoint.
+            let prior = r
+                .sequence
+                .checked_sub(1)
+                .ok_or("zero native receipt sequence")?;
+            if (prior == 0) != r.previous_receipt_hash.is_none()
+                || last
+                    .get(&r.wallet_id)
+                    .is_some_and(|cursor| *cursor != (prior, r.previous_receipt_hash))
+            {
+                return Err("native receipt breaks the wallet's previous hash or sequence".into());
+            }
+            last.insert(
+                &r.wallet_id,
+                (r.sequence, Some(retail_fee_receipt_chain_hash_v1(r)?)),
+            );
+            changed.insert(&r.wallet_id);
+        }
+        for record in records {
+            if let FeeEvidencePayloadV1::RetailReceiptHead(head) = &record.payload {
+                let cursor = (head.sequence, head.last_receipt_hash);
+                if last
+                    .insert(&head.wallet_id, cursor)
+                    .is_some_and(|prior| prior != cursor)
+                {
+                    return Err("native fee receipt head differs from its wallet history".into());
+                }
+                changed.remove(&head.wallet_id);
+            }
+        }
+        if !changed.is_empty() {
+            return Err("native fee receipt has no closing wallet head".into());
+        }
+    }
+    Ok(())
+}
+
+/// Each snapshot was individually authenticated above. Check the transitions
+/// as well, so an unrelated but internally valid registry cannot replace a
+/// funding policy between collection and conversion.
+fn verify_registry_history(
+    blocks: &[FeeEvidenceFinalizedBlockV1],
+    network: &crate::NetworkId,
+) -> Result<(), String> {
+    for (index, block) in blocks.iter().enumerate() {
+        let previous = index
+            .checked_sub(1)
+            .and_then(|i| blocks[i].registry.as_ref());
+        let Some(registry) = &block.registry else {
+            if previous.is_some() {
+                return Err("native fee registry disappeared from the accounting window".into());
+            }
+            continue;
+        };
+        let height = block.finality.height();
+        if registry
+            .head()
+            .is_some_and(|entry| entry.policy.network_id != *network)
+        {
+            return Err("pricing policy belongs to another network".into());
+        }
+        let pricing_height = |entry: &crate::validation_fee::ValidationFeePolicyRegistryEntryV1| {
+            entry.parliament_authorization.enacted_at_height
+        };
+        let payout_height = |entry: &crate::validation_fee::ValidationFeePayoutPolicyEntryV1| {
+            entry.parliament_authorization.enacted_at_height
+        };
+        if registry
+            .head()
+            .is_some_and(|entry| pricing_height(entry) > height)
+            || registry
+                .payout_policies
+                .head()
+                .is_some_and(|entry| payout_height(entry) > height)
+            || registry
+                .history
+                .as_ref()
+                .is_some_and(|history| history.archived_at_height >= height)
+        {
+            return Err("native fee registry refers to a future enactment or archive".into());
+        }
+        // The trusted opening may already contain enacted or compacted policy.
+        if index == 0 {
+            continue;
+        }
+        if let Some(previous) = previous {
+            if previous.history != registry.history {
+                // Wallets can hold the pricing frontier back. Check that the
+                // retained price is possible by this block, without assuming
+                // every wallet is current. Core always uses parent service
+                // height and skips compaction in a block with a new enactment.
+                let parent = blocks[index - 1].finality.height();
+                let frontier = registry.registered_policies.first().map_or(0, |first| {
+                    first
+                        .policy
+                        .effective_from_ms
+                        .min(block.header().creation_time_ms)
+                });
+                let compacted = previous
+                    .compacted_suffix(parent, frontier, parent)
+                    .map_err(|e| format!("invalid native fee compaction: {e}"))?;
+                if compacted.as_ref() != Some(registry) {
+                    return Err("native fee compaction differs from its parent".into());
+                }
+            } else if !registry
+                .registered_policies
+                .starts_with(&previous.registered_policies)
+                || !registry
+                    .payout_policies
+                    .entries
+                    .starts_with(&previous.payout_policies.entries)
+            {
+                return Err("native fee registry rewrote an enacted revision".into());
+            }
+        } else if registry.history.is_some() {
+            return Err("native fee compaction has no original parent registry".into());
+        }
+        let last_price = previous
+            .and_then(|p| p.head())
+            .map_or(0, |p| p.policy.policy_version);
+        let last_payout = previous
+            .and_then(|p| p.payout_policies.head())
+            .map_or(0, |p| p.revision);
+        if registry
+            .payout_policies
+            .entries
+            .iter()
+            .any(|p| p.revision > last_payout && payout_height(p) != height)
+        {
+            return Err("payout enactment differs from its first certified block".into());
+        }
+        for entry in registry
+            .registered_policies
+            .iter()
+            .filter(|p| p.policy.policy_version > last_price)
+        {
+            let now = block.header().creation_time_ms;
+            if pricing_height(entry) != height || entry.policy.notice_published_at_ms > now {
+                return Err(
+                    "pricing enactment or notice differs from its first certified block".into(),
+                );
+            }
+            crate::validation_fee::validate_retail_activation(now, entry.policy.effective_from_ms)?;
+        }
+    }
+    Ok(())
+}
+
 fn retain_immutable_payload(
     record: &FeeEvidenceRecordV1,
     retained: &mut std::collections::BTreeMap<StatePath, (Hash, bool)>,
@@ -1324,6 +1511,10 @@ where
     let mut blocks = blocks.into_iter();
     let opening = blocks.next().ok_or("missing opening custody")?;
     let mut expected = state_of(opening);
+    // The opening snapshot commits only the aggregate pending balance. Later
+    // collections retain their original billing month, even on late settlement.
+    let mut opening_sbd = expected.pending_sbd_total;
+    let mut collected_by_month = BTreeMap::<u64, u64>::new();
     let mut cursor = ExposureCursor::Unobserved;
     let opening_allocation_sequence = expected.next_allocation;
     // The checkpoint is post-block. Reserve any visible unpaid opening page
@@ -1363,6 +1554,14 @@ where
             match &record.payload {
                 FeeEvidencePayloadV1::RetailReceipt(r) => {
                     if r.collected_minor > 0 {
+                        let month = r.billing_month_start_ms;
+                        if crate::validation_fee::honiara_month_bounds(month)?.0 != month {
+                            return Err("SBD collection has a noncanonical billing month".into());
+                        }
+                        let credit = collected_by_month.entry(month).or_default();
+                        *credit = credit
+                            .checked_add(r.collected_minor)
+                            .ok_or("monthly SBD receipt credit overflow")?;
                         expected.pending_sbd_total = expected
                             .pending_sbd_total
                             .checked_add(u128::from(r.collected_minor))
@@ -1430,6 +1629,17 @@ where
                 .pending_sbd_total
                 .checked_sub(u128::from(a.sbd_minor))
                 .ok_or("conversion exceeds authenticated SBD credits")?;
+            // All receipts in this block precede conversion, regardless of
+            // key order. Spend the known month first so only the unavoidable
+            // shortfall consumes the one shared opening balance.
+            let credit = collected_by_month
+                .entry(a.earning_period_start_ms)
+                .or_default();
+            let from_month = a.sbd_minor.min(*credit);
+            *credit -= from_month;
+            opening_sbd = opening_sbd
+                .checked_sub(u128::from(a.sbd_minor - from_month))
+                .ok_or("conversion exceeds its earning month's collections and opening SBD")?;
             reserved_xor = reserved_xor
                 .checked_add(&iroha_primitives::bigint::BigInt::from(a.xor_minor))
                 .map_err(|error| format!("XOR allocation audit overflow: {error}"))?;
@@ -1504,6 +1714,9 @@ mod tests {
         topology::{DataSpaceId, LaneId},
     };
     use std::collections::BTreeMap;
+    const BILLING_MONTH: u64 = 1_790_773_200_000;
+    const NEXT_MONTH: u64 = 1_793_451_600_000;
+
     pub(super) fn receipt(height: u64, suffix: &str) -> FeeEvidenceRecordV1 {
         let keypair =
             iroha_crypto::KeyPair::from_seed(vec![17; 32], iroha_crypto::Algorithm::Ed25519);
@@ -1518,7 +1731,7 @@ mod tests {
                 receipt_id: [suffix.as_bytes()[0]; 32],
                 account_id,
                 kind: crate::validation_fee::RetailFeeReceiptKindV1::Maintenance,
-                billing_month_start_ms: 1_793_430_000_000,
+                billing_month_start_ms: BILLING_MONTH,
                 policy_revision: 1,
                 policy_hash: [23; 32],
                 scheduled_minor: 100,
@@ -1526,7 +1739,7 @@ mod tests {
                 waived_minor: 70,
                 payment_count: 0,
                 source_transaction_hash: None,
-                effective_at_ms: Some(1_796_022_000_000),
+                effective_at_ms: Some(NEXT_MONTH),
                 recorded_at_height: height,
                 assessment: None,
             }),
@@ -1536,6 +1749,78 @@ mod tests {
         }
         record
     }
+    #[test]
+    fn receipt_history_follows_wallet_sequence_across_recovery_and_key_order() {
+        use crate::validation_fee::{
+            RetailFeeReceiptHeadV1, retail_fee_receipt_chain_hash_v1,
+            retail_fee_receipt_head_state_key_v1, retail_fee_receipt_id_v1,
+            retail_fee_receipt_state_key_v1,
+        };
+        let FeeEvidencePayloadV1::RetailReceipt(mut r) = receipt(3, "a").payload else {
+            unreachable!()
+        };
+        let recovered = crate::account::AccountId::new(
+            iroha_crypto::KeyPair::from_seed(vec![18; 32], iroha_crypto::Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        let mut make = |height, sequence, prior, month| {
+            r.sequence = sequence;
+            r.previous_receipt_hash = prior;
+            r.account_id = if height == 3 {
+                r.wallet_id.clone()
+            } else {
+                recovered.clone()
+            };
+            r.recorded_at_height = height;
+            r.billing_month_start_ms = month;
+            r.effective_at_ms = Some(
+                crate::validation_fee::honiara_month_bounds(month)
+                    .unwrap()
+                    .1,
+            );
+            r.receipt_id =
+                retail_fee_receipt_id_v1(&r.account_id, r.kind, month, None, r.effective_at_ms)
+                    .unwrap();
+            let hash = Some(retail_fee_receipt_chain_hash_v1(&r).unwrap());
+            let head = RetailFeeReceiptHeadV1 {
+                wallet_id: r.wallet_id.clone(),
+                current_account_id: r.account_id.clone(),
+                sequence,
+                last_receipt_hash: hash,
+                updated_at_height: height,
+            };
+            (
+                FeeEvidenceRecordV1 {
+                    key: retail_fee_receipt_state_key_v1(&r).unwrap(),
+                    recorded_at_height: height,
+                    payload: FeeEvidencePayloadV1::RetailReceipt(r.clone()),
+                },
+                FeeEvidenceRecordV1 {
+                    key: retail_fee_receipt_head_state_key_v1(&head.wallet_id).unwrap(),
+                    recorded_at_height: height,
+                    payload: FeeEvidencePayloadV1::RetailReceiptHead(head),
+                },
+                hash,
+            )
+        };
+        // The opening predates the visible suffix. Key order reverses the two
+        // settlements after recovery. The last head authenticates both.
+        let (old, head, first) = make(3, 8, Some([42; 32]), BILLING_MONTH);
+        let (a, _, next) = make(4, 9, first, NEXT_MONTH);
+        let december = crate::validation_fee::honiara_month_bounds(NEXT_MONTH)
+            .unwrap()
+            .1;
+        let (b, end, _) = make(4, 10, next, december);
+        let opening = [old, head];
+        let closing = [end, b, a];
+        verify_receipt_history([opening.as_slice(), closing.as_slice()]).unwrap();
+        assert!(verify_receipt_history([opening.as_slice(), &closing[..2]]).is_err());
+        let (changed, head, _) = make(4, 9, Some([5; 32]), NEXT_MONTH);
+        let altered = [changed, head];
+        assert!(verify_receipt_history([opening.as_slice(), altered.as_slice()]).is_err());
+    }
+
     #[test]
     fn native_fee_record_and_snapshot_roundtrip_and_conservation() {
         let record = receipt(19, "a");
@@ -1731,7 +2016,7 @@ mod tests {
             ..Default::default()
         };
         let opening_records = vec![receipt(1, "a"), custody_record(1, opening)];
-        let period = 1_790_773_200_000;
+        let period = BILLING_MONTH;
         let now = crate::validation_fee::honiara_month_bounds(period)
             .unwrap()
             .1;
@@ -1910,6 +2195,127 @@ mod tests {
         };
         a.attempted_at_ms -= 1;
         assert!(verify_conservation_records(fast_retry.iter().map(Vec::as_slice)).is_err());
+    }
+
+    #[test]
+    fn monthly_sbd_conservation_rejects_other_months_and_waived_credit() {
+        let mut blocks = conservation_vectors();
+        // The first conversion needs 50. Only 29 of the 30 new cents
+        // belong to its month, despite 100 scheduled and 20 at opening.
+        let FeeEvidencePayloadV1::RetailReceipt(r) = &mut blocks[1][0].payload else {
+            unreachable!()
+        };
+        r.collected_minor = 29;
+        r.waived_minor = 71;
+        let mut late = receipt(2, "c");
+        let FeeEvidencePayloadV1::RetailReceipt(r) = &mut late.payload else {
+            unreachable!()
+        };
+        r.billing_month_start_ms = crate::validation_fee::honiara_month_bounds(BILLING_MONTH - 1)
+            .unwrap()
+            .0;
+        r.effective_at_ms = Some(BILLING_MONTH);
+        r.collected_minor = 1;
+        r.waived_minor = 99;
+        blocks[1].push(late);
+        assert!(
+            verify_conservation_records(blocks.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("earning month's collections")
+        );
+        // A new post-collection checkpoint exposes only the aggregate 50.
+        verify_conservation_records(blocks[1..].iter().map(Vec::as_slice)).unwrap();
+        let FeeEvidencePayloadV1::RetailReceipt(r) = &mut blocks[1][3].payload else {
+            unreachable!()
+        };
+        r.billing_month_start_ms += 1;
+        assert!(
+            verify_conservation_records(blocks.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("noncanonical billing month")
+        );
+    }
+
+    #[test]
+    fn same_block_settlements_preserve_one_shared_opening_sbd_balance() {
+        let mut blocks = conservation_vectors();
+        let mut second = blocks[2].clone();
+        // Present a late settlement after the allocation in this slice. It
+        // still completes the first month's 30 + 20 before conversion.
+        let mut late = receipt(3, "c");
+        let FeeEvidencePayloadV1::RetailReceipt(r) = &mut late.payload else {
+            unreachable!()
+        };
+        r.collected_minor = 20;
+        r.waived_minor = 80;
+        blocks[2].push(late);
+        for record in blocks[2..].iter_mut().flatten() {
+            if let FeeEvidencePayloadV1::RewardCustody(c) = &mut record.payload {
+                c.state.pending_sbd_total = 20;
+            }
+        }
+        // The second month can now spend its own 30 and the 20 at opening.
+        let at = crate::validation_fee::honiara_month_bounds(NEXT_MONTH)
+            .unwrap()
+            .1;
+        second.push(receipt(5, "d"));
+        for record in &mut second {
+            record.recorded_at_height = 5;
+            match &mut record.payload {
+                FeeEvidencePayloadV1::RewardAttempt(a) => {
+                    a.attempted_at_height = 5;
+                    a.attempted_at_ms = at;
+                    a.earning_period_start_ms = NEXT_MONTH;
+                    record.key = crate::validation_fee_rewards::validation_fee_reward_state_key(
+                        &binding(),
+                        "Attempt/5",
+                    )
+                    .unwrap();
+                }
+                FeeEvidencePayloadV1::RewardAllocation(a) => {
+                    a.sequence = 1;
+                    a.converted_at_height = 5;
+                    a.converted_at_ms = at;
+                    a.earning_period_start_ms = NEXT_MONTH;
+                    record.key = crate::validation_fee_rewards::validation_fee_reward_state_key(
+                        &binding(),
+                        "Allocation/1",
+                    )
+                    .unwrap();
+                }
+                FeeEvidencePayloadV1::RewardCustody(c) => {
+                    c.state.next_allocation = 2;
+                    c.state.next_claim = 1;
+                    c.state.last_attempt_height = 5;
+                    c.state.last_attempt_ms = Some(at);
+                    c.state.last_conversion_ms = Some(at);
+                    c.state.conversion_day = (at + 39_600_000) / 86_400_000;
+                }
+                FeeEvidencePayloadV1::RetailReceipt(r) => {
+                    r.billing_month_start_ms = NEXT_MONTH;
+                    r.effective_at_ms = Some(at);
+                }
+                _ => unreachable!(),
+            }
+        }
+        blocks.push(second);
+        verify_conservation_records(blocks.iter().map(Vec::as_slice)).unwrap();
+
+        // Attribute the late collection to an unrelated month. Aggregate
+        // balances still close, but both conversions now need the same 20.
+        let FeeEvidencePayloadV1::RetailReceipt(r) = &mut blocks[2][3].payload else {
+            unreachable!()
+        };
+        r.billing_month_start_ms = crate::validation_fee::honiara_month_bounds(BILLING_MONTH - 1)
+            .unwrap()
+            .0;
+        r.effective_at_ms = Some(BILLING_MONTH);
+        verify_conservation_records(blocks[..4].iter().map(Vec::as_slice)).unwrap();
+        assert!(
+            verify_conservation_records(blocks.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("earning month's collections")
+        );
     }
 
     #[test]

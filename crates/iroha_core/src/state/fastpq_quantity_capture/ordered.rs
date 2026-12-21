@@ -9,13 +9,13 @@
 
 use super::super::output_capacity::OwnedExecutionSource;
 use super::*;
-use iroha_allocation::AllocationBudget;
+use iroha_allocation::{AllocationBudget, ChargedShared};
 use iroha_data_model::{
     asset::{AssetBalanceScope, instructions::TransferAsset},
     fastpq::{
         FastpqExecutionBalanceV1 as Balance, FastpqExecutionEffectCommitmentV1 as Commitment,
-        FastpqExecutionEffectRefV1 as EffectRef, FastpqExecutionEffectV1 as Effect,
-        FastpqExecutionSupplyChangeV1 as Burn, FastpqExecutionTransferV1 as Transfer,
+        FastpqExecutionEffectRefV1 as EffectRef, FastpqExecutionSupplyChangeV1 as Burn,
+        FastpqExecutionTransferV1 as Transfer,
     },
     isi::TransferBox,
     transaction::{Executable, SignedTransaction},
@@ -26,7 +26,8 @@ use std::sync::LazyLock;
 // Lookahead and both disposable archive indices share this 16 MiB process
 // ceiling, separate from the original execution pool. One block holds at
 // most two 65,536-u32 indices, WINDOW fixed-width pairs, 2*HISTORY templates
-// and 6*HISTORY balance cells. Drop the old window before any new reservation.
+// and 6*HISTORY balance cells, with one resolved table per pass.
+// Drop the old window before any new reservation.
 // Scratch refusal is a miss, never a reason to retry execution or admission.
 static SCRATCH: LazyLock<AllocationBudget> =
     LazyLock::new(|| AllocationBudget::new(16 * 1024 * 1024));
@@ -247,26 +248,83 @@ impl<'a> Scan<'a> {
         Some(index)
     }
 
+    // No position is stable until the last insertion, including an isolated
+    // fee burn. Consume the builder so no subsequent observation can move a
+    // bucket. A missing identity or scratch refusal disables this entire hint.
+    fn resolve(self, budget: &AllocationBudget) -> Option<Projection<'a>> {
+        let mut table = ChargedBuffer::new(self.patterns.as_slice().len(), budget).ok()?;
+        let locate = |balance: &'a Balance| {
+            self.balances
+                .as_slice()
+                .binary_search_by_key(&key(balance), |r| r.0)
+                .ok()
+        };
+        for pattern in self.patterns.as_slice() {
+            let t = pattern.transfer;
+            let f = pattern.burn;
+            table.push_reserved(Resolved {
+                slots: [
+                    locate(&t.source)?,
+                    locate(&t.destination)?,
+                    locate(&f.balance)?,
+                ],
+                source: t.source.clone(),
+                destination: t.destination.clone(),
+                balance: f.balance.clone(),
+                amount: t.amount.clone(),
+                fee: f.amount.clone(),
+                debit: units(&t.amount)?,
+                cost: units(&f.amount)?,
+                authority: pattern.authority,
+                authorizations: pattern.authorizations,
+            });
+        }
+        let mut reservation = budget.try_reserve(Templates::allocation_layout()).ok()?;
+        let templates = Templates::from_reservation(table, &mut reservation).ok()?;
+        Some(Projection {
+            scan: self,
+            templates,
+        })
+    }
+}
+
+// Only fixed-width, previously checked clone layouts can reach this table.
+// Both worker and caller refer to one immutable copy. Neither retains a
+// reference into the actual block journal after the prediction pass.
+type Templates = ChargedShared<ChargedBuffer<Resolved>>;
+
+struct Resolved {
+    slots: [usize; 3],
+    source: Balance,
+    destination: Balance,
+    balance: Balance,
+    amount: Quantity,
+    fee: Quantity,
+    debit: u64,
+    cost: u64,
+    authority: Hash,
+    authorizations: [Hash; 2],
+}
+
+struct Projection<'a> {
+    scan: Scan<'a>,
+    templates: Templates,
+}
+
+impl Projection<'_> {
     fn next(
         &mut self,
         signed: &SignedTransaction,
         context: FastpqExecutionEffectContextV1,
     ) -> Option<Payment> {
-        let pattern = &self.patterns.as_slice()[self.pattern_index(signed)?];
-        let t = pattern.transfer;
-        let f = pattern.burn;
-        let amount = units(&t.amount)?;
-        let fee = units(&f.amount)?;
+        let index = self.scan.pattern_index(signed)?;
+        let template = &self.templates.as_slice()[index];
+        let [payer, recipient, burn] = template.slots;
         // Do not combine deltas. Sequential updates give the correct
         // intermediate values even for a self-transfer or a fee paid from
         // the principal. Any failed operation ends this speculative suffix.
-        let mut advance = |bucket: &Balance, debit: bool, change: u64| {
-            let i = self
-                .balances
-                .as_slice()
-                .binary_search_by_key(&key(bucket), |r| r.0)
-                .ok()?;
-            let value = &mut self.balances.as_mut_slice()[i].1;
+        let mut advance = |i: usize, debit: bool, change: u64| {
+            let value = &mut self.scan.balances.as_mut_slice()[i].1;
             let before = *value;
             *value = if debit {
                 before.checked_sub(change)?
@@ -276,41 +334,18 @@ impl<'a> Scan<'a> {
             usize::try_from(*value).ok()?;
             Some((Quantity::from(before), Quantity::from(*value)))
         };
-        let (source_before, source_after) = advance(&t.source, true, amount)?;
-        let (destination_before, destination_after) = advance(&t.destination, false, amount)?;
-        let (balance_before, balance_after) = advance(&f.balance, true, fee)?;
-        let supply_before = Quantity::from(self.supply);
-        self.supply = self.supply.checked_sub(fee)?;
-        let transfer = Transfer {
-            source: t.source.clone(),
-            destination: t.destination.clone(),
-            amount: t.amount.clone(),
-            source_before,
-            source_after,
-            destination_before,
-            destination_after,
-        };
-        let burn = Burn {
-            balance: f.balance.clone(),
-            amount: f.amount.clone(),
-            balance_before,
-            balance_after,
-            supply_before,
-            supply_after: Quantity::from(self.supply),
-        };
-        let effect = |ordinal: u32, kind| Effect {
-            ordinal,
-            authority_digest: pattern.authority,
-            authorization_context: pattern.authorizations[ordinal as usize],
-            kind,
-        };
-        let effects = [
-            effect(0, FastpqExecutionEffectKindV1::Transfer(transfer)),
-            effect(1, FastpqExecutionEffectKindV1::Burn(burn)),
-        ];
+        let source = advance(payer, true, template.debit)?;
+        let destination = advance(recipient, false, template.debit)?;
+        let balance = advance(burn, true, template.cost)?;
+        let supply_before = Quantity::from(self.scan.supply);
+        self.scan.supply = self.scan.supply.checked_sub(template.cost)?;
         Some(Payment {
             context,
-            effects,
+            index,
+            source,
+            destination,
+            balance,
+            supply: (supply_before, Quantity::from(self.scan.supply)),
             steps: None,
         })
     }
@@ -318,27 +353,61 @@ impl<'a> Scan<'a> {
 
 struct Payment {
     context: FastpqExecutionEffectContextV1,
-    effects: [Effect; 2],
+    index: usize,
+    source: (Quantity, Quantity),
+    destination: (Quantity, Quantity),
+    balance: (Quantity, Quantity),
+    supply: (Quantity, Quantity),
     steps: Option<[(Commitment, usize); 2]>,
 }
 
 impl Payment {
-    fn execute(&mut self) {
+    fn kind<'a>(&'a self, template: &'a Resolved, ordinal: usize) -> QuantityKindInput<'a> {
+        match ordinal {
+            0 => QuantityKindInput::Transfer(QuantityTransferInput {
+                source: (&template.source).into(),
+                destination: (&template.destination).into(),
+                amount: &template.amount,
+                source_before: &self.source.0,
+                source_after: &self.source.1,
+                destination_before: &self.destination.0,
+                destination_after: &self.destination.1,
+            }),
+            1 => QuantityKindInput::Burn(QuantitySupplyInput {
+                balance: (&template.balance).into(),
+                amount: &template.fee,
+                balance_before: &self.balance.0,
+                balance_after: &self.balance.1,
+                supply_before: &self.supply.0,
+                supply_after: &self.supply.1,
+            }),
+            _ => unreachable!("a payment has exactly two effects"),
+        }
+    }
+
+    fn execute(&mut self, templates: &[Resolved]) {
         if !norito::core::unmetered_encode_root() {
             return;
         }
+        let template = &templates[self.index];
         let mut journal = Commitment::new(self.context);
-        let mut append = |effect: &Effect| {
-            let len = journal.append_measured(EffectRef::from(effect)).ok()??;
+        let mut append = |i: usize| {
+            let len = journal
+                .append_measured(EffectRef {
+                    ordinal: u32::try_from(i).ok()?,
+                    authority_digest: template.authority,
+                    authorization_context: template.authorizations[i],
+                    kind: self.kind(template, i).commitment_input(),
+                })
+                .ok()??;
             Some((journal, len))
         };
-        self.steps = append(&self.effects[0])
-            .zip(append(&self.effects[1]))
-            .map(|(a, b)| [a, b]);
+        self.steps = append(0).zip(append(1)).map(|(a, b)| [a, b]);
     }
 
     fn checked(
         &self,
+        templates: &[Resolved],
         before: Option<Commitment>,
         context: FastpqExecutionEffectContextV1,
         authority: Hash,
@@ -354,10 +423,10 @@ impl Payment {
             Some(prefix) if prefix == steps[0].0 => 1,
             _ => return None,
         };
-        let effect = &self.effects[i];
-        if authority != effect.authority_digest
-            || authorization != effect.authorization_context
-            || kind != QuantityKindInput::from(&effect.kind)
+        let template = templates.get(self.index)?;
+        if authority != template.authority
+            || authorization != template.authorizations[i]
+            || kind != self.kind(template, i)
         {
             return None;
         }
@@ -395,6 +464,7 @@ impl Payment {
 
 pub(super) struct Window {
     start: usize,
+    templates: Templates,
     rows: ChargedBuffer<Payment>,
 }
 
@@ -427,12 +497,13 @@ impl PendingWindow<'_> {
         mut self,
         execute: impl FnOnce(usize) -> T,
     ) -> (T, FinishedWindow) {
+        let templates = self.window.templates.as_slice();
         let rows = self.window.rows.as_mut_slice();
         let result = self.pool.in_place_scope(|scope| {
             scope.spawn(move |_| {
                 rows.par_iter_mut()
                     .with_min_len(16)
-                    .for_each(Payment::execute);
+                    .for_each(|payment| payment.execute(templates));
             });
             execute(self.lead)
         });
@@ -465,7 +536,14 @@ impl QuantityCandidateArchive {
         if !norito::core::unmetered_encode_root() {
             return None;
         }
-        payment.checked(before, context, authority, authorization, kind)
+        payment.checked(
+            window.templates.as_slice(),
+            before,
+            context,
+            authority,
+            authorization,
+            kind,
+        )
     }
 }
 
@@ -511,6 +589,7 @@ impl StateBlock<'_> {
         } else {
             count
         };
+        let mut projection = scan.resolve(&SCRATCH)?;
         let mut rows = ChargedBuffer::new(lead, &SCRATCH).ok()?;
         let mut later = match parallel {
             Some(pool) => Some(PendingWindow {
@@ -518,6 +597,7 @@ impl StateBlock<'_> {
                 lead,
                 window: Window {
                     start: start.checked_add(lead)?,
+                    templates: projection.templates.clone(),
                     rows: ChargedBuffer::new(count - lead, &SCRATCH).ok()?,
                 },
             }),
@@ -544,7 +624,7 @@ impl StateBlock<'_> {
                     dataspace_id: origin.dataspace_id(),
                 },
             };
-            let Some(payment) = scan.next(signed, context) else {
+            let Some(payment) = projection.next(signed, context) else {
                 break;
             };
             if let Some(pending) = &mut later
@@ -562,8 +642,11 @@ impl StateBlock<'_> {
                     .as_ref()
                     .map_or(0, |p| p.window.rows.as_slice().len()),
             count,
-            inputs.map(|item| item.is_some_and(|(signed, _)| scan.pattern_index(signed).is_some())),
+            inputs.map(|item| {
+                item.is_some_and(|(signed, _)| projection.scan.pattern_index(signed).is_some())
+            }),
         );
+        let Projection { scan, templates } = projection;
         drop(scan);
         let plan = PlannedWindow { resume, pending };
         if rows.as_slice().is_empty() {
@@ -571,8 +654,14 @@ impl StateBlock<'_> {
         }
         // All windows with at least two 16-row worker grains now split.
         // The caller never queues a synchronous install for the ready prefix.
-        rows.as_mut_slice().iter_mut().for_each(Payment::execute);
-        self.fastpq_quantity_candidate.window = Some(Window { start, rows });
+        rows.as_mut_slice()
+            .iter_mut()
+            .for_each(|payment| payment.execute(templates.as_slice()));
+        self.fastpq_quantity_candidate.window = Some(Window {
+            start,
+            templates,
+            rows,
+        });
         Some(plan)
     }
 }
@@ -591,7 +680,9 @@ mod tests {
     use iroha_model_base::topology::DataSpaceId;
     use iroha_test_samples::{ALICE_ID, BOB_ID};
 
-    fn pair() -> Payment {
+    use iroha_data_model::fastpq::FastpqExecutionEffectV1 as Effect;
+
+    fn pair() -> FastpqExecutionEffectsV1 {
         let context = FastpqExecutionEffectContextV1 {
             source: FastpqSourceStatementContextV1 {
                 network_id: NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
@@ -645,14 +736,87 @@ mod tests {
             authorization_context: auth,
             kind,
         };
-        Payment {
+        FastpqExecutionEffectsV1 {
             context,
-            effects: [
+            effects: vec![
                 effect(0, FastpqExecutionEffectKindV1::Transfer(transfer)),
                 effect(1, FastpqExecutionEffectKindV1::Burn(fee)),
             ],
-            steps: None,
         }
+    }
+
+    fn projection(
+        tape: &FastpqExecutionEffectsV1,
+        scratch: &AllocationBudget,
+    ) -> (Templates, Payment) {
+        let mut scan = Scan::new(1).unwrap();
+        scan.observe_tape(tape).unwrap();
+        let templates = scan.resolve(scratch).unwrap().templates;
+        let payment = Payment {
+            context: tape.context,
+            index: 0,
+            source: (10_u32.into(), 9_u32.into()),
+            destination: (0_u32.into(), 1_u32.into()),
+            balance: (9_u32.into(), 8_u32.into()),
+            supply: (10_u32.into(), 9_u32.into()),
+            steps: None,
+        };
+        (templates, payment)
+    }
+
+    #[test]
+    fn resolved_slots_follow_late_fee_insertions_and_share_one_charge() {
+        let mut seed = pair();
+        let (first, last) = if *ALICE_ID < *BOB_ID {
+            (&*ALICE_ID, &*BOB_ID)
+        } else {
+            (&*BOB_ID, &*ALICE_ID)
+        };
+        let [move_effect, fee] = seed.effects.as_mut_slice() else {
+            unreachable!()
+        };
+        let FastpqExecutionEffectKindV1::Transfer(t) = &mut move_effect.kind else {
+            unreachable!()
+        };
+        t.source.account = last.clone();
+        t.destination.account = last.clone();
+        let FastpqExecutionEffectKindV1::Burn(f) = &mut fee.kind else {
+            unreachable!()
+        };
+        f.balance.account = last.clone();
+        let mut later = pair();
+        later.effects.remove(0);
+        later.effects[0].ordinal = 0;
+        let FastpqExecutionEffectKindV1::Burn(b) = &mut later.effects[0].kind else {
+            unreachable!()
+        };
+        b.balance.account = first.clone();
+        b.balance_after = 44_u32.into();
+        b.supply_after = 65_u32.into();
+        let history = || {
+            let mut scan = Scan::new(2).unwrap();
+            scan.observe_tape(&seed).unwrap();
+            scan.observe_tape(&later).unwrap();
+            scan
+        };
+        let bytes = size_of::<Resolved>() + Templates::allocation_layout().size();
+        for limit in [0, bytes - 1] {
+            let scratch = AllocationBudget::new(limit);
+            assert!(history().resolve(&scratch).is_none());
+            assert_eq!(scratch.reserved_bytes(), 0);
+        }
+        let scratch = AllocationBudget::new(bytes);
+        let projection = history().resolve(&scratch).unwrap();
+        assert_eq!(projection.scan.supply, 65);
+        assert_eq!(projection.scan.balances.as_slice()[0].1, 44);
+        assert_eq!(projection.scan.balances.as_slice()[1].1, 8);
+        let suffix = projection.templates.clone();
+        drop(projection);
+        assert_eq!(scratch.reserved_bytes(), bytes);
+        assert_eq!(suffix.as_slice()[0].slots, [1, 1, 1]);
+        drop(suffix);
+        assert_eq!(scratch.reserved_bytes(), 0);
+        assert!(size_of::<Payment>() < size_of::<[Effect; 2]>());
     }
 
     #[test]
@@ -661,16 +825,33 @@ mod tests {
             .num_threads(2)
             .build()
             .unwrap();
-        let scratch = AllocationBudget::new(32 * size_of::<Payment>());
+        let scratch = AllocationBudget::new(
+            32 * size_of::<Payment>()
+                + 2 * size_of::<Resolved>()
+                + Templates::allocation_layout().size(),
+        );
         let pending = || {
+            let (templates, payment) = projection(&pair(), &scratch);
             let mut rows = ChargedBuffer::new(32, &scratch).unwrap();
             for _ in 0..32 {
-                rows.push_reserved(pair());
+                rows.push_reserved(Payment {
+                    context: payment.context,
+                    index: 0,
+                    source: payment.source.clone(),
+                    destination: payment.destination.clone(),
+                    balance: payment.balance.clone(),
+                    supply: payment.supply.clone(),
+                    steps: None,
+                });
             }
             PendingWindow {
                 pool: &pool,
                 lead: 8,
-                window: Window { start: 40, rows },
+                window: Window {
+                    start: 40,
+                    templates,
+                    rows,
+                },
             }
         };
         let caller = std::thread::current().id();
@@ -684,8 +865,8 @@ mod tests {
         finished.install(&mut archive);
         let ready = archive.window.as_ref().unwrap();
         assert_eq!(ready.start, 40);
-        let mut scalar = pair();
-        scalar.execute();
+        let (_templates, mut scalar) = projection(&pair(), &SCRATCH);
+        scalar.execute(ready.templates.as_slice());
         assert!(scalar.steps.is_some());
         assert!(
             ready
@@ -758,7 +939,9 @@ mod tests {
         // asset. After a full cycle, Alice and Bob each start with eight.
         let applied = |payer: usize, credits: u32, before: u32| {
             let mut effects = original.effects.clone();
-            let [principal, fee] = &mut effects;
+            let [principal, fee] = effects.as_mut_slice() else {
+                unreachable!()
+            };
             let FastpqExecutionEffectKindV1::Transfer(t) = &mut principal.kind else {
                 unreachable!()
             };
@@ -812,9 +995,14 @@ mod tests {
             for tape in history {
                 scan.observe_tape(tape).unwrap();
             }
+            let mut scan = scan.resolve(&SCRATCH).unwrap();
             assert!(scan.next(&a, context).is_none());
             assert_eq!(
-                Pass::Initial.resume_at(0, 2, std::iter::once(scan.pattern_index(&b).is_some())),
+                Pass::Initial.resume_at(
+                    0,
+                    2,
+                    std::iter::once(scan.scan.pattern_index(&b).is_some())
+                ),
                 Some(1)
             );
         }
@@ -824,15 +1012,24 @@ mod tests {
         for tape in history {
             scan.observe_tape(tape).unwrap();
         }
+        let mut scan = scan.resolve(&SCRATCH).unwrap();
         let mut predicted = scan.next(&b, context).expect("second payer after gap");
         let actual = applied(1, 258, 8);
-        assert_eq!(predicted.effects.as_slice(), actual.effects.as_slice());
-        predicted.execute();
+        let templates = scan.templates.as_slice();
+        for (index, effect) in actual.effects.iter().enumerate() {
+            let template = &templates[predicted.index];
+            assert_eq!(effect.ordinal as usize, index);
+            assert_eq!(template.authority, effect.authority_digest);
+            assert_eq!(template.authorizations[index], effect.authorization_context);
+            assert!(predicted.kind(template, index) == QuantityKindInput::from(&effect.kind));
+        }
+        predicted.execute(templates);
         HITS.set([0; 2]);
         let mut prefix = None;
         for effect in &actual.effects {
             let (step, _) = predicted
                 .checked(
+                    templates,
                     prefix,
                     context,
                     effect.authority_digest,
@@ -862,7 +1059,9 @@ mod tests {
         let context = pair().context;
         let seed = |account: &AccountId, destination: &AccountId, credits: u32| {
             let mut row = pair();
-            let [principal, fee] = &mut row.effects;
+            let [principal, fee] = row.effects.as_mut_slice() else {
+                unreachable!()
+            };
             let FastpqExecutionEffectKindV1::Transfer(t) = &mut principal.kind else {
                 unreachable!()
             };
@@ -911,26 +1110,30 @@ mod tests {
         scan.observe(Pattern::from_applied(&alice).unwrap())
             .unwrap();
         scan.observe(Pattern::from_applied(&bob).unwrap()).unwrap();
+        let mut scan = scan.resolve(&SCRATCH).unwrap();
         let a = signed(&ALICE_ID, &ALICE_KEYPAIR, &recipient, 1);
         let b = signed(&BOB_ID, &BOB_KEYPAIR, &recipient, 1);
         for (i, tx) in [&a, &b, &b, &a, &b, &a, &b, &a].into_iter().enumerate() {
             let row = scan.next(tx, context).unwrap();
-            let FastpqExecutionEffectKindV1::Transfer(t) = &row.effects[0].kind else {
+            let QuantityKindInput::Transfer(t) = row.kind(&scan.templates.as_slice()[row.index], 0)
+            else {
                 unreachable!()
             };
-            let FastpqExecutionEffectKindV1::Burn(f) = &row.effects[1].kind else {
+            let QuantityKindInput::Burn(f) = row.kind(&scan.templates.as_slice()[row.index], 1)
+            else {
                 unreachable!()
             };
             let n = u64::try_from(i).unwrap();
-            assert_eq!(units(&t.destination_before), Some(2 + n));
-            assert_eq!(units(&t.destination_after), Some(3 + n));
+            assert_eq!(units(t.destination_before), Some(2 + n));
+            assert_eq!(units(t.destination_after), Some(3 + n));
             assert_eq!(t.source_after, f.balance_before);
-            assert_eq!(units(&f.supply_after), Some(17 - n));
+            assert_eq!(units(f.supply_after), Some(17 - n));
         }
         assert!(scan.next(&a, context).is_none());
         let own = seed(&ALICE_ID, &ALICE_ID, 10);
         let mut scan = Scan::new(1).unwrap();
         scan.observe(Pattern::from_applied(&own).unwrap()).unwrap();
+        let mut scan = scan.resolve(&SCRATCH).unwrap();
         assert!(
             scan.next(&signed(&ALICE_ID, &ALICE_KEYPAIR, &ALICE_ID, 2), context)
                 .is_none()
@@ -938,33 +1141,38 @@ mod tests {
         let row = scan
             .next(&signed(&ALICE_ID, &ALICE_KEYPAIR, &ALICE_ID, 1), context)
             .unwrap();
-        let FastpqExecutionEffectKindV1::Transfer(t) = &row.effects[0].kind else {
+        let QuantityKindInput::Transfer(t) = row.kind(&scan.templates.as_slice()[row.index], 0)
+        else {
             unreachable!()
         };
-        let FastpqExecutionEffectKindV1::Burn(f) = &row.effects[1].kind else {
+        let QuantityKindInput::Burn(f) = row.kind(&scan.templates.as_slice()[row.index], 1) else {
             unreachable!()
         };
-        assert_eq!(units(&t.source_before), Some(9));
-        assert_eq!(units(&t.destination_before), Some(8));
-        assert_eq!(units(&t.destination_after), Some(9));
-        assert_eq!(units(&f.balance_after), Some(8));
+        assert_eq!(units(t.source_before), Some(9));
+        assert_eq!(units(t.destination_before), Some(8));
+        assert_eq!(units(t.destination_after), Some(9));
+        assert_eq!(units(f.balance_after), Some(8));
     }
 
     #[test]
     fn prepared_commitments_require_every_fact_and_the_exact_prior_step() {
-        let mut row = pair();
+        let expected = pair();
+        let (templates, mut row) = projection(&expected, &SCRATCH);
+        let templates = templates.as_slice();
         let context = row.context;
-        let authority = row.effects[0].authority_digest;
-        let auth = row.effects[0].authorization_context;
-        row.execute();
-        let t = QuantityKindInput::from(&row.effects[0].kind);
-        let b = QuantityKindInput::from(&row.effects[1].kind);
-        let (prefix, first) = row.checked(None, context, authority, auth, t).unwrap();
+        let authority = expected.effects[0].authority_digest;
+        let auth = expected.effects[0].authorization_context;
+        row.execute(templates);
+        let t = QuantityKindInput::from(&expected.effects[0].kind);
+        let b = QuantityKindInput::from(&expected.effects[1].kind);
+        let (prefix, first) = row
+            .checked(templates, None, context, authority, auth, t)
+            .unwrap();
         let (result, second) = row
-            .checked(Some(prefix), context, authority, auth, b)
+            .checked(templates, Some(prefix), context, authority, auth, b)
             .unwrap();
         let mut scalar = Commitment::new(context);
-        for (item, length) in row.effects.iter().zip([first, second]) {
+        for (item, length) in expected.effects.iter().zip([first, second]) {
             assert_eq!(norito::encode_canonical(item).unwrap().len(), length);
             scalar.append(EffectRef::from(item)).unwrap();
         }
@@ -972,20 +1180,32 @@ mod tests {
         let other = Hash::new(b"changed");
         let mut changed = context;
         changed.entry.entry_hash = other;
-        assert!(row.checked(None, changed, authority, auth, t).is_none());
-        assert!(row.checked(None, context, other, auth, t).is_none());
-        assert!(row.checked(None, context, authority, other, t).is_none());
-        assert!(row.checked(None, context, authority, auth, b).is_none());
         assert!(
-            row.checked(Some(result), context, authority, auth, b)
+            row.checked(templates, None, changed, authority, auth, t)
                 .is_none()
         );
-        let mut different = row.effects[0].clone();
+        assert!(
+            row.checked(templates, None, context, other, auth, t)
+                .is_none()
+        );
+        assert!(
+            row.checked(templates, None, context, authority, other, t)
+                .is_none()
+        );
+        assert!(
+            row.checked(templates, None, context, authority, auth, b)
+                .is_none()
+        );
+        assert!(
+            row.checked(templates, Some(result), context, authority, auth, b)
+                .is_none()
+        );
+        let mut different = expected.effects[0].clone();
         different.authorization_context = other;
         let mut foreign = Commitment::new(context);
         foreign.append(EffectRef::from(&different)).unwrap();
         assert!(
-            row.checked(Some(foreign), context, authority, auth, b)
+            row.checked(templates, Some(foreign), context, authority, auth, b)
                 .is_none()
         );
         let QuantityKindInput::Transfer(mut wrong) = t else {
@@ -995,6 +1215,7 @@ mod tests {
             AxtAssetIncarnationV1::try_from_bytes(other.into()).unwrap();
         assert!(
             row.checked(
+                templates,
                 None,
                 context,
                 authority,
@@ -1010,6 +1231,7 @@ mod tests {
         wrong.supply_after = &zero;
         assert!(
             row.checked(
+                templates,
                 Some(prefix),
                 context,
                 authority,

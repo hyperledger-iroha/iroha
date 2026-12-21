@@ -919,3 +919,48 @@ fn a_serving_baseline_snapshot_restores_uninstalled_authority_tables_empty() {
         "an uninstalled member in the snapshot is refused"
     );
 }
+
+#[test]
+fn table_dispatch_preserves_field_errors_omissions_and_fixture_ownership() {
+    type Sessions = Storage<u64, [u8; 32]>;
+    const EMPTY: &str = r#"{"revert":{},"blocks":{}}"#;
+    let mut map = SnapshotJsonMap::parse_admitted_fixture(
+        r#"{"sessions":{"revert":{},"blocks":{}},"count":3}"#,
+        "world",
+        &["sessions", "count"],
+    )
+    .unwrap();
+    let table: Sessions = take_required_table(&mut map, "sessions").unwrap();
+    assert_eq!(json::to_json(&table).unwrap(), EMPTY);
+    assert!(
+        take_optional_table::<Sessions>(&mut map, "sessions")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        take_required_table::<Sessions>(&mut map, "sessions")
+            .err()
+            .unwrap()
+            .to_string(),
+        json::Error::missing_field("sessions").to_string(),
+    );
+    assert_eq!(take_required::<u64>(&mut map, "count").unwrap(), 3);
+    assert!(map.is_empty());
+
+    let mut input = SnapshotJsonMap::parse_admitted_fixture(
+        r#"{"sessions":{"blocks":{},"revert":{}}}"#,
+        "world",
+        &["sessions"],
+    )
+    .unwrap();
+    assert!(matches!(
+        take_optional_table::<Sessions>(&mut input, "sessions"),
+        Err(json::Error::InvalidField { field, message })
+            if field == "sessions" && message.contains("snapshot field is not canonically encoded")
+    ));
+    let mut fixture = json::native::Map::new();
+    fixture.insert("sessions".to_owned(), json::from_str(EMPTY).unwrap());
+    let mut owned = SnapshotJsonMap::from_owned(fixture);
+    let restored: Sessions = take_required_table(&mut owned, "sessions").unwrap();
+    assert_eq!(json::to_json(&restored).unwrap(), EMPTY);
+}

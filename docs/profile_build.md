@@ -256,14 +256,44 @@ reuse that target for the Nexus harness. Keep the job count fixed across cuts.
 These are two Cargo invocations because test-only executor fixtures must stay
 out of the production daemon.
 
+For the 20-core Apple silicon measurements with Rust 1.99.1, use seven Cargo
+jobs and the compiler allocator settings below. Keep them in a subshell so
+unrelated commands do not inherit them. The allocator settings apply to
+toolchains built with prefixed jemalloc. Check peak RSS again on other hosts
+and toolchains. More concurrent LLVM work can push Core over 13 GiB even
+with identical compiler arguments. Record competing CPU use for both builds.
+
 ```sh
-export CARGO_TARGET_DIR="$(mktemp -d "${TMPDIR:-/tmp}/iroha-products.XXXXXXXX")"
-export CARGO_BUILD_JOBS=4 CARGO_FAST_TIMINGS=1
-scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
-  build --locked --profile local-release -p irohad --bin iroha3d
-scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
-  test --locked --profile local-release -p integration_tests --test nexus_and_streaming --no-run
+(
+  set -e
+  CARGO_TARGET_DIR="$(mktemp -d "${TMPDIR:-/tmp}/iroha-products.XXXXXXXX")"
+  export CARGO_TARGET_DIR CARGO_BUILD_JOBS=7 CARGO_FAST_TIMINGS=1 CARGO_NET_OFFLINE=true
+  export _RJEM_MALLOC_CONF=narenas:2,dirty_decay_ms:200,muzzy_decay_ms:0
+  scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
+    build --locked --profile local-release -p irohad --bin iroha3d
+  scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
+    test --locked --profile local-release -p integration_tests --test nexus_and_streaming --no-run
+)
 ```
+
+Reproduce the earlier four-job runs with `CARGO_BUILD_JOBS=4` and
+`_RJEM_MALLOC_CONF` unset. Treat each scheduling configuration as a separate
+experiment. Offline builds require the locked dependencies in Cargo's cache.
+
+To measure consistency under load, repeat the entire subshell with a fresh
+target each time. Start each pair without a CPU-load threshold. Record every
+attempt and compare the slowest command and the largest compiler process
+against the budgets. Keep the paired results separate from standalone cold
+builds and warm checks.
+
+The harness uses the daemon library's portable defaults, including SIMD.
+On Apple targets Core requests the same `libc` traits as the harness's Unix
+process library. The release bundle uses SHA-2's digest interface without
+enabling its extra I/O adapter. These selections let Cargo reuse the shared
+dependencies while the model, Core and Torii still build with test fixtures
+only in the harness. Check both feature graphs with
+`python3 -m pytest scripts/tests/daemon_nexus_reuse_test.py` using an offline
+cache populated for `aarch64-apple-darwin`.
 
 Report the second build as a follow-on. Compare Cargo units by profile, features
 and dependency artifacts. A package can compile again under the same name.
@@ -283,6 +313,14 @@ For schema registration, compare distinct type keys and replacement behavior.
 For State capture, check the two encoding passes and the retained key on retry.
 These paths share the map insertion and row writer across concrete types.
 Generated code size can help explain a change but cannot establish a speedup.
+
+For ordinary World tables, measure `iroha_world_tables` together with
+`iroha_core`. The table crate compiles the concrete current and undo decoders
+and original writer initialization. A change to Core can reuse this work.
+Compare wall time, per-unit peak RSS and combined compiler CPU for both
+products. Check that Core keeps the same field order, error paths, allocation
+policies and release order. Run `cargo test --locked -p iroha_world_tables --lib`
+and the Core snapshot and acquisition tests after changing the table list.
 
 ## Cold architecture qualification
 

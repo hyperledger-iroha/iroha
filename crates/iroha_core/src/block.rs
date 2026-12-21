@@ -604,7 +604,7 @@ fn expected_pipeline_dag_fingerprint(
 pub(crate) fn account_literal_refusal(
     error: iroha_data_model::account::address::AccountAddressError,
 ) -> Result<(), crate::sns::SnsError> {
-    crate::execution_attempt::i105_address_refusal(error)
+    crate::execution_attempt::account_address_refusal(error)
         .map_or(Ok(()), |reason| Err(crate::sns::SnsError::Deferred(reason)))
 }
 pub(crate) fn parse_account_literal_with_world(

@@ -16,11 +16,12 @@ use super::proof_destination::OwnedProof;
 /// Finite frame corridor for native intervals and their original HTTP responses.
 ///
 /// `response_bytes` bounds the retained proof frames and the later encoded
-/// response. `maximum_wire_bytes` also bounds the canonical resultless payload:
-/// the native query constructor checks that relation before retaining it. The
-/// live byte families therefore require `max(R + 2*B, 2*R)`. Exact destination
-/// controls, compact validator keys/PoPs and two legal source certificate sets are
-/// additional. The prepared native decoder also charges DA commitments/policies,
+/// response. During verification the target retains its resultless payload
+/// alongside its wire. Each gap releases its wire before capturing its payload.
+/// Both captures are bounded by the enclosing wire and the signed DA domain.
+/// The cursor and both source certificates retire before HTTP encoding. Proof
+/// controls and compact validator keys/PoPs outlive verification and are added
+/// to the larger of the two phases. The native decoder also charges DA commitments/policies,
 /// penalty custody and other owned children to this unchanged pool. This formula
 /// does not establish admission for every legal combination of those children;
 /// their actual charges can refuse, as can malformed leaf extents.
@@ -40,9 +41,12 @@ pub fn native_finality_frame_budget_bytes(
     {
         return None;
     }
-    let source_and_gap = maximum_wire_bytes
-        .checked_mul(2)?
-        .checked_add(response_bytes)?;
+    let payload = maximum_wire_bytes
+        .min(usize::try_from(iroha_sumeragi::availability::MAX_DA_PAYLOAD_SIZE_BYTES).ok()?);
+    let source_and_gap = response_bytes
+        .checked_add(payload)?
+        .checked_add(maximum_wire_bytes)?
+        .checked_add(crate::sumeragi::certified_chain::native_finality_source_control_bytes()?)?;
     let encoding = response_bytes.checked_mul(2)?;
     let compact_key = 1952usize.checked_add(1)?;
     let credentials = compact_key
@@ -58,8 +62,7 @@ pub fn native_finality_frame_budget_bytes(
         .checked_add(Layout::array::<OwnedProof>(maximum_proofs).ok()?.size())?;
     source_and_gap
         .max(encoding)
-        .checked_add(proof_controls)?
-        .checked_add(crate::sumeragi::certified_chain::native_finality_source_control_bytes()?)
+        .checked_add(proof_controls)
         .filter(|bytes| Layout::array::<u8>(*bytes).is_ok())
 }
 
@@ -71,9 +74,14 @@ mod tests {
     #[test]
     fn native_frame_profile_retains_both_source_and_encoding_high_waters() {
         let wire = MAX_FINALITY_BLOCK_BYTES;
-        let controls = native_finality_frame_budget_bytes(1, wire, 64).unwrap() - (1 + 2 * wire);
+        let payload =
+            usize::try_from(iroha_sumeragi::availability::MAX_DA_PAYLOAD_SIZE_BYTES).unwrap();
+        let sources =
+            crate::sumeragi::certified_chain::native_finality_source_control_bytes().unwrap();
+        let controls = native_finality_frame_budget_bytes(1, 1, 64).unwrap() - 3 - sources;
+        assert!(payload < wire);
         for response in [1, 10 * 1024 * 1024, 64_000_000, 3 * wire] {
-            let expected = (response + 2 * wire).max(2 * response) + controls;
+            let expected = (response + wire + payload + sources).max(2 * response) + controls;
             let actual = native_finality_frame_budget_bytes(response, wire, 64).unwrap();
             assert_eq!(actual, expected);
             let pool = AllocationBudget::new(actual);
@@ -83,6 +91,12 @@ mod tests {
             assert!(pool.try_reserve(Layout::new::<u8>()).is_err());
             drop(original);
             assert_eq!(pool.reserved_bytes(), 0);
+        }
+        for small in [1, payload - 1, payload] {
+            assert_eq!(
+                native_finality_frame_budget_bytes(1, small, 64),
+                Some(1 + 2 * small + sources + controls)
+            );
         }
         assert!(
             native_finality_frame_budget_bytes(64_000_000, wire, 1).unwrap()

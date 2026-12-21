@@ -70,7 +70,7 @@ ITEMS = {
     "selected": (PASS, "SelectedResultOwner", "fn of("),
     "unavailable": (PASS, None, "fn require_result_profile("),
     "world": ("crates/iroha_core/src/state.rs", "impl WorldTransaction<'_, '_>", "#[allow(clippy::too_many_lines)] pub fn apply(mut self: Box<Self>)"),
-    "prepared": ("crates/iroha_core/src/state.rs", "impl StateTransaction<'_, '_>", "#[allow(clippy::too_many_lines)] fn apply_prepared(self)"),
+    "prepared": ("crates/iroha_core/src/state.rs", "impl StateTransaction<'_, '_>", "#[allow(clippy::too_many_lines, clippy::inline_always)] #[inline(always)] fn apply_prepared(self)"),
     "preflight": ("crates/iroha_core/src/state.rs", "impl StateTransaction<'_, '_>", "fn prepare_apply("),
     "physical": ("crates/iroha_core/src/state/governance_start.rs", "impl StateTransaction<'_, '_>", "pub(crate) fn publish_parliament_enactment("),
     "publish": (PASS, None, "fn produce("),
@@ -381,8 +381,12 @@ rule("field", "runtime_change_sets", "  let world := { world with record := tx.r
 rule("field", "parliament_anonymous_attempts", "  let world := { world with terminal := tx.terminal }\n")
 rule("field", "parliament_anonymous_runtime_enactments", "  let world := { world with receipt := tx.receipt }\n")
 rule("field", "$other:ident", "")
-rule("prepared", """#[allow(clippy::too_many_lines)] fn apply_prepared(self) {
+# Output proof edits publish to the block dedup cache. AXT counter projections
+# only borrow the parent. Neither can write the three Parliament World tables.
+rule("prepared", """#[allow(clippy::too_many_lines, clippy::inline_always)] #[inline(always)] fn apply_prepared(self) {
     let Self {$($fields:tt)*} = self;
+    #[cfg(feature = "zk-preverify")]
+    if let transaction_config::ProofDedup::Output(cache) = self.zk_dedup { cache.apply(); }
     if let Some(pending) = pending_lane_lifecycle {$($lane:tt)*}
     canonical_runtime.apply();
     zk.apply(); *block_privacy_budget = privacy_budget_after_block;
@@ -392,7 +396,6 @@ rule("prepared", """#[allow(clippy::too_many_lines)] fn apply_prepared(self) {
     #[cfg(feature = "telemetry")] {$($telemetry:tt)*}
     if !pending_transfer_transcripts.is_empty() {$($transcripts:tt)*}
     if !pending_axt_envelopes.is_empty() {$($envelopes:tt)*}
-    *block_axt_next_handle_counters = axt_next_handle_counters_after_block;
     block_axt_authorization_transitioned.append(&mut world.axt_authorization_transitioned);
     for (entrypoint_hash, mut outcomes) in pending_batch_transfer_outcomes {$($batch:tt)*}
     if implicit_account_creations_in_tx > 0 {$($accounts:tt)*}

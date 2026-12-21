@@ -17,6 +17,23 @@ struct Payload<'a> {
 }
 
 impl<'a> ComparedProposal<'a> {
+    /// Capture the codec scope immediately before validating the executed block.
+    /// Call the returned check after the proposal comparison, on the same thread.
+    /// It bridges those operations only. The consumer must separately check
+    /// [`Self::covers_stored_wire`] on the exact block at the point of reuse.
+    pub fn validation_scope() -> impl FnOnce() -> bool {
+        let scope = (core::unmetered_encode_root() && core::effective_decode_flags().is_none())
+            .then(|| (parent::Registry::capture(), core::max_archive_len()));
+        move || {
+            scope.is_some_and(|(registry, limit)| {
+                core::unmetered_encode_root()
+                    && core::effective_decode_flags().is_none()
+                    && core::max_archive_len() == limit
+                    && registry.current()
+            })
+        }
+    }
+
     /// Compare the whole original proposal, including signatures and framing.
     /// Mismatches return `None`. A match always succeeds even if the codec must
     /// visit every field again at storage time.
@@ -80,6 +97,25 @@ impl<'a> ComparedProposal<'a> {
 mod tests {
     use super::*;
     use crate::isi::{registry, set_instruction_registry};
+
+    #[test]
+    fn publication_validation_scope_rechecks_both_ends_of_the_comparison() {
+        set_instruction_registry(registry::default());
+        assert!(ComparedProposal::validation_scope()());
+        let old = ComparedProposal::validation_scope();
+        set_instruction_registry(registry::default());
+        assert!(!old());
+        let outside = ComparedProposal::validation_scope();
+        let inside = {
+            let _flags = core::DecodeFlagsGuard::enter(core::default_encode_flags());
+            assert!(!outside());
+            ComparedProposal::validation_scope()
+        };
+        assert!(!inside());
+        let context = core::DecodeBudgetContext::new(norito::canonical_decode_limits(4096));
+        let limited = context.with(ComparedProposal::validation_scope);
+        assert!(!limited());
+    }
 
     #[test]
     fn publication_checks_the_whole_proposal_and_reframes_every_stored_field() {

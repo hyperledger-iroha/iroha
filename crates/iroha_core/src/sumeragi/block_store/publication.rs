@@ -4,6 +4,24 @@ use crate::execution_attempt::ExecutionAttemptError as Attempt;
 use committed_read::certified_source;
 use iroha_data_model::sumeragi_finality::ComparedProposal;
 
+/// Created here only after execution validation and the exact proposal comparison.
+/// The private borrow cannot outlive this synchronous append, including on retry.
+pub(in crate::sumeragi) struct CheckedStructure<'block>(&'block ComparedProposal<'block>);
+
+impl PreparedIndexWitness<'_> {
+    /// Check the staged, prepared and freshly validated allocations independently.
+    /// The comparison additionally requires an unchanged instruction registry,
+    /// archive limit and codec root, no lane suffix and closed transfer successes.
+    pub(crate) fn covers_structure(&self, indexed: &SignedBlock) -> bool {
+        std::ptr::eq(self.block.as_ref(), indexed)
+            && self.prepared.for_block(self.block).is_some()
+            && self
+                .checked
+                .as_ref()
+                .is_some_and(|checked| checked.0.covers_stored_wire(indexed))
+    }
+}
+
 impl KuraBlockStore {
     pub(super) fn write(&self, body: &AvailableBody, qc: &Qc) -> Result<(), Attempt<io::Error>> {
         if !body.admitted_to(&self.execution_budget) {
@@ -52,6 +70,7 @@ impl KuraBlockStore {
         if result_of_preimage(certificate.result_preimage()) != Some(qc.result) {
             return Err(invalid("staged result preimage differs from the certified result").into());
         }
+        let same_scope = ComparedProposal::validation_scope();
         let identity =
             super::execution::validate_for_append(executed, self.root_scope, prepared.as_ref())?;
         let Some(proposal) = matches_payload(executed, body.payload().as_slice())? else {
@@ -60,6 +79,7 @@ impl KuraBlockStore {
         let witness = prepared.as_ref().map(|prepared| PreparedIndexWitness {
             block: executed,
             prepared,
+            checked: same_scope().then_some(CheckedStructure(&proposal)),
             proposal: Some(&proposal),
         });
         self.kura

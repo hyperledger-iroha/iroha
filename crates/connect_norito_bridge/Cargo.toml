@@ -37,9 +37,8 @@ cuda = ["ivm/cuda"]
 
 [dependencies]
 iroha_parliament_ballot = { workspace = true }
-iroha = { workspace = true }
+iroha_mobile_payment = { workspace = true }
 iroha_allocation = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 p256 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa"] }
 iroha_core_privacy = { workspace = true, default-features = false }
 iroha_model_base = { workspace = true }

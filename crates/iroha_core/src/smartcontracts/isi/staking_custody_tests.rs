@@ -683,6 +683,23 @@ fn staking_failed_mature_unbond_restores_exact_custody_preimages() {
             .execute(&validator, &mut stx)
             .unwrap_err();
         assert!(matches!(error, Error::Find(FindError::Asset(_))), "{error}");
+        // Check before rollback. A discarded child would hide an early debit.
+        assert_eq!(
+            stx.world.public_lane_stake_custody.get(&key),
+            custody_before.as_ref()
+        );
+        assert_eq!(
+            stx.world.public_lane_stake_reserves.get(&asset),
+            reserve_before.as_ref()
+        );
+        assert_eq!(
+            stx.world.public_lane_stake_shares.get(&share_key),
+            Some(&share_before)
+        );
+        assert_eq!(
+            stx.world.public_lane_stake_shares.touched_entries().len(),
+            0
+        );
         drop(stx);
         assert!(state_block.drain_transfer_transcripts().is_empty());
         let mut stx =
@@ -703,6 +720,12 @@ fn staking_failed_mature_unbond_restores_exact_custody_preimages() {
         );
         instruction.execute(&validator, &mut stx).unwrap();
         let remaining = Quantity::from(1_000_u64 - withdrawal);
+        let mut expected = share_before;
+        assert!(expected.pending_unbonds.remove(&request_id).is_some());
+        assert_eq!(
+            stx.world.public_lane_stake_shares.get(&share_key),
+            (!remaining.is_zero()).then_some(&expected)
+        );
         if remaining.is_zero() {
             assert!(stx.world.public_lane_stake_custody.get(&key).is_none());
             assert!(stx.world.public_lane_stake_reserves.get(&asset).is_none());

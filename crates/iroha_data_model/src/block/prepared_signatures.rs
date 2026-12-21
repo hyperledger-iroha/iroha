@@ -43,6 +43,7 @@ use norito::{
 };
 
 pub(crate) mod parent_result;
+pub(super) mod payload_comparison;
 use parent_result::ResultOverlap;
 
 /// Original prepared scope, complete-frame, source or signature-custody failure.
@@ -610,6 +611,11 @@ impl PreparedSignedBlockSignaturesDecode {
             overlap_result,
             early_result: None,
             result_input: None,
+            // Only the private prepared workspace counters can receive
+            // the exact suffix charges. Never share an enclosing budget.
+            compare_entries: norito::core::unmetered_encode_root()
+                && norito::core::effective_decode_flags().is_none(),
+            entrypoint_input: None,
             parent_absent: &mut self.parent_absent,
             parent_pending: &mut self.parent_pending,
             parent_completed: &mut self.parent_completed,
@@ -667,6 +673,8 @@ struct Fields<'a> {
     overlap_result: ResultOverlap<'a>,
     early_result: Option<parent_result::Candidate<'a>>,
     result_input: Option<&'a [u8]>,
+    compare_entries: bool,
+    entrypoint_input: Option<SequenceSpan>,
     parent_absent: &'a mut bool,
     parent_pending: &'a mut Option<PreparedParentServiceCommitQc>,
     parent_completed: &'a mut Option<NposParentServiceCommitQc>,
@@ -792,6 +800,7 @@ impl Fields<'_> {
                 completed: self.policy_completed,
                 header: DecodedField::Missing,
                 external_entrypoints: DecodedField::Missing,
+                entrypoint_input: None,
                 da_commitments: DecodedField::Missing,
                 da_proof_policies: DecodedField::Missing,
                 da_pin_intents: DecodedField::Missing,
@@ -803,6 +812,7 @@ impl Fields<'_> {
             if used != bytes.len() {
                 return Err(norito::Error::LengthMismatch.into());
             }
+            self.entrypoint_input = payload.entrypoint_input.filter(|_| self.compare_entries);
             self.payload = DecodedField::Decoded(payload.finish()?);
             Ok(())
         })
@@ -826,6 +836,7 @@ struct PayloadFields<'a> {
     completed: &'a mut Option<DaProofPolicyBundle>,
     header: DecodedField<super::BlockHeader>,
     external_entrypoints: DecodedField<Vec<crate::transaction::signed::TransactionEntrypoint>>,
+    entrypoint_input: Option<SequenceSpan>,
     da_commitments: DecodedField<Option<crate::da::commitment::DaCommitmentBundle>>,
     da_proof_policies: DecodedField<Option<DaProofPolicyBundle>>,
     da_pin_intents: DecodedField<Option<crate::da::pin_intent::DaPinIntentBundle>>,
@@ -863,11 +874,30 @@ impl DecodeField<0, super::BlockHeader> for PayloadFields<'_> {
         Ok(())
     }
 }
-payload_owned_field!(
-    1,
-    Vec<crate::transaction::signed::TransactionEntrypoint>,
-    external_entrypoints
-);
+impl DecodeField<1, Vec<crate::transaction::signed::TransactionEntrypoint>> for PayloadFields<'_> {
+    type Value = ();
+    fn decode_field(
+        &mut self,
+        field: CanonicalField<'_, Vec<crate::transaction::signed::TransactionEntrypoint>>,
+    ) -> Result<(), DecodeIntoError<Self::Error>> {
+        // Keep only the range of the real field. Its normal owning decoder
+        // still makes every admission, including on partial retries.
+        let bytes = field.bytes();
+        let span = bytes
+            .as_ptr()
+            .addr()
+            .checked_sub(self.input.as_slice().as_ptr().addr())
+            .and_then(|start| {
+                Some(SequenceSpan {
+                    start,
+                    end: start.checked_add(bytes.len())?,
+                })
+            });
+        self.external_entrypoints = DecodedField::Decoded(field.decode_owned()?);
+        self.entrypoint_input = span;
+        Ok(())
+    }
+}
 
 impl DecodeField<5, Option<NposConsensusEffects>> for PayloadFields<'_> {
     type Value = ();
@@ -1454,7 +1484,7 @@ impl DecodeField<3, Option<CommitCertificate>> for Fields<'_> {
 #[derive(norito::codec::Encode)]
 struct Wire<'a> {
     signatures: OutputFieldRef<'a, BlockSignatures>,
-    payload: OutputFieldRef<'a, BlockPayload>,
+    payload: OutputFieldRef<'a, dyn SerializePayload + 'a>,
     result: OutputFieldRef<'a, dyn SerializePayload + 'a>,
     commit_certificate: OutputFieldRef<'a, Option<CommitCertificate>>,
 }
@@ -1475,14 +1505,19 @@ impl SerializePayload for Fields<'_> {
             .certificate
             .as_ref()
             .ok_or(norito::Error::LengthMismatch)?;
-        parent_result::compare_with_payload(self.result_input, result, |result| {
-            Wire {
-                signatures: OutputFieldRef(signatures),
-                payload: OutputFieldRef(payload),
-                result: OutputFieldRef(result),
-                commit_certificate: OutputFieldRef(certificate),
-            }
-            .serialize(writer)
+        let entries = self
+            .entrypoint_input
+            .and_then(|span| span.get(self.input.as_slice()).ok());
+        payload_comparison::with_entries(payload, entries, |payload| {
+            parent_result::compare_with_payload(self.result_input, result, |result| {
+                Wire {
+                    signatures: OutputFieldRef(signatures),
+                    payload: OutputFieldRef(payload),
+                    result: OutputFieldRef(result),
+                    commit_certificate: OutputFieldRef(certificate),
+                }
+                .serialize(writer)
+            })
         })
     }
 }
@@ -1491,6 +1526,7 @@ impl PreparedRecordDestination<SignedBlock> for Fields<'_> {
         self.signature_ready = false;
         self.early_result = None;
         self.result_input = None;
+        self.entrypoint_input = None;
         self.payload = DecodedField::Missing;
         self.result = DecodedField::Missing;
         self.certificate = DecodedField::Missing;

@@ -1,5 +1,5 @@
 //! JNI marshalling for the same original C payment owners; no managed workflow engine.
-use super::super::native_payment_ffi as payment;
+use iroha_mobile_payment as payment;
 use jni::{
     Env, EnvUnowned,
     objects::{JByteArray, JClass, JThrowable, JValue},
@@ -16,13 +16,13 @@ fn read(
     value: &JByteArray<'_>,
     maximum: usize,
 ) -> payment::Result<Zeroizing<Vec<u8>>> {
-    let len = value.len(env).map_err(|_| payment::Error::Invalid)?;
+    let len = value.len(env).map_err(|_| payment::Error::INVALID_INPUT)?;
     if len > maximum {
-        return Err(payment::Error::Invalid);
+        return Err(payment::Error::INVALID_INPUT);
     }
     env.convert_byte_array(value)
         .map(Zeroizing::new)
-        .map_err(|_| payment::Error::Invalid)
+        .map_err(|_| payment::Error::INVALID_INPUT)
 }
 fn handle(result: Result<u64, jint>) -> jlong {
     result.map(|id| id as jlong).unwrap_or_else(i64::from)
@@ -207,7 +207,7 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_client_NativePaymentNative
     handle(run(|| {
         payment::receipt_bytes(
             id as u64,
-            u8::try_from(projection).map_err(|_| payment::Error::Invalid)?,
+            u8::try_from(projection).map_err(|_| payment::Error::INVALID_INPUT)?,
         )
     }))
 }
@@ -345,7 +345,7 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_client_NativePaymentNative
     status(run(|| {
         payment::close(
             id as u64,
-            u8::try_from(kind).map_err(|_| payment::Error::Invalid)?,
+            u8::try_from(kind).map_err(|_| payment::Error::INVALID_INPUT)?,
         )
     }))
 }

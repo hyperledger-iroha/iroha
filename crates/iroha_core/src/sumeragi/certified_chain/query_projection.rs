@@ -208,6 +208,20 @@ mod tests {
         let previous = source.frame().previous_iroha_hash;
         let active = source.frame().active_result;
         let wire = source.wire_identity().unwrap();
+        let measured = MeasuredBlockWire::from(original.block().clone());
+        let descriptor = ParentCertificateSource {
+            original: &original,
+            measured: &measured,
+        };
+        let borrowed = CertificateSource::Parent(&descriptor);
+        assert_eq!(borrowed.wire_identity(), Some(wire));
+        assert_eq!(borrowed.frame().parent, parent);
+        assert_eq!(borrowed.frame().previous_iroha_hash, previous);
+        assert_eq!(borrowed.frame().active_result, active);
+        assert!(CommitCertificate::ptr_eq(
+            borrowed.frame().certificate.unwrap(),
+            source.frame().certificate.unwrap(),
+        ));
         let projection = CheckedFrameProjection::from_original(original, &pool).unwrap();
         let header = projection.reconstruct_header().unwrap();
         let descriptor = ProjectedCertificateSource {
@@ -335,11 +349,19 @@ pub(super) struct CheckedFrameRef<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum CertificateSource<'a> {
     Original(&'a CommittedBlock),
+    Parent(&'a ParentCertificateSource<'a>),
     Projected(&'a ProjectedCertificateSource<'a>),
 }
 
+/// An assembly parent retains the exact comparison made by its strict reader.
+/// Only the availability writer can reuse its bytes after checking graph identity.
+pub(super) struct ParentCertificateSource<'a> {
+    pub(super) original: &'a CommittedBlock,
+    pub(super) measured: &'a MeasuredBlockWire,
+}
+
 /// Stack-owned descriptor borrowed for the duration of certificate verification.
-/// Keeping both source variants borrowed avoids allocating or copying this descriptor.
+/// Borrowing each variant keeps dispatch to a tag and a single pointer.
 #[derive(Clone, Copy)]
 pub(super) struct ProjectedCertificateSource<'a> {
     pub(super) frame: &'a CheckedFrameProjection,
@@ -353,6 +375,7 @@ impl<'a> CertificateSource<'a> {
     pub(super) fn frame(self) -> CheckedFrameRef<'a> {
         match self {
             Self::Original(original) => CheckedFrameRef::from_original(original),
+            Self::Parent(source) => CheckedFrameRef::from_original(source.original),
             Self::Projected(source) => source.frame.borrowed(source.header),
         }
     }
@@ -360,6 +383,7 @@ impl<'a> CertificateSource<'a> {
     pub(super) fn wire_identity(self) -> Option<(u64, Hash)> {
         match self {
             Self::Original(original) => original.block.canonical_wire_identity().ok(),
+            Self::Parent(source) => source.original.block.canonical_wire_identity().ok(),
             Self::Projected(source) => Some(source.wire),
         }
     }

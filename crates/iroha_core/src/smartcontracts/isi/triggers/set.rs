@@ -51,7 +51,6 @@ use super::{
 use crate::smartcontracts::isi::triggers::specialized::{
     LoadedAction, LoadedActionTrait, SpecializedAction, SpecializedTrigger, TimeTriggerRetryState,
 };
-use core::cmp::min;
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     events::EventFilter,
@@ -219,11 +218,9 @@ pub type Result<T, E = Error> = core::result::Result<T, E>;
 /// Registration rejects excess work before it can acquire an autonomous progress obligation.
 pub const MAX_TIME_TRIGGERS_TOTAL: usize = 4_096;
 
-/// A signed billing date can elapse while the owner signs the draft, or while
-/// an earlier charge is waiting for a block. Match that one occurrence in the
-/// interval containing registration. Never change the signed accounting date,
-/// re-open a previously eligible interval, or introduce same-block execution.
-pub(crate) fn effective_time_filter(action: &LoadedAction<TimeEventFilter>) -> TimeEventFilter {
+/// Original eligible date of the canonical one-shot billing program. A signed
+/// date can elapse while the owner signs or while an earlier charge is pending.
+fn billing_date(action: &LoadedAction<TimeEventFilter>) -> Option<u64> {
     use iroha_torii_shared::subscriptions::SUBSCRIPTION_BILLING_PROGRAM;
     use std::sync::LazyLock;
 
@@ -233,24 +230,58 @@ pub(crate) fn effective_time_filter(action: &LoadedAction<TimeEventFilter>) -> T
         ))
     });
 
-    let ExecutionTime::Schedule(mut schedule) = action.filter.0 else {
-        return action.filter;
+    let ExecutionTime::Schedule(schedule) = action.filter.0 else {
+        return None;
     };
     if schedule.period_ms.is_some()
         || action.repeats != Repeats::Exactly(1)
         || action.retry_policy.is_some()
+        || action.retry_state.is_some()
         || action.extract_blob_hash() != Some(*BILLING)
     {
-        return action.filter;
+        return None;
     }
-    if let Some(registered) = action
+    let registered = action
         .metadata()
-        .get("__registered_at_ms")
-        .and_then(|value| value.try_into_any_norito::<u64>().ok())
-    {
-        schedule.start_ms = schedule.start_ms.max(registered);
+        .get("__registered_at_ms")?
+        .try_into_any_norito::<u64>()
+        .ok()?;
+    Some(schedule.start_ms.max(registered))
+}
+
+/// Only a matched one-shot can have crossed the right-open interval in
+/// which it became eligible. Reject invalid markers on either snapshot image.
+fn validate_stored_time(action: &LoadedAction<TimeEventFilter>) -> Result<(), &'static str> {
+    super::progress::validate_stored(action.metadata())?;
+    if let Some(value) = action.metadata().get(super::BILLING_DEFERRED_AT_MS) {
+        let original = billing_date(action).ok_or("billing boundary on a non-billing action")?;
+        let deferred = value
+            .try_into_any_norito::<u64>()
+            .map_err(|_| "malformed billing boundary")?;
+        if deferred <= original {
+            return Err("billing boundary does not follow the first eligible time");
+        }
     }
-    TimeEventFilter(ExecutionTime::Schedule(schedule))
+    Ok(())
+}
+
+/// Shift only the matcher. The signed filter and subscription's accounting
+/// date stay intact. The marker is an exact interval boundary, never a blanket
+/// instruction to repeat past-due work after an unsuccessful invocation.
+pub(crate) fn effective_time_filter(action: &LoadedAction<TimeEventFilter>) -> TimeEventFilter {
+    let Some(start) = billing_date(action) else {
+        return action.filter;
+    };
+    let deferred = action
+        .metadata()
+        .get(super::BILLING_DEFERRED_AT_MS)
+        .and_then(|value| value.try_into_any_norito::<u64>().ok());
+    TimeEventFilter(ExecutionTime::Schedule(
+        iroha_data_model::events::time::Schedule {
+            start_ms: deferred.map_or(start, |at| at.max(start)),
+            period_ms: None,
+        },
+    ))
 }
 
 /// Earliest candidate block time that includes an original scheduled invocation.
@@ -315,6 +346,72 @@ pub(crate) fn scheduled_action_deadline(
     };
     first.checked_add(1)
 }
+/// One matched registration, before materializing its bounded occurrences.
+#[derive(Clone, Copy)]
+pub(crate) enum TimeMatch {
+    Retry,
+    DeferredBilling(u64),
+    Billing,
+    Scheduled(u32),
+}
+
+impl TimeMatch {
+    /// A pending retry suppresses ordinary ticks. A capacity-deferred bill
+    /// precedes new work, with its first eligible time preserved across blocks.
+    fn priority(self) -> (u8, u64) {
+        match self {
+            Self::Retry => (0, 0),
+            Self::DeferredBilling(first) => (1, first),
+            Self::Billing | Self::Scheduled(_) => (2, 0),
+        }
+    }
+
+    pub(crate) fn occurrences(self) -> usize {
+        match self {
+            Self::Scheduled(count) => count as usize,
+            _ => 1,
+        }
+    }
+}
+
+/// Sort borrowed registrations once, including any C10 registrations, without
+/// expanding periodic ticks or cloning action bodies.
+pub(crate) fn order_time_matches(matches: &mut [(&TriggerId, TimeMatch)]) {
+    matches.sort_unstable_by_key(|(id, matched)| (matched.priority(), *id));
+}
+
+pub(crate) fn time_trigger_match(
+    action: &LoadedAction<TimeEventFilter>,
+    event: &TimeEvent,
+    current_block_height: u64,
+    current_block_time_ms: u64,
+) -> Option<TimeMatch> {
+    if !trigger_is_enabled(action.metadata())
+        || action.repeats.is_depleted()
+        || !trigger_was_registered_before_block(action.metadata(), current_block_height)
+    {
+        return None;
+    }
+    if let Some(retry) = action.retry_state {
+        return (current_block_time_ms >= retry.next_retry_at_ms).then_some(TimeMatch::Retry);
+    }
+    let mut count = effective_time_filter(action).count_matches(event);
+    if let Repeats::Exactly(repeats) = action.repeats {
+        count = count.min(repeats);
+    }
+    if count == 0 {
+        return None;
+    }
+    if let Some(first) = billing_date(action) {
+        return Some(if first < event.interval.since_ms {
+            TimeMatch::DeferredBilling(first)
+        } else {
+            TimeMatch::Billing
+        });
+    }
+    Some(TimeMatch::Scheduled(count))
+}
+
 /// Revalidate a time-trigger action immediately before invocation.
 pub(crate) fn time_trigger_action_is_due(
     action: &LoadedAction<TimeEventFilter>,
@@ -322,16 +419,7 @@ pub(crate) fn time_trigger_action_is_due(
     current_block_height: u64,
     current_block_time_ms: u64,
 ) -> bool {
-    if !trigger_is_enabled(action.metadata())
-        || action.repeats.is_depleted()
-        || !trigger_was_registered_before_block(action.metadata(), current_block_height)
-    {
-        return false;
-    }
-    action.retry_state.map_or_else(
-        || effective_time_filter(action).count_matches(event) > 0,
-        |retry_state| current_block_time_ms >= retry_state.next_retry_at_ms,
-    )
+    time_trigger_match(action, event, current_block_height, current_block_time_ms).is_some()
 }
 /// Revalidate a pipeline-trigger action immediately before invocation.
 pub(crate) fn pipeline_trigger_action_matches(
@@ -1233,11 +1321,9 @@ impl Set {
                 });
             }
             for (_, action) in history.current().iter().chain(history.iter_before_block()) {
-                super::progress::validate_stored(action.metadata()).map_err(|message| {
-                    json::Error::InvalidField {
-                        field: "time_triggers".into(),
-                        message: message.into(),
-                    }
+                validate_stored_time(action).map_err(|message| json::Error::InvalidField {
+                    field: "time_triggers".into(),
+                    message: message.into(),
                 })?;
             }
         }
@@ -2061,7 +2147,7 @@ pub trait SetReadOnly {
             ));
         }
         for (_, action) in self.time_triggers().iter() {
-            super::progress::validate_stored(action.metadata()).map_err(str::to_owned)?;
+            validate_stored_time(action).map_err(str::to_owned)?;
         }
         contract_relation::validate_current(self)
     }
@@ -2296,8 +2382,8 @@ pub trait SetReadOnly {
     }
     /// Returns a bounded iterator of trigger ids matching a given time event.
     ///
-    /// Retry attempts are selected first. Scheduled matches beyond `max_invocations` are discarded
-    /// with the elapsed interval and are not carried into a later block.
+    /// Read-only preview in production order. Only the applying Time phase
+    /// persists capacity deferrals for unselected one-shot bills.
     fn match_time_event(
         &self,
         event: TimeEvent,
@@ -2305,53 +2391,20 @@ pub trait SetReadOnly {
         current_block_time_ms: u64,
         max_invocations: usize,
     ) -> impl Iterator<Item = TriggerId> + '_ {
-        // Retry invocations retain their existing priority over ordinary
-        // schedule matches, but both categories share one consensus resource
-        // cap so an elapsed interval can never allocate an unbounded clone list.
-        let mut due_retries = Vec::with_capacity(max_invocations.min(self.time_triggers().len()));
-        for (id, action) in self.time_triggers().iter() {
-            if due_retries.len() == max_invocations {
-                break;
-            }
-            if !time_trigger_action_is_due(
-                action,
-                &event,
-                current_block_height,
-                current_block_time_ms,
-            ) {
-                continue;
-            }
-            if action.retry_state.is_some() {
-                due_retries.push(id.clone());
-            }
-        }
-        let scheduled_capacity = max_invocations.saturating_sub(due_retries.len());
-        let mut scheduled = Vec::with_capacity(scheduled_capacity);
-        for (id, action) in self.time_triggers().iter() {
-            if scheduled.len() == scheduled_capacity {
-                break;
-            }
-            if !time_trigger_action_is_due(
-                action,
-                &event,
-                current_block_height,
-                current_block_time_ms,
-            ) || action.retry_state.is_some()
-            {
-                continue;
-            }
-            let mut count = effective_time_filter(action).count_matches(&event);
-            if let Repeats::Exactly(repeats) = action.repeats {
-                count = min(repeats, count);
-            }
-            let count = usize::try_from(count)
-                .unwrap_or(usize::MAX)
-                .min(scheduled_capacity - scheduled.len());
-            for _ in 0..count {
-                scheduled.push(id.clone());
-            }
-        }
-        due_retries.into_iter().chain(scheduled)
+        let mut matches = self
+            .time_triggers()
+            .iter()
+            .filter_map(|(id, action)| {
+                time_trigger_match(action, &event, current_block_height, current_block_time_ms)
+                    .map(|matched| (id, matched))
+            })
+            .collect::<Vec<_>>();
+        order_time_matches(&mut matches);
+        matches
+            .into_iter()
+            .flat_map(|(id, matched)| std::iter::repeat_n(id, matched.occurrences()))
+            .take(max_invocations)
+            .cloned()
     }
     /// Returns trigger ids matching a deterministic pipeline event.
     ///
@@ -4813,6 +4866,9 @@ impl TryFrom<SetDto> for Set {
             &mut duplicate_ids,
             &mut missing_contracts,
         )?;
+        for (_, action) in &time {
+            validate_stored_time(action).map_err(str::to_owned)?;
+        }
         let by_call = load_trigger_entries(
             by_call,
             TriggeringEventType::ExecuteTrigger,

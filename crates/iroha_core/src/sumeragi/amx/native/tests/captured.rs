@@ -7,9 +7,7 @@ use crate::runtime::{
     native_amx_capture,
 };
 use iroha_data_model::{
-    block::BlockHeader,
-    isi::sumeragi_amx::ExpireAmxV1,
-    runtime::definition::{DefinitionDescriptorV1, ImplementationCodeV1},
+    block::BlockHeader, isi::sumeragi_amx::ExpireAmxV1, runtime::definition::DefinitionDescriptorV1,
 };
 
 fn captured_roots() -> Roots {
@@ -28,31 +26,54 @@ fn header(chain: &CertifiedTestChain, time_ms: u64) -> BlockHeader {
     )
 }
 fn rebind(tx: &mut StateTransaction<'_, '_>) {
-    let profile = tx.world.runtime_selection.canonical().services_profile;
+    // The release contains multiple storage compositions of the same native
+    // module and services profile. Derive the permission bindings through the
+    // compiled transitions on this fixture's foundation, independent of ID order.
+    let world = World::new();
+    activate_additions_for_testing(&world, RESTRICTED_DATASPACE_READ.module).unwrap();
+    activate_additions_for_testing(&world, NATIVE_AMX_CAPTURE.module).unwrap();
+    let view = world.view();
+    let composed = view.runtime_selection();
     let catalog = crate::runtime::release_catalog().unwrap();
-    let (id,descriptor)=catalog.definitions.iter().find(|(_,descriptor)|matches!(descriptor,
-        DefinitionDescriptorV1::Implementation(implementation)
-            if implementation.services_profile==profile
-            && matches!(&implementation.code,ImplementationCodeV1::Native{module,..} if module==RESTRICTED_DATASPACE_READ.module)
-    )).expect("real compiled permission successor for AMX profile");
-    tx.world.runtime_definitions.insert(*id, descriptor.clone());
-    let selection = tx.world.runtime_selection.get_mut();
-    selection.active.push(*id);
-    selection.active.sort();
-    selection.active.dedup();
-    for binding in &mut selection.bindings {
-        if RESTRICTED_DATASPACE_READ
-            .rebinds
-            .contains(&binding.wire_id.as_str())
-        {
-            binding.implementation = *id;
+    let current = tx.world.runtime_selection.canonical();
+    assert_eq!(composed.services_profile, current.services_profile);
+    assert_eq!(composed.installed_storage, current.installed_storage);
+    let mut next = current.clone();
+    for wire in RESTRICTED_DATASPACE_READ.rebinds {
+        let binding = next
+            .bindings
+            .iter_mut()
+            .find(|b| b.wire_id == *wire)
+            .unwrap();
+        let replacement = composed
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == *wire)
+            .unwrap();
+        let id = replacement.implementation;
+        assert_eq!(binding.interface, replacement.interface);
+        assert_ne!(binding.implementation, id);
+        assert_eq!(
+            catalog.native_module(&id),
+            Some(RESTRICTED_DATASPACE_READ.module)
+        );
+        binding.implementation = id;
+        if !next.active.contains(&id) {
+            tx.world
+                .runtime_definitions
+                .insert(id, catalog.definitions[&id].clone());
+            next.active.push(id);
         }
     }
-    assert_eq!(
-        catalog.unsupported(tx.world.runtime_selection.canonical()),
-        None
-    );
+    next.active.sort();
+    next.check_closure(&crate::runtime::change_set::PublishedDefinitions(
+        &tx.world.runtime_definitions,
+    ))
+    .unwrap();
+    assert_eq!(catalog.unsupported(&next), None);
+    *tx.world.runtime_selection.get_mut() = next;
 }
+
 fn amount(tx: &StateTransaction<'_, '_>, owner: AccountId) -> Quantity {
     tx.world
         .assets

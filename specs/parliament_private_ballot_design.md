@@ -1481,11 +1481,13 @@ shortfall can conclude the attempt on capacity grounds.
 
 ## 9. Sortition waits belong to governance
 
-Parliament pulse demand has left consensus.
-`iroha_core::sumeragi::epoch_beacon::required` is the NPoS pre-boundary rule
-only. No Parliament state can require, veto or invalidate a pulse or a block.
-Daemon startup reads no Parliament TLE custody; its global-beacon custody check
-stays. The TLE signer slot is deleted with the TLE.
+For a root that owns global control,
+`iroha_core::sumeragi::epoch_beacon::required` follows the signed NPoS
+beacon policy. With final epoch height B, the threshold policy requests a
+pulse at B−1. `PqV1` requests the freeze at B−2 and the opening at B−1.
+Neither PQ control supplies a threshold pulse to Parliament. No Parliament
+state can require, veto or invalidate a pulse or a block. Daemon startup
+checks global beacon custody independently of Parliament.
 
 There are two separate paths:
 

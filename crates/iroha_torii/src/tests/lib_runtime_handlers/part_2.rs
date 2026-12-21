@@ -462,12 +462,40 @@ fn batch_entry_outcome_for_test(
 }
 
 #[test]
+fn transaction_batch_projection_preserves_error_codes_and_ignores_unusable_headers() {
+    let hash = HashOf::from_untyped_unchecked(Hash::new(b"batch projection"));
+    for header in [
+        None,
+        Some(HeaderValue::from_static("PRTRY:QUEUE_FULL")),
+        Some(HeaderValue::from_bytes(&[0x80]).unwrap()),
+    ] {
+        let mut response = StatusCode::TOO_MANY_REQUESTS.into_response();
+        if let Some(header) = header {
+            response.headers_mut().insert("x-iroha-reject-code", header);
+        }
+        let expected = batch_entry_outcome_for_test(hash, &response);
+        let outcome = BatchEntryStatus::from_response(response).outcome(hash);
+        assert_eq!(
+            (
+                outcome.signed_transaction_hash,
+                outcome.status,
+                outcome.reject_code
+            ),
+            expected,
+        );
+    }
+}
+
+#[test]
 fn transaction_batch_entry_panic_keeps_the_failed_hash_and_stops_the_run() {
     let first = HashOf::from_untyped_unchecked(Hash::new(b"accepted batch entry"));
     let next = HashOf::from_untyped_unchecked(Hash::new(b"failed batch entry"));
     let mut complete = Vec::new();
     assert!(record_local_batch_entry(&mut complete, first, || {
-        Some(StatusCode::ACCEPTED.into_response())
+        Some(BatchEntryStatus::local(Ok(RoutingDecision::new(
+            LaneId::SINGLE,
+            DataSpaceId::UNIVERSAL,
+        ))))
     }));
     let suppressed = iroha_panic_hook::is_suppressed();
     let mut guarded = false;
@@ -478,14 +506,19 @@ fn transaction_batch_entry_panic_keeps_the_failed_hash_and_stops_the_run() {
     assert!(guarded);
     assert_eq!(iroha_panic_hook::is_suppressed(), suppressed);
     assert_eq!(complete.len(), 2);
-    assert_eq!(complete[0].0, first);
-    assert_eq!(complete[0].1.status(), StatusCode::ACCEPTED);
+    assert_eq!(complete[0].signed_transaction_hash, first);
+    assert_eq!(complete[0].status, StatusCode::ACCEPTED.as_u16());
+    assert!(complete[0].reject_code.is_none());
     assert_eq!(
-        batch_entry_outcome_for_test(complete[1].0, &complete[1].1),
+        (
+            complete[1].signed_transaction_hash,
+            complete[1].status,
+            complete[1].reject_code.as_deref()
+        ),
         (
             next,
             StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-            Some("ordinary_transaction_admission_worker_failed".to_owned()),
+            Some("ordinary_transaction_admission_worker_failed"),
         )
     );
 }
@@ -734,9 +767,10 @@ async fn transaction_batch_preflight_hands_its_only_permit_to_the_first_local_ru
     )
     .await;
     assert_eq!(responses.len(), batch.len());
-    for ((hash, response), tx) in responses.iter().zip(&batch) {
-        assert_eq!(*hash, tx.hash());
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    for (outcome, tx) in responses.iter().zip(&batch) {
+        assert_eq!(outcome.signed_transaction_hash, tx.hash());
+        assert_eq!(outcome.status, StatusCode::ACCEPTED.as_u16());
+        assert!(outcome.reject_code.is_none());
     }
     assert_eq!(app.queue.active_len(), batch.len());
     let std::task::Poll::Ready(Ok(returned)) = futures::poll!(next.as_mut()) else {
@@ -802,8 +836,14 @@ async fn transaction_batch_without_compute_permits_dispatches_each_entry_separat
             batch_deadline_for_test(),
         )
         .await
-        .iter()
-        .map(|(hash, response)| batch_entry_outcome_for_test(*hash, response))
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.signed_transaction_hash,
+                entry.status,
+                entry.reject_code,
+            )
+        })
         .collect::<Vec<_>>();
         assert_eq!(observed, expected);
         assert!(observed.iter().all(|(_, status, _)| *status == 503));
@@ -838,8 +878,14 @@ async fn transaction_batch_shared_dispatch_stops_at_an_elapsed_deadline() {
     let permit = try_acquire_transaction_ingress_compute(limiter).unwrap();
     let observed = dispatch_prepared_transaction_batch(&shared, prepared, Some(permit), elapsed)
         .await
-        .iter()
-        .map(|(hash, response)| batch_entry_outcome_for_test(*hash, response))
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.signed_transaction_hash,
+                entry.status,
+                entry.reject_code,
+            )
+        })
         .collect::<Vec<_>>();
     let expected = separately_dispatched_batch_for_test(&separate, &batch, elapsed).await;
     assert_eq!(observed, expected);

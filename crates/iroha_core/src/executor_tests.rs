@@ -3444,7 +3444,7 @@ fn initial_executor_committee_publication_preserves_owner_proofs_and_parameter_a
             (
                 &owners[4],
                 bad_pop.into(),
-                Some("invalid BLS-normal proof of possession"),
+                Some("candidate has an invalid consensus proof of possession"),
             ),
         ],
     );

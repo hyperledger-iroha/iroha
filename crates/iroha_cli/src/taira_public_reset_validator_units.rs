@@ -10,9 +10,9 @@
 //! only when it consumes the token `/var/lib/taira/<slug>/sumeragi-first-boot`.
 //! Public reset creates that token with its authorization-marked fresh state;
 //! manual provisioning uses `scripts/taira_validator_unit.py --arm-first-boot`.
-//! Both require that the
-//! configured `sumeragi-records` directory and `sumeragi-installation.log` are
-//! absent (`specs/runbooks/sumeragi_taira_reset.md` §5).
+//! Both require absent safety history (`specs/runbooks/sumeragi_taira_reset.md` §5).
+//! For a separate operator restoration, the launcher passes
+//! `--sumeragi-storage-restored` until the daemon quarantines the marked store (§6).
 
 use super::*;
 use std::process::{Command, Stdio};
@@ -508,6 +508,11 @@ mod tests {
                 );
                 assert_eq!(unit.matches("--sumeragi-assert-fresh-key").count(), 1);
                 assert!(unit.contains("launch_argv = cmd + ['--sumeragi-assert-fresh-key']"));
+                assert!(unit.contains(&format!(
+                    "restore_marker = '{state}/sumeragi-records/sumeragi-storage-restored'"
+                )));
+                assert_eq!(unit.matches("--sumeragi-storage-restored").count(), 1);
+                assert!(unit.contains("launch_argv = cmd + ['--sumeragi-storage-restored']"));
             }
         }
     }

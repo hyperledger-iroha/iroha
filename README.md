@@ -40,9 +40,18 @@ implementation boundaries, SDK modules, and validation owners.
 
 - Rust, pinned by [`rust-toolchain.toml`](./rust-toolchain.toml); `rustup` installs
   the right version on the first build
-- For the contributor checks: [ripgrep](https://github.com/BurntSushi/ripgrep) and
-  Python 3.11 or newer, with `python3 -m pip install -r scripts/requirements.txt`
+- Contributor checks require [ripgrep](https://github.com/BurntSushi/ripgrep) and
+  Python 3.11 or newer.
 - Optional: Docker + Docker Compose for local multi-peer runs
+
+Install the pinned script dependencies in a virtual environment. The Taira
+capacity tests start isolated Python children that cannot import user-site packages.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install -r scripts/requirements.txt
+```
 
 Run `make doctor` to check all of this and get the command that fixes anything missing.
 
@@ -94,6 +103,10 @@ Notes:
   with `cargo build -p sorafs_orchestrator --features local-quic-proxy`.
 
 ### AArch64 Linux cross builds
+
+This ARM build is an independent build check. For the public Taira host on OVH,
+use the [release procedure](docs/source/taira_release.md) with its default
+`x86_64-unknown-linux-gnu` target.
 
 Use the corrected Zig driver for GNU/Linux release builds; it preserves static
 crypto libraries and the assembly features already requested by their sources:
@@ -250,6 +263,11 @@ development fixtures. Add `--validator-algorithm ml-dsa` to exercise ML-DSA
 or `--consensus-mode npos --npos-epoch-blocks 8` for short epochs. Operator-signed
 networks use the [Kagami genesis tools](./crates/iroha_kagami/README.md).
 
+To send confirmed test pings to that disposable localnet, set `IROHA_BIN` to
+the printed CLI binary and run `python3 scripts/load_test.py --config <client.toml>`
+with the printed client path. This uses Python 3.11 or later, requires an HTTP
+loopback address with an explicit port and charges fees to the local authority.
+
 For Docker Compose v2 on Linux, prepare a four-validator project using a
 local image that includes Kagami. This writes private keys to a new directory
 and prints the start command.
@@ -346,19 +364,24 @@ tab.
 
 ## Taira deployment
 
-For a history-compatible release, use the [Taira updater](./docs/source/taira_release.md#updating-an-initialized-testnet).
-`--plan-only` previews the change offline and `--deploy` stages, verifies
-and installs every release binary. The [current cutover](./status.md#deployment-state)
-requires a fresh genesis through the [signed reset workflow](./configs/soranexus/taira/README.md#public-reset).
+Run `make deploy-taira` from a clean, signed `optimizations` checkout on a
+[provisioned controller](./docs/source/taira_release.md#deploy-taira). It builds
+and verifies all nine programs, discovers the four validators and generates the
+deployment records. Compatible updates keep the ledger. If all four validators
+confirm incompatible history, the command automatically launches a new signed
+testnet and retains the old signed transactions, including BPNG, in a private
+archive. Verified empty seats also get fresh genesis.
 
-Start a disposable four-validator Taira network with
-`python3 scripts/taira_devnet.py up --inrou-canary-dir <owner-only-workspace>`;
-inspect it with `check` and stop it with `down`. `up` is a
-Linux x86_64 guest-workload qualification run requiring root and KVM, bound to
-the current `optimizations` worktree and freshly built target-specific
-binaries. Taira peer lifecycle state is recorded only in owner-only
-`peerN.process.json` V1 identities and is controlled through held Linux pidfds;
-legacy PID files and non-Linux process-control fallbacks are rejected. `check`
+For a disposable four-validator Taira rehearsal, use a native x86_64 Linux
+host with KVM API 12 and the required locked Inrou identities. As uid 0,
+[prepare the x86_64 guest workspace](configs/soranexus/taira/README.md#prepare-the-x86_64-guest-workspace)
+with `iroha taira inrou-workspace`. This offline step requires no client config.
+Run `python3 scripts/taira_devnet.py up --inrou-canary-dir <owner-only-workspace>`
+from the current `optimizations` checkout to build the native binaries and
+qualify the guest workload. Use `check` to inspect it and `down` to stop the
+peers and delete the managed network. The launcher records peer identities
+in owner-only `peerN.process.json` V1 files and controls peers through held
+Linux pidfds. It rejects legacy PID files and non-Linux process control. `check`
 is read-only and requires the exact owner-only V1 guest
 qualification record produced by `up`; it revalidates the retained input,
 stage, CLI/source/target identities, and fresh four-route live evidence without

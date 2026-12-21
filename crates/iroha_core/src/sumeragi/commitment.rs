@@ -915,8 +915,6 @@ mod tests {
             Err(CommitmentError::PreimageLength(actual))
                 if actual == MAX_RESULT_PREIMAGE_BYTES + 1
         ));
-        let mut wide = valid.clone();
-        wide.schedule.current.committee = vec![valid.schedule.current.committee[0].clone(); 97];
         // Keep the omitted epochs equal to their source so the canonical
         // projection can encode each malformed schedule.
         let repeat_current = |value: &mut ExecutionResultCommitment| {
@@ -927,15 +925,23 @@ mod tests {
                 config.epoch = value.schedule.current.clone();
             }
         };
-        repeat_current(&mut wide);
-        let frame = norito::encode_canonical(&wide).unwrap();
-        assert!(frame.len() < MAX_RESULT_PREIMAGE_BYTES);
-        // Both 97 members and a 97-byte BLS proof fit the decoder's sequence
-        // bound for ML-DSA. The schedule must reject each independently.
-        assert!(matches!(
-            ExecutionResultCommitment::decode(&frame),
-            Err(CommitmentError::Schedule(_))
-        ));
+        // The result reader has a fixed roster destination. It must reject
+        // excess seats during decoding, even below the credential byte limit.
+        for seats in [iroha_data_model::sumeragi::epoch::MAX_VALIDATORS + 1, 97] {
+            let mut wide = valid.clone();
+            wide.schedule.current.committee =
+                vec![valid.schedule.current.committee[0].clone(); seats];
+            repeat_current(&mut wide);
+            let frame = norito::encode_canonical(&wide).unwrap();
+            assert!(frame.len() < MAX_RESULT_PREIMAGE_BYTES);
+            assert!(matches!(
+                ExecutionResultCommitment::decode(&frame),
+                Err(CommitmentError::Encoding(_))
+            ));
+            assert!(matches!(wide.validate(), Err(CommitmentError::Schedule(_))));
+        }
+        // A 97-byte BLS proof fits the ML-DSA sequence limit. Only schedule
+        // validation knows it is invalid for this validator's key type.
         let mut long = valid.clone();
         long.schedule.current.committee[0]
             .proof_of_possession

@@ -2,8 +2,8 @@
 //! It describes no running peer and grants no vote, custody or activation authority.
 
 use super::{
-    Config, MainError, ReplayCheckOutcome, ReplayCheckReport, ReplayCheckStart, ReportResult,
-    State, UpgradeCheckpointV1, failure,
+    Config, MainError, ReplayCheckOutcome, ReplayCheckReport, ReplayCheckStart,
+    ReplayHistoryConflict, ReportResult, State, UpgradeCheckpointV1, failure,
 };
 use crate::compatibility_probe::{DiagnosticBuildIdentityV1, NodeConfigIdentityV1, hex_hash};
 use error_stack::ResultExt as _;
@@ -99,6 +99,20 @@ fn require_matched_identity(
     })
 }
 
+fn missing_requirement(
+    support: attestation::ReleaseSupport,
+    required: &[[u8; 32]],
+    implemented: &[[u8; 32]],
+) -> Option<[u8; 32]> {
+    match support {
+        attestation::ReleaseSupport::Missing(id) => Some(id.0),
+        attestation::ReleaseSupport::Supported => required
+            .iter()
+            .find(|profile| !implemented.contains(profile))
+            .copied(),
+    }
+}
+
 /// Called only by the ordinary CLI replay after its final cold World check.
 /// No fallback to configured topology or a synthetic genesis is available.
 pub(super) fn capture(
@@ -165,13 +179,16 @@ pub(super) fn capture(
     }
     let selection = view.world().runtime_selection();
     let catalog = release_catalog().map_err(|error| failure(error.to_string()))?;
-    if selection.active.is_empty()
-        || attestation::release_support(catalog, selection)
-            != attestation::ReleaseSupport::Supported
-    {
+    if selection.active.is_empty() {
         return Err(failure(
             "release lacks the committed Taira runtime selection",
         ));
+    }
+    // A raw ID lookup alone cannot establish that a published carrier is unsupported.
+    let support = attestation::committed_release_support(catalog, view.world())
+        .map_err(|error| failure(error.to_string()))?;
+    if support != attestation::release_support(catalog, selection) {
+        return Err(failure("Taira release support observations disagree"));
     }
     let selection_id = selection.id().map_err(|error| failure(error.to_string()))?;
     // Prepared::start resolves the local limits for the first ready slot in
@@ -214,15 +231,6 @@ pub(super) fn capture(
     )?;
     let required =
         crate::committed_host_profiles(state).map_err(|error| failure(error.to_string()))?;
-    if !required
-        .as_slice()
-        .iter()
-        .all(|profile| caps.host_profiles.as_slice().contains(profile))
-    {
-        return Err(failure(
-            "Taira runtime requires a host profile absent from this release",
-        ));
-    }
     let handshake = origin
         .handshake()
         .map_err(|error| failure(error.to_string()))?;
@@ -232,6 +240,25 @@ pub(super) fn capture(
     let diagnostic = build
         .identity()
         .map_err(|error| failure(error.to_string()))?;
+    if let Some(id) =
+        missing_requirement(support, required.as_slice(), caps.host_profiles.as_slice())
+    {
+        return Err(
+            failure("release lacks a committed Taira runtime definition").attach_opaque(
+                ReplayHistoryConflict {
+                    outcome: "incompatible".into(),
+                    reason: "missing_runtime_definition".into(),
+                    network_id,
+                    tip_height,
+                    tip_hash: hex_hash(tip.iroha_hash()),
+                    boundary_height: cut.height,
+                    boundary_hash: hex_hash(cut.block_hash),
+                    selection_id: Some(hex::encode(selection_id.0)),
+                    missing_definition: Some(hex::encode(id)),
+                },
+            ),
+        );
+    }
     let node_id = iroha_model_base::peer::PeerId::new(config.common.key_pair.public_key().clone());
     Ok(TairaReplayCompatibilityV1 {
         status: "matched_replay".to_owned(),
@@ -283,6 +310,23 @@ pub(super) fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_requirement_identifies_only_an_absent_definition_or_profile() {
+        use attestation::ReleaseSupport::{Missing, Supported};
+        use iroha_data_model::runtime::definition::DefinitionId;
+        let available = [[1; 32], [3; 32]];
+        let required = [[1; 32], [2; 32]];
+        assert_eq!(missing_requirement(Supported, &available, &available), None);
+        assert_eq!(
+            missing_requirement(Supported, &required, &available),
+            Some([2; 32])
+        );
+        assert_eq!(
+            missing_requirement(Missing(DefinitionId([4; 32])), &required, &available),
+            Some([4; 32])
+        );
+    }
 
     #[test]
     fn taira_identity_requires_prepared_instance_and_config_and_snapshot_successor() {

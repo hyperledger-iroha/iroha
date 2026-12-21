@@ -214,10 +214,7 @@ impl InternalInvocation {
         let enabled = state.lifecycle_output_enabled()?;
         let maximum = state.callback_output_byte_limit();
         let mut policy = OutputTransaction::new(state)?;
-        let tx = policy
-            .transaction
-            .as_mut()
-            .ok_or("missing progress attempt transaction")?;
+        let tx = &mut policy.transaction;
         lifecycle::arm(tx, enabled, maximum)?;
         tx.with_trigger_lifecycle_policy(Some(0),
             iroha_data_model::block::execution_output::TriggerLifecyclePolicyV1::ConsumeTimeProgress,
@@ -291,10 +288,7 @@ impl InternalInvocation {
                     .parse()
                     .map_err(|_| "invalid trigger enabled metadata key")?;
                 let mut policy = OutputTransaction::new(state)?;
-                let tx = policy
-                    .transaction
-                    .as_mut()
-                    .ok_or("missing quarantine transaction")?;
+                let tx = &mut policy.transaction;
                 lifecycle::arm(tx, enabled_capture, maximum)?;
                 prepare(tx);
                 tx.world.triggers.set_lifecycle_origin(iroha_data_model::block::execution_output::TriggerLifecycleOriginV1::InvocationPolicy {
@@ -347,10 +341,7 @@ impl InternalInvocation {
                 }
                 let used = used.saturating_add(1);
                 let mut policy = OutputTransaction::new(state)?;
-                let tx = policy
-                    .transaction
-                    .as_mut()
-                    .ok_or("missing retry transaction")?;
+                let tx = &mut policy.transaction;
                 lifecycle::arm(tx, enabled_capture, maximum)?;
                 prepare(tx);
                 let Some(retry_policy) = retry_policy else {
@@ -435,10 +426,7 @@ impl ExecutionOutputProducer<'_, '_, '_> {
             .begin(lifecycle::empty(invocation.terminal(), self.lifecycle))?;
         self.state.retain_fastpq_source_invocation(call)?;
         let mut attempt = OutputTransaction::new(self.state)?;
-        let tx = attempt
-            .transaction
-            .as_mut()
-            .ok_or("missing internal transaction")?;
+        let tx = &mut attempt.transaction;
         let owns_c10 = tx.world.c10_triggers.get(id).is_some();
         if owns_c10 {
             tx.mark_c10_execution();
@@ -569,24 +557,13 @@ impl ExecutionOutputProducer<'_, '_, '_> {
                     |_| {},
                 )?;
                 if let Some(policy) = policy.as_mut()
-                    && lifecycle::output_limit(
-                        policy
-                            .transaction
-                            .as_ref()
-                            .ok_or("policy State owner absent")?,
-                    )?
+                    && lifecycle::output_limit(&policy.transaction)?
                 {
                     return Err("native policy exceeded its fixed reserved capture envelope".into());
                 }
                 let mut custody;
                 let actual = if let Some(policy) = policy.as_mut() {
-                    let (row, ledger) = lifecycle::take(
-                        policy
-                            .transaction
-                            .as_mut()
-                            .ok_or("policy State owner absent")?,
-                        actual,
-                    )?;
+                    let (row, ledger) = lifecycle::take(&mut policy.transaction, actual)?;
                     custody = ledger;
                     row
                 } else {
@@ -708,10 +685,7 @@ impl ExecutionOutputProducer<'_, '_, '_> {
             let mut policy = invocation.prepare_progress_policy(self.state, height)?;
             let terminal = terminal()?;
             let (terminal, mut policy_custody) = if let Some(policy) = policy.as_mut() {
-                let tx = policy
-                    .transaction
-                    .as_mut()
-                    .ok_or("progress policy owner absent")?;
+                let tx = &mut policy.transaction;
                 if lifecycle::output_limit(tx)? {
                     return Err(
                         "native progress policy exceeded its reserved capture envelope".into(),
@@ -748,10 +722,7 @@ impl ExecutionOutputProducer<'_, '_, '_> {
             ReservedExecutionOutput::OutputLimit(row) => (row, false),
         };
         if apply {
-            let tx = attempt
-                .transaction
-                .as_mut()
-                .ok_or("missing internal transaction")?;
+            let tx = &mut attempt.transaction;
             append_completions(&mut tx.world.external_event_buf, call, &row)?;
             if custody.is_some() {
                 let destination = self

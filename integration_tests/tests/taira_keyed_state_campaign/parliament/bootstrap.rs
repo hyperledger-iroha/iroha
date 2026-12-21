@@ -1,4 +1,4 @@
-//! Take the four-validator scoped predecessor through the one authorized Parliament certificate.
+//! Take the four-validator keyed predecessor through the one authorized Parliament certificate.
 
 use std::{
     fs::{self, File},
@@ -21,7 +21,6 @@ use iroha_data_model::{
         PARLIAMENT_ANONYMOUS_WIRE_IDS,
         definition::{RestrictionV1, RootSelectionV1},
         lifecycle::{ChangeSetStatusV1, ChangeSetV1, RuntimeNoticeV1},
-        taira_read_scope::SCOPED_SUCCESSOR,
     },
 };
 use sha2::{Digest as _, Sha256};
@@ -181,8 +180,8 @@ pub(super) fn prepare(
         .ok_or_else(|| eyre!("height overflow"))?;
     let change = draft(fixture, governed::PARLIAMENT_ANONYMOUS, height, closure)?;
     ensure!(
-        change.predecessor == SCOPED_SUCCESSOR,
-        "wrong scoped predecessor"
+        change.predecessor == fixture.predecessor,
+        "wrong authenticated predecessor"
     );
     let roster = committee(network)?;
     ensure!(roster.len() == 4, "four scheduled keys required");

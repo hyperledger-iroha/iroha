@@ -337,14 +337,7 @@ impl IntoSchema for ConstString {
         "String".to_string()
     }
     fn update_schema_map(map: &mut MetaMap) {
-        if !map.contains_key::<Self>() {
-            if !map.contains_key::<String>() {
-                <String as iroha_schema::IntoSchema>::update_schema_map(map);
-            }
-            if let Some(schema) = map.get::<String>() {
-                map.insert::<Self>(schema.clone());
-            }
-        }
+        map.register_transparent::<Self, String>();
     }
 }
 #[repr(C)]

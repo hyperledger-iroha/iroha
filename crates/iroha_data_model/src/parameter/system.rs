@@ -13,7 +13,6 @@ use iroha_primitives::{json::Json, numeric::Quantity};
 
 use norito::json::{self, JsonDeserialize, JsonSerialize};
 
-use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 mod npos_json;
@@ -350,8 +349,7 @@ impl ConsensusHandshakeMetadata {
 
 mod json_support {
     use super::*;
-    use std::string::String;
-    pub(super) type Map = BTreeMap<String, json::Value>;
+
     pub(super) fn write_field<T: JsonSerialize>(
         out: &mut String,
         first: &mut bool,
@@ -367,6 +365,7 @@ mod json_support {
         out.push(':');
         value.json_serialize(out);
     }
+
     pub(super) fn write_field_to<T: JsonSerialize>(
         out: &mut dyn json::JsonWriteSink,
         first: &mut bool,
@@ -382,74 +381,80 @@ mod json_support {
         out.push(':')?;
         value.json_serialize_to(out)
     }
-    pub(super) fn expect_object(value: json::Value, context: &str) -> Result<Map, json::Error> {
-        match value {
-            json::Value::Object(map) => Ok(map),
-            _ => Err(json::Error::InvalidField {
+
+    /// The single field of an externally tagged parameter update.
+    pub(super) struct Update {
+        pub(super) tag: String,
+        payload: json::Value,
+    }
+
+    impl Update {
+        pub(super) fn read(
+            parser: &mut json::Parser<'_>,
+            context: &str,
+        ) -> Result<Self, json::Error> {
+            let json::Value::Object(map) = json::Value::json_deserialize(parser)? else {
+                return Err(json::Error::InvalidField {
+                    field: context.into(),
+                    message: String::from("expected object"),
+                });
+            };
+            let mut entries = map.into_iter();
+            let (tag, payload) = entries.next().ok_or_else(|| json::Error::InvalidField {
                 field: context.into(),
-                message: String::from("expected object"),
-            }),
+                message: String::from("expected single-key object"),
+            })?;
+            if let Some((field, _)) = entries.next() {
+                return Err(json::Error::UnknownField { field });
+            }
+            Ok(Self { tag, payload })
         }
-    }
-    pub(super) fn expect_u64(value: &json::Value, field: &str) -> Result<u64, json::Error> {
-        match value {
-            json::Value::Number(num) => num.as_u64().ok_or_else(|| json::Error::InvalidField {
-                field: field.to_owned(),
-                message: String::from("expected unsigned integer"),
-            }),
-            _ => Err(json::Error::InvalidField {
-                field: field.to_owned(),
-                message: String::from("expected unsigned integer"),
-            }),
+
+        fn invalid(&self, message: &str) -> json::Error {
+            json::Error::InvalidField {
+                field: self.tag.clone(),
+                message: message.into(),
+            }
         }
-    }
-    pub(super) fn expect_nonzero_u64(
-        value: &json::Value,
-        field: &str,
-    ) -> Result<NonZeroU64, json::Error> {
-        let raw = expect_u64(value, field)?;
-        NonZeroU64::new(raw).ok_or_else(|| json::Error::InvalidField {
-            field: field.to_owned(),
-            message: String::from("expected non-zero integer"),
-        })
-    }
-    pub(super) fn expect_nonzero_u32(
-        value: &json::Value,
-        field: &str,
-    ) -> Result<NonZeroU32, json::Error> {
-        let raw = expect_u64(value, field)?;
-        u32::try_from(raw)
-            .ok()
-            .and_then(NonZeroU32::new)
-            .ok_or_else(|| json::Error::InvalidField {
-                field: field.to_owned(),
-                message: String::from("expected non-zero integer that fits u32"),
-            })
-    }
-    pub(super) fn expect_bool(value: &json::Value, field: &str) -> Result<bool, json::Error> {
-        match value {
-            json::Value::Bool(b) => Ok(*b),
-            _ => Err(json::Error::InvalidField {
-                field: field.to_owned(),
-                message: String::from("expected boolean"),
-            }),
+
+        pub(super) fn unsigned(&self) -> Result<u64, json::Error> {
+            self.payload
+                .as_u64()
+                .ok_or_else(|| self.invalid("expected unsigned integer"))
         }
-    }
-    pub(super) fn expect_u8(value: &json::Value, field: &str) -> Result<u8, json::Error> {
-        let raw = expect_u64(value, field)?;
-        u8::try_from(raw).map_err(|_| json::Error::InvalidField {
-            field: field.to_owned(),
-            message: String::from("value out of range for u8"),
-        })
-    }
-    pub(super) fn parse_value_as<T>(value: &json::Value) -> Result<T, json::Error>
-    where
-        T: JsonDeserialize,
-    {
-        let json =
-            norito::json::to_json(value).map_err(|err| json::Error::Message(err.to_string()))?;
-        let mut parser = norito::json::Parser::new(&json);
-        T::json_deserialize(&mut parser)
+
+        pub(super) fn nonzero_u64(&self) -> Result<NonZeroU64, json::Error> {
+            NonZeroU64::new(self.unsigned()?)
+                .ok_or_else(|| self.invalid("expected non-zero integer"))
+        }
+
+        pub(super) fn nonzero_u32(&self) -> Result<NonZeroU32, json::Error> {
+            u32::try_from(self.unsigned()?)
+                .ok()
+                .and_then(NonZeroU32::new)
+                .ok_or_else(|| self.invalid("expected non-zero integer that fits u32"))
+        }
+
+        pub(super) fn nonzero_u16(&self) -> Result<NonZeroU16, json::Error> {
+            NonZeroU16::try_from(self.nonzero_u64()?)
+                .map_err(|_| self.invalid("value exceeds u16::MAX"))
+        }
+
+        pub(super) fn byte(&self) -> Result<u8, json::Error> {
+            u8::try_from(self.unsigned()?).map_err(|_| self.invalid("value out of range for u8"))
+        }
+
+        pub(super) fn boolean(&self) -> Result<bool, json::Error> {
+            self.payload
+                .as_bool()
+                .ok_or_else(|| self.invalid("expected boolean"))
+        }
+
+        pub(super) fn nested<T: JsonDeserialize>(&self) -> Result<T, json::Error> {
+            let text = json::to_json(&self.payload)
+                .map_err(|err| json::Error::Message(err.to_string()))?;
+            T::json_deserialize(&mut json::Parser::new(&text))
+        }
     }
 }
 
@@ -1037,101 +1042,96 @@ impl core::fmt::Display for Parameter {
     }
 }
 
-#[derive(norito::derive::JsonSerialize)]
-struct SumeragiNposParametersJson {
-    xor_asset_definition_id: crate::asset::AssetDefinitionId,
-    epoch_seed: [u8; 32],
-    max_validators: u32,
-    min_self_bond: Quantity,
-    min_nomination_bond: Quantity,
-    finality_margin_blocks: u64,
-    evidence_horizon_blocks: u64,
-    activation_lag_blocks: u64,
-    slashing_delay_blocks: u64,
-    epoch_length_blocks: NonZeroU64,
-}
+// Keep the field order in one place for both writers. Destructuring makes a
+// newly added field a compile error until its JSON representation is defined.
+// The checked path streams each key through write_json_string_to so a sink
+// can still refuse partway through a name.
+macro_rules! impl_parameter_record_json {
+    ($ty:ident { $($field:ident),+ $(,)? } $(, omit_empty = $extra:ident)?) => {
+        impl JsonSerialize for $ty {
+            fn json_serialize(&self, out: &mut String) {
+                let Self { $($field,)+ $($extra,)? } = self;
+                out.push('{');
+                let mut first = true;
+                $(json_support::write_field(out, &mut first, stringify!($field), $field);)+
+                $(if !$extra.is_empty() {
+                    json_support::write_field(out, &mut first, stringify!($extra), $extra);
+                })?
+                out.push('}');
+            }
 
-impl From<SumeragiNposParameters> for SumeragiNposParametersJson {
-    fn from(value: SumeragiNposParameters) -> Self {
-        Self {
-            xor_asset_definition_id: value.xor_asset_definition_id,
-            epoch_seed: value.epoch_seed,
-            max_validators: value.max_validators,
-            min_self_bond: value.min_self_bond,
-            min_nomination_bond: value.min_nomination_bond,
-            finality_margin_blocks: value.finality_margin_blocks,
-            evidence_horizon_blocks: value.evidence_horizon_blocks,
-            activation_lag_blocks: value.activation_lag_blocks,
-            slashing_delay_blocks: value.slashing_delay_blocks,
-            epoch_length_blocks: value.epoch_length_blocks,
+            fn json_serialize_to(
+                &self,
+                out: &mut dyn json::JsonWriteSink,
+            ) -> Result<(), json::BoundedJsonError> {
+                let Self { $($field,)+ $($extra,)? } = self;
+                json::write_json_container(out, '{', '}', |out| {
+                    let mut first = true;
+                    $(json_support::write_field_to(out, &mut first, stringify!($field), $field)?;)+
+                    $(if !$extra.is_empty() {
+                        json_support::write_field_to(out, &mut first, stringify!($extra), $extra)?;
+                    })?
+                    Ok(())
+                })
+            }
         }
-    }
+    };
 }
 
-impl JsonSerialize for SumeragiNposParameters {
-    fn json_serialize(&self, out: &mut String) {
-        SumeragiNposParametersJson::from(self.clone()).json_serialize(out);
-    }
-    fn json_serialize_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push('{')?;
-            let mut first = true;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "xor_asset_definition_id",
-                &self.xor_asset_definition_id,
-            )?;
-            json_support::write_field_to(out, &mut first, "epoch_seed", &self.epoch_seed)?;
-            json_support::write_field_to(out, &mut first, "max_validators", &self.max_validators)?;
-            json_support::write_field_to(out, &mut first, "min_self_bond", &self.min_self_bond)?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "min_nomination_bond",
-                &self.min_nomination_bond,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "finality_margin_blocks",
-                &self.finality_margin_blocks,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "evidence_horizon_blocks",
-                &self.evidence_horizon_blocks,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "activation_lag_blocks",
-                &self.activation_lag_blocks,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "slashing_delay_blocks",
-                &self.slashing_delay_blocks,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "epoch_length_blocks",
-                &self.epoch_length_blocks,
-            )?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
-    }
+// A parameter update is an externally tagged, single-key object. The checked
+// writer emits the quoted variant name and colon in one call.
+macro_rules! impl_parameter_update_json {
+    ($ty:ident { $($variant:ident => $decode:ident),+ $(,)? }) => {
+        impl JsonSerialize for $ty {
+            fn json_serialize(&self, out: &mut String) {
+                out.push('{');
+                match self {
+                    $(Self::$variant(value) => {
+                        json::write_json_string(stringify!($variant), out);
+                        out.push(':');
+                        value.json_serialize(out);
+                    })+
+                }
+                out.push('}');
+            }
+
+            fn json_serialize_to(
+                &self,
+                out: &mut dyn json::JsonWriteSink,
+            ) -> Result<(), json::BoundedJsonError> {
+                json::write_json_container(out, '{', '}', |out| match self {
+                    $(Self::$variant(value) => {
+                        out.push_str(concat!("\"", stringify!($variant), "\":"))?;
+                        value.json_serialize_to(out)
+                    })+
+                })
+            }
+        }
+
+        impl JsonDeserialize for $ty {
+            fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
+                let update = json_support::Update::read(parser, stringify!($ty))?;
+                match update.tag.as_str() {
+                    $(stringify!($variant) => update.$decode().map(Self::$variant),)+
+                    _ => Err(json::Error::UnknownField { field: update.tag }),
+                }
+            }
+        }
+    };
 }
+
+impl_parameter_record_json!(SumeragiNposParameters {
+    xor_asset_definition_id,
+    epoch_seed,
+    max_validators,
+    min_self_bond,
+    min_nomination_bond,
+    finality_margin_blocks,
+    evidence_horizon_blocks,
+    activation_lag_blocks,
+    slashing_delay_blocks,
+    epoch_length_blocks,
+});
 
 impl JsonDeserialize for SumeragiNposParameters {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
@@ -1141,121 +1141,14 @@ impl JsonDeserialize for SumeragiNposParameters {
     }
 }
 
-impl JsonSerialize for Parameter {
-    fn json_serialize(&self, out: &mut String) {
-        out.push('{');
-        match self {
-            Parameter::Sumeragi(value) => {
-                json::write_json_string("Sumeragi", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            Parameter::Block(value) => {
-                json::write_json_string("Block", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            Parameter::Transaction(value) => {
-                json::write_json_string("Transaction", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            Parameter::SmartContract(value) => {
-                json::write_json_string("SmartContract", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            Parameter::Executor(value) => {
-                json::write_json_string("Executor", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            Parameter::Custom(value) => {
-                json::write_json_string("Custom", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-        }
-        out.push('}');
-    }
-    fn json_serialize_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push('{')?;
-            match self {
-                Parameter::Sumeragi(value) => {
-                    out.push_str("\"Sumeragi\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                Parameter::Block(value) => {
-                    out.push_str("\"Block\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                Parameter::Transaction(value) => {
-                    out.push_str("\"Transaction\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                Parameter::SmartContract(value) => {
-                    out.push_str("\"SmartContract\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                Parameter::Executor(value) => {
-                    out.push_str("\"Executor\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                Parameter::Custom(value) => {
-                    out.push_str("\"Custom\":")?;
-                    value.json_serialize_to(out)?;
-                }
-            }
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
-    }
-}
-
-impl JsonDeserialize for Parameter {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = json::Value::json_deserialize(parser)?;
-        let map = json_support::expect_object(value, "Parameter")?;
-        let mut iter = map.into_iter();
-        let (field, payload) = iter.next().ok_or_else(|| json::Error::InvalidField {
-            field: String::from("Parameter"),
-            message: String::from("expected single-key object"),
-        })?;
-        if let Some((extra, _)) = iter.next() {
-            return Err(json::Error::UnknownField { field: extra });
-        }
-        match field.as_str() {
-            "Sumeragi" => Ok(Self::Sumeragi(json_support::parse_value_as::<
-                SumeragiParameter,
-            >(&payload)?)),
-            "Block" => Ok(Self::Block(json_support::parse_value_as::<BlockParameter>(
-                &payload,
-            )?)),
-            "Transaction" => Ok(Self::Transaction(json_support::parse_value_as::<
-                TransactionParameter,
-            >(&payload)?)),
-            "SmartContract" => Ok(Self::SmartContract(json_support::parse_value_as::<
-                SmartContractParameter,
-            >(&payload)?)),
-            "Executor" => Ok(Self::Executor(json_support::parse_value_as::<
-                SmartContractParameter,
-            >(&payload)?)),
-            "Custom" => Ok(Self::Custom(
-                json_support::parse_value_as::<CustomParameter>(&payload)?,
-            )),
-            other => Err(json::Error::UnknownField {
-                field: other.to_owned(),
-            }),
-        }
-    }
-}
+impl_parameter_update_json!(Parameter {
+    Sumeragi => nested,
+    Block => nested,
+    Transaction => nested,
+    SmartContract => nested,
+    Executor => nested,
+    Custom => nested,
+});
 
 impl JsonSerialize for SumeragiConsensusMode {
     fn json_serialize(&self, out: &mut String) {
@@ -1389,201 +1282,46 @@ impl JsonSerialize for SumeragiParameter {
         &self,
         out: &mut dyn json::JsonWriteSink,
     ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push('{')?;
+        json::write_json_container(out, '{', '}', |out| {
             json::write_json_string_to(self.json_tag(), out)?;
             out.push(':')?;
-            self.value_u64().json_serialize_to(out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
+            self.value_u64().json_serialize_to(out)
+        })
     }
 }
 
 impl JsonDeserialize for SumeragiParameter {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = json::Value::json_deserialize(parser)?;
-        let map = json_support::expect_object(value, "SumeragiParameter")?;
-        let mut iter = map.into_iter();
-        let (field, payload) = iter.next().ok_or_else(|| json::Error::InvalidField {
-            field: String::from("SumeragiParameter"),
-            message: String::from("expected single-key object"),
-        })?;
-        if let Some((extra, _)) = iter.next() {
-            return Err(json::Error::UnknownField { field: extra });
-        }
-        let nonzero = |name: &str| json_support::expect_nonzero_u64(&payload, name);
-        match field.as_str() {
-            "MaxClockDriftMs" => Ok(Self::MaxClockDriftMs(json_support::expect_u64(
-                &payload,
-                "MaxClockDriftMs",
-            )?)),
-            "DueWorkMaxLagMs" => Ok(Self::DueWorkMaxLagMs(nonzero(&field)?)),
-            "PayloadRetryIntervalMs" => Ok(Self::PayloadRetryIntervalMs(nonzero(&field)?)),
-            "ExecBudgetMs" => Ok(Self::ExecBudgetMs(nonzero(&field)?)),
-            "ApplyBudgetMs" => Ok(Self::ApplyBudgetMs(nonzero(&field)?)),
-            "MaxBlockBytes" => Ok(Self::MaxBlockBytes(json_support::expect_nonzero_u32(
-                &payload, &field,
-            )?)),
-            "EpochLengthBlocks" => Ok(Self::EpochLengthBlocks(nonzero(&field)?)),
-            "DemotionWindow" => Ok(Self::DemotionWindow(nonzero(&field)?)),
-            other => Err(json::Error::UnknownField {
-                field: other.to_owned(),
-            }),
+        let update = json_support::Update::read(parser, "SumeragiParameter")?;
+        match update.tag.as_str() {
+            "MaxClockDriftMs" => update.unsigned().map(Self::MaxClockDriftMs),
+            "DueWorkMaxLagMs" => update.nonzero_u64().map(Self::DueWorkMaxLagMs),
+            "PayloadRetryIntervalMs" => update.nonzero_u64().map(Self::PayloadRetryIntervalMs),
+            "ExecBudgetMs" => update.nonzero_u64().map(Self::ExecBudgetMs),
+            "ApplyBudgetMs" => update.nonzero_u64().map(Self::ApplyBudgetMs),
+            "MaxBlockBytes" => update.nonzero_u32().map(Self::MaxBlockBytes),
+            "EpochLengthBlocks" => update.nonzero_u64().map(Self::EpochLengthBlocks),
+            "DemotionWindow" => update.nonzero_u64().map(Self::DemotionWindow),
+            _ => Err(json::Error::UnknownField { field: update.tag }),
         }
     }
 }
 
-impl JsonSerialize for SumeragiParameters {
-    fn json_serialize(&self, out: &mut String) {
-        out.push('{');
-        let mut first = true;
-        json_support::write_field(out, &mut first, "block_cadence_ms", &self.block_cadence_ms);
-        json_support::write_field(
-            out,
-            &mut first,
-            "max_clock_drift_ms",
-            &self.max_clock_drift_ms,
-        );
-        json_support::write_field(
-            out,
-            &mut first,
-            "due_work_max_lag_ms",
-            &self.due_work_max_lag_ms,
-        );
-        json_support::write_field(
-            out,
-            &mut first,
-            "key_activation_lead_blocks",
-            &self.key_activation_lead_blocks,
-        );
-        json_support::write_field(
-            out,
-            &mut first,
-            "key_overlap_grace_blocks",
-            &self.key_overlap_grace_blocks,
-        );
-        json_support::write_field(
-            out,
-            &mut first,
-            "key_expiry_grace_blocks",
-            &self.key_expiry_grace_blocks,
-        );
-        json_support::write_field(
-            out,
-            &mut first,
-            "key_allowed_algorithms",
-            &self.key_allowed_algorithms,
-        );
-        json_support::write_field(
-            out,
-            &mut first,
-            "payload_retry_interval_ms",
-            &self.payload_retry_interval_ms,
-        );
-        json_support::write_field(out, &mut first, "exec_budget_ms", &self.exec_budget_ms);
-        json_support::write_field(out, &mut first, "apply_budget_ms", &self.apply_budget_ms);
-        json_support::write_field(out, &mut first, "max_block_bytes", &self.max_block_bytes);
-        json_support::write_field(
-            out,
-            &mut first,
-            "epoch_length_blocks",
-            &self.epoch_length_blocks,
-        );
-        json_support::write_field(out, &mut first, "demotion_window", &self.demotion_window);
-        out.push('}');
-    }
-    fn json_serialize_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push('{')?;
-            let mut first = true;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "block_cadence_ms",
-                &self.block_cadence_ms,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "max_clock_drift_ms",
-                &self.max_clock_drift_ms,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "due_work_max_lag_ms",
-                &self.due_work_max_lag_ms,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "key_activation_lead_blocks",
-                &self.key_activation_lead_blocks,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "key_overlap_grace_blocks",
-                &self.key_overlap_grace_blocks,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "key_expiry_grace_blocks",
-                &self.key_expiry_grace_blocks,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "key_allowed_algorithms",
-                &self.key_allowed_algorithms,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "payload_retry_interval_ms",
-                &self.payload_retry_interval_ms,
-            )?;
-            json_support::write_field_to(out, &mut first, "exec_budget_ms", &self.exec_budget_ms)?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "apply_budget_ms",
-                &self.apply_budget_ms,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "max_block_bytes",
-                &self.max_block_bytes,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "epoch_length_blocks",
-                &self.epoch_length_blocks,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "demotion_window",
-                &self.demotion_window,
-            )?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
-    }
-}
+impl_parameter_record_json!(SumeragiParameters {
+    block_cadence_ms,
+    max_clock_drift_ms,
+    due_work_max_lag_ms,
+    key_activation_lead_blocks,
+    key_overlap_grace_blocks,
+    key_expiry_grace_blocks,
+    key_allowed_algorithms,
+    payload_retry_interval_ms,
+    exec_budget_ms,
+    apply_budget_ms,
+    max_block_bytes,
+    epoch_length_blocks,
+    demotion_window,
+});
 
 impl JsonDeserialize for SumeragiParameters {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
@@ -1756,55 +1494,12 @@ impl Default for BlockParameters {
     }
 }
 
-impl JsonSerialize for BlockParameters {
-    fn json_serialize(&self, out: &mut String) {
-        out.push('{');
-        let mut first = true;
-        json_support::write_field(out, &mut first, "max_transactions", &self.max_transactions);
-        json_support::write_field(
-            out,
-            &mut first,
-            "max_time_trigger_invocations",
-            &self.max_time_trigger_invocations,
-        );
-        json_support::write_field(out, &mut first, "execution_output", &self.execution_output);
-        json_support::write_field(out, &mut first, "fastpq_source", &self.fastpq_source);
-        out.push('}');
-    }
-    fn json_serialize_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push('{')?;
-            let mut first = true;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "max_transactions",
-                &self.max_transactions,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "max_time_trigger_invocations",
-                &self.max_time_trigger_invocations,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "execution_output",
-                &self.execution_output,
-            )?;
-            json_support::write_field_to(out, &mut first, "fastpq_source", &self.fastpq_source)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
-    }
-}
+impl_parameter_record_json!(BlockParameters {
+    max_transactions,
+    max_time_trigger_invocations,
+    execution_output,
+    fastpq_source,
+});
 
 impl JsonDeserialize for BlockParameters {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
@@ -1974,9 +1669,24 @@ pub mod consensus_metadata {
                 .expect("consensus_handshake_meta is a valid Name"),
         )
     });
-    /// Identifier of the custom parameter embedding consensus handshake metadata.
+    /// Borrow the handshake parameter key without copying its name on each State read.
+    /// The parameter value and its validation still come from the caller's World.
+    pub fn handshake_meta_id_ref() -> &'static CustomParameterId {
+        &HANDSHAKE_META_ID
+    }
+
+    /// Owned identifier for constructing handshake metadata parameters.
     pub fn handshake_meta_id() -> CustomParameterId {
-        HANDSHAKE_META_ID.clone()
+        handshake_meta_id_ref().clone()
+    }
+
+    #[test]
+    fn handshake_key_borrows_the_same_identifier_used_at_genesis() {
+        assert_eq!(handshake_meta_id_ref(), &handshake_meta_id());
+        assert!(std::ptr::eq(
+            handshake_meta_id_ref(),
+            handshake_meta_id_ref()
+        ));
     }
 }
 /// Confidential registry metadata helpers used during genesis provisioning.
@@ -2011,43 +1721,16 @@ pub mod ivm_metadata {
     }
 }
 
-impl JsonSerialize for Parameters {
-    fn json_serialize(&self, out: &mut String) {
-        out.push('{');
-        let mut first = true;
-        json_support::write_field(out, &mut first, "sumeragi", &self.sumeragi);
-        json_support::write_field(out, &mut first, "block", &self.block);
-        json_support::write_field(out, &mut first, "transaction", &self.transaction);
-        json_support::write_field(out, &mut first, "executor", &self.executor);
-        json_support::write_field(out, &mut first, "smart_contract", &self.smart_contract);
-        if !self.custom.is_empty() {
-            json_support::write_field(out, &mut first, "custom", &self.custom);
-        }
-        out.push('}');
-    }
-    fn json_serialize_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push('{')?;
-            let mut first = true;
-            json_support::write_field_to(out, &mut first, "sumeragi", &self.sumeragi)?;
-            json_support::write_field_to(out, &mut first, "block", &self.block)?;
-            json_support::write_field_to(out, &mut first, "transaction", &self.transaction)?;
-            json_support::write_field_to(out, &mut first, "executor", &self.executor)?;
-            json_support::write_field_to(out, &mut first, "smart_contract", &self.smart_contract)?;
-            if !self.custom.is_empty() {
-                json_support::write_field_to(out, &mut first, "custom", &self.custom)?;
-            }
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
-    }
-}
+impl_parameter_record_json!(
+    Parameters {
+        sumeragi,
+        block,
+        transaction,
+        executor,
+        smart_contract,
+    },
+    omit_empty = custom
+);
 
 impl JsonDeserialize for Parameters {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
@@ -2147,6 +1830,7 @@ impl BlockParameters {
     }
 }
 
+// A checked block update writes the opening brace and tag as one chunk.
 impl JsonSerialize for BlockParameter {
     fn json_serialize(&self, out: &mut String) {
         out.push('{');
@@ -2208,31 +1892,13 @@ impl JsonSerialize for BlockParameter {
 
 impl JsonDeserialize for BlockParameter {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = json::Value::json_deserialize(parser)?;
-        let map = json_support::expect_object(value, "BlockParameter")?;
-        let mut iter = map.into_iter();
-        let (field, payload) = iter.next().ok_or_else(|| json::Error::InvalidField {
-            field: String::from("BlockParameter"),
-            message: String::from("expected single-key object"),
-        })?;
-        if let Some((extra, _)) = iter.next() {
-            return Err(json::Error::UnknownField { field: extra });
-        }
-        match field.as_str() {
-            "MaxTransactions" => Ok(Self::MaxTransactions(json_support::expect_nonzero_u64(
-                &payload,
-                "MaxTransactions",
-            )?)),
-            "MaxTimeTriggerInvocations" => Ok(Self::MaxTimeTriggerInvocations(
-                json_support::parse_value_as(&payload)?,
-            )),
-            "ExecutionOutput" => Ok(Self::ExecutionOutput(json_support::parse_value_as(
-                &payload,
-            )?)),
-            "FastpqSource" => Ok(Self::FastpqSource(json_support::parse_value_as(&payload)?)),
-            other => Err(json::Error::UnknownField {
-                field: other.to_owned(),
-            }),
+        let update = json_support::Update::read(parser, "BlockParameter")?;
+        match update.tag.as_str() {
+            "MaxTransactions" => update.nonzero_u64().map(Self::MaxTransactions),
+            "MaxTimeTriggerInvocations" => update.nested().map(Self::MaxTimeTriggerInvocations),
+            "ExecutionOutput" => update.nested().map(Self::ExecutionOutput),
+            "FastpqSource" => update.nested().map(Self::FastpqSource),
+            _ => Err(json::Error::UnknownField { field: update.tag }),
         }
     }
 }
@@ -2309,105 +1975,17 @@ impl TransactionParameters {
     }
 }
 
-impl JsonSerialize for TransactionParameters {
-    fn json_serialize(&self, out: &mut String) {
-        out.push('{');
-        let mut first = true;
-        json_support::write_field(out, &mut first, "max_signatures", &self.max_signatures);
-        json_support::write_field(out, &mut first, "max_instructions", &self.max_instructions);
-        json_support::write_field(
-            out,
-            &mut first,
-            "ivm_bytecode_size",
-            &self.ivm_bytecode_size,
-        );
-        json_support::write_field(out, &mut first, "max_tx_bytes", &self.max_tx_bytes);
-        json_support::write_field(
-            out,
-            &mut first,
-            "max_decompressed_bytes",
-            &self.max_decompressed_bytes,
-        );
-        json_support::write_field(
-            out,
-            &mut first,
-            "max_metadata_depth",
-            &self.max_metadata_depth,
-        );
-        json_support::write_field(
-            out,
-            &mut first,
-            "max_time_to_live_ms",
-            &self.max_time_to_live_ms,
-        );
-        json_support::write_field(
-            out,
-            &mut first,
-            "require_height_ttl",
-            &self.require_height_ttl,
-        );
-        json_support::write_field(out, &mut first, "require_sequence", &self.require_sequence);
-        out.push('}');
-    }
-    fn json_serialize_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push('{')?;
-            let mut first = true;
-            json_support::write_field_to(out, &mut first, "max_signatures", &self.max_signatures)?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "max_instructions",
-                &self.max_instructions,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "ivm_bytecode_size",
-                &self.ivm_bytecode_size,
-            )?;
-            json_support::write_field_to(out, &mut first, "max_tx_bytes", &self.max_tx_bytes)?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "max_decompressed_bytes",
-                &self.max_decompressed_bytes,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "max_metadata_depth",
-                &self.max_metadata_depth,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "max_time_to_live_ms",
-                &self.max_time_to_live_ms,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "require_height_ttl",
-                &self.require_height_ttl,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "require_sequence",
-                &self.require_sequence,
-            )?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
-    }
-}
+impl_parameter_record_json!(TransactionParameters {
+    max_signatures,
+    max_instructions,
+    ivm_bytecode_size,
+    max_tx_bytes,
+    max_decompressed_bytes,
+    max_metadata_depth,
+    max_time_to_live_ms,
+    require_height_ttl,
+    require_sequence,
+});
 
 impl JsonDeserialize for TransactionParameters {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
@@ -2415,172 +1993,18 @@ impl JsonDeserialize for TransactionParameters {
     }
 }
 
-impl JsonSerialize for TransactionParameter {
-    fn json_serialize(&self, out: &mut String) {
-        out.push('{');
-        match self {
-            TransactionParameter::MaxSignatures(value) => {
-                json::write_json_string("MaxSignatures", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            TransactionParameter::MaxInstructions(value) => {
-                json::write_json_string("MaxInstructions", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            TransactionParameter::IvmBytecodeSize(value) => {
-                json::write_json_string("IvmBytecodeSize", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            TransactionParameter::MaxTxBytes(value) => {
-                json::write_json_string("MaxTxBytes", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            TransactionParameter::MaxDecompressedBytes(value) => {
-                json::write_json_string("MaxDecompressedBytes", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            TransactionParameter::MaxMetadataDepth(value) => {
-                json::write_json_string("MaxMetadataDepth", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            TransactionParameter::MaxTimeToLiveMs(value) => {
-                json::write_json_string("MaxTimeToLiveMs", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            TransactionParameter::RequireHeightTtl(value) => {
-                json::write_json_string("RequireHeightTtl", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            TransactionParameter::RequireSequence(value) => {
-                json::write_json_string("RequireSequence", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-        }
-        out.push('}');
-    }
-    fn json_serialize_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push('{')?;
-            match self {
-                TransactionParameter::MaxSignatures(value) => {
-                    out.push_str("\"MaxSignatures\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                TransactionParameter::MaxInstructions(value) => {
-                    out.push_str("\"MaxInstructions\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                TransactionParameter::IvmBytecodeSize(value) => {
-                    out.push_str("\"IvmBytecodeSize\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                TransactionParameter::MaxTxBytes(value) => {
-                    out.push_str("\"MaxTxBytes\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                TransactionParameter::MaxDecompressedBytes(value) => {
-                    out.push_str("\"MaxDecompressedBytes\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                TransactionParameter::MaxMetadataDepth(value) => {
-                    out.push_str("\"MaxMetadataDepth\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                TransactionParameter::MaxTimeToLiveMs(value) => {
-                    out.push_str("\"MaxTimeToLiveMs\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                TransactionParameter::RequireHeightTtl(value) => {
-                    out.push_str("\"RequireHeightTtl\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                TransactionParameter::RequireSequence(value) => {
-                    out.push_str("\"RequireSequence\":")?;
-                    value.json_serialize_to(out)?;
-                }
-            }
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
-    }
-}
+impl_parameter_update_json!(TransactionParameter {
+    MaxSignatures => nonzero_u64,
+    MaxInstructions => nonzero_u64,
+    IvmBytecodeSize => nonzero_u64,
+    MaxTxBytes => nonzero_u64,
+    MaxDecompressedBytes => nonzero_u64,
+    MaxMetadataDepth => nonzero_u16,
+    MaxTimeToLiveMs => nonzero_u64,
+    RequireHeightTtl => boolean,
+    RequireSequence => boolean,
+});
 
-impl JsonDeserialize for TransactionParameter {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = json::Value::json_deserialize(parser)?;
-        let map = json_support::expect_object(value, "TransactionParameter")?;
-        let mut iter = map.into_iter();
-        let (field, payload) = iter.next().ok_or_else(|| json::Error::InvalidField {
-            field: String::from("TransactionParameter"),
-            message: String::from("expected single-key object"),
-        })?;
-        if let Some((extra, _)) = iter.next() {
-            return Err(json::Error::UnknownField { field: extra });
-        }
-        match field.as_str() {
-            "MaxSignatures" => Ok(Self::MaxSignatures(json_support::expect_nonzero_u64(
-                &payload,
-                "MaxSignatures",
-            )?)),
-            "MaxInstructions" => Ok(Self::MaxInstructions(json_support::expect_nonzero_u64(
-                &payload,
-                "MaxInstructions",
-            )?)),
-            "IvmBytecodeSize" => Ok(Self::IvmBytecodeSize(json_support::expect_nonzero_u64(
-                &payload,
-                "IvmBytecodeSize",
-            )?)),
-            "MaxTxBytes" => Ok(Self::MaxTxBytes(json_support::expect_nonzero_u64(
-                &payload,
-                "MaxTxBytes",
-            )?)),
-            "MaxDecompressedBytes" => Ok(Self::MaxDecompressedBytes(
-                json_support::expect_nonzero_u64(&payload, "MaxDecompressedBytes")?,
-            )),
-            "MaxMetadataDepth" => Ok(Self::MaxMetadataDepth({
-                let depth = json_support::expect_nonzero_u64(&payload, "MaxMetadataDepth")?;
-                let value = u16::try_from(depth.get()).map_err(|_| json::Error::InvalidField {
-                    field: String::from("MaxMetadataDepth"),
-                    message: String::from("value exceeds u16::MAX"),
-                })?;
-                NonZeroU16::new(value).ok_or_else(|| json::Error::InvalidField {
-                    field: String::from("MaxMetadataDepth"),
-                    message: String::from("value must be non-zero"),
-                })?
-            })),
-            "MaxTimeToLiveMs" => Ok(Self::MaxTimeToLiveMs(json_support::expect_nonzero_u64(
-                &payload,
-                "MaxTimeToLiveMs",
-            )?)),
-            "RequireHeightTtl" => Ok(Self::RequireHeightTtl(json_support::expect_bool(
-                &payload,
-                "RequireHeightTtl",
-            )?)),
-            "RequireSequence" => Ok(Self::RequireSequence(json_support::expect_bool(
-                &payload,
-                "RequireSequence",
-            )?)),
-            other => Err(json::Error::UnknownField {
-                field: other.to_owned(),
-            }),
-        }
-    }
-}
 impl SmartContractParameters {
     /// Convert [`Self`] into iterator of individual parameters
     pub fn parameters(&self) -> impl Iterator<Item = SmartContractParameter> {
@@ -2595,52 +2019,13 @@ impl SmartContractParameters {
     }
 }
 
-impl JsonSerialize for SmartContractParameters {
-    fn json_serialize(&self, out: &mut String) {
-        out.push('{');
-        let mut first = true;
-        json_support::write_field(out, &mut first, "fuel", &self.fuel);
-        json_support::write_field(out, &mut first, "memory", &self.memory);
-        json_support::write_field(out, &mut first, "execution_depth", &self.execution_depth);
-        json_support::write_field(out, &mut first, "max_output_items", &self.max_output_items);
-        json_support::write_field(out, &mut first, "max_output_bytes", &self.max_output_bytes);
-        out.push('}');
-    }
-    fn json_serialize_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push('{')?;
-            let mut first = true;
-            json_support::write_field_to(out, &mut first, "fuel", &self.fuel)?;
-            json_support::write_field_to(out, &mut first, "memory", &self.memory)?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "execution_depth",
-                &self.execution_depth,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "max_output_items",
-                &self.max_output_items,
-            )?;
-            json_support::write_field_to(
-                out,
-                &mut first,
-                "max_output_bytes",
-                &self.max_output_bytes,
-            )?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
-    }
-}
+impl_parameter_record_json!(SmartContractParameters {
+    fuel,
+    memory,
+    execution_depth,
+    max_output_items,
+    max_output_bytes,
+});
 
 impl JsonDeserialize for SmartContractParameters {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
@@ -2648,113 +2033,14 @@ impl JsonDeserialize for SmartContractParameters {
     }
 }
 
-impl JsonSerialize for SmartContractParameter {
-    fn json_serialize(&self, out: &mut String) {
-        out.push('{');
-        match self {
-            SmartContractParameter::Fuel(value) => {
-                json::write_json_string("Fuel", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            SmartContractParameter::Memory(value) => {
-                json::write_json_string("Memory", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            SmartContractParameter::ExecutionDepth(value) => {
-                json::write_json_string("ExecutionDepth", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            SmartContractParameter::MaxOutputItems(value) => {
-                json::write_json_string("MaxOutputItems", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-            SmartContractParameter::MaxOutputBytes(value) => {
-                json::write_json_string("MaxOutputBytes", out);
-                out.push(':');
-                value.json_serialize(out);
-            }
-        }
-        out.push('}');
-    }
-    fn json_serialize_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push('{')?;
-            match self {
-                SmartContractParameter::Fuel(value) => {
-                    out.push_str("\"Fuel\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                SmartContractParameter::Memory(value) => {
-                    out.push_str("\"Memory\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                SmartContractParameter::ExecutionDepth(value) => {
-                    out.push_str("\"ExecutionDepth\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                SmartContractParameter::MaxOutputItems(value) => {
-                    out.push_str("\"MaxOutputItems\":")?;
-                    value.json_serialize_to(out)?;
-                }
-                SmartContractParameter::MaxOutputBytes(value) => {
-                    out.push_str("\"MaxOutputBytes\":")?;
-                    value.json_serialize_to(out)?;
-                }
-            }
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
-    }
-}
+impl_parameter_update_json!(SmartContractParameter {
+    Fuel => nonzero_u64,
+    Memory => nonzero_u64,
+    ExecutionDepth => byte,
+    MaxOutputItems => nonzero_u64,
+    MaxOutputBytes => nonzero_u64,
+});
 
-impl JsonDeserialize for SmartContractParameter {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = json::Value::json_deserialize(parser)?;
-        let map = json_support::expect_object(value, "SmartContractParameter")?;
-        let mut iter = map.into_iter();
-        let (field, payload) = iter.next().ok_or_else(|| json::Error::InvalidField {
-            field: String::from("SmartContractParameter"),
-            message: String::from("expected single-key object"),
-        })?;
-        if let Some((extra, _)) = iter.next() {
-            return Err(json::Error::UnknownField { field: extra });
-        }
-        match field.as_str() {
-            "Fuel" => Ok(Self::Fuel(json_support::expect_nonzero_u64(
-                &payload, "Fuel",
-            )?)),
-            "Memory" => Ok(Self::Memory(json_support::expect_nonzero_u64(
-                &payload, "Memory",
-            )?)),
-            "ExecutionDepth" => Ok(Self::ExecutionDepth(json_support::expect_u8(
-                &payload,
-                "ExecutionDepth",
-            )?)),
-            "MaxOutputItems" => Ok(Self::MaxOutputItems(json_support::expect_nonzero_u64(
-                &payload,
-                "MaxOutputItems",
-            )?)),
-            "MaxOutputBytes" => Ok(Self::MaxOutputBytes(json_support::expect_nonzero_u64(
-                &payload,
-                "MaxOutputBytes",
-            )?)),
-            other => Err(json::Error::UnknownField {
-                field: other.to_owned(),
-            }),
-        }
-    }
-}
-// Norito decoding now relies on derived implementations for parameter types.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2764,6 +2050,128 @@ mod tests {
     use iroha_primitives::json::Json;
     use norito::codec::{DecodeAll as _, Encode as _};
     use norito::json::{Number, Value};
+
+    #[test]
+    fn parameter_records_omit_empty_custom_and_append_populated_custom_last() {
+        let mut parameters = Parameters::default();
+        let empty = json::to_json(&parameters).unwrap();
+        assert!(!empty.contains(r#""custom":"#));
+        parameters.set_parameter(Parameter::Custom(CustomParameter::new(
+            "nested_limit".parse().unwrap(),
+            Json::new(vec![1_u64, 2]),
+        )));
+        let expected = empty.strip_suffix('}').unwrap().to_owned()
+            + r#","custom":{"nested_limit":{"id":"nested_limit","payload":[1,2]}}}"#;
+        assert_eq!(json::to_json(&parameters).unwrap(), expected);
+        assert_eq!(
+            json::to_json_bounded(&parameters, expected.len()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            json::from_json::<Parameters>(&expected).unwrap(),
+            parameters
+        );
+        for update in parameters.parameters() {
+            let text = json::to_json(&update).unwrap();
+            assert_eq!(json::from_json::<Parameter>(&text).unwrap(), update);
+        }
+    }
+
+    #[test]
+    fn npos_json_preserves_order_and_fractional_bonds() {
+        let parameters = SumeragiNposParameters {
+            min_self_bond: "1000.25".parse().unwrap(),
+            min_nomination_bond: "0.125".parse().unwrap(),
+            ..SumeragiNposParameters::default()
+        };
+        let text = json::to_json(&parameters).unwrap();
+        assert!(text.starts_with(r#"{"xor_asset_definition_id":"#));
+        assert!(text.contains(
+            r#","min_self_bond":"1000.25","min_nomination_bond":"0.125","finality_margin_blocks":"#
+        ));
+        assert_eq!(
+            json::to_json_bounded(&parameters, text.len()).unwrap(),
+            text
+        );
+        assert_eq!(
+            json::from_json::<SumeragiNposParameters>(&text).unwrap(),
+            parameters
+        );
+    }
+
+    #[test]
+    fn parameter_updates_check_object_shape_before_decoding_payloads() {
+        fn check<T: JsonDeserialize>(context: &str) {
+            for (source, expected) in [
+                ("[]", "expected object"),
+                ("{}", "expected single-key object"),
+            ] {
+                assert!(matches!(
+                    json::from_json::<T>(source),
+                    Err(json::Error::InvalidField { field, message })
+                        if field == context && message == expected
+                ));
+            }
+            // The object iterator reports the second key in sorted order.
+            assert!(matches!(
+                json::from_json::<T>(r#"{"Z":0,"A":0}"#),
+                Err(json::Error::UnknownField { field }) if field == "Z"
+            ));
+        }
+        check::<Parameter>("Parameter");
+        check::<SumeragiParameter>("SumeragiParameter");
+        check::<BlockParameter>("BlockParameter");
+        check::<TransactionParameter>("TransactionParameter");
+        check::<SmartContractParameter>("SmartContractParameter");
+    }
+
+    #[test]
+    fn parameter_update_errors_name_the_invalid_inner_field() {
+        for (group, tag, value, expected) in [
+            (
+                "Transaction",
+                "MaxSignatures",
+                "-1",
+                "expected unsigned integer",
+            ),
+            (
+                "Transaction",
+                "MaxMetadataDepth",
+                "0",
+                "expected non-zero integer",
+            ),
+            (
+                "Transaction",
+                "MaxMetadataDepth",
+                "65536",
+                "value exceeds u16::MAX",
+            ),
+            ("Transaction", "RequireSequence", "1", "expected boolean"),
+            (
+                "Executor",
+                "ExecutionDepth",
+                "256",
+                "value out of range for u8",
+            ),
+            (
+                "Sumeragi",
+                "MaxBlockBytes",
+                "0",
+                "expected non-zero integer that fits u32",
+            ),
+        ] {
+            let source = format!(r#"{{"{group}":{{"{tag}":{value}}}}}"#);
+            let error = json::from_json::<Parameter>(&source).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    json::Error::InvalidField { field, message } if field == tag && message == expected
+                ),
+                "{source} returned {error:?}"
+            );
+        }
+    }
+
     #[test]
     fn clock_drift_bound_accepts_exact_limit_and_rejects_excess_without_overflow() {
         for value in [

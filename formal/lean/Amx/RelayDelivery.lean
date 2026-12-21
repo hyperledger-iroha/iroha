@@ -33,9 +33,9 @@ identities. The workflow journal may consume additional ordinals before selectio
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn conservative_dispatch(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn rebind_after_durable_rejected_attempt(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn publish_body(
--- Rust: crates/iroha/src/workflow/journal.rs::impl TransactionOperationV1 {
--- Rust: crates/iroha/src/workflow/engine.rs::async fn advance_transaction(
--- Rust: crates/iroha/src/workflow/engine.rs::async fn dispatch_persisted(
+-- Rust: crates/iroha_payment/src/workflow/journal.rs::impl TransactionOperationV1 {
+-- Rust: crates/iroha_payment/src/workflow/engine.rs::async fn advance_transaction(
+-- Rust: crates/iroha_payment/src/workflow/engine.rs::async fn dispatch_persisted(
 -- Rust: crates/iroha_data_model/src/sumeragi_finality.rs::pub fn into_genesis_verifier(
 -- Rust: crates/iroha_data_model/src/sumeragi_finality.rs::pub fn authenticated_height(
 -- Rust: crates/iroha_data_model/src/sumeragi_finality/preparation.rs::pub(super) fn selection_for(

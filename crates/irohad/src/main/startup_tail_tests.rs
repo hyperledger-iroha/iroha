@@ -80,6 +80,8 @@ fn sumeragi_storage_restored_quarantines_records_and_keeps_the_log() {
     );
     std::fs::create_dir(&records).unwrap();
     std::fs::write(records.join("store_id"), b"restored").unwrap();
+    let marker = "sumeragi-storage-restored";
+    std::fs::write(records.join(marker), []).unwrap();
     std::fs::write(&log, b"log").unwrap();
     let aside = quarantine_sumeragi_records(&records, &log, &kura)
         .unwrap()
@@ -90,6 +92,12 @@ fn sumeragi_storage_restored_quarantines_records_and_keeps_the_log() {
     );
     assert!(!records.exists());
     assert_eq!(std::fs::read(aside.join("store_id")).unwrap(), b"restored");
+    assert_eq!(std::fs::metadata(aside.join(marker)).unwrap().len(), 0);
+    assert_eq!(
+        quarantine_sumeragi_records(&records, &log, &kura).unwrap(),
+        None
+    );
+    assert!(aside.join(marker).is_file());
     assert_eq!(std::fs::read(&log).unwrap(), b"log");
     assert!(quarantine_sumeragi_records(&records, &records.join("log"), &kura).is_err());
 }

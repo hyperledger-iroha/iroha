@@ -1158,7 +1158,7 @@ mod block {
         }
     }
 
-    // A read-only ordinary child holds only a borrow here. The first attempted
+    // A read-only child holds only a borrow here. The first attempted
     // edit installs its guard before a key clone or map edit can unwind. Each
     // owning variant drops its keys before the parent guard, in field order.
     pub(super) enum TransactionChanges<'block, K: Key> {
@@ -1195,11 +1195,14 @@ mod block {
             touches
         }
 
-        pub(super) fn admitted(&self) -> &super::touches::SortedTouches<K> {
-            let Self::Admitted(touches, _) = self else {
-                panic!("admitted transaction requires its original touch mode")
-            };
-            touches
+        pub(super) fn admitted_iter(&self) -> std::slice::Iter<'_, K> {
+            match self {
+                Self::Unopened(_) => Default::default(),
+                Self::Admitted(touches, _) => touches.iter(),
+                Self::Untracked(..) => {
+                    panic!("admitted transaction requires its original touch mode")
+                }
+            }
         }
 
         pub(super) fn admitted_mut(&mut self) -> &mut super::touches::SortedTouches<K> {
@@ -1210,6 +1213,13 @@ mod block {
         }
 
         pub(super) fn admitted_parent_mut(&mut self) -> &mut ParentFailure<'block> {
+            if let Self::Unopened(parent) = self {
+                let parent = parent.take().expect("original parent");
+                *self = Self::Admitted(
+                    super::touches::SortedTouches::new(),
+                    ParentFailure::new(parent),
+                );
+            }
             let Self::Admitted(_, parent) = self else {
                 panic!("admitted transaction requires its original parent")
             };
@@ -1510,7 +1520,7 @@ mod block {
 pub use block::{Block, Transaction};
 #[path = "storage/deferred_transaction.rs"]
 mod deferred_transaction;
-pub use deferred_transaction::{DeferredTransaction, ValueIter, ValueTransaction};
+pub use deferred_transaction::{DeferredTransaction, ValueIter, ValueScratch, ValueTransaction};
 
 // Both forms of an untouched ordinary child advance exactly one generation
 // of the enclosing write observation. Exhaustion must poison the same owner.

@@ -204,6 +204,7 @@ isi "iroha.instruction.v1::game::OpenGameSessionV1" where
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_asset",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_payout_capacity",
     "crates/iroha_data_model/src/game.rs::macro_rules! game_session_records",
+    "crates/iroha_data_model/src/game.rs::game_session_records! {",
     "crates/iroha_data_model/src/game.rs::impl TryFrom<SignedStockCheckpointV1> for SignedGameCheckpointV1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn save(st",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn update_session_indexes"]

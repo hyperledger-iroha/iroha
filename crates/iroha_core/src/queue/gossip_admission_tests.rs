@@ -232,7 +232,7 @@ fn fenced_push_rederives_a_view_plan_from_a_replaced_router() {
         }),
         AdmissionResources {
             retired: &mut retired,
-            fee_reads: &mut IngressFeeReads::default(),
+            reads: &mut AdmissionReads::default(),
         },
         SubmissionOrigin::Remote,
         TeuBacklogPublication::AfterAdmission,

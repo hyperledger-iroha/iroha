@@ -227,6 +227,21 @@ pub(super) fn audit(
         let observed = cut.attestation.body.finality_proof.block_header.height().get();
         ensure!(observed == height,
             "rotation fee audit must retain its exact quiescent cut: expected {height}, observed {observed}");
+        // Read both definition preimages under one fixed deadline, next to
+        // the cut. Only the certified table below authenticates these values.
+        let client = root.client(&amx::genesis_key(root.index));
+        let deadline = tokio::time::Instant::now() + amx::FINALITY_READ_BOUND;
+        let reader = client.with_request_deadline(deadline.into_std())?;
+        let definition = amx::fees::read_definition_until(deadline, || {
+            reader.account_client().query_single(FindAssetDefinitionById::new(amx::fee_asset()))
+        }).await?;
+        let principal = if let Some(bank) = bank {
+            Some(amx::fees::read_definition_until(deadline, || {
+                reader.account_client().query_single(FindAssetDefinitionById::new(amx::currency(bank)))
+            }).await?)
+        } else {
+            None
+        };
         let mut verifier = root.verifier()?;
         let mut burned = Quantity::zero();
         let mut charged_carriers = 0_u64;
@@ -327,8 +342,7 @@ pub(super) fn audit(
         // row and the complete key set. No failed read or missing row is
         // interpreted as balance absence.
         let count = cut.world_snapshot.entries.iter().filter(|entry| entry.field_id == "world.assets").count();
-        let client = root.client(&amx::genesis_key(root.index));
-        let (assets, definition, principal) = iroha_test_network::read_on_dedicated_thread(move || -> Result<_> {
+        let assets = iroha_test_network::read_on_dedicated_thread(move || -> Result<_> {
             let text = |row: &norito::json::Value, field: &str| -> Result<String> {
                 row.get(field)
                     .and_then(norito::json::Value::as_str)
@@ -347,9 +361,7 @@ pub(super) fn audit(
                     ensure!(assets.len() <= count, "asset collections list more rows than the certified complete table");
                 }
             }
-            let definition = client.client().query_single(FindAssetDefinitionById::new(amx::fee_asset()))?;
-            let principal = bank.map(|bank| client.client().query_single(FindAssetDefinitionById::new(amx::currency(bank)))).transpose()?;
-            Ok((assets, definition, principal))
+            Ok(assets)
         }).await?;
         ensure!(assets.len() == count, "asset rows differ from exact certified complete table count");
         world.verify_asset_keys_complete(&assets.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>())?;

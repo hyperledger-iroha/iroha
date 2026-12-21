@@ -1,5 +1,4 @@
-//! Iroha schema generation support library. Contains the `build_schemas` `fn`, which is the
-//! function which decides which types are included in the schema.
+//! Build the Iroha schema from a single list of root types.
 //!
 //! Dynamic native instructions need explicit roots because `InstructionBox` has opaque metadata.
 //! Nested public types are expanded through their canonical `IntoSchema` implementations.
@@ -10,288 +9,269 @@ use iroha_data_model::{
 };
 use iroha_schema::prelude::*;
 use iroha_torii_shared::status::Status;
-macro_rules! types {
-    ($($t:ty),+ $(,)?) => {
-        // use all the types in a type position, so that IDE can resolve them
-        const _: () = {
-            use complete_data_model::*;
-            $(
-                let _resolve_my_type_pls: $t;
-            )+
-        };
-        /// Apply `callback` to all types in the schema.
+
+macro_rules! schema_roots {
+    ($($root:ty),+ $(,)?) => {
+        /// Register every root and the nested types described by its schema.
+        pub fn build_schemas() -> MetaMap {
+            use iroha_data_model::prelude::*;
+            let mut map = MetaMap::new();
+            $(<$root as IntoSchema>::update_schema_map(&mut map);)+
+            map
+        }
+
+        /// Apply a callback macro to each top-level schema type in declaration order.
         #[macro_export]
         macro_rules! map_all_schema_types {
             ($callback:ident) => {{
-                $( $callback!($t); )+
+                $($callback!($root);)+
             }}
-        }
-    }
-}
-// Macro containing the list of all top-level schema types. It is used both to
-// generate the schema map and to export the `map_all_schema_types!` macro for
-// compile-time iteration.
-macro_rules! schema_types {
-    ($callback:ident) => {
-        $callback! {
-            Peer,
-            SignedTransaction,
-            SignedQuery,
-            QueryResponse,
-            iroha_data_model::query::dsl::CommittedTxPredicate,
-            // Event stream
-            EventMessage,
-            EventSubscriptionRequest,
-            // Block stream
-            BlockMessage,
-            BlockSubscriptionRequest,
-            // Current Torii finality responses and challenge-bound node statements.
-            iroha_data_model::sumeragi_finality::SumeragiFinalityProof,
-            iroha_data_model::sumeragi_finality::SumeragiFinalityCheckpoint,
-            iroha_data_model::sumeragi_finality::SumeragiCommitCheckpointV1,
-            iroha_data_model::sumeragi_finality::SumeragiFinalityBundle,
-            iroha_data_model::sumeragi_finality::SumeragiFinalityAttestation,
-            // Body-independent checkpoint ancestry, authenticated by original signed rows.
-            iroha_data_model::sumeragi_finality::PortablePrefixFrameV1,
-            // Explicit genesis testing policy has an opaque custom-parameter payload.
-            iroha_data_model::governance::anonymous_ballot::ParliamentCandidateTestingPolicyV1,
-            // Committed fraud admission custom parameter has an opaque payload.
-            iroha_data_model::fraud::FraudAdmissionPolicyV1,
-            // Account-signed AMX debit-approval reads use separate request and proof frames.
-            iroha_data_model::sumeragi_amx::AmxDebitApprovalV1,
-            iroha_data_model::sumeragi_amx::AmxDebitApprovalProofV1,
-            iroha_torii_shared::amx_approval_read::AmxApprovalReadFailureV1,
-            // One-call private preparation has its sole public typed context and pre-proof intent.
-            iroha_data_model::nexus::PrivateSettlementPoolKeyV1,
-            iroha_data_model::nexus::PrivateSettlementContextProofV1,
-            iroha_data_model::nexus::PrivateSettlementContextsProofV1,
-            iroha_data_model::nexus::PrivateSettlementContextRequestV1,
-            iroha_data_model::nexus::PrivateSettlementProofIntentV1,
-            // The baseline privacy policy remains exported independently of private context reads.
-            iroha_data_model::privacy::PrivacyConsensusPolicyV1,
-            iroha_data_model::privacy::PrivateSettlementValidityLimitsV1,
-            iroha_data_model::privacy::PrivateSettlementPolicyV1,
-            iroha_data_model::privacy::PrivateSettlementPolicyUpdateV1,
-            iroha_data_model::privacy::PrivateSettlementProtocolClosureDrainV1,
-            iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1,
-            // The one ordinary crypto policy carried by authenticated genesis and Parameters.
-            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
-            // Independent private roots and body-free parent anchoring.
-            iroha_data_model::block::consensus::SumeragiRootScope,
-            iroha_data_model::block::consensus::RootFeePolicy,
-            iroha_data_model::private_dataspace::PrivateDataspaceRegistration,
-            iroha_data_model::private_dataspace::PrivateDataspaceAnchor,
-            iroha_data_model::private_dataspace::PrivateDataspaceAnchorState,
-            iroha_data_model::private_dataspace::PrivateDataspaceAdmissionPolicy,
-            iroha_data_model::private_dataspace::PrivateDataspaceRecord,
-            iroha_data_model::private_dataspace::PrivateDataspaceRegistry,
-            iroha_data_model::private_dataspace::PrivateDataspaceRecordProof,
-            iroha_data_model::isi::private_dataspace::RegisterPrivateDataspace,
-            iroha_data_model::isi::private_dataspace::AnchorPrivateDataspace,
-            // Native publication recovery checks retain authority-wide absence and exact row presence.
-            iroha_data_model::isi::musubi::AdvanceMusubiPinOutboxV1,
-            iroha_data_model::isi::musubi::CheckMusubiPinOutboxV1,
-            // Separate immutable SoraFS repair wire; its full all-four plan is public review material.
-            iroha_data_model::isi::sorafs_repair::ApplySorafsRepairV1,
-            // Separate immutable Taira activation wire; its full all-four plan is public review
-            // material.
-            iroha_data_model::isi::taira_activation::ScheduleTairaTimeIronwoodV1,
-            // Separate immutable Taira keyed State wire; each step's full all-four plan is public
-            // review material.
-            iroha_data_model::isi::taira_keyed_state::ScheduleTairaKeyedStateV1,
-            iroha_data_model::isi::taira_read_scope::ScheduleTairaReadScopeV1,
-            iroha_data_model::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
-            // Separate original-genesis grant and four-validator plan for test networks.
-            iroha_data_model::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
-            iroha_data_model::smart_contract::ContractArtifactId,
-            // Current finalized provider authority and signed discovery material.
-            iroha_data_model::sorafs::provider_admission::discovery::ProviderDiscoveryProofV1,
-            iroha_data_model::sorafs::stream_token_custody::proof::StreamTokenCustodyProofV1,
-            iroha_data_model::sorafs::reserve::proof::ReservePolicyProofV1,
-            iroha_data_model::sorafs::reserve::account_proof::ReserveAccountProofV1,
-            iroha_data_model::sorafs::reserve::ReserveProviderAccountV1,
-            iroha_data_model::sorafs::reserve::history::ReserveStateV1,
-            // Reserve-account responses retain these originals as opaque byte frames.
-            iroha_data_model::sorafs::pricing::ProviderCreditRecord,
-            iroha_data_model::sorafs::capacity::CapacityDeclarationRecord,
-            iroha_data_model::sorafs::pricing::PricingScheduleRecord,
-            iroha_data_model::sorafs::provider_admission::discovery::account_read::RegisteredAccountReadV1,
-            iroha_data_model::sorafs::stream_token_custody::history::StreamTokenCustodyControlIndexV1,
-            iroha_data_model::sns::lease::SnsLeaseProofV1,
-            iroha_data_model::sorafs::provider_admission::history::AdmissionHistoryRecordV1,
-            // Native delivery recipes are public model values; no detached value grants authority.
-            iroha_data_model::sorafs::reputation::stream_token_delivery::StreamTokenReputationDeliveryIntentV1,
-            iroha_data_model::sorafs::reputation::stream_token_delivery::StreamTokenReputationDeliveryDispositionV1,
-            // Durable cross-service DA spool envelope.
-            iroha_data_model::da::ingest::StoredDaReceipt,
-            iroha_data_model::fastpq::TransferTranscript,
-            iroha_data_model::fastpq::TransferTranscriptBundle,
-            iroha_data_model::fastpq::FastpqTransitionBatch,
-            iroha_data_model::fastpq::FastpqStateTransition,
-            iroha_data_model::fastpq::FastpqBalanceKeyV1,
-            // Nominal execution-effect candidate roots; not proof-dispatch registrations.
-            iroha_data_model::fastpq::FastpqExecutionEffectStatementV1,
-            iroha_data_model::fastpq::FastpqExecutionQuantityKeyV1,
-            iroha_data_model::fastpq::FastpqOrdinaryCompactArtifactV1,
-            iroha_data_model::fastpq::FastpqAxtCompactArtifactV1,
-            iroha_data_model::fastpq::FastpqArtifactIdentityDescriptionV1,
-            iroha_data_model::fastpq::FastpqOrdinarySourceStatementOpeningV1,
-            iroha_data_model::fastpq::FastpqOrdinarySourceStatementArchiveV1,
-            iroha_data_model::fastpq::FastpqSourceExecutionEntryV1,
-            // Agreed source-capacity candidate; installation is owned by Core.
-            iroha_data_model::parameter::FastpqSourcePolicyV1,
-            // Torii qualification is an opaque response owner and needs an explicit public root.
-            iroha_data_model::privacy::PrivacyExact12QualificationRecordV1,
-            // Frozen public conviction context and immutable closed result are query/snapshot values.
-            iroha_data_model::governance::conviction::PlainVotingContextV1,
-            iroha_data_model::governance::conviction::PlainVotingResultV1,
-            // Never referenced, but present in type signature. Like `PhantomData<X>`
-            MerkleTree<SignedTransaction>,
-            iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1,
-            iroha_data_model::isi::kagemusha_wallet::load_finality::KagemushaWalletLoadReceiptV1,
-            iroha_data_model::kagemusha::KagemushaWalletLoadFinalityV1,
-            // Account-signed Activate/Unload direct finality response frame.
-            iroha_data_model::kagemusha::KagemushaWalletLedgerFinalityV1,
-            iroha_data_model::kagemusha::KagemushaWalletLedgerKeyV1,
-            iroha_data_model::kagemusha::KagemushaWalletPayoutKeyV1,
-            iroha_data_model::kagemusha::KagemushaWalletPayoutRecordV1,
-            // Native proof payloads are opaque bytes in the generic envelope.
-            iroha_data_model::zk::NativePipaRProofV1,
-            // Default permissions
-            iroha_executor_data_model::permission::peer::CanManagePeers,
-            iroha_executor_data_model::permission::domain::CanRegisterDomain,
-            iroha_executor_data_model::permission::domain::CanUnregisterDomain,
-            iroha_executor_data_model::permission::domain::CanModifyDomainMetadata,
-            iroha_executor_data_model::permission::account::CanRegisterAccount,
-            iroha_executor_data_model::permission::account::CanUnregisterAccount,
-            iroha_executor_data_model::permission::account::CanModifyAccountMetadata,
-            iroha_executor_data_model::permission::asset_definition::CanUnregisterAssetDefinition,
-            iroha_executor_data_model::permission::asset_definition::CanModifyAssetDefinitionMetadata,
-            iroha_executor_data_model::permission::asset_definition::CanManageAssetDefinitionConfidentialPolicy,
-            iroha_executor_data_model::permission::asset_definition::CanManageKagemushaWallet,
-            iroha_executor_data_model::permission::asset_definition::CanManageAssetDefinitionAlias,
-            iroha_executor_data_model::permission::asset::CanMintAssetWithDefinition,
-            iroha_executor_data_model::permission::asset::CanBurnAssetWithDefinition,
-            iroha_executor_data_model::permission::asset::CanTransferAssetWithDefinition,
-            iroha_executor_data_model::permission::asset::CanMintAssetToAccount,
-            iroha_executor_data_model::permission::asset::CanBurnAsset,
-            iroha_executor_data_model::permission::asset::CanTransferAsset,
-            iroha_executor_data_model::permission::nft::CanRegisterNft,
-            iroha_executor_data_model::permission::nft::CanUnregisterNft,
-            iroha_executor_data_model::permission::nft::CanTransferNft,
-            iroha_executor_data_model::permission::nft::CanModifyNftMetadata,
-            iroha_executor_data_model::permission::parameter::CanSetParameters,
-            iroha_executor_data_model::permission::parameter::CanSetHijiriParameters,
-            iroha_executor_data_model::permission::role::CanManageRoles,
-            iroha_executor_data_model::permission::trigger::CanRegisterTrigger,
-            iroha_executor_data_model::permission::trigger::CanExecuteTrigger,
-            iroha_executor_data_model::permission::trigger::CanUnregisterTrigger,
-            iroha_executor_data_model::permission::trigger::CanModifyTrigger,
-            iroha_executor_data_model::permission::trigger::CanModifyTriggerMetadata,
-            iroha_executor_data_model::permission::executor::CanUpgradeExecutor,
-            iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode,
-            iroha_executor_data_model::permission::smart_contract::CanGrantSmartContractCodeManagement,
-            // Native bounded smart-contract artifact upload protocol
-            iroha_data_model::isi::smart_contract_code::UploadSmartContractCodeChunk,
-            iroha_data_model::isi::smart_contract_code::FinalizeSmartContractCodeUpload,
-            iroha_data_model::isi::smart_contract_code::CancelSmartContractCodeUpload,
-            // Native UID policy, enrollment, FI links and controlled locks travel
-            // through opaque instruction/query payloads and need explicit roots.
-            iroha_data_model::isi::asset_uid::SetAssetUidPolicyV1,
-            iroha_data_model::isi::asset_uid::SetAssetUidPolicyReaderV1,
-            iroha_data_model::isi::asset_uid_enrollment::ActivateAssetUidEnrollmentV1,
-            iroha_data_model::isi::asset_uid_enrollment::SetAssetUidSystemAccountV1,
-            iroha_data_model::isi::asset_fi::SetAssetFiV1,
-            iroha_data_model::isi::asset_fi::SetAssetFiLinkAttestationV1,
-            iroha_data_model::isi::asset_fi::SetAssetFiLinkV1,
-            iroha_data_model::isi::asset_fi::TransferToLinkedFiV1,
-            iroha_data_model::isi::asset_fi_context::AssertAssetFiContextV1,
-            iroha_data_model::isi::asset_fi_context::AssertAssetFiTransferReceiptV1,
-            iroha_data_model::asset::fi_context::AssetFiContextTargetV1,
-            iroha_data_model::asset::fi_context::AssetFiContextSnapshotV1,
-            iroha_data_model::query::asset_fi_context::FindAssetFiContextV1,
-            iroha_data_model::asset::fi_context::AssetFiControllerBindingV1,
-            iroha_data_model::isi::escrow_control::OpenControlledAssetLockV1,
-            iroha_data_model::isi::escrow_control::DrawdownControlledAssetLockV1,
-            iroha_data_model::isi::escrow_control::CancelControlledAssetLockV1,
-            iroha_data_model::isi::escrow_control::ExpireControlledAssetLockV1,
-            iroha_data_model::query::asset_uid::FindAssetUidPoliciesV1,
-            iroha_data_model::asset::uid::AssetUidBindingV1,
-            iroha_data_model::asset::uid::AssetUidUsageV1,
-            iroha_data_model::asset::uid::AssetUidPolicyViewV1,
-            iroha_data_model::asset::uid_enrollment::AssetUidEnrollmentViewV1,
-            iroha_data_model::asset::fi_link::AssetFiRelationshipViewV1,
-            iroha_data_model::asset::fi_link::AssetFiTransferReceiptV1,
-            iroha_data_model::query::asset_fi::FindAssetFiTransferReceiptV1,
-            iroha_data_model::isi::asset_escrow_scope::InitializeAssetEscrowReadScopeV1,
-            iroha_data_model::query::asset_escrow_scope::FindAssetEscrowsByAssetDefinitionV1,
-            iroha_data_model::escrow::scoped::AssetEscrowScopeV1,
-            iroha_data_model::escrow::scoped::AssetEscrowScopeOriginalV1,
-            // Native provider custody uses opaque framed Manifest policy/enrollment payloads.
-            iroha_data_model::isi::sorafs::MutateSorafsStreamTokenCustody,
-            iroha_data_model::sorafs::stream_token_custody::StreamTokenCustodyControlRecordV1,
-            iroha_executor_data_model::permission::sorafs::CanManageSorafsStreamTokenCustody,
-            // Native operation transitions and retained execution provenance are public V1 DTOs.
-            iroha_data_model::isi::sorafs::MutateSorafsStreamTokenAuthority,
-            iroha_data_model::sorafs::stream_token_authority::StreamTokenNativeOperationV1,
-            iroha_executor_data_model::permission::sorafs::CanOperateSorafsStreamToken,
-            iroha_executor_data_model::permission::sorafs::CanCheckSorafsStreamToken,
-            // Native gateway quota, lease and callback claims; serving proof remains runtime-owned.
-            iroha_data_model::isi::sorafs::MutateSorafsStreamTokenGateway,
-            iroha_data_model::sorafs::stream_token_gateway::StreamTokenGatewayAdmissionReadbackV1,
-            iroha_executor_data_model::permission::sorafs::CanManageSorafsStreamTokenGateway,
-            iroha_executor_data_model::permission::sorafs::CanOperateSorafsStreamTokenGateway,
-            iroha_executor_data_model::permission::sorafs::CanCheckSorafsStreamTokenGateway,
-            // Signed-genesis admission, canonical capacity input and publisher state assertions.
-            iroha_data_model::isi::sorafs::InitializeSorafsProviderAdmissionV1,
-            iroha_data_model::isi::sorafs::RegisterCapacityDeclaration,
-            iroha_data_model::isi::sorafs::AssertSorafsPublicationV1,
-            // Native deployment authority and commitment-only retained histories.
-            iroha_data_model::isi::sorafs::MutateSorafsFinalPromotionAuthority,
-            // Registered for canonical V1 decoding; Core admission remains closed.
-            iroha_data_model::isi::sorafs::MutateSorafsTopologyAuthority,
-            iroha_executor_data_model::permission::sorafs::CanManageSorafsTopologyCustody,
-            iroha_executor_data_model::permission::sorafs::CanOperateSorafsTopologyApproval,
-            iroha_executor_data_model::permission::sorafs::CanCheckSorafsTopologyApproval,
-            iroha_data_model::sorafs::final_promotion_authority::FinalPromotionCustodyRecordV1,
-            iroha_data_model::sorafs::final_promotion_authority::FinalPromotionOperationRecordV1,
-            iroha_executor_data_model::permission::sorafs::CanManageSorafsFinalPromotionCustody,
-            iroha_executor_data_model::permission::sorafs::CanOperateSorafsFinalPromotion,
-            iroha_executor_data_model::permission::sorafs::CanCheckSorafsFinalPromotion,
-            // Distinct account custody reuses opaque canonical Manifest frames.
-            iroha_data_model::isi::sorafs::MutateSorafsFinalPromotionAccountCustody,
-            iroha_data_model::sorafs::final_promotion_account_custody::FinalPromotionAccountCustodyRecordV1,
-            iroha_executor_data_model::permission::sorafs::CanManageSorafsFinalPromotionAccountCustody,
-            iroha_executor_data_model::permission::sorafs::CanCheckSorafsFinalPromotionAccountCustody,
-            // Native bond-servicing kernel instructions (records and events are
-            // reachable through query outputs and data events).
-            iroha_data_model::isi::bond::BondInstructionBox,
-            // Multi-signature operations
-            iroha_executor_data_model::isi::multisig::MultisigInstructionBox,
-            // Multi-signature account metadata
-            iroha_executor_data_model::isi::multisig::MultisigSpec,
-            iroha_executor_data_model::isi::multisig::MultisigProposalValue,
-            // It is exposed via Torii
-            Status
         }
     };
 }
-/// Builds the schema for the current state of Iroha.
-///
-/// You should only include the top-level types because other types shall be included recursively.
-pub fn build_schemas() -> MetaMap {
-    use iroha_data_model::prelude::*;
-    macro_rules! schemas {
-        ($($t:ty),* $(,)?) => {{
-            let mut out = MetaMap::new(); $(
-                <$t as IntoSchema>::update_schema_map(&mut out);
-            )*
-            out
-        }};
-    }
-    schema_types!(schemas)
+
+schema_roots! {
+    Peer,
+    SignedTransaction,
+    SignedQuery,
+    QueryResponse,
+    iroha_data_model::query::dsl::CommittedTxPredicate,
+    // Event stream
+    EventMessage,
+    EventSubscriptionRequest,
+    // Block stream
+    BlockMessage,
+    BlockSubscriptionRequest,
+    // Current Torii finality responses and challenge-bound node statements.
+    iroha_data_model::sumeragi_finality::SumeragiFinalityProof,
+    iroha_data_model::sumeragi_finality::SumeragiFinalityCheckpoint,
+    iroha_data_model::sumeragi_finality::SumeragiCommitCheckpointV1,
+    iroha_data_model::sumeragi_finality::SumeragiFinalityBundle,
+    iroha_data_model::sumeragi_finality::SumeragiFinalityAttestation,
+    // Body-independent checkpoint ancestry, authenticated by original signed rows.
+    iroha_data_model::sumeragi_finality::PortablePrefixFrameV1,
+    // Explicit genesis testing policy has an opaque custom-parameter payload.
+    iroha_data_model::governance::anonymous_ballot::ParliamentCandidateTestingPolicyV1,
+    // Committed fraud admission custom parameter has an opaque payload.
+    iroha_data_model::fraud::FraudAdmissionPolicyV1,
+    // Account-signed AMX debit-approval reads use separate request and proof frames.
+    iroha_data_model::sumeragi_amx::AmxDebitApprovalV1,
+    iroha_data_model::sumeragi_amx::AmxDebitApprovalProofV1,
+    iroha_torii_shared::amx_approval_read::AmxApprovalReadFailureV1,
+    // One-call private preparation has its sole public typed context and pre-proof intent.
+    iroha_data_model::nexus::PrivateSettlementPoolKeyV1,
+    iroha_data_model::nexus::PrivateSettlementContextProofV1,
+    iroha_data_model::nexus::PrivateSettlementContextsProofV1,
+    iroha_data_model::nexus::PrivateSettlementContextRequestV1,
+    iroha_data_model::nexus::PrivateSettlementProofIntentV1,
+    // The baseline privacy policy remains exported independently of private context reads.
+    iroha_data_model::privacy::PrivacyConsensusPolicyV1,
+    iroha_data_model::privacy::PrivateSettlementValidityLimitsV1,
+    iroha_data_model::privacy::PrivateSettlementPolicyV1,
+    iroha_data_model::privacy::PrivateSettlementPolicyUpdateV1,
+    iroha_data_model::privacy::PrivateSettlementProtocolClosureDrainV1,
+    iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1,
+    // The one ordinary crypto policy carried by authenticated genesis and Parameters.
+    iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+    // Independent private roots and body-free parent anchoring.
+    iroha_data_model::block::consensus::SumeragiRootScope,
+    iroha_data_model::block::consensus::RootFeePolicy,
+    iroha_data_model::private_dataspace::PrivateDataspaceRegistration,
+    iroha_data_model::private_dataspace::PrivateDataspaceAnchor,
+    iroha_data_model::private_dataspace::PrivateDataspaceAnchorState,
+    iroha_data_model::private_dataspace::PrivateDataspaceAdmissionPolicy,
+    iroha_data_model::private_dataspace::PrivateDataspaceRecord,
+    iroha_data_model::private_dataspace::PrivateDataspaceRegistry,
+    iroha_data_model::private_dataspace::PrivateDataspaceRecordProof,
+    iroha_data_model::isi::private_dataspace::RegisterPrivateDataspace,
+    iroha_data_model::isi::private_dataspace::AnchorPrivateDataspace,
+    // Native publication recovery checks retain authority-wide absence and exact row presence.
+    iroha_data_model::isi::musubi::AdvanceMusubiPinOutboxV1,
+    iroha_data_model::isi::musubi::CheckMusubiPinOutboxV1,
+    // Separate immutable SoraFS repair wire; its full all-four plan is public review material.
+    iroha_data_model::isi::sorafs_repair::ApplySorafsRepairV1,
+    // Separate immutable Taira activation wire; its full all-four plan is public review
+    // material.
+    iroha_data_model::isi::taira_activation::ScheduleTairaTimeIronwoodV1,
+    // Separate immutable Taira keyed State wire; each step's full all-four plan is public
+    // review material.
+    iroha_data_model::isi::taira_keyed_state::ScheduleTairaKeyedStateV1,
+    iroha_data_model::isi::taira_read_scope::ScheduleTairaReadScopeV1,
+    iroha_data_model::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
+    // Separate original-genesis grant and four-validator plan for test networks.
+    iroha_data_model::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
+    iroha_data_model::smart_contract::ContractArtifactId,
+    // Current finalized provider authority and signed discovery material.
+    iroha_data_model::sorafs::provider_admission::discovery::ProviderDiscoveryProofV1,
+    iroha_data_model::sorafs::stream_token_custody::proof::StreamTokenCustodyProofV1,
+    iroha_data_model::sorafs::reserve::proof::ReservePolicyProofV1,
+    iroha_data_model::sorafs::reserve::account_proof::ReserveAccountProofV1,
+    iroha_data_model::sorafs::reserve::ReserveProviderAccountV1,
+    iroha_data_model::sorafs::reserve::history::ReserveStateV1,
+    // Reserve-account responses retain these originals as opaque byte frames.
+    iroha_data_model::sorafs::pricing::ProviderCreditRecord,
+    iroha_data_model::sorafs::capacity::CapacityDeclarationRecord,
+    iroha_data_model::sorafs::pricing::PricingScheduleRecord,
+    iroha_data_model::sorafs::provider_admission::discovery::account_read::RegisteredAccountReadV1,
+    iroha_data_model::sorafs::stream_token_custody::history::StreamTokenCustodyControlIndexV1,
+    iroha_data_model::sns::lease::SnsLeaseProofV1,
+    iroha_data_model::sorafs::provider_admission::history::AdmissionHistoryRecordV1,
+    // Native delivery recipes are public model values; no detached value grants authority.
+    iroha_data_model::sorafs::reputation::stream_token_delivery::StreamTokenReputationDeliveryIntentV1,
+    iroha_data_model::sorafs::reputation::stream_token_delivery::StreamTokenReputationDeliveryDispositionV1,
+    // Durable cross-service DA spool envelope.
+    iroha_data_model::da::ingest::StoredDaReceipt,
+    iroha_data_model::fastpq::TransferTranscript,
+    iroha_data_model::fastpq::TransferTranscriptBundle,
+    iroha_data_model::fastpq::FastpqTransitionBatch,
+    iroha_data_model::fastpq::FastpqStateTransition,
+    iroha_data_model::fastpq::FastpqBalanceKeyV1,
+    // Nominal execution-effect candidate roots; not proof-dispatch registrations.
+    iroha_data_model::fastpq::FastpqExecutionEffectStatementV1,
+    iroha_data_model::fastpq::FastpqExecutionQuantityKeyV1,
+    iroha_data_model::fastpq::FastpqOrdinaryCompactArtifactV1,
+    iroha_data_model::fastpq::FastpqAxtCompactArtifactV1,
+    iroha_data_model::fastpq::FastpqArtifactIdentityDescriptionV1,
+    iroha_data_model::fastpq::FastpqOrdinarySourceStatementOpeningV1,
+    iroha_data_model::fastpq::FastpqOrdinarySourceStatementArchiveV1,
+    iroha_data_model::fastpq::FastpqSourceExecutionEntryV1,
+    // Agreed source-capacity candidate; installation is owned by Core.
+    iroha_data_model::parameter::FastpqSourcePolicyV1,
+    // Torii qualification is an opaque response owner and needs an explicit public root.
+    iroha_data_model::privacy::PrivacyExact12QualificationRecordV1,
+    // Frozen public conviction context and immutable closed result are query/snapshot values.
+    iroha_data_model::governance::conviction::PlainVotingContextV1,
+    iroha_data_model::governance::conviction::PlainVotingResultV1,
+    // Never referenced, but present in type signature. Like `PhantomData<X>`
+    MerkleTree<SignedTransaction>,
+    iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1,
+    iroha_data_model::isi::kagemusha_wallet::load_finality::KagemushaWalletLoadReceiptV1,
+    iroha_data_model::kagemusha::KagemushaWalletLoadFinalityV1,
+    // Account-signed Activate/Unload direct finality response frame.
+    iroha_data_model::kagemusha::KagemushaWalletLedgerFinalityV1,
+    iroha_data_model::kagemusha::KagemushaWalletLedgerKeyV1,
+    iroha_data_model::kagemusha::KagemushaWalletPayoutKeyV1,
+    iroha_data_model::kagemusha::KagemushaWalletPayoutRecordV1,
+    // Native proof payloads are opaque bytes in the generic envelope.
+    iroha_data_model::zk::NativePipaRProofV1,
+    // Default permissions
+    iroha_executor_data_model::permission::peer::CanManagePeers,
+    iroha_executor_data_model::permission::domain::CanRegisterDomain,
+    iroha_executor_data_model::permission::domain::CanUnregisterDomain,
+    iroha_executor_data_model::permission::domain::CanModifyDomainMetadata,
+    iroha_executor_data_model::permission::account::CanRegisterAccount,
+    iroha_executor_data_model::permission::account::CanUnregisterAccount,
+    iroha_executor_data_model::permission::account::CanModifyAccountMetadata,
+    iroha_executor_data_model::permission::asset_definition::CanUnregisterAssetDefinition,
+    iroha_executor_data_model::permission::asset_definition::CanModifyAssetDefinitionMetadata,
+    iroha_executor_data_model::permission::asset_definition::CanManageAssetDefinitionConfidentialPolicy,
+    iroha_executor_data_model::permission::asset_definition::CanManageKagemushaWallet,
+    iroha_executor_data_model::permission::asset_definition::CanManageAssetDefinitionAlias,
+    iroha_executor_data_model::permission::asset::CanMintAssetWithDefinition,
+    iroha_executor_data_model::permission::asset::CanBurnAssetWithDefinition,
+    iroha_executor_data_model::permission::asset::CanTransferAssetWithDefinition,
+    iroha_executor_data_model::permission::asset::CanMintAssetToAccount,
+    iroha_executor_data_model::permission::asset::CanBurnAsset,
+    iroha_executor_data_model::permission::asset::CanTransferAsset,
+    iroha_executor_data_model::permission::nft::CanRegisterNft,
+    iroha_executor_data_model::permission::nft::CanUnregisterNft,
+    iroha_executor_data_model::permission::nft::CanTransferNft,
+    iroha_executor_data_model::permission::nft::CanModifyNftMetadata,
+    iroha_executor_data_model::permission::parameter::CanSetParameters,
+    iroha_executor_data_model::permission::parameter::CanSetHijiriParameters,
+    iroha_executor_data_model::permission::role::CanManageRoles,
+    iroha_executor_data_model::permission::trigger::CanRegisterTrigger,
+    iroha_executor_data_model::permission::trigger::CanExecuteTrigger,
+    iroha_executor_data_model::permission::trigger::CanUnregisterTrigger,
+    iroha_executor_data_model::permission::trigger::CanModifyTrigger,
+    iroha_executor_data_model::permission::trigger::CanModifyTriggerMetadata,
+    iroha_executor_data_model::permission::executor::CanUpgradeExecutor,
+    iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode,
+    iroha_executor_data_model::permission::smart_contract::CanGrantSmartContractCodeManagement,
+    // Native bounded smart-contract artifact upload protocol
+    iroha_data_model::isi::smart_contract_code::UploadSmartContractCodeChunk,
+    iroha_data_model::isi::smart_contract_code::FinalizeSmartContractCodeUpload,
+    iroha_data_model::isi::smart_contract_code::CancelSmartContractCodeUpload,
+    // Native UID policy, enrollment, FI links and controlled locks travel
+    // through opaque instruction/query payloads and need explicit roots.
+    iroha_data_model::isi::asset_uid::SetAssetUidPolicyV1,
+    iroha_data_model::isi::asset_uid::SetAssetUidPolicyReaderV1,
+    iroha_data_model::isi::asset_uid_enrollment::ActivateAssetUidEnrollmentV1,
+    iroha_data_model::isi::asset_uid_enrollment::SetAssetUidSystemAccountV1,
+    iroha_data_model::isi::asset_fi::SetAssetFiV1,
+    iroha_data_model::isi::asset_fi::SetAssetFiLinkAttestationV1,
+    iroha_data_model::isi::asset_fi::SetAssetFiLinkV1,
+    iroha_data_model::isi::asset_fi::TransferToLinkedFiV1,
+    iroha_data_model::isi::asset_fi_context::AssertAssetFiContextV1,
+    iroha_data_model::isi::asset_fi_context::AssertAssetFiTransferReceiptV1,
+    iroha_data_model::asset::fi_context::AssetFiContextTargetV1,
+    iroha_data_model::asset::fi_context::AssetFiContextSnapshotV1,
+    iroha_data_model::query::asset_fi_context::FindAssetFiContextV1,
+    iroha_data_model::asset::fi_context::AssetFiControllerBindingV1,
+    iroha_data_model::isi::escrow_control::OpenControlledAssetLockV1,
+    iroha_data_model::isi::escrow_control::DrawdownControlledAssetLockV1,
+    iroha_data_model::isi::escrow_control::CancelControlledAssetLockV1,
+    iroha_data_model::isi::escrow_control::ExpireControlledAssetLockV1,
+    iroha_data_model::query::asset_uid::FindAssetUidPoliciesV1,
+    iroha_data_model::asset::uid::AssetUidBindingV1,
+    iroha_data_model::asset::uid::AssetUidUsageV1,
+    iroha_data_model::asset::uid::AssetUidPolicyViewV1,
+    iroha_data_model::asset::uid_enrollment::AssetUidEnrollmentViewV1,
+    iroha_data_model::asset::fi_link::AssetFiRelationshipViewV1,
+    iroha_data_model::asset::fi_link::AssetFiTransferReceiptV1,
+    iroha_data_model::query::asset_fi::FindAssetFiTransferReceiptV1,
+    iroha_data_model::isi::asset_escrow_scope::InitializeAssetEscrowReadScopeV1,
+    iroha_data_model::query::asset_escrow_scope::FindAssetEscrowsByAssetDefinitionV1,
+    iroha_data_model::escrow::scoped::AssetEscrowScopeV1,
+    iroha_data_model::escrow::scoped::AssetEscrowScopeOriginalV1,
+    // Native provider custody uses opaque framed Manifest policy/enrollment payloads.
+    iroha_data_model::isi::sorafs::MutateSorafsStreamTokenCustody,
+    iroha_data_model::sorafs::stream_token_custody::StreamTokenCustodyControlRecordV1,
+    iroha_executor_data_model::permission::sorafs::CanManageSorafsStreamTokenCustody,
+    // Native operation transitions and retained execution provenance are public V1 DTOs.
+    iroha_data_model::isi::sorafs::MutateSorafsStreamTokenAuthority,
+    iroha_data_model::sorafs::stream_token_authority::StreamTokenNativeOperationV1,
+    iroha_executor_data_model::permission::sorafs::CanOperateSorafsStreamToken,
+    iroha_executor_data_model::permission::sorafs::CanCheckSorafsStreamToken,
+    // Native gateway quota, lease and callback claims; serving proof remains runtime-owned.
+    iroha_data_model::isi::sorafs::MutateSorafsStreamTokenGateway,
+    iroha_data_model::sorafs::stream_token_gateway::StreamTokenGatewayAdmissionReadbackV1,
+    iroha_executor_data_model::permission::sorafs::CanManageSorafsStreamTokenGateway,
+    iroha_executor_data_model::permission::sorafs::CanOperateSorafsStreamTokenGateway,
+    iroha_executor_data_model::permission::sorafs::CanCheckSorafsStreamTokenGateway,
+    // Signed-genesis admission, canonical capacity input and publisher state assertions.
+    iroha_data_model::isi::sorafs::InitializeSorafsProviderAdmissionV1,
+    iroha_data_model::isi::sorafs::RegisterCapacityDeclaration,
+    iroha_data_model::isi::sorafs::AssertSorafsPublicationV1,
+    // Native deployment authority and commitment-only retained histories.
+    iroha_data_model::isi::sorafs::MutateSorafsFinalPromotionAuthority,
+    // Registered for canonical V1 decoding; Core admission remains closed.
+    iroha_data_model::isi::sorafs::MutateSorafsTopologyAuthority,
+    iroha_executor_data_model::permission::sorafs::CanManageSorafsTopologyCustody,
+    iroha_executor_data_model::permission::sorafs::CanOperateSorafsTopologyApproval,
+    iroha_executor_data_model::permission::sorafs::CanCheckSorafsTopologyApproval,
+    iroha_data_model::sorafs::final_promotion_authority::FinalPromotionCustodyRecordV1,
+    iroha_data_model::sorafs::final_promotion_authority::FinalPromotionOperationRecordV1,
+    iroha_executor_data_model::permission::sorafs::CanManageSorafsFinalPromotionCustody,
+    iroha_executor_data_model::permission::sorafs::CanOperateSorafsFinalPromotion,
+    iroha_executor_data_model::permission::sorafs::CanCheckSorafsFinalPromotion,
+    // Distinct account custody reuses opaque canonical Manifest frames.
+    iroha_data_model::isi::sorafs::MutateSorafsFinalPromotionAccountCustody,
+    iroha_data_model::sorafs::final_promotion_account_custody::FinalPromotionAccountCustodyRecordV1,
+    iroha_executor_data_model::permission::sorafs::CanManageSorafsFinalPromotionAccountCustody,
+    iroha_executor_data_model::permission::sorafs::CanCheckSorafsFinalPromotionAccountCustody,
+    // Native bond-servicing kernel instructions (records and events are
+    // reachable through query outputs and data events).
+    iroha_data_model::isi::bond::BondInstructionBox,
+    // Multi-signature operations
+    iroha_executor_data_model::isi::multisig::MultisigInstructionBox,
+    // Multi-signature account metadata
+    iroha_executor_data_model::isi::multisig::MultisigSpec,
+    iroha_executor_data_model::isi::multisig::MultisigProposalValue,
+    // It is exposed via Torii
+    Status,
 }
-schema_types!(types);
+
 pub mod complete_data_model {
     //! Complete set of types participating in the schema
     pub use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
@@ -369,58 +349,19 @@ mod tests {
     mod stream_token_gateway;
     mod topology_authority;
     mod uid_controlled_locks;
-    fn generate_test_map() -> BTreeMap<core::any::TypeId, String> {
-        let mut map = BTreeMap::new();
-        macro_rules! insert_into_test_map {
-            ($t:ty) => {{
-                let type_id = <$t as iroha_schema::TypeId>::id();
-                if let Some(type_id) = map.insert(core::any::TypeId::of::<$t>(), type_id) {
-                    panic!(
-                        "{}: Duplicate type id. Make sure that type ids are unique",
-                        type_id
-                    );
-                }
-            }};
-        }
-        map_all_schema_types!(insert_into_test_map);
-        insert_into_test_map!(iroha_executor_data_model::isi::multisig::MultisigRegister);
-        insert_into_test_map!(iroha_executor_data_model::isi::multisig::MultisigPropose);
-        insert_into_test_map!(iroha_executor_data_model::isi::multisig::MultisigApprove);
-        insert_into_test_map!(iroha_executor_data_model::isi::multisig::MultisigCancel);
-        map
-    }
+
     // Stored metadata edges determine schema closure. Nominal type parameters
     // can be phantom (HashOf<T>) or fully represented by leaf metadata (Compact<T>).
     fn find_missing_schema_references(schemas: &MetaMap) -> BTreeMap<&str, Vec<core::any::TypeId>> {
-        let registered: HashSet<_> = schemas.iter().map(|(id, _)| *id).collect();
         let mut missing = BTreeMap::new();
         // Iterating registered nodes once also handles cycles without recursion.
         for (_, entry) in schemas.iter() {
-            let references: Vec<_> = match &entry.metadata {
-                Metadata::Struct(fields) => {
-                    fields.declarations.iter().map(|field| field.ty).collect()
+            let mut absent = Vec::new();
+            entry.metadata.for_each_reference(|id, _| {
+                if schemas.get_entry(id).is_none() {
+                    absent.push(id);
                 }
-                Metadata::Tuple(fields) => fields.types.clone(),
-                Metadata::Enum(variants) => variants
-                    .variants
-                    .iter()
-                    .filter_map(|variant| variant.ty)
-                    .collect(),
-                Metadata::FixedPoint(fixed) => vec![fixed.base],
-                Metadata::Array(array) => vec![array.ty],
-                Metadata::Vec(vector) => vec![vector.ty],
-                Metadata::Map(map) => vec![map.key, map.value],
-                Metadata::Option(inner) => vec![*inner],
-                Metadata::Result(result) => vec![result.ok, result.err],
-                Metadata::Bitmap(bitmap) => vec![bitmap.repr],
-                Metadata::Int(_) | Metadata::Float(_) | Metadata::String | Metadata::Bool => {
-                    Vec::new()
-                }
-            };
-            let absent: Vec<_> = references
-                .into_iter()
-                .filter(|id| !registered.contains(id))
-                .collect();
+            });
             if !absent.is_empty() {
                 missing.insert(entry.type_id.as_str(), absent);
             }
@@ -479,18 +420,27 @@ mod tests {
     }
     #[test]
     fn no_extra_or_missing_schemas() {
-        // NOTE: Skipping Box<str> until schema generation supports unsized string boxes.
-        let exceptions: [core::any::TypeId; 1] = [core::any::TypeId::of::<Box<str>>()];
-        let schemas_types = super::build_schemas()
-            .into_iter()
-            .collect::<HashMap<_, _>>();
-        let map_types = generate_test_map();
-        let mut missing_types = HashSet::new();
-        for (type_id, type_name) in &map_types {
-            if !schemas_types.contains_key(type_id) && !exceptions.contains(type_id) {
-                missing_types.insert(type_name);
-            }
+        use iroha_executor_data_model::isi::multisig;
+
+        let schemas = super::build_schemas();
+        let mut seen = BTreeSet::new();
+        let mut missing_types = BTreeSet::new();
+        macro_rules! require_type {
+            ($ty:ty) => {{
+                let id = core::any::TypeId::of::<$ty>();
+                assert!(seen.insert(id), "Duplicate schema type {}", stringify!($ty));
+                if schemas.get_entry(id).is_none() {
+                    missing_types.insert(<$ty as iroha_schema::TypeId>::id());
+                }
+            }};
         }
+        map_all_schema_types!(require_type);
+        // These payloads must be reached through MultisigInstructionBox.
+        require_type!(multisig::MultisigRegister);
+        require_type!(multisig::MultisigPropose);
+        require_type!(multisig::MultisigApprove);
+        require_type!(multisig::MultisigCancel);
+        require_type!(multisig::MultisigInvalidateOutstanding);
         assert!(
             missing_types.is_empty(),
             "Missing types: {missing_types:#?}",
@@ -518,23 +468,11 @@ mod tests {
         word: core::any::TypeId,
     ) -> Vec<(Metadata, Vec<core::any::TypeId>)> {
         use iroha_schema::{
-            ArrayMeta, BitmapMeta, Declaration, EnumMeta, EnumVariant, FixedMeta, MapMeta,
-            NamedFieldsMeta, ResultMeta, UnnamedFieldsMeta, VecMeta,
+            ArrayMeta, BitmapMeta, FixedMeta, MapMeta, ResultMeta, UnnamedFieldsMeta, VecMeta,
         };
         vec![
             (
-                Metadata::Struct(NamedFieldsMeta {
-                    declarations: vec![
-                        Declaration {
-                            name: "first".into(),
-                            ty: byte,
-                        },
-                        Declaration {
-                            name: "second".into(),
-                            ty: word,
-                        },
-                    ],
-                }),
+                Metadata::named_fields(&[("first", byte), ("second", word)]),
                 vec![byte, word],
             ),
             (
@@ -544,25 +482,11 @@ mod tests {
                 vec![byte, word],
             ),
             (
-                Metadata::Enum(EnumMeta {
-                    variants: vec![
-                        EnumVariant {
-                            tag: "First".into(),
-                            discriminant: 0,
-                            ty: Some(byte),
-                        },
-                        EnumVariant {
-                            tag: "Unit".into(),
-                            discriminant: 1,
-                            ty: None,
-                        },
-                        EnumVariant {
-                            tag: "Second".into(),
-                            discriminant: 2,
-                            ty: Some(word),
-                        },
-                    ],
-                }),
+                Metadata::enum_variants(&[
+                    ("First", 0, Some(byte)),
+                    ("Unit", 1, None),
+                    ("Second", 2, Some(word)),
+                ]),
                 vec![byte, word],
             ),
             (
@@ -632,7 +556,7 @@ mod tests {
 
     #[test]
     fn metadata_leaves_and_unit_payloads_have_no_stored_edges() {
-        use iroha_schema::{EnumMeta, EnumVariant, FloatMode, IntMode, UnnamedFieldsMeta};
+        use iroha_schema::{FloatMode, IntMode, UnnamedFieldsMeta};
         for metadata in [
             Metadata::Int(IntMode::FixedWidth),
             Metadata::Int(IntMode::Compact),
@@ -641,13 +565,7 @@ mod tests {
             Metadata::String,
             Metadata::Bool,
             Metadata::Tuple(UnnamedFieldsMeta { types: Vec::new() }),
-            Metadata::Enum(EnumMeta {
-                variants: vec![EnumVariant {
-                    tag: "Unit".into(),
-                    discriminant: 0,
-                    ty: None,
-                }],
-            }),
+            Metadata::enum_variants(&[("Unit", 0, None)]),
         ] {
             let mut schemas = MetaMap::new();
             schemas.insert::<ClosureRoot>(metadata);

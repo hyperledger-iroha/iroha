@@ -2,6 +2,35 @@
 use super::*;
 
 #[test]
+fn projected_runtime_never_replaces_previous_storage_or_reuses_a_changed_selection() {
+    let definitions = r#"{"revert":{},"blocks":{}}"#;
+    for (cell, table, code) in [
+        (r#"{"revert":{"value":{}},"blocks":{}}"#, definitions, 1242),
+        (
+            r#"{"revert":null,"blocks":{}}"#,
+            r#"{"revert":{"old":null},"blocks":{}}"#,
+            1242,
+        ),
+        (r#"{"revert":null,"blocks":{}}"#, definitions, 1251),
+    ] {
+        let mut world = Parts::from([
+            ("runtime_selection", Cow::Borrowed(cell)),
+            ("runtime_definitions", Cow::Borrowed(table)),
+        ]);
+        let before = world.clone();
+        let mut status = Status::new();
+        assert_eq!(review_runtime(&mut world, &mut status, 22_451), Err(code));
+        assert_eq!(world, before);
+        assert!(status.is_empty());
+        world.insert(
+            "parliament_anonymous_runtime_enactments",
+            Cow::Borrowed(definitions),
+        );
+        assert_eq!(review_runtime(&mut world, &mut status, 22_451), Err(1242));
+    }
+}
+
+#[test]
 fn private_registry_preserves_undo_and_refuses_unbound_owners() {
     let raw = r#"{"revert":{"value":{"records":[]}},"blocks":{"records":[]}}"#;
     let mapping = BTreeMap::new();
@@ -116,8 +145,15 @@ fn whole_state_requires_all_authenticated_inputs_and_never_overwrites() {
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let out = tmp.path().canonicalize().unwrap().join("review");
-    publish(&out, 1, b"{}").unwrap();
-    assert!(publish(&out, 1, b"changed").is_err());
+    publish(&out, 1, b"{}", None).unwrap();
+    assert!(publish(&out, 1, b"changed", None).is_err());
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    let requests = tmp.path().canonicalize().unwrap().join("requests");
+    publish(&requests, 1, b"{}", Some("request")).unwrap();
+    assert_eq!(
+        std::fs::read(requests.join("manifest-requests.json")).unwrap(),
+        b"request"
+    );
     assert_eq!(std::fs::read(out.join("state-review.json")).unwrap(), b"{}");
     assert!(super::super::run(&[], true).is_err());
 }

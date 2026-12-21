@@ -44,6 +44,7 @@ LANE_RUNNER = f"{NODE}/lanes/runner.rs"
 LANE_STARTUP = f"{NODE}/lanes/runner/startup.rs"
 EXEC = f"{NODE}/driver/exec.rs"
 EXECUTOR = f"{NODE}/executor.rs"
+TAIRA_RESUME = f"{NODE}/certified_chain/taira_resume.rs"
 PUBLICATION = f"{NODE}/executor/publication.rs"
 PREPARATION = f"{NODE}/executor/preparation.rs"
 REPLAY = f"{NODE}/executor/replay.rs"
@@ -228,7 +229,11 @@ _WORKER_NEW = """fn new(driver: Driver<N, R, B, K, C, E>, config: DriverConfig, 
 # filesystem and worker scheduling are interfaces to the proofs.
 _WIRING = {
     "restartReplayRange": (f"{NODE}/node.rs", None, "fn prepare_with_checkpoint_writer_inner("),
+    "restartGenesis": (f"{NODE}/node.rs", None, "fn prepare_genesis("),
+    "restartArchivedSuffix": (f"{NODE}/node.rs", "IsolatedSource", "fn admits_archived_suffix("),
     "restartReplayState": (f"{NODE}/node.rs", None, "fn prepare_restored("),
+    # An isolated replay must retain the copied lane root and a certified successor.
+    "restartArchivedSuffix": (f"{NODE}/node.rs", "IsolatedSource", "fn admits_archived_suffix("),
     "restartCurrentIdentity": (f"{NODE}/node.rs", None, "fn restored_current_identity("),
     "restartTairaIdentity": (f"{NODE}/node.rs", None, "fn restored_taira_identity("),
     "restartReplayWorker": (REPLAY, "impl Worker<'_>", "fn replay_with_encoder("),
@@ -250,6 +255,10 @@ _WIRING = {
     "qcDigestEntry": (MESSAGE, "Qc", "pub fn digest(&self, crypto:"),
     "qcDigest": (PREIMAGE, None, "pub fn qc_digest("),
     "qcDigestPreimage": (PREIMAGE, None, "pub fn qc_digest_preimage("),
+    "executorInstance": (TAIRA_RESUME, None, "pub(crate) fn authenticated_instance("),
+    "executorRoot": (TAIRA_RESUME, None, "pub(crate) fn authenticated_root("),
+    "executorTaira": (TAIRA_RESUME, None, "pub(super) fn taira_context("),
+    "executorArchiveWire": (TAIRA_RESUME, None, "fn check_archived_wire("),
     "executorVerifyPrepared": (EXECUTOR, EXECUTOR_WORKER, "fn verify_prepared_certificate("),
     "executorWorkerOrigin": (EXECUTOR, EXECUTOR_WORKER, "fn prepare_with_origin( &mut self, block: &AvailableBody, qc:"),
     "executorEncoder": (EXECUTOR, EXECUTOR_WORKER, "fn prepare_with_encoder("),
@@ -463,7 +472,7 @@ _ARMS = {
     "completeFailure": ("complete", "Err(write) => {"),
 }
 
-for key in ("guardSigningKey", "restartReplayWorker", "restartReplayRetire", "executorPrepareCall", "executorVerifyPrepared", "executorWorkerOrigin", "executorEncoder",
+for key in ("guardSigningKey", "restartGenesis", "restartReplayWorker", "restartReplayRetire", "executorPrepareCall", "executorVerifyPrepared", "executorWorkerOrigin", "executorEncoder",
             "executorOperations", "executorAdmission", "executorWorkerCommit", "executorCommitWith", "executorCommitInner",
             "executorFinish", "executorPrepareInner"):
     _ATTRIBUTES[key] = _ATTRIBUTES["applyRecoveryRefusal"]

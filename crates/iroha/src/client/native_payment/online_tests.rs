@@ -12,6 +12,7 @@ use crate::{
 use iroha_data_model::sumeragi_finality::{
     SumeragiFinalityProof, test_fixtures::NativeFinalityFixture,
 };
+use std::sync::Mutex;
 use std::{
     collections::VecDeque,
     num::NonZeroU64,
@@ -60,7 +61,7 @@ fn busy() -> Response<Vec<u8>> {
 }
 fn source(
     responses: impl IntoIterator<Item = Response<Vec<u8>>>,
-) -> (OnlinePaymentSource, Arc<AsyncProofTransport>) {
+) -> (AccountWorkflowContext, Arc<AsyncProofTransport>) {
     let transport = Arc::new(AsyncProofTransport {
         responses: Mutex::new(responses.into_iter().collect()),
         requests: Mutex::new(Vec::new()),
@@ -69,13 +70,13 @@ fn source(
         .with_test_http_transport(DefaultHttpTransport::from_shared(transport.clone()));
     mark_data_model_compatible(&client);
     (
-        OnlinePaymentSource(client.account_client().unwrap()),
+        AccountWorkflowContext::new(client.account_client().unwrap()).unwrap(),
         transport,
     )
 }
 
 async fn checked(
-    source: &OnlinePaymentSource,
+    source: &AccountWorkflowContext,
     height: NonZeroU64,
 ) -> Result<SumeragiFinalityProof, NativePaymentObservationError> {
     let response = source.proof(height).await?;
@@ -104,7 +105,7 @@ async fn native_payment_online_proof_uses_owned_async_transport_inside_runtime()
         .replace("{height}", "1");
     assert_eq!(
         request.url,
-        crate::client::join_torii_url(source.0.client().endpoint(), &path)
+        crate::client::join_torii_url(source.account.client().endpoint(), &path)
     );
     assert!(request.url.path().starts_with("/provider/v1/"));
     assert_eq!(
@@ -182,10 +183,10 @@ async fn native_payment_online_proof_backpressure_preserves_deadline_and_yields_
     let expected = proof();
     let (source, transport) = source([busy(), response(&expected)]);
     let client = source
-        .0
+        .account
         .client()
         .with_request_deadline(Instant::now() + Duration::from_secs(5));
-    let source = OnlinePaymentSource(client.account_client().unwrap());
+    let source = AccountWorkflowContext::new(client.account_client().unwrap()).unwrap();
     let read = checked(&source, NonZeroU64::MIN);
     let other_work = async {
         assert_eq!(
@@ -208,16 +209,65 @@ async fn native_payment_online_proof_never_invents_retry_authority_or_extends_de
         let (source, transport) = source([busy()]);
         let client: Client = match remaining {
             Some(remaining) => source
-                .0
+                .account
                 .client()
                 .with_request_deadline(Instant::now() + remaining),
-            None => source.0.client().clone(),
+            None => source.account.client().clone(),
         };
-        let source = OnlinePaymentSource(client.account_client().unwrap());
+        let source = AccountWorkflowContext::new(client.account_client().unwrap()).unwrap();
         assert!(checked(&source, NonZeroU64::MIN).await.is_err());
         assert_eq!(
             transport.requests.lock().unwrap().len(),
             usize::from(remaining != Some(Duration::ZERO))
         );
     }
+}
+
+#[test]
+fn sdk_and_mobile_bind_the_same_payment_without_contacting_either_gateway() {
+    use iroha_data_model::{
+        asset::{AssetBalanceScope, AssetDefinitionId, AssetId},
+        isi::{
+            AtomicSettlementEscrows, AtomicSettlementMovement, AtomicSettlementMovements,
+            SettlementId,
+        },
+    };
+    use iroha_payment::mobile::PaymentConfig;
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
+
+    let mut client = client_with_base_url("http://127.0.0.1:1/rust/".parse().unwrap());
+    client.account = ALICE_ID.clone();
+    client.key_pair = ALICE_KEYPAIR.clone();
+    let sdk = client.account_client().unwrap();
+    let mobile = PaymentConfig {
+        network_id: client.network_id,
+        chain: client.chain.clone(),
+        account: client.account.clone(),
+        key_pair: client.key_pair.clone(),
+        torii_url: "http://127.0.0.1:1/mobile/v1/".parse().unwrap(),
+        api_token: None,
+    }
+    .bind()
+    .unwrap();
+    let asset: AssetDefinitionId = "66owaQmAQMuHxPzxUN3bqZ6FJfDa".parse().unwrap();
+    let intent = SettleAtomic::new(
+        client.network_id,
+        SettlementId::new(client.account.clone(), "payment".parse().unwrap()),
+        AtomicSettlementMovements::try_from(vec![AtomicSettlementMovement {
+            source: AssetId::with_scope(asset, client.account, AssetBalanceScope::Global),
+            recipient: BOB_ID.clone(),
+            quantity: 3_u32.into(),
+        }])
+        .unwrap(),
+        AtomicSettlementEscrows::empty(),
+        NonZeroU64::new(100).unwrap(),
+        Default::default(),
+    );
+    let request =
+        NativePaymentRequest::new(intent, FeePaymentIntent::authority(Vec::new(), None)).unwrap();
+    let expected = sdk.native_payment_workflow_id(&request).unwrap();
+    assert_eq!(
+        mobile.native_payment_workflow_id(&request).unwrap(),
+        expected
+    );
 }

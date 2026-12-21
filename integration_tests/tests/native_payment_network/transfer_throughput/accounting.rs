@@ -46,6 +46,9 @@ impl Schedule {
         let limit = self.observation_limit();
         let mut latencies = Vec::new();
         let mut buckets = vec![0; self.windows];
+        let mut warmup_arrivals_per_window = vec![0; self.windows];
+        let mut steady_arrivals_per_window = vec![0; self.windows];
+        let mut steady_arrivals_in_drain = 0;
         let mut missing_per_arrival_window = vec![0; self.windows];
         let mut missing = 0;
         let mut rejected = 0;
@@ -78,6 +81,14 @@ impl Schedule {
             // reconciles outstanding offers and affects latency, but cannot boost throughput.
             if let Some(window) = self.window(*completed) {
                 buckets[window] += 1;
+                if arrival < warmup {
+                    warmup_arrivals_per_window[window] += 1;
+                } else {
+                    steady_arrivals_per_window[window] += 1;
+                }
+            } else if arrival >= warmup {
+                // The checked latency excludes completions before the offer.
+                steady_arrivals_in_drain += 1;
             }
         }
         latencies.sort_unstable();
@@ -86,6 +97,9 @@ impl Schedule {
         Ok(Report {
             p95: latencies.get(rank - 1).copied(),
             steady_arrivals_applied: latencies.len(),
+            warmup_arrivals_per_window,
+            steady_arrivals_per_window,
+            steady_arrivals_in_drain,
             missing_per_arrival_window,
             missing,
             rejected,
@@ -141,6 +155,12 @@ impl SubmissionCounts {
 pub(super) struct Report {
     pub p95: Option<Duration>,
     pub steady_arrivals_applied: usize,
+    /// Warmup offers authenticated in each measurement window, by completion time.
+    pub warmup_arrivals_per_window: Vec<usize>,
+    /// Measured offers authenticated in each measurement window, by completion time.
+    pub steady_arrivals_per_window: Vec<usize>,
+    /// Measured offers authenticated after the last measurement window.
+    pub steady_arrivals_in_drain: usize,
     pub missing_per_arrival_window: Vec<usize>,
     pub missing: usize,
     pub rejected: usize,
@@ -247,6 +267,36 @@ mod tests {
         assert_eq!(report.steady_arrivals_applied, 37);
         assert_eq!(report.missing_per_arrival_window, [1, 2]);
         assert_eq!(report.p95, None);
+    }
+
+    #[test]
+    fn completion_windows_split_delayed_warmup_from_measured_offers_and_drain() {
+        let mut rows = vec![Outcome::Missing; S.offers()];
+        for (index, millis) in [
+            (0, 999),
+            (1, 1_000),
+            (18, 2_999),
+            (19, 3_000),
+            (20, 1_000),
+            (21, 1_999),
+            (22, 2_000),
+            (40, 2_999),
+            (41, 3_000),
+            (59, 32_999),
+        ] {
+            rows[index] = Outcome::Applied(Duration::from_millis(millis));
+        }
+        rows[42] = Outcome::Rejected;
+        let report = S.report(&rows).unwrap();
+        assert_eq!(report.buckets, [3, 3]);
+        assert_eq!(report.warmup_arrivals_per_window, [1, 1]);
+        assert_eq!(report.steady_arrivals_per_window, [2, 2]);
+        assert_eq!(report.steady_arrivals_in_drain, 2);
+        assert_eq!(report.steady_arrivals_applied, 6);
+        assert_eq!(report.missing_per_arrival_window, [17, 16]);
+        assert_eq!(report.rejected, 1);
+        assert_eq!(report.p95, None);
+        assert!(!report.passes(S));
     }
 
     #[test]

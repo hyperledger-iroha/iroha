@@ -360,7 +360,7 @@ pub(crate) fn read_committed_root_scope(
     let parameters = world.parameters();
     let Some(metadata) = parameters
         .custom()
-        .get(&consensus_metadata::handshake_meta_id())
+        .get(consensus_metadata::handshake_meta_id_ref())
     else {
         return Ok(None);
     };

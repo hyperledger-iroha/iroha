@@ -670,7 +670,19 @@ Run these with a new binary before it replaces an old one:
   used only when its hash equals the signed commitment. A mismatch outside the
   Nexus/AMX context comes from `chain`, `gov`, `oracle` or the
   other `nexus` service sections.
-- `iroha3d --config <file> --check-storage` inspects a stopped node's store:
+- **Commissioned Taira** uses the original predecessor archive and foundation
+  checkpoint. The storage probe authenticates that history on a temporary copy
+  and compares the durable tips. Replay requires Strict snapshot restore,
+  no replacement `genesis.file` and a current-format snapshot above the last
+  archived block and below the durable tip. Its certified successor must be
+  available. There is no replay from genesis on that network. A successful
+  probe alone cannot authorize a [governed transition](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
+- For the one-time [Taira handoff](../../docs/source/sumeragi_pq_archive.md#check-the-handoff-and-the-four-restored-stores),
+  add `--export-taira-history <new-directory>` to the offline replay on each
+  restored validator. This requires the first snapshot after the archive
+  boundary and a matched certified successor. It exports original Kura frames
+  and the restored replay index for comparison in the offline importer.
+- For other networks, `iroha3d --config <file> --check-storage` inspects a stopped node's store:
   it opens Kura in emergency-Fast mode (taking the store-root lock, so a store
   owned by a running node is refused), decodes every retained block body with
   this build, checks each against the hash journal and its parent, and prints
@@ -678,7 +690,7 @@ Run these with a new binary before it replaces an old one:
   never writes to the store. Snapshot restore needs a snapshot's certified
   successor and the certified chain below it, so `--check-replay` checks it on a
   copy of the store.
-- `iroha3d --config <file> --check-replay` replays a stopped node's store (or an
+- For other networks, `iroha3d --config <file> --check-replay` replays a stopped node's store (or an
   immutable copy of it) with this build. It opens the store as `--check-storage`
   does, authenticates signed genesis against the configured trust anchor, copies
   the whole store (every file but its lock) into the system temporary directory
@@ -818,53 +830,48 @@ You may deploy Iroha as a [native binary](#native-binary) or by using [Docker](#
 
 ### Docker
 
-We provide an explicitly seeded development-only sample configuration in
-[`docker-compose.yml`](../../defaults/docker-compose.yml). It contains no
-genesis signing key or runtime signer. Provision the signed body, verifier key,
-and independently approved exact hash for that exact sample roster before
-evaluating the manifest:
+Run the disposable four-validator Compose check from a clean checkout on
+Linux with Bash, Python 3.11+, Docker Buildx and Compose v2. Set
+`IROHA_RUST_BUILDER_IMAGE` and `IROHA_RUNTIME_IMAGE` to the approved
+Debian-based builder and runtime references, each pinned by `@sha256` digest.
+The Docker daemon must be able to bind-mount your temporary directory.
+From the repository root, build the committed source and check the local image
+revision before starting the validators.
 
 ```bash
-cargo run --bin kagami -- sora-network generate \
-  --seed Iroha --peers 4 --profile nexus \
-  --out-dir target/compose-genesis
-export IROHA_GENESIS_SIGNED_FILE="$PWD/target/compose-genesis/genesis.signed.nrt"
-export IROHA_GENESIS_PUBLIC_KEY_FILE="$PWD/target/compose-genesis/genesis.public_key"
-export IROHA_GENESIS_EXPECTED_HASH_FILE="$PWD/target/compose-genesis/genesis.expected_hash"
-docker compose -f defaults/docker-compose.yml up --build
+(
+  set -euo pipefail
+  python3 scripts/validate_release_image_bases.py \
+    --builder "${IROHA_RUST_BUILDER_IMAGE:?set the pinned builder image}" \
+    --runtime "${IROHA_RUNTIME_IMAGE:?set the pinned runtime image}"
+  revision=$(git rev-parse --verify 'HEAD^{commit}')
+  image="iroha-compose-candidate:$revision"
+  git archive --format=tar "$revision" | docker buildx build --load --tag "$image" \
+    --build-arg "IROHA_RUST_BUILDER_IMAGE=$IROHA_RUST_BUILDER_IMAGE" \
+    --build-arg "IROHA_RUNTIME_IMAGE=$IROHA_RUNTIME_IMAGE" \
+    --build-arg "IROHA_GIT_COMMIT_HASH=$revision" \
+    --build-arg "VERGEN_GIT_SHA=$revision" -
+  actual=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")
+  [[ "$actual" == "$revision" ]] || { echo "Image revision mismatch" >&2; exit 1; }
+  bash scripts/check_docker_compose.sh "$image"
+)
 ```
 
-The checked seeded Compose mounts all three runtime inputs read-only into every
-validator. Prepared seedless Compose validates each exact `peerN.toml`, derives
-a content-addressed container-safe projection, proves that its consensus and
-deterministic execution fingerprints are unchanged, and mounts that projection
-as `/config/peer.toml` through a file-backed Compose secret. Validator keys do
-not appear in Compose YAML or environment variables. Neither mode mounts the
-genesis signing key, client credentials, source manifest, or source peer config.
-Host-only account-onboarding and faucet services are omitted from the
-validator-only projection. Missing files and trust-root mismatches fail closed.
-For a deployed network, generate one authoritative `kagami sora-network` bundle and
-run `kagami docker` without `--seed`; Kagami validates and reuses its identities,
-PoPs, signed body, verifier key, hash, and policy-equivalent configs rather than
-inheriting the sample validator credentials.
-To keep containers running after closing the terminal,
-use the `-d` (*detached*) flag:
+By default, the [check](../../scripts/check_docker_compose.sh) regenerates all three
+`defaults/docker-compose*.yml` samples with the image's Kagami, compares their
+bytes and runs `docker compose config`. It supplies paths for the signed
+genesis, public key, expected hash and `IROHA_PEER0_CONFIG_FILE` through
+`IROHA_PEER3_CONFIG_FILE`. The seeded samples use public demo identities.
+Their `build` paths alone cannot supply the four required build arguments.
 
-```bash
-docker compose -f defaults/docker-compose.yml up --build -d
-```
-
-- Stop containers:
-
-    ```bash
-    docker compose -f defaults/docker-compose.yml stop
-    ```
-
-- Remove containers:
-
-    ```bash
-    docker compose -f defaults/docker-compose.yml down
-    ```
+For startup the check uses a separate fresh `kagami localnet generate` bundle.
+`kagami docker` verifies the signed genesis and validator roster, projects
+the peer configs and mounts the owner-only node directories. Compose uses
+the same local image without pulling or rebuilding it. The check waits for
+health and removes the temporary project and bundle on exit. To keep a
+private project without starting it, pass `--prepare NEW_DIRECTORY` before
+the image name. See [Prepare a localnet](../iroha_kagami/docs/swarm.md#prepare-a-localnet)
+for the persistent project and the inputs for seeded development samples.
 
 ### Native publication pin custody
 

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Run an explicit container command or the daemon for IROHA_IMAGE_CONFIG_PROFILE.
+# Nexus needs its provisioned /config/config.toml. Taira also needs a complete
+# manifest at IROHA_TAIRA_GENESIS and the fixed runtime signer mount below.
 set -euo pipefail
 
 require_file() {
@@ -182,10 +185,11 @@ main() {
     if (($# > 0)); then
         exec "$@"
     fi
-    if [[ "${IROHA_IMAGE_CONFIG_PROFILE:-single}" == "taira" ]]; then
-        run_default_taira_command
-    fi
-    exec iroha3d
+    case "${IROHA_IMAGE_CONFIG_PROFILE:-single}" in
+        nexus) exec iroha3d --sora --config /config/config.toml ;;
+        taira) run_default_taira_command ;;
+        *) exec iroha3d ;;
+    esac
 }
 
 main "$@"

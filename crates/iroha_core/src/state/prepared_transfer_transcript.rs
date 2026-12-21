@@ -1,6 +1,62 @@
 //! Prepare one exact local transcript occurrence before its movement is applied.
 
 use super::*;
+use crate::fastpq::{
+    FastpqCapturedTranscriptSource, FastpqSourceCaptureAccumulator, FastpqSourceCaptureError,
+};
+
+/// One signed call usually contributes exactly one source identity, including
+/// its fee. Keep that immutable record inline until block application. A
+/// second distinct observation uses the complete ordered accumulator, as do
+/// errors, so conflicting sources and sticky failures retain their precedence.
+#[derive(Default)]
+pub(super) enum PendingSources {
+    #[default]
+    Empty,
+    One(FastpqCapturedTranscriptSource),
+    Ordered(FastpqSourceCaptureAccumulator),
+}
+
+impl PendingSources {
+    pub(super) fn record(
+        &mut self,
+        captured: Result<FastpqCapturedTranscriptSource, FastpqSourceCaptureError>,
+    ) {
+        match (self, captured) {
+            (slot @ Self::Empty, Ok(source)) => *slot = Self::One(source),
+            (Self::One(previous), Ok(source)) if *previous == source => {}
+            (Self::Ordered(entries), capture) => entries.record(capture),
+            (slot, capture) => {
+                let mut entries = FastpqSourceCaptureAccumulator::default();
+                if let Self::One(first) = slot {
+                    entries.record(Ok(*first));
+                }
+                entries.record(capture);
+                *slot = Self::Ordered(entries);
+            }
+        }
+    }
+
+    pub(super) fn merge_into(self, block: &mut FastpqSourceCaptureAccumulator) {
+        match self {
+            Self::Empty => {}
+            // The block accumulator still checks seals and earlier fragments.
+            Self::One(source) => block.record(Ok(source)),
+            Self::Ordered(entries) => block.merge(entries),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn sources(
+        &self,
+    ) -> Result<BTreeMap<Hash, FastpqCapturedTranscriptSource>, FastpqSourceCaptureError> {
+        match self {
+            Self::Empty => Ok(BTreeMap::new()),
+            Self::One(source) => Ok(BTreeMap::from([(source.entry_hash(), *source)])),
+            Self::Ordered(entries) => entries.sources().cloned().map_err(|error| *error),
+        }
+    }
+}
 
 /// Already allocated transcript and the source facts observed at its preparation boundary.
 /// This private value cannot be transported between transaction owners by a caller.

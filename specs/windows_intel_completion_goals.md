@@ -132,7 +132,7 @@ cargo clippy --locked -p iroha_fs --all-targets -- -D warnings
 cargo test --locked -p iroha_fhe --lib accel::tests::required_avx2_execution -- --ignored --exact --nocapture
 cargo test --locked -p iroha_fhe --lib --test canonical_vectors --test clearing --test rns_chain_vectors
 cargo test --locked -p iroha_fhe --no-default-features --lib --test canonical_vectors --test clearing --test rns_chain_vectors
-cargo test --locked -p iroha --lib -- workflow:: config::private_key_file::tests:: --test-threads=1
+cargo test --locked -p iroha -p iroha_payment --lib -- workflow:: config::private_key_file::tests:: --test-threads=1
 cargo test --locked -p irohad_lib --lib signer_operation::journal:: -- --test-threads=1
 cargo test --locked -p iroha_cli_lib --lib transaction_load::output::
 python scripts/windows_native_consumers.py --group core

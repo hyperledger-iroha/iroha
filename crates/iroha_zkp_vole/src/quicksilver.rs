@@ -289,6 +289,7 @@ impl Degree {
     const TWO: Self = Self::Of(2);
 
     /// Degree of a sum, with the two degrees when both are valid.
+    #[inline]
     fn sum(self, other: Self) -> (Self, Option<(usize, usize)>) {
         match (self, other) {
             (Self::Of(a), Self::Of(b)) => {
@@ -300,6 +301,7 @@ impl Degree {
     }
 
     /// Degree of a product, with the two degrees when the product is valid.
+    #[inline]
     fn product(self, other: Self) -> (Self, Option<(usize, usize)>) {
         match (self, other) {
             (Self::Of(a), Self::Of(b)) if usize::from(a) + usize::from(b) <= DEGREE => {

@@ -13,11 +13,26 @@ const INITIAL: usize = 3;
 // on demand, so a three-row journal still pays for exactly three entries.
 const LIMIT: usize = INITIAL + 1;
 
+/// Reusable backing for the private replacements of one child at a time.
+///
+/// This owner only receives empty vectors. The child takes the backing by
+/// value so even a forgotten child or a panicking edit cannot leave live
+/// rows available to a sibling. Capacity grows on the same first and fourth
+/// touch boundaries as the unshared journal.
+pub struct ValueScratch<K, V>(Vec<(K, V)>);
+
+impl<K, V> Default for ValueScratch<K, V> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
 /// A child with a bounded write set for existing values. Dropping the child
 /// discards every edit. Reads, including ranges, see the latest private values.
 pub struct ValueTransaction<'block, 'store, K: Key, V: Value> {
     base: Option<DeferredTransaction<'block, 'store, K, V>>,
     pending: Vec<(K, V)>,
+    scratch: Option<&'block mut ValueScratch<K, V>>,
     failed: bool,
 }
 
@@ -27,8 +42,21 @@ impl<'store, K: Key, V: Value> Block<'store, K, V> {
         ValueTransaction {
             base: Some(self.deferred_transaction()),
             pending: Vec::new(),
+            scratch: None,
             failed: false,
         }
+    }
+
+    /// Open the same checked child with a reusable, initially empty buffer.
+    /// Each loan is exclusive until the child is applied or discarded.
+    pub fn value_transaction_with_scratch<'block>(
+        &'block mut self,
+        scratch: &'block mut ValueScratch<K, V>,
+    ) -> ValueTransaction<'block, 'store, K, V> {
+        let mut child = self.value_transaction();
+        child.pending = std::mem::take(&mut scratch.0);
+        child.scratch = Some(scratch);
+        child
     }
 }
 
@@ -45,6 +73,9 @@ impl<K: Key, V: Value> Drop for ValueTransaction<'_, '_, K, V> {
             let mut guard = ParentFailure::new(&mut parent.failed);
             guard.begin_cleanup();
             self.pending.clear();
+        }
+        if let Some(scratch) = self.scratch.take() {
+            scratch.0 = std::mem::take(&mut self.pending);
         }
     }
 }
@@ -63,11 +94,12 @@ impl<'block, 'store, K: Key, V: Value> ValueTransaction<'block, 'store, K, V> {
         self.failed = true;
         // Opening the checkpoint moves the parent out of the slot. Detach
         // the rows first so Drop cannot look for a moved parent on unwind.
-        let pending = std::mem::take(&mut self.pending);
+        let mut pending = std::mem::take(&mut self.pending);
         let journal = self.base.as_mut().expect("live child").journal_mut();
-        for (key, value) in pending {
+        for (key, value) in pending.drain(..) {
             *journal.get_mut(&key).expect("retained original key") = value;
         }
+        self.pending = pending;
         self.failed = false;
         journal
     }
@@ -144,7 +176,10 @@ impl<'block, 'store, K: Key, V: Value> ValueTransaction<'block, 'store, K, V> {
         if self.pending.is_empty() {
             return base.apply();
         }
-        let edits = std::mem::take(&mut self.pending);
+        // Drain from the child itself. On unwind the drain empties it before
+        // Drop can inspect the (now moved) parent loan. Parent failure stays
+        // armed through every key, replaced value and iterator destructor.
+        let edits = self.pending.drain(..);
         let parent = base
             .parent
             .expect("buffered child owns both original writers");
@@ -273,9 +308,13 @@ mod tests {
         let seed = || Storage::from_iter((0u64..48).map(|k| (k, k + 1)));
         let (a, b) = (seed(), seed());
         let (mut left, mut right) = (a.block(), b.block());
+        let mut scratch = ValueScratch::default();
         let touch = |e: TouchedEntry<'_, u64, u64>| (*e.key, e.before.copied(), e.after.copied());
         for i in 0u64..512 {
-            let (mut x, mut y) = (left.transaction(), right.value_transaction());
+            let (mut x, mut y) = (
+                left.transaction(),
+                right.value_transaction_with_scratch(&mut scratch),
+            );
             let payer = 1 + i % 31;
             let recipient = if i % 2 == 0 { 0 } else { 32 + i % 16 };
             for k in [payer, recipient, payer] {
@@ -328,6 +367,42 @@ mod tests {
         left.commit();
         right.commit();
         assert!(a.view().iter().eq(b.view().iter()));
+    }
+
+    #[test]
+    fn siblings_reuse_empty_backing_after_apply_abort_unwind_and_promotion() {
+        let storage = Storage::from_iter((0u64..8).map(|key| (key, key + 1)));
+        let mut block = storage.block();
+        let mut scratch = ValueScratch::default();
+        let mut child = block.value_transaction_with_scratch(&mut scratch);
+        for key in 0..4 {
+            *child.get_mut(&key).unwrap() += 10;
+        }
+        let ptr = child.pending.as_ptr();
+        child.apply();
+        for promote in [false, true] {
+            let mut child = block.value_transaction_with_scratch(&mut scratch);
+            assert!(child.pending.is_empty());
+            assert_eq!(child.pending.as_ptr(), ptr);
+            assert_eq!(child.get_before_block(&1), Some(&2));
+            assert_eq!(child.get_before_transaction(&1), Some(&12));
+            for key in 0..if promote { 5 } else { 4 } {
+                *child.get_mut(&key).unwrap() = 0;
+            }
+            assert_eq!(child.base().journal.is_some(), promote);
+            drop(child);
+            assert_eq!(block.get(&1), Some(&12));
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut child = block.value_transaction_with_scratch(&mut scratch);
+            *child.get_mut(&1).unwrap() = 0;
+            panic!("discard private replacement");
+        }));
+        assert!(result.is_err());
+        assert!(scratch.0.is_empty());
+        assert_eq!(scratch.0.as_ptr(), ptr);
+        assert_eq!(block.get(&1), Some(&12));
+        assert_eq!(block.write_observation(), (false, 1));
     }
 
     #[test]

@@ -19,8 +19,8 @@ Opaque signed committee/staking authority is checked independently before
 optional policy lookup. The queue and executor refuse `Executable::IvmProved`
 until the complete native STARK relation exists. The retired replay path and
 binding-only Torii producer must stay out of proof-carrying governance.
-Governance availability is isolated from consensus: pulse demand is the NPoS
-pre-boundary height alone, the Parliament slot index is read under
+Governance availability is isolated from consensus. Native NPoS control is due
+at B−1 and, only under PqV1, also at B−2. The Parliament slot index is read under
 `crates/iroha_core/src/sumeragi` only by the HC224 mutation hook, a sortition slot
 is the first consensus-native pulse height derived from fields frozen in the
 attempt, and no missing-pulse classification, veto or substitute draw exists in
@@ -1587,10 +1587,10 @@ def require_block_start_construction(state: str) -> None:
     # matching acquired-field declaration/init cfg and original release order;
     # its invocation binds exactly the original four State Cell sources.
     # Each block starts with an empty FASTPQ transfer digest cache, no signed
-    # genesis foundation and no retained Network signature receipts.
+    # genesis foundation, no Network signature receipts and an empty slash journal.
     owners = (
         (path, "pub(super) fn construct_acquired_block<'state, R>(", "impl State", (lint,),
-         "original writers and armed continuation", "3d7ec0a4d4c5b8e33d7ff3945e0e065abd11a8d0b5bcd5b51ca9735750d33400"),
+         "original writers and armed continuation", "adb11b2b953dd18872e86c018671525eab0bdfe923752b069cc5423fea0c60b4"),
         (path, "fn finish_state_block_construction<R>(", None, ("#[inline(never)]",),
          "bounded borrowed finish", "aa4f6e7dd39969dd98751ac40f7f1b87bd4664a960a937cd8ccadc99487831b1"),
         (acquisition_path, "macro_rules! runtime_cells", None, (),
@@ -1612,7 +1612,7 @@ def require_block_start_construction(state: str) -> None:
         (state_path, "pub struct StateBlock<'state>", None, (),
          "original armed State owner", "ee7a37d3566f8a3fad4f005953b388cb00aeb4324a49d8243cfb5c0e755b3cd9"),
         (state_path, "pub struct StateBlockFields<'state>", None, (fields_lint,),
-         "original armed State owner fields and paired cfg", "fb52f3a2868e6371c40b601a2ee38cea97794aa36371f0edd056aaeec729cfae"),
+         "original armed State owner fields and paired cfg", "eb5f0187784ed7c8e9ab72374c75858d1cbe9145ebf0cfb899448eda7f3a625c"),
         (state_path, "fn from_fields(", "impl<'state> StateBlock<'state>", (),
          "original armed State owner", "098683d5a1eef932becc2dc383c875f30a3bea4b6f2dcebb15bc3022b8cd21ce"),
         (state_path, "impl mv::BlockRetirement for StateBlock<'_>", None, (),
@@ -1635,7 +1635,7 @@ def require_block_start_construction(state: str) -> None:
     # This still trusts the surrounding Rust crate/dependency resolver/compiler;
     # it is not a complete semantic proof of arbitrary Rust programs.
     for location, expected in (
-        (path, "77c38e5e45b4a17783f6e386714b247f524befe1ae8395ec7b55e32c7fe9aa56"),
+        (path, "d694204747a41789095c7da99feef666ad4312e211f2ef1ae5af861ea8e1c4d8"),
         (runtime_path, "e41e1b591e85ae5c2388051a9dc97fbdfc4e953de9352427db6172c7b8525d85"),
         (policy_path, "cb1254ebf9560191d283805b3bd89f3f7369cd4216b56f9596648b69e6ffc00a"),
         (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
@@ -2545,6 +2545,15 @@ def require_kura_claim_cleanup(lease: str, raw: str, retained: str) -> None:
         unconditional_rust_item(retained, declaration, retained_path, owner)
 
 
+# Retired versions drop before the Kura notices on either terminal outcome.
+# Only successful publication may notify the exporter of its own keyed tip.
+KEYED_RETIREMENT = (
+    'letpublication=self.publication.as_mut().expect("publication");'
+    'letretired=publication.retired_keyed.take();'
+    'ifpublication.published&&letSome((previous,Some(tip)))=retired{previous.notify_session_export(tip);}'
+)
+
+
 def require_publication_kura_cleanup(publication: str) -> None:
     """Bind retained Kura release custody to the actual State attempt and cleanup."""
     path = "crates/iroha_core/src/state/publication.rs"
@@ -2604,9 +2613,9 @@ def require_publication_kura_cleanup(publication: str) -> None:
                 'ifself.publication.as_ref().is_some_and(|publication|publication.published)'
                 '&&letSome(checkpoint)=self.publication.as_mut().expect("publication").runtime_checkpoint.take()'
                 '{checkpoint.publish();}'
-                'drop(self.publication.as_mut().expect("publication").retired_keyed.take(),);}'
-                + notices + 'result}')
+                + KEYED_RETIREMENT + '}' + notices + 'result}')
     if (engine.count(".retire_notices()") != 2 or engine.count(notices) != 2 or engine.count(unwind) != 1
+            or source.count("notify_session_export(") != 1
             or not engine.endswith(terminal) or attempt.count('.retire_notices()') != 0):
         raise RuntimeError(f"{path}: original Kura notices must follow complete State cleanup")
 
@@ -3175,7 +3184,7 @@ def require_parliament_commit_publication(state: str) -> None:
         "self.prepare_with_origin(block,commit_qc,CommitTelemetryOrigin::Forward)",
         "require_body_admission(block,&self.execution_budget)?;self.call(|reply|Request::Prepare(block.clone(),commit_qc.clone(),origin,reply))",
         "Request::Prepare(block,qc,origin,reply)=>{let_=reply.send(self.prepare_with_origin(&block,&qc,origin));}",
-        "Request::Replay(block,qc,reply)=>{let_=reply.send(self.replay(&block,&qc));}",
+        "Request::Replay(block,qc,reply)=>{letresult=self.replay(&block,&qc);drop((block,qc));let_=reply.send(result);}",
         "pending.matches(self.live.as_ref(),block,qc)&&pending.telemetry_origin==origin",
         "iflive.telemetry_origin.is_some_and(|original|original!=origin){returnErr(PublicationError::Retryable(\"preparedexecutiontelemetryorigincannotbereplaced\".into(),));}",
         "live.telemetry_origin=Some(origin);",
@@ -3302,7 +3311,7 @@ def require_parliament_commit_publication(state: str) -> None:
         "ifself.publication.as_ref().is_some_and(|publication|publication.published)"
         "&&letSome(checkpoint)=self.publication.as_mut().expect(\"publication\").runtime_checkpoint.take()"
         "{checkpoint.publish();}"
-        "drop(self.publication.as_mut().expect(\"publication\").retired_keyed.take(),);}"
+        + KEYED_RETIREMENT + "}"
         "self.publication.as_mut().expect(\"retainedoriginalpublication\").geometry_cleanup.retire_notices();result",
         '#[cfg(feature="telemetry")]lettelemetry_origin=this.committed_telemetry_origin().map_err(|_|TransactionsBlockError::WorldCommitPreparation)?;',
     ))
@@ -3484,6 +3493,8 @@ impl<'state> StateBlock<'state> {
         "world.publish_prepared();",
         "ifletSome((queue,hashes))=fees{queue.release_published_fees(hashes);}",
         "block_hashes.publish_prepared();",
+        "lettip=keyed_cut.as_ref().map(|cut|cut.tip);"
+        "*retired_keyed=Some((state_ref.keyed_versions.lock().install(keyed_cut.take()),tip,));",
         "world_effects.take().expect(\"originalpreparedWorldeffects\").publish(",
         "drop(autoscale_lifecycle_guard);",
         parliament_telemetry,
@@ -3591,7 +3602,9 @@ impl<'state> StateBlock<'state> {
 # also selects the debug-only clock sample bracketing State writer release.
 # The sample never controls publication, persistence or Parliament telemetry.
 # The original block also retains its authenticated genesis runtime foundation.
-ORIGINAL_PUBLICATION_OWNER_DIGEST = "a74dc773a03bff0e4f1f3e734778e025e1e85bb46010df143976f2abaf3c2427"
+# The keyed cut retains its exact tip for a post-publication export notice.
+# Slash telemetry borrows the charged amounts after lifecycle release.
+ORIGINAL_PUBLICATION_OWNER_DIGEST = "b73038155e54b7068a58aa7e7a237eaf5c2bc1af08153cb6768425864656ce40"
 
 
 EPOCH_BEACON_PATH = "crates/iroha_core/src/sumeragi/epoch_beacon.rs"
@@ -3627,14 +3640,43 @@ def require_validator_committee_boundary(committee: str) -> None:
         "self.block_hashes().hash_count() != anchor_index + 1",
         "verify_progress(&self.world, &transition)?",
         "transition.outcome = Some(*outcome)", "transition.validate()?",
-        ".validate_against_preparing_authorization(&context.authorization)?;",
         "get(&credentials.beacon.session_id)",
         "transition.preparation.committee != snapshot.committee",
-        "active_global_beacon_key_session() != Some(previous.session_id)",
         "old.retire(outcome.first_height)", "next.activate(outcome.first_height)",
         "beacon_rotation = Some((old, next))", "if let Some((old, next)) = beacon_rotation",
         "ValidatorEpochDecisionV1::RetainAndCancel",
         "retention must cancel the exact frozen attempt",
+    ))
+    # The frozen epoch now owns the preparing-authorization check for both decisions.
+    epoch_path = "crates/iroha_data_model/src/sumeragi/epoch.rs"
+    _, preparation = live_rust_item(read(epoch_path), "    pub fn validate_preparation(", epoch_path)
+    require_all(epoch_path, preparation, (
+        "{preparation.validate_against_preparing_authorization(&self.authorization)?;"
+        'if!cfg!(all(test,sumeragi_model_mutation="DM64"))'
+        "&&!self.permits_voting_transition(preparation.version,"
+        "committee_algorithm(&preparation.committee)?,)?{returnErr(",
+    ))
+    policy, _ = live_rust_item(committee, "pub(crate) fn validate_readiness_policy(", committee_path)
+    require_all(committee_path, policy, (
+        "{letmismatch=ifbeacon==BeaconEpochBindingV1::PqV1{"
+        "transition.credentials.is_some()||!transition.readiness.is_empty()"
+        "}else{!transition.pq_readiness.is_empty()};ifmismatch{returnErr(.into());}Ok(())}",
+    ))
+    require_ordered_once(committee_path, "frozen committee activation", compact_rust(mask_rust(boundary)), (
+        "context.validate_preparation(&transition.preparation)?;"
+        "validate_readiness_policy(context.authorization.beacon,&transition)?;"
+        "verify_progress(&self.world,&transition)?;transition.outcome=Some(*outcome);"
+        "transition.validate()?;",
+        "ifoutcome.decision==ValidatorEpochDecisionV1::Activate{"
+        "iftransition.preparation.committee!=snapshot.committee{",
+        "ifcontext.authorization.beacon!=BeaconEpochBindingV1::PqV1{"
+        "letcredentials=transition.credentials.as_ref().ok_or()?;",
+        "letBeaconEpochBindingV1::Installed(previous)=context.authorization.beaconelse{",
+        "ifself.world.active_global_beacon_key_session()!=Some(previous.session_id){",
+        ".get(&previous.session_id)",
+        ".get(&credentials.beacon.session_id)",
+        "old.retire(outcome.first_height)",
+        "next.activate(outcome.first_height)",
     ))
 
 
@@ -3735,6 +3777,19 @@ def require_beacon_borrowed_witness(beacon: str, producer: str, control: str) ->
             if self.prepared.as_ref() != Some(&source) {
                 return Err(NativeBeaconError::Context);
             }
+            if let Some(duty) = self.pq_duty {
+                let height = context.height;
+                return match duty {
+                    PqDuty::PublicFrame => self
+                        .pq_control
+                        .as_ref()
+                        .filter(|(original, _)| *original == source)
+                        .map(|(_, control)| *control)
+                        .ok_or(NativeBeaconError::AwaitingShares { height }),
+                    PqDuty::Election if self.pq_election == Some(source) => Ok(ControlWitness::empty()),
+                    PqDuty::Election => Err(NativeBeaconError::AwaitingElection { height }),
+                };
+            }
             let pulse = match &self.active {
                 None => None,
                 Some(active) => Some(active.finalized.ok_or(NativeBeaconError::AwaitingShares {
@@ -3771,9 +3826,9 @@ def require_beacon_borrowed_witness(beacon: str, producer: str, control: str) ->
 def require_parliament_beacon_requirement(beacon: str, producer: str, readiness: str) -> None:
     """Authenticated root ownership and consensus-native demand gate every consumer.
 
-    Pulse demand is the NPoS pre-boundary height of a root that owns global
-    control. No Parliament row requires, vetoes or schedules a pulse: the index is
-    read only by the HC224 mutation hook.
+    Only global NPoS roots demand native control. The signed beacon policy
+    selects a threshold pulse or a PQ freeze and opening. No Parliament row
+    schedules or vetoes either. Only the HC224 mutation reads the slot index.
     """
     require_borrowed_beacon_roster_and_sealed_binding()
     path = EPOCH_BEACON_PATH
@@ -3803,8 +3858,7 @@ def require_parliament_beacon_requirement(beacon: str, producer: str, readiness:
             f"{path}: private roots must refuse global control custody from native "
             "signals alone, never from governance rows"
         )
-    # Demand is the NPoS pre-boundary height and nothing else. The Parliament index
-    # is read only by the HC224 mutation hook, which no production build compiles.
+    # The PQ freeze is a native duty. Only the test mutation consults Parliament.
     requirement = compact_rust(rust_item(beacon, "pub fn required(", path))
     expected = compact_rust("""
         pub fn required(
@@ -3816,8 +3870,17 @@ def require_parliament_beacon_requirement(beacon: str, producer: str, readiness:
             if !owns_global_control(scope, world, current)? {
                 return Ok(false);
             }
+            let pq = current.authorization.beacon == BeaconEpochBindingV1::PqV1;
+            if pq
+                && (world.active_global_beacon_key_session().is_some()
+                    || world.global_beacon_key_sessions().iter().next().is_some()
+                    || world.global_beacon_pulses().iter().next().is_some())
+            {
+                return Err("PQ consensus cannot carry threshold beacon state".into());
+            }
             let native = current.mode == ConsensusMode::Npos
-                && height.checked_add(1) == Some(current.authorization.last_height);
+                && (height.checked_add(1) == Some(current.authorization.last_height)
+                    || (pq && height.checked_add(2) == Some(current.authorization.last_height)));
             #[cfg(all(test, sumeragi_core_mutation = "HC224"))]
             {
                 Ok(native
@@ -3834,7 +3897,7 @@ def require_parliament_beacon_requirement(beacon: str, producer: str, readiness:
     """)
     if requirement != expected:
         raise RuntimeError(
-            f"{path}: mandatory beacon demand must be the NPoS pre-boundary height alone, "
+            f"{path}: native demand must follow the signed NPoS beacon schedule, "
             "with the Parliament index confined to the HC224 mutation hook"
         )
     # Whole-body equality above places the one index read inside the hook. Every
@@ -3906,6 +3969,16 @@ def require_parliament_beacon_requirement(beacon: str, producer: str, readiness:
             }
         """),
         "letdemanded=required(scope,world,current,height)?;",
+        # PqV1 must leave both threshold fields empty. The native header source
+        # and schedule separately verify the original control and its lease.
+        compact_rust("""
+            if current.authorization.beacon == BeaconEpochBindingV1::PqV1 {
+                if supplied.is_some() {
+                    return Err("unexpected threshold pulse under PQ beacon policy".into());
+                }
+                return Ok(VerifiedEpochPulse { pulse: None, link: None, });
+            }
+        """),
         compact_rust("""
             let Some(pulse) = supplied else {
                 return if demanded {
@@ -4076,14 +4149,21 @@ def require_parliament_beacon_requirement(beacon: str, producer: str, readiness:
         raise RuntimeError(
             f"{producer_path}: native production must authenticate the original tip and published parent cut"
         )
-    source = compact_rust(rust_item(producer, "    fn ensure_source(", producer_path))
+    source = compact_rust(rust_item(producer, "    fn ensure_source<'state>(", producer_path))
     activation = compact_rust("""
-        let active = if required {
+        let pq_duty = match current.authorization.beacon {
+            BeaconEpochBindingV1::PqV1 if required => Some(PqDuty::PublicFrame),
+            BeaconEpochBindingV1::PqV1 if context.height == current.authorization.last_height => {
+                Some(PqDuty::Election)
+            }
+            _ => None,
+        };
+        let active = if required && pq_duty.is_none() {
             super::validate_pending_slot(state.world(), current, context.height)
                 .map_err(NativeBeaconError::Source)?;
             Some(ActiveRound::open(
     """)
-    installed = "self.active=active;self.prepared=Some(*context);Ok(())}"
+    installed = "self.active=active;self.pq_duty=pq_duty;self.prepared=Some(*context);Ok(current)}"
     source_order = (
         "letparent=self.parent_source(state,context,applied)?;",
         "letretained=state.world().consensus_schedule();",
@@ -4097,7 +4177,7 @@ def require_parliament_beacon_requirement(beacon: str, producer: str, readiness:
             let required = super::required(root_scope, state.world(), current, context.height)
                 .map_err(NativeBeaconError::Source)?;
         """),
-        "ifself.prepared.as_ref()==Some(context){returnOk(());}",
+        "ifself.prepared.as_ref()==Some(context){returnOk(current);}",
         activation,
         "GlobalThresholdBeaconChainAnchorV1{height:applied.0,block_hash:parent.iroha_hash(),}",
         ")?)}else{None};",
@@ -4130,8 +4210,7 @@ def require_parliament_beacon_requirement(beacon: str, producer: str, readiness:
             f"{producer_path}: native signing must attest original session custody "
             "and propagate refusal before signing"
         )
-    # Production and the readiness horizon read no governance state at all: the
-    # next required pulse is the NPoS pre-boundary height or nothing.
+    # Both the threshold horizon and current PQ readiness ignore governance state.
     require_parliament_identifiers(
         producer_path, "native pulse production", production_rust(producer), ()
     )
@@ -4148,6 +4227,13 @@ def require_parliament_beacon_requirement(beacon: str, producer: str, readiness:
         ".then(||current.authorization.last_height.checked_sub(1))"
         ".flatten().filter(|height|*height>=context.height);",
         "next_required_pulse_height:next,",
+        "ifcurrent.authorization.beacon==BeaconEpochBindingV1::PqV1{"
+        "letdemand=super::super::required(root_scope,world,current,context.height)"
+        ".map_err(NativeBeaconError::Source)?;",
+        "letavailable=ifdemand{self.pq_control.as_ref().is_some_and(|(original,_)|original==context)}"
+        "elseifcontext.height==current.authorization.last_height{self.pq_election.as_ref()==Some(context)}"
+        "else{true};",
+        "ready:local.is_none()||available,});returnOk(());}",
         "horizon.session_covers_next_pulse=next.is_some_and(|height|record.is_active_at(height));",
     ))
     if refresh.count("next_required_pulse_height") != 2 or refresh.count("letnext=") != 1:
@@ -4593,9 +4679,26 @@ def require_native_beacon_pulse_application(
         native_source, "    pub(crate) fn native_header_source<'state>(", native_path
     ))
     require_all(native_path, header_source, (
-        "letpulse=crate::sumeragi::epoch_beacon::control::decode(&native_header.control_witness)",
-        "Ok(NativeHeaderSource{state,generation,header:block.header(),",
-        "expected_context,pulse,})",
+        "{Self::native_header_source_with_beacon(block,state,native_header,native_payload,"
+        "successor_context,None,).map(|(source,_)|source)}",
+    ))
+    owner = "    pub(crate) fn native_header_source_with_beacon<'state>("
+    verified, _ = live_rust_item(native_source, owner, native_path)
+    require_ordered_once(native_path, owner, verified, (
+        "successor_context.pq_beacon=None;",
+        "successor_context.authenticate(&view,&block.header(),&expected_context)?;",
+        "letcurrent=&view.world().consensus_schedule().ready(native_header.height)?.epoch;"
+        "ifcurrent.authorization.beacon==BeaconEpochBindingV1::PqV1{",
+        "letdraw=super::pq_beacon::validate_control(tip.root_scope(),current,&block.header(),"
+        "native_header,evidence,).map_err(|error|Self::execution_context_error(error.to_string()))?;",
+        "successor_context.pq_beacon=Some(super::pq_beacon::CheckedControl::new("
+        "native_header.height,expected_context,boundary,));returnOk((None,draw));}",
+        "ifevidence.is_some(){returnErr(Self::execution_context_error(,));}",
+        "letpulse=crate::sumeragi::epoch_beacon::control::decode(&native_header.control_witness)"
+        ".map_err(|error|Self::execution_context_error(error.to_string()))?;Ok((pulse,None))",
+        "if!crate::state::is_stable_state_view_generation(generation,observed_generation){",
+        "let(pulse,draw)=authenticated?;Ok((NativeHeaderSource{state,generation,header:block.header(),",
+        "expected_context,pulse,},draw,))}",
     ))
 
     schedule_path = SCHEDULE_EXECUTION_PATH
@@ -4658,7 +4761,13 @@ def require_native_beacon_pulse_application(
         """),
         capture.format(epoch="&epoch"),
         "letcurrent=&schedule.ready(height)?.epoch;",
+        "letpq=current.authorization.beacon==iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1;"
+        "letlease=successor.and_then(|original|original.pq_beacon.as_ref());"
+        "ifpq!=lease.is_some()||lease.is_some_and(|lease|!lease.matches(height,expected_context))"
+        "{returnErr(ScheduleError::Epoch(",
         capture.format(epoch="current"),
+        "letfrozen=ifletSome(lease)=lease{letselected=lease.take_boundary().ok_or_else(",
+        "ifselected.current()!=current||selected.boundary().height!=height{returnErr(",
         application,
     )
     positions = [request.find(token) for token in request_order]
@@ -5677,19 +5786,23 @@ def require_threshold_signer_startup_readiness(runtime_deps: str, daemon: str) -
     entry_owner = "pub(crate) async fn start_with_runtime_deps("
     # Accept exactly the reviewed boxed handoff, not arbitrary wrapper removal.
     # The original unconditional Iroha owner, complete signature and direct
-    # awaits/error propagation are pinned. Surrounding Box/name resolution,
+    # awaits/error propagation are pinned. Preparation borrows the original
+    # PQ finality dependency, then activation receives the unchanged owner.
+    # Surrounding Box/name resolution,
     # allocator/compiler/runtime behavior remain premises; this is source
     # structure, not startup execution or memory qualification.
     entry_source = construction_rust_item(daemon, entry_owner, daemon_path, "impl Iroha")
     entry = compact_rust(mask_rust(entry_source))
     entry_body = compact_rust("""
-        { let prepared = Box::pin(PreparedStartup::prepare(config, genesis)).await?;
+        { let prepared = Box::pin(PreparedStartup::prepare(
+              config, genesis, runtime_deps.sumeragi_pq_finality.as_deref(),
+          )).await?;
           Box::pin(Self::activate_with_runtime_deps(
               build, prepared, logger, shutdown_signal, runtime_deps, musubi_publication_factory,
           )).await }
     """)
     if (entry[entry.index("{"):] != entry_body
-            or rust_token_digest(entry_source) != "abcb73261aad256d57bd32ad6a2776bc637e7062ff1ffce278988e09fe96e4f4"):
+            or rust_token_digest(entry_source) != "714b72946122a3e360c8807583caa737940390c888330c6585188d4fff66fb85"):
         raise RuntimeError(f"{daemon_path}: startup must propagate original preparation into awaited activation")
     startup_owner = "async fn activate_with_runtime_deps("
     startup, _ = live_rust_item(daemon, startup_owner, daemon_path)

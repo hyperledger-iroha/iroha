@@ -11,6 +11,8 @@ description = "Typed protocol layer of the Parliament anonymous ballot: canonica
 workspace = true
 
 [features]
+# CPU-dispatched field products and AES. Portable builds use the same proof rules.
+accel = ["iroha_parliament_ballot_proof/accel"]
 # Reproducible fixed-tape ballots for the tests of dependent crates (`src/fixtures.rs`).
 # Never enable it in a wallet, node or other shipped build: a fixed tape reveals its secret.
 test-fixtures = []

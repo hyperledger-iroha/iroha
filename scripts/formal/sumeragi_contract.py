@@ -81,11 +81,13 @@ MODELS = {
     "Sumeragi.AvailabilitySafety": {
         "crypto": ("pub trait AvailabilityWorkers: Crypto + Sync {", "fn availability_workers("),
         "crates/iroha_core/src/sumeragi/crypto.rs": (
-            "fn with_availability_pool(", "impl AvailabilityWorkers for BlsCrypto {",
+            "fn with_availability_pool(", "fn can_fan_out(", "fn visit_rows(",
+            "impl AvailabilityWorkers for BlsCrypto {",
             "fn availability_workers(", "fn verify_individual(", "fn verify(&self, pk:",
         ),
         "crates/iroha_core/src/sumeragi/crypto/funded.rs": (
-            "fn lookup(&self, key:", "fn verify(&self, pk:",
+            "fn set_availability_pool(", "impl AvailabilityWorkers for FundedBlsCommittee {",
+            "fn availability_workers(", "fn lookup(&self, key:", "fn verify(&self, pk:",
         ),
         "types": ("pub fn signature_len(",),
         "availability": ("fn validate(", "fn shape(", "fn codec_shape("),

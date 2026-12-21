@@ -9,7 +9,9 @@ use iroha::workflow::{
 use iroha_data_model::sumeragi_finality::{VerifiedSumeragiBlock, authenticate_signed_genesis_v1};
 use iroha_data_model::{
     isi::sumeragi_amx::{PrepareAmxV1, RelayGlobalAmxHandoffV1, SettleAmxV1},
-    sumeragi_amx::{AmxDebitApprovalV1, AmxRecordV1, AmxTransactionV1},
+    sumeragi_amx::{
+        AmxBeginV1, AmxCertifiedBlockV1, AmxDebitApprovalV1, AmxRecordV1, AmxTransactionV1,
+    },
     transaction::{Executable, SignedTransaction, TransactionEntrypoint},
 };
 use iroha_version::codec::DecodeVersioned as _;
@@ -53,7 +55,7 @@ fn consume_boundary(
 
 #[test]
 fn bank_handoffs_require_the_original_boundaries_in_order_once() {
-    use iroha_data_model::sumeragi_amx::{AmxCertifiedBlockV1, AmxHandoffProofV1};
+    use iroha_data_model::sumeragi_amx::AmxHandoffProofV1;
     let [bank, other] = *amx::DATASPACES;
     let make = |dataspace, header, result| RelayGlobalAmxHandoffV1 {
         dataspace,
@@ -192,15 +194,105 @@ pub(super) fn wait_bank_handoffs(
     })
 }
 
-pub(super) async fn global_at(root: &amx::Root, height: u64) -> Result<VerifiedSumeragiBlock> {
+// The bank observer already authenticated the Commit for this exact transaction.
+// Match its header and execution result in the independently verified Global
+// prefix. Peers may have formed different exact quorums over those same bytes.
+fn matches_original_commit(
+    begin: &AmxBeginV1,
+    decision: &AmxCertifiedBlockV1,
+    header: &[u8],
+    result: &[u8],
+    height: u64,
+    time_ms: u64,
+) -> Result<bool> {
+    if decision.consensus_header != header {
+        return Ok(false);
+    }
+    ensure!(
+        decision.result_preimage == result,
+        "Global Commit result changed"
+    );
+    ensure!(
+        height < EPOCH && !begin.is_due(height, time_ms),
+        "Global Commit missed its original epoch-zero deadline"
+    );
+    Ok(true)
+}
+
+#[test]
+fn rotation_commit_requires_the_original_result_and_signed_300_second_window() -> Result<()> {
+    assert_eq!(ROTATION_DECISION_SECS, 300);
+    let begin = AmxBeginV1 {
+        tx: [1; 32],
+        participants: amx::DATASPACES.to_vec(),
+        deadline: 20,
+        expires_at_ms: 10_000 + 1_000 * ROTATION_DECISION_SECS,
+    };
+    let decision = AmxCertifiedBlockV1 {
+        consensus_header: vec![1],
+        result_preimage: vec![2],
+        commit_qc: vec![3],
+    };
+    let check = |header, result, height, time| {
+        matches_original_commit(&begin, &decision, &[header], &[result], height, time)
+    };
+    assert!(!check(0, 2, 20, 309_999)?);
+    assert!(check(1, 2, 20, 309_999)?);
+    assert!(check(1, 0, 20, 309_999).is_err());
+    assert!(check(1, 2, 20, 310_000).is_err());
+    assert!(check(1, 2, 21, 309_999).is_err());
+    let later = AmxBeginV1 {
+        deadline: EPOCH + 1,
+        ..begin
+    };
+    assert!(matches_original_commit(&later, &decision, &[1], &[2], EPOCH, 309_999).is_err());
+    Ok(())
+}
+
+pub(super) async fn global_at(
+    root: &amx::Root,
+    height: u64,
+    mut original: Option<(&AmxBeginV1, &AmxCertifiedBlockV1)>,
+) -> Result<VerifiedSumeragiBlock> {
     ensure!((2..=ROTATION_HISTORY_BOUND).contains(&height));
     let mut verifier = root.verifier()?;
     let client = root.client(&amx::genesis_key(0));
     let mut last = None;
     for at in verifier.authenticated_height().unwrap_or(0) + 1..=height {
         let proof = amx::finality_proof(client.client(), at, root.scope).await?;
-        last = Some(verifier.verify(&proof)?);
+        let block = verifier.verify(&proof)?;
+        if let Some((begin, decision)) = original
+            && at > 1
+        {
+            let certificate = block
+                .block()
+                .commit_certificate()
+                .ok_or_else(|| eyre!("missing Global commit certificate"))?;
+            let time = block.certified_result().header().timestamp_ms();
+            if matches_original_commit(
+                begin,
+                decision,
+                certificate.consensus_header(),
+                certificate.result_preimage(),
+                block.height(),
+                time,
+            )? {
+                eprintln!(
+                    "verified Global Commit height={} time_ms={} deadline_height={} expires_at_ms={}",
+                    block.height(),
+                    time,
+                    begin.deadline,
+                    begin.expires_at_ms
+                );
+                original = None;
+            }
+        }
+        last = Some(block);
     }
+    ensure!(
+        original.is_none(),
+        "original Commit absent from Global history"
+    );
     last.ok_or_else(|| eyre!("authenticated Global carrier absent"))
 }
 

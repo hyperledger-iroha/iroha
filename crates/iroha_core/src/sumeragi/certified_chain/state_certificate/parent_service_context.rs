@@ -18,6 +18,13 @@ pub(super) trait ParentServiceBlock {
         u64::try_from(self.iroha_header().creation_time().as_millis()).unwrap_or(u64::MAX)
     }
 }
+/// Only a native receipt or a sealed portable decision can be the current
+/// service target of a proposal. Archive checks only borrow the shared verifier.
+pub(super) trait ParentServiceCurrent: ParentServiceBlock {}
+
+impl ParentServiceCurrent for CommittedBlock {}
+impl ParentServiceCurrent for PortableCertifiedBlockV1 {}
+
 impl ParentServiceBlock for CommittedBlock {
     fn height(&self) -> u64 {
         CommittedBlock::height(self)

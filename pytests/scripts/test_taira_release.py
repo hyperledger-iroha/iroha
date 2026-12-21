@@ -771,7 +771,8 @@ class TairaPrepareTests(unittest.TestCase):
             "sorafs_external_software_signer",
         ])
         self.assertEqual(command[command.index("--features") + 1].split(","), [
-            "irohad/external-software-signer-bin", "iroha_torii/zk-proof-tags",
+            "irohad/external-software-signer-bin", "iroha_torii/taira-connect-bin",
+            "iroha_torii/zk-proof-tags",
             "irohad/telegram-alerts", "irohad/profiling-endpoint",
         ])
         self.assertEqual(command.count("-p"), len(set(package for _, package in release.BINARIES)))

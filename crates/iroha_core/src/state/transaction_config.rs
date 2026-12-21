@@ -60,6 +60,37 @@ impl<T: Clone> DerefMut for TransactionConfig<'_, T> {
     }
 }
 
+/// Ordinary State callers insert into the block cache directly. An output
+/// attempt must be able to discard even a successful preverification when
+/// its result cannot fit. Keep the original borrowed until the first insert.
+#[cfg(feature = "zk-preverify")]
+pub(crate) enum ProofDedup<'block> {
+    Direct(&'block mut crate::zk::DedupCache),
+    Output(TransactionConfig<'block, crate::zk::DedupCache>),
+}
+
+#[cfg(feature = "zk-preverify")]
+impl Deref for ProofDedup<'_> {
+    type Target = crate::zk::DedupCache;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Direct(cache) => cache,
+            Self::Output(cache) => cache,
+        }
+    }
+}
+
+#[cfg(feature = "zk-preverify")]
+impl DerefMut for ProofDedup<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Direct(cache) => cache,
+            Self::Output(cache) => cache,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

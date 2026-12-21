@@ -281,8 +281,9 @@ def test_cosign_installer_release_version_must_remain_pinned(tmp_path, replaceme
         "--features dev-tools --bin kotlin-fixture-gen",
         '--target "$target" --target-dir "$native_root/cargo-target"',
         '--sdk c-jni --target "$target"',
-        'echo "IROHA_NATIVE_LIBRARY_PATH=$native_dir" >> "$GITHUB_ENV"',
-        'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen" >> "$GITHUB_ENV"',
+        'echo "IROHA_NATIVE_LIBRARY_PATH=$native_dir"',
+        'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen"',
+        'echo "SORAFS_MOBILE_NATIVE_MANIFEST=$manifest"\n          } >> "$GITHUB_ENV"',
         "./gradlew --no-daemon --no-build-cache --rerun-tasks",
         ":core-jvm:test :tools:test",
         ":client-android:testDebugUnitTest",
@@ -1345,6 +1346,8 @@ def test_native_governance_sdk_contract_rejects_unconditional_skip(
             ".github/workflows/sorafs-cli-release.yml",
             "name: Verify platform package checksums before signing",
         ),
+        (".github/workflows/sorafs-cli-release.yml", 'done > "$checksums"'),
+        (".github/workflows/sorafs-cli-release.yml", 'mv "$checksums" SHA256SUMS'),
         (
             ".github/workflows/sorafs-cli-release.yml",
             "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6",
@@ -3045,6 +3048,8 @@ def _run_broker_release_gate_fixture(
     workspace.mkdir()
     for relative in (
         automation.SORAFS_CLI_RELEASE_GATE_SCRIPT,
+        "ci/release_bundle_inventory.sh",
+        "ci/release_bundle_smoke.sh",
         "scripts/tests/check_runtime_provider_broker_install_test.py",
         "scripts/check_runtime_provider_broker_install.py",
         "crates/irohad/bins/src/bin/sorafs_external_software_signer.rs",

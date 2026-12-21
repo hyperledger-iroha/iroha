@@ -1,7 +1,8 @@
 //! History of the original Taira NPoS testnet. The fixed origin was checked
 //! with the predecessor release's signed-genesis reader and the first commit.
-//! Historical transactions remain opaque. This reader authenticates consensus
-//! decisions only. It cannot issue a transaction, State, or payment receipt.
+//! Historical actions remain opaque. A restart can also exclude a direct
+//! SCCP forgery submission from one authenticated decision by its dispatch
+//! envelope. This reader cannot issue a transaction, State, or payment receipt.
 //!
 //! An adoption exporter supplies the original committed fields and the same
 //! signatures in the current certificate container. No retired account or
@@ -13,8 +14,9 @@ pub use boundary::TairaEncodingBoundaryV1;
 mod lanes;
 pub mod migration;
 mod origin;
+mod sccp;
 mod source_anchor;
-pub use source_anchor::TairaSourceAnchorV1;
+pub use source_anchor::{TairaHeaderCursorV1, TairaSourceAnchorV1};
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +49,7 @@ pub struct TairaOriginV1 {
     proposal: Vec<u8>,
     authority: PublicKey,
     genesis: Decision,
+    archive_wire_sha256: [u8; 32],
 }
 
 impl TairaOriginV1 {
@@ -111,6 +114,7 @@ impl TairaOriginV1 {
             header: proof.block_header,
             commitment: checked.certified_result.commitment().clone(),
             genesis,
+            archive_wire_sha256: Sha256::digest(&proof.block_wire).into(),
         })
     }
 
@@ -140,6 +144,7 @@ impl TairaOriginV1 {
         TairaHistoryV1 {
             native: self.native,
             current: false,
+            archive_wire_sha256: self.archive_wire_sha256,
         }
     }
 }
@@ -149,6 +154,8 @@ impl TairaOriginV1 {
 pub struct TairaHistoryV1 {
     pub(super) native: SumeragiFinalityVerifier,
     current: bool,
+    // Only the current archived slot can be inspected again for SCCP restart.
+    archive_wire_sha256: [u8; 32],
 }
 
 impl TairaHistoryV1 {
@@ -181,7 +188,9 @@ impl TairaHistoryV1 {
             !self.current,
             "current history cannot switch back to archive mode",
         )?;
-        advance(&mut self.native, proof)
+        let verified = advance(&mut self.native, proof)?;
+        self.archive_wire_sha256 = Sha256::digest(&proof.block_wire).into();
+        Ok(verified)
     }
 
     /// Authenticate the full current-format block following an adopted prefix.

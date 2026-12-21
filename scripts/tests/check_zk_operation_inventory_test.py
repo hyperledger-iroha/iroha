@@ -112,6 +112,39 @@ class TrackedInventory(Base):
         in_scope = {identifier for identifier, row in compiled.items() if C.route_in_scope(INVENTORY["routes"], row["path"])}
         self.assertEqual(in_scope, listed)
 
+    def test_transparent_balance_commitment_is_a_private_test_network_read(self) -> None:
+        identifier = "private_settlement.test_network.transparent_balance_commitment"
+        expected = {
+            "route_id": identifier,
+            "method": "POST",
+            "path": "/v1/nexus/private-settlements/test-network/transparent-balance-commitment",
+            "surface": "diagnostic",
+            "authentication": "identity_bound_signature",
+            "admission": "validator_roster_member",
+            "effect": "read",
+            "transport": "http",
+            "feature_gate": "feature(test-network-private-settlement-route-control)",
+            "sdk": "false",
+            "openapi": "false",
+            "mcp": "false",
+            "private_no_store": "true",
+        }
+        self.assertEqual(C.tsv_rows(source(C.ROUTE_TSV))[identifier], expected)
+        if self.catalog is not None:
+            self.assertEqual(C.tsv_rows(self.catalog)[identifier], expected)
+        route, = (row for row in INVENTORY["routes"]["list"] if row["id"] == identifier)
+        self.assertEqual(route["product"], "atomic_settlement")
+        self.assertEqual(route["handler"], {
+            "path": "crates/iroha_torii/src/private_settlement_transparent.rs",
+            "symbol": "async fn handler(",
+        })
+        self.assertEqual(route["operations"], [])
+        self.assertEqual(route["sdk_files"]["rust"], [{
+            "path": "crates/iroha/src/client/private_settlement/test_network_balances.rs",
+            "via": ["route_path"],
+        }])
+        self.assertNotIn(identifier, INVENTORY["admission_routes"]["torii"]["routes"])
+
     def test_every_in_scope_registry_entry_is_an_operation_with_its_wire_id(self) -> None:
         entries = C.registry_entries(REAL, INVENTORY["registry"])
         self.assertGreater(len(entries), 300)
@@ -764,6 +797,13 @@ class Routes(Base):
 
     def row(self, identifier: str, method: str, path: str) -> str:
         return f"{identifier}\t{method}\t{path}\tpublic\ttorii_default\tpublic\tread\thttp\talways\ttrue\ttrue\ttrue\tfalse"
+
+    def test_priced_committee_quorum_uses_the_existing_settlement_sdk_surface(self) -> None:
+        path = "crates/iroha/src/client/private_settlement/priced.rs"
+        client, = (row for row in INVENTORY["sdk"]["surface"] if row["path"] == path)
+        self.assertEqual(client["family"], "rust")
+        self.assertEqual(client["product"], "atomic_settlement")
+        self.assertIn("private_swap_committee_quorum_v1", client["symbols"])
 
     def test_priced_signing_is_admission_but_neither_query_builds_an_instruction(self) -> None:
         signing = {"private_swap.availability.share", "private_swap.phase.prepare_vote",

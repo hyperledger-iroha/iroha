@@ -710,6 +710,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Record,
+        reason: "Signing context for the Taira chain identifier and one canonical monetary migration plan carrying independently computed source and target roots.",
+        literals: &[r"iroha:taira:monetary-migration:attest:v1\0"],
+    },
+    OtherDomains {
         usage: Use::Seed,
         reason: "Temporary network ID for deriving network-independent genesis parameters. Execution rebuilds the keyed State profile with the signed network identity.",
         literals: &[r"iroha:keyed-state:genesis-draft:v1"],

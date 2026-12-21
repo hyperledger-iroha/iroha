@@ -38,7 +38,7 @@ case "$1 $2" in
     printf '%s\n' "$@" > "$STUB_ROOT/generate"
     mkdir "$4"
     echo 1 > "$STUB_ROOT/height"
-    echo 'public_key = "host"' > "$4/client.toml"
+    printf 'torii_url = "http://127.0.0.1:29080/"\n[account]\npublic_key = "host"\n' > "$4/client.toml"
     for i in 0 1 2 3; do
       printf '[torii]\naddress = "addr:127.0.0.1:2908%s#abcd"\n' "$i" > "$4/peer$i.toml"
     done
@@ -49,7 +49,7 @@ case "$1 $2" in
     test "$5" = --out-dir
     mkdir "$6"
     for name in recipient sig1 sig2 sig3; do
-      printf 'public_key = "%s"\n' "$name" > "$6/$name.toml"
+      printf 'torii_url = "http://127.0.0.1:29080/"\n[account]\npublic_key = "%s"\n' "$name" > "$6/$name.toml"
     done
     ;;
   *) exit 92 ;;
@@ -64,28 +64,33 @@ echo "status $url $height" >> "$STUB_ROOT/events"
 printf '{"blocks":%s,"commit_time_ms":5}\n' "$height"
 """,
             "iroha": r"""
+# The training client starts with an isolated environment.
+STUB_ROOT=$(dirname "$0")
+proposal=$(printf '%064d' 1)
+instructions=$(printf '%064d' 3)
 echo "$*" >> "$STUB_ROOT/events"
 case "$*" in
-  *"tools address convert "*) echo "account-$6"; exit 0 ;;
-  *"account get "*|*"account meta get "*) exit 0 ;;
-  *"--emit-instructions "*"account meta set "*) cat >/dev/null; echo '[]'; exit 0 ;;
+  *"tools address convert "*) echo "account-$7"; exit 0 ;;
+  *"account get "*) exit 0 ;;
+  *"account meta get "*) cat "$STUB_ROOT/marker"; exit 0 ;;
+  *"--emit-instructions "*"account meta set "*) cat > "$STUB_ROOT/marker"; echo '[]'; exit 0 ;;
 esac
 case "$*" in *"--fee-payer authority "*) ;; *) exit 94 ;; esac
 case "$*" in
   *"ledger multisig register "*)
     echo 'multisig account id: training-multisig'
-    if [ -n "${CONFLICT:-}" ]; then echo 'already exists with a different signatory policy' >&2; exit 1; fi
+    if [ -e "$STUB_ROOT/CONFLICT" ]; then echo 'already exists with a different signatory policy' >&2; exit 1; fi
     touch "$STUB_ROOT/registered"
     ;;
   *"ledger multisig propose "*)
     test "$(cat)" = '[]'
-    if [ ! -e "$STUB_ROOT/retried" ]; then touch "$STUB_ROOT/retried"; exit 95; fi
-    if [ -z "${MISSING_ID:-}" ]; then echo 'proposal_id: example-id'; fi
-    echo 'instructions_hash: example-hash'
+    if [ -e "$STUB_ROOT/AMBIGUOUS" ]; then exit 95; fi
+    if [ ! -e "$STUB_ROOT/MISSING_ID" ]; then echo "proposal_id: $proposal"; fi
+    echo "instructions_hash: $instructions"
     ;;
   *"ledger multisig approve "*)
     case "$*" in
-      *"--account training-multisig --proposal-id example-id --instructions-hash example-hash") ;;
+      *"--account training-multisig --proposal-id $proposal --instructions-hash $instructions") ;;
       *) exit 96 ;;
     esac
     ;;
@@ -105,6 +110,12 @@ echo "$((height + 1))" > "$STUB_ROOT/height"
             path.chmod(0o700)
 
     def launch(self, *args: str, **overrides: str) -> subprocess.CompletedProcess:
+        for name in ("MISSING_ID", "CONFLICT", "AMBIGUOUS"):
+            flag = self.root / name
+            if overrides.pop(name, None):
+                flag.touch()
+            else:
+                flag.unlink(missing_ok=True)
         return subprocess.run(
             ["bash", self.script, "--out-dir", self.root / "runs", "--auto-ports",
              "--ready-timeout", "3", "--height-timeout", "3", *args],
@@ -136,11 +147,16 @@ echo "$((height + 1))" > "$STUB_ROOT/height"
         mint = next(i for i, line in enumerate(events) if "ledger asset mint" in line)
         before_mint = [s for s in events[:mint] if s.startswith("status ")]
         self.assertEqual(before_mint, [f"status http://127.0.0.1:2908{i}/status 1" for i in range(4)])
+        for height in (2, 10):
+            self.assertEqual(
+                [s for s in events if s.startswith("status ") and s.endswith(f" {height}")],
+                [f"status http://127.0.0.1:2908{i}/status {height}" for i in range(4)],
+            )
         self.assertEqual(sum("xor#universal" in s for s in events), 3)
         proposals = [s.split("--proposal-nonce ")[-1] for s in events if "multisig propose" in s]
-        self.assertEqual(len(proposals), 2)
+        self.assertEqual(len(proposals), 1)
         self.assertRegex(proposals[0], r"^[0-9a-f]{64}$")
-        self.assertEqual(proposals[0], proposals[1])
+        self.assertEqual((self.root / "marker").read_text(), f'"congratulations-{proposals[0]}"')
         self.assertEqual(sum("multisig approve" in s for s in events), 2)
         self.assertIn("final_height=14", result.stdout)
 
@@ -173,6 +189,13 @@ echo "$((height + 1))" > "$STUB_ROOT/height"
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("missing proposal ID", result.stderr)
         self.assertNotIn("multisig approve", (self.root / "events").read_text())
+
+    def test_ambiguous_proposal_is_never_resubmitted(self) -> None:
+        result = self.launch("--no-build", AMBIGUOUS="yes")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        events = (self.root / "events").read_text()
+        self.assertEqual(events.count("multisig propose"), 1)
+        self.assertNotIn("multisig approve", events)
 
     def test_invalid_committee_and_missing_values_fail_before_build(self) -> None:
         for args in [("--peers", "3"), ("--peers", "5"), ("--peers", "34"), ("--runs",), ("--out-dir",)]:

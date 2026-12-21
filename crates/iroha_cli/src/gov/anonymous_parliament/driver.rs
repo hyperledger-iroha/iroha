@@ -211,6 +211,31 @@ fn closing_time(board: &ParliamentBallotBoardRecordV1) -> Option<u64> {
         .checked_add(board.context.policy.binding.casting_window_ms)
 }
 
+/// A status read can race State publication immediately after a committed action.
+/// Retry only that read. Never replay an action or use a cached governance clock.
+fn drive_status(
+    mut read: impl FnMut() -> iroha::Result<iroha_torii_shared::status::Status>,
+) -> iroha::Result<iroha_torii_shared::status::Status> {
+    for delay in [50, 100, 200] {
+        match read() {
+            Err(
+                error @ iroha::Error::StatusUnavailable {
+                    reason: Some(iroha::StatusFailureReason::StateBusy),
+                    retry_after,
+                },
+            ) => {
+                let pause = Duration::from_millis(delay).max(retry_after.unwrap_or_default());
+                if pause > Duration::from_secs(1) {
+                    return Err(error);
+                }
+                thread::sleep(pause);
+            }
+            other => return other,
+        }
+    }
+    read()
+}
+
 impl Run for Drive {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         ensure!(
@@ -285,7 +310,7 @@ impl Run for Drive {
                 );
             }
 
-            let node = payer.status().get()?;
+            let node = drive_status(|| payer.status().get())?;
             let board = ballot_board(public, &state)?;
             let now = node.observed_at_ms;
             let mut sent_signed = false;
@@ -412,6 +437,64 @@ impl Run for Drive {
 mod tests {
     use super::*;
     use clap::Parser as _;
+
+    #[test]
+    fn drive_retries_only_bounded_status_publication_contention() {
+        use iroha::{Error::StatusUnavailable, StatusFailureReason as Reason};
+
+        let busy = || StatusUnavailable {
+            reason: Some(Reason::StateBusy),
+            retry_after: None,
+        };
+        let mut reads = 0;
+        let status = drive_status(|| {
+            reads += 1;
+            if reads == 1 {
+                return Err(busy());
+            }
+            Ok(iroha_torii_shared::status::Status {
+                blocks: 442,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert_eq!((reads, status.blocks), (2, 442));
+
+        reads = 0;
+        assert!(matches!(
+            drive_status(|| {
+                reads += 1;
+                Err(busy())
+            }),
+            Err(StatusUnavailable {
+                reason: Some(Reason::StateBusy),
+                ..
+            })
+        ));
+        assert_eq!(reads, 4);
+
+        for (reason, retry_after) in [
+            (None, None),
+            (Some(Reason::JournalMismatch), None),
+            (Some(Reason::DeadlineElapsed), None),
+            (Some(Reason::StateBusy), Some(Duration::from_secs(2))),
+        ] {
+            reads = 0;
+            let result = drive_status(|| {
+                reads += 1;
+                Err(StatusUnavailable {
+                    reason,
+                    retry_after,
+                })
+            });
+            assert!(matches!(
+                result,
+                Err(StatusUnavailable { reason: actual, retry_after: hint })
+                    if actual == reason && hint == retry_after
+            ));
+            assert_eq!(reads, 1);
+        }
+    }
 
     #[cfg(unix)]
     #[test]

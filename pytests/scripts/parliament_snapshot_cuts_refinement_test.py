@@ -53,6 +53,8 @@ def test_translated_height_and_failure_context(gate, items, before, after):
     ("revert", "mv::BlockMode::Replace", "mv::BlockMode::Ordinary"),
     ("merge_error", "StateStorageAdmission(#[from]", "StateStorageAdmission(#[source]"),
     ("module_owner", 'include!("state/deserialize_world.rs");', '#[cfg(test)] include!("state/deserialize_world.rs");'),
+    ("module_owner", "pub(super) fn reopen_taira_world", "pub fn reopen_taira_world"),
+    ("module_owner", "canonical_world_field_order(), budget)", "canonical_world_field_order(), &Default::default())"),
     ("build", "u64::try_from(block_hashes.committed_height())", "u64::try_from(0)"),
     ("build", "&chain_id,\n        &network_id,\n        restored_height,",
      "&chain_id,\n        &Default::default(),\n        restored_height,"),

@@ -126,13 +126,13 @@ fn restart(f: &Fixture, daemon: &Path, cut: u64) -> Result<()> {
         .await
     })?;
     wait_until(
-        "all restored seats at the same scoped comparison cut",
+        "all restored seats at the same certified comparison cut",
         Duration::from_secs(300),
         || {
             Ok(f.network.peers().iter().all(|p| {
                 p.is_running()
                     && tip(&p.client()).is_ok_and(|height| height == cut)
-                    && selection_id(p).is_ok_and(|id| id == SCOPED_SUCCESSOR.to_string())
+                    && selection_id(p).is_ok_and(|id| id == f.predecessor.to_string())
             }))
         },
     )?;
@@ -155,7 +155,7 @@ fn valid_at_cut(
             && plan.chain_id == f.network.chain_id()
             && plan.network_id == f.network.network_id()
             && plan.runtime_proposer == f.proposer
-            && plan.change_set.predecessor == SCOPED_SUCCESSOR
+            && plan.change_set.predecessor == f.predecessor
             && plan
                 .change_set
                 .effective_height
@@ -170,7 +170,7 @@ fn valid_at_cut(
     for peer in f.network.peers() {
         ensure!(
             record(peer, &id)?.is_none()
-                && selection_id(peer)? == SCOPED_SUCCESSOR.to_string()
+                && selection_id(peer)? == f.predecessor.to_string()
                 && tip(&peer.client())? == height,
             "comparison not at the exact unscheduled cut"
         );
@@ -257,8 +257,8 @@ pub(super) fn verify_production_refusal(
         let id = cert.plan.change_set.id()?.to_string();
         for peer in f.network.peers() {
             ensure!(
-                record(peer, &id)?.is_none() && selection_id(peer)? == SCOPED_SUCCESSOR.to_string(),
-                "production control retained a schedule or changed the scoped selection"
+                record(peer, &id)?.is_none() && selection_id(peer)? == f.predecessor.to_string(),
+                "production control retained a schedule or changed the predecessor"
             );
         }
         eprintln!(

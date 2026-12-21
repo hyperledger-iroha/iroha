@@ -740,6 +740,12 @@ fn run(
         let steady_secs = u32::try_from(schedule.window_secs * schedule.windows)?;
         let steady_tps = f64::from(steady_applied) / f64::from(steady_secs);
         eprintln!(
+            "warmup_arrivals_committed_per_window={:?} steady_arrivals_committed_per_window={:?} steady_arrivals_committed_in_drain={}",
+            report.warmup_arrivals_per_window,
+            report.steady_arrivals_per_window,
+            report.steady_arrivals_in_drain
+        );
+        eprintln!(
             "partial_batch_ingress_acknowledged={} partial_batch_acknowledged_per_window={:?}",
             partial_acks.total, partial_acks.per_window
         );

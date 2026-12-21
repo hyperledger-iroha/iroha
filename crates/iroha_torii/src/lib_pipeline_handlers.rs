@@ -1,4 +1,6 @@
 // Transaction batch and pipeline status/recovery handlers.
+use iroha_data_model::transaction::receipt::TransactionBatchEntryOutcome;
+
 fn accept_transaction_metadata(
     err: &iroha_core::tx::AcceptTransactionFail,
 ) -> (&'static str, String) {
@@ -50,7 +52,6 @@ async fn handler_post_transactions_batch(
     headers: axum::http::HeaderMap,
     crate::utils::extractors::NoritoBytes(body): crate::utils::extractors::NoritoBytes,
 ) -> Result<Response, Error> {
-    use iroha_data_model::transaction::receipt::TransactionBatchEntryOutcome;
     // This deadline stops new dispatch and bounds cancellable transport waits.
     // Physical queue admission already in progress cannot be preempted: retain
     // its completed result, then decline to dispatch further fresh entries.
@@ -128,18 +129,7 @@ async fn handler_post_transactions_batch(
         #[cfg(feature = "connect")]
         deadline,
     )
-    .await
-    .into_iter()
-    .map(|(hash, response)| TransactionBatchEntryOutcome {
-        signed_transaction_hash: hash,
-        status: response.status().as_u16(),
-        reject_code: response
-            .headers()
-            .get("x-iroha-reject-code")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned),
-    })
-    .collect::<Vec<_>>();
+    .await;
     let accepted = outcomes.iter().filter(|entry| entry.status == 202).count();
     if accepted == outcomes.len() {
         return Ok(transaction_batch_submission_response(accepted));
@@ -232,10 +222,55 @@ fn prepare_fresh_transaction_batch_ingress(
 type PendingTransactionBatch =
     std::collections::VecDeque<(HashOf<SignedTransaction>, PreparedFreshTransactionIngress)>;
 
+/// The batch reports only these two fields from each single-submit response.
+/// The caller retains the original signed identity even on a failed dispatch.
+#[derive(Clone)]
+struct BatchEntryStatus {
+    status: StatusCode,
+    reject_code: Option<String>,
+}
+
+impl BatchEntryStatus {
+    /// Local batches always request minimal responses. A successful admission or
+    /// authenticated retry therefore has no receipt and no rejection code. Avoid
+    /// constructing and formatting the discarded HTTP headers under the Queue fence.
+    fn local(result: Result<RoutingDecision, Error>) -> Self {
+        match result {
+            Ok(_) => Self {
+                status: StatusCode::ACCEPTED,
+                reject_code: None,
+            },
+            Err(error) => Self::from_response(error.into_response()),
+        }
+    }
+
+    fn from_response(response: Response) -> Self {
+        Self {
+            status: response.status(),
+            reject_code: response
+                .headers()
+                .get("x-iroha-reject-code")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+        }
+    }
+
+    fn outcome(
+        self,
+        signed_transaction_hash: HashOf<SignedTransaction>,
+    ) -> TransactionBatchEntryOutcome {
+        TransactionBatchEntryOutcome {
+            signed_transaction_hash,
+            status: self.status.as_u16(),
+            reject_code: self.reject_code,
+        }
+    }
+}
+
 /// The shared local dispatch of a run of batch entries and where it stopped.
 struct SharedBatchDispatch {
-    /// Responses of the entries it completed, in order.
-    complete: Vec<(HashOf<SignedTransaction>, Response)>,
+    /// Outcomes of the entries it completed, in order.
+    complete: Vec<TransactionBatchEntryOutcome>,
     /// The entry it handed back for proxy dispatch, with its rate reservation.
     #[cfg(feature = "connect")]
     remote: Option<(
@@ -260,9 +295,9 @@ fn ordinary_transaction_admission_worker_failure() -> Response {
     .into_response()
 }
 
-/// Dispatch prepared batch entries in order, returning every entry's response.
+/// Dispatch prepared batch entries in order, returning every entry's outcome.
 ///
-/// Each entry receives exactly the response of [`submit_prepared_transaction_ingress`]
+/// Each entry reports the status and rejection code of [`submit_prepared_transaction_ingress`]
 /// within the batch deadline. Runs of locally executed entries share one physical worker,
 /// one ingress compute permit, one lifecycle fence and one committed view. An entry routed
 /// to another validator continues through its original proxy dispatch. An entry whose
@@ -279,8 +314,11 @@ async fn dispatch_prepared_transaction_batch(
     prepared: PreparedTransactionBatch,
     preflight: Option<tokio::sync::OwnedSemaphorePermit>,
     #[cfg(feature = "connect")] deadline: tokio::time::Instant,
-) -> Vec<(HashOf<SignedTransaction>, Response)> {
-    let mut responses = Vec::with_capacity(prepared.len());
+) -> Vec<TransactionBatchEntryOutcome> {
+    let mut outcomes = Vec::new();
+    // Keep the original identities outside the worker for join failure. One
+    // ordered copy covers every continuation, including a run split by a proxy.
+    let hashes = prepared.iter().map(|(hash, _)| *hash).collect::<Vec<_>>();
     let mut pending = PendingTransactionBatch::from(prepared);
     let limiter = &app.transaction_ingress_compute_inflight;
     let mut first = preflight
@@ -306,11 +344,10 @@ async fn dispatch_prepared_transaction_batch(
                 deadline,
             )
             .await;
-            responses.push((hash, response));
+            outcomes.push(BatchEntryStatus::from_response(response).outcome(hash));
             continue;
         };
         let run = std::mem::take(&mut pending);
-        let hashes = run.iter().map(|(hash, _)| *hash).collect::<Vec<_>>();
         let worker_app = app.clone();
         let dispatched = run_transaction_ingress_compute_job(
             permit,
@@ -335,23 +372,24 @@ async fn dispatch_prepared_transaction_batch(
             Err(error) => {
                 // Entry and admission panics are reported by the worker itself; only a
                 // worker that could not be joined reaches here, without reporting any entry.
-                let response = error.into_response();
-                for hash in hashes {
-                    let mut entry = Response::new(Body::empty());
-                    *entry.status_mut() = response.status();
-                    *entry.headers_mut() = response.headers().clone();
-                    responses.push((hash, entry));
+                let failure = BatchEntryStatus::from_response(error.into_response());
+                for hash in &hashes[outcomes.len()..] {
+                    outcomes.push(failure.clone().outcome(*hash));
                 }
                 break;
             }
         };
-        responses.extend(dispatched.complete);
+        if outcomes.is_empty() {
+            outcomes = dispatched.complete;
+        } else {
+            outcomes.extend(dispatched.complete);
+        }
         pending = dispatched.rest;
         separate = dispatched.separate;
         shared_available = !dispatched.unavailable;
         #[cfg(feature = "connect")]
         if let Some((hash, prepared, reservation)) = dispatched.remote {
-            let entrypoint_hash = prepared.transaction.entrypoint().hash();
+            let entrypoint_hash = prepared.transaction.hash_as_entrypoint();
             let PreparedFreshTransactionIngress {
                 transaction,
                 routing_plan,
@@ -379,10 +417,10 @@ async fn dispatch_prepared_transaction_batch(
                     "batch deadline elapsed after this entry was dispatched",
                 )
             });
-            responses.push((hash, response));
+            outcomes.push(BatchEntryStatus::from_response(response).outcome(hash));
         }
     }
-    responses
+    outcomes
 }
 
 /// The response of a batch entry that was not dispatched before the batch deadline.
@@ -407,7 +445,7 @@ async fn dispatch_prepared_batch_entry_separately(
         if tokio::time::Instant::now() >= deadline {
             return transaction_batch_not_dispatched_response();
         }
-        let entrypoint_hash = prepared.transaction.entrypoint().hash();
+        let entrypoint_hash = prepared.transaction.hash_as_entrypoint();
         tokio::time::timeout_at(
             deadline,
             submit_prepared_transaction_ingress(app, prepared, true, ResponseFormat::Json),
@@ -440,18 +478,21 @@ async fn dispatch_prepared_batch_entry_separately(
 /// panic anywhere from the replay check through reservation settlement must
 /// report this entry exactly once and end the current shared admission.
 fn record_local_batch_entry(
-    complete: &mut Vec<(HashOf<SignedTransaction>, Response)>,
+    complete: &mut Vec<TransactionBatchEntryOutcome>,
     hash: HashOf<SignedTransaction>,
-    dispatch: impl FnOnce() -> Option<Response>,
+    dispatch: impl FnOnce() -> Option<BatchEntryStatus>,
 ) -> bool {
     match iroha_panic_hook::catch_unwind_suppressed(dispatch) {
-        Ok(Some(response)) => {
-            complete.push((hash, response));
+        Ok(Some(status)) => {
+            complete.push(status.outcome(hash));
             true
         }
         Ok(None) => false,
         Err(_) => {
-            complete.push((hash, ordinary_transaction_admission_worker_failure()));
+            complete.push(
+                BatchEntryStatus::from_response(ordinary_transaction_admission_worker_failure())
+                    .outcome(hash),
+            );
             false
         }
     }
@@ -483,7 +524,8 @@ fn dispatch_local_transaction_run(
                     let keep_going = record_local_batch_entry(&mut complete, hash, || {
                         #[cfg(feature = "connect")]
                         if tokio::time::Instant::now() >= deadline {
-                            return Some(transaction_batch_not_dispatched_response());
+                            let response = transaction_batch_not_dispatched_response();
+                            return Some(BatchEntryStatus::from_response(response));
                         }
                         if ordinary_transaction_ingress::may_replay_committed_input(
                             app,
@@ -494,32 +536,31 @@ fn dispatch_local_transaction_run(
                             return None;
                         }
                         #[cfg(feature = "connect")]
-                        let entrypoint_hash = prepared.transaction.entrypoint().hash();
+                        let entrypoint_hash = prepared.transaction.hash_as_entrypoint();
                         match submit_prepared_transaction_in_admission(
                             app,
                             admission,
                             prepared,
-                            true,
-                            ResponseFormat::Json,
                         ) {
-                            SharedTransactionDispatch::Complete(response, reservation) => {
+                            SharedTransactionDispatch::Complete(status, reservation) => {
                                 // Only the physical push holds a reservation. A late
                                 // response refunds it just as separate dispatch does.
                                 if let Some(reservation) = reservation {
                                     #[cfg(feature = "connect")]
                                     if tokio::time::Instant::now() >= deadline {
                                         drop(reservation);
-                                        return Some(transaction_dispatch_outcome_unknown_response(
+                                        let response = transaction_dispatch_outcome_unknown_response(
                                             entrypoint_hash,
                                             Some(hash),
                                             "batch deadline elapsed after this entry was dispatched",
-                                        ));
+                                        );
+                                        return Some(BatchEntryStatus::from_response(response));
                                     }
-                                    if response.status() == StatusCode::ACCEPTED {
+                                    if status.status == StatusCode::ACCEPTED {
                                         reservation.commit();
                                     }
                                 }
-                                Some(response)
+                                Some(status)
                             }
                             #[cfg(feature = "connect")]
                             SharedTransactionDispatch::Remote(prepared, reservation) => {

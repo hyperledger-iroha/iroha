@@ -282,3 +282,24 @@ fn refuses_ambiguous_or_incomplete_envelopes() {
     );
     assert!(convert(&raw.replacen("\"value\":null", "\"value\":{}", 1), &ids).is_err());
 }
+
+#[test]
+fn both_governance_subjects_are_checked_on_both_cuts() {
+    use iroha_data_model::sccp::governance::SccpGovernanceSubjectV1 as Subject;
+    let route = raw(&Subject::Route(NETWORK), &2u64, true);
+    let client = raw(&Subject::LightClient(NETWORK), &2u64, true);
+    let mut store: Storage = json::from_str(&route).unwrap();
+    let other: Storage = json::from_str(&client).unwrap();
+    let full = |store: &Storage| {
+        format!(
+            r#"{{"sccp_governance_revisions":{}}}"#,
+            json::to_json(store).unwrap()
+        )
+    };
+    assert_eq!(historical_revisions(&full(&store)), Err(643));
+    store.blocks.extend(other.blocks);
+    store.revert.extend(other.revert);
+    assert_eq!(historical_revisions(&full(&store)), Ok([2; 4]));
+    store.revert[0].value = None;
+    assert_eq!(historical_revisions(&full(&store)), Err(643));
+}

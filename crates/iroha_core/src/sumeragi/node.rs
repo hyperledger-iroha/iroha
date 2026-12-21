@@ -897,7 +897,7 @@ fn prepare_genesis(
             "the state must be empty: Sumeragi applies genesis only to an empty State".into(),
         ));
     }
-    if state.kura().taira_origin().is_some() {
+    if state.kura().has_taira_archive() {
         return Err(NodeError::Input(
             "Taira adoption cannot replay from genesis".into(),
         ));
@@ -1107,7 +1107,7 @@ fn prepare_restored(
         .state
         .authenticate_restored_keyed_state()
         .map_err(|reason| state_root_error(height, reason))?;
-    if inputs.state.kura().taira_origin().is_some() && !authenticated {
+    if inputs.state.kura().has_taira_archive() && !authenticated {
         return Err(NodeError::Input(
             "Taira adoption requires a freshly authenticated keyed snapshot".into(),
         ));
@@ -1141,7 +1141,10 @@ fn prepare_restored(
             .record_history_boundary(&boundary)
             .map_err(|error| NodeError::Input(error.to_string()))?;
     }
-    let identity = if let Some(origin) = inputs.state.kura().taira_origin() {
+    let identity = if inputs.state.kura().has_taira_archive() {
+        let origin = inputs.state.kura().taira_origin().ok_or_else(|| {
+            NodeError::Input("Taira restoration requires its commissioned foundation".into())
+        })?;
         // The same authenticated keyed claim and ratified foundation as
         // live startup are mandatory. Isolated replay additionally requires
         // a private copy, its own lanes and a nonempty current-format suffix.
@@ -2683,7 +2686,7 @@ mod tests {
     ) -> AcceptedTransaction<'static> {
         accepted_instruction(
             chain,
-            state,
+            &state.view(),
             key,
             Log::new(Level::INFO, message.to_owned()).into(),
         )
@@ -2691,7 +2694,7 @@ mod tests {
 
     fn accepted_instruction(
         chain: &NodeTestChain,
-        state: &State,
+        view: &crate::state::StateView<'_>,
         key: &KeyPair,
         instruction: InstructionBox,
     ) -> AcceptedTransaction<'static> {
@@ -2705,7 +2708,6 @@ mod tests {
         // Quote the original payload against the actual committed parent, then put
         // its exact native bounds into the payload before the submitted signature.
         let draft = builder.clone().sign(key.private_key());
-        let view = state.view();
         let horizon = draft.creation_time().saturating_add(
             draft
                 .time_to_live()
@@ -2720,7 +2722,7 @@ mod tests {
             &iroha_data_model::account::AuthorityWitness::try_from_key(key.public_key())
                 .expect("signer witness"),
             u64::try_from(horizon.as_millis()).expect("fixture fee horizon fits"),
-            crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
+            crate::smartcontracts::isi::sccp::hold::committed_time_ms(view)
                 .expect("original committed fixture time"),
             view.height() as u64 + 1,
             Some(iroha_model_base::topology::DataSpaceId::UNIVERSAL),
@@ -2734,7 +2736,6 @@ mod tests {
                 .any(|charge| charge.kind == FeeChargeKind::Nexus && !charge.max_bound.is_zero()),
             "ordinary fixture input must pay its positive committed fee"
         );
-        drop(view);
         let signed = builder
             .with_fee_payment_intent(quote.recommended_intent)
             .sign(key.private_key());
@@ -2774,7 +2775,14 @@ mod tests {
         instruction: InstructionBox,
     ) -> HashOf<TransactionEntrypoint> {
         let state = &validators.first().expect("a running validator").state;
-        let accepted = accepted_instruction(chain, state, key, instruction);
+        let accepted = accepted_instruction(chain, &state.view(), key, instruction);
+        submit_accepted(validators, accepted)
+    }
+
+    fn submit_accepted(
+        validators: &[Validator],
+        accepted: AcceptedTransaction<'static>,
+    ) -> HashOf<TransactionEntrypoint> {
         let hash = accepted.hash_as_entrypoint();
         for validator in validators {
             validator
@@ -3081,8 +3089,25 @@ mod tests {
         let mut round = 0usize;
         let mut burst = |validators: &[Validator], size: usize| {
             round += 1;
-            let hashes = (0..size)
-                .map(|index| submit(&chain, validators, &format!("load {round}.{index}")))
+            // The first commit can register the sender's controller on one
+            // validator before another. Quote the entire burst on the same
+            // parent before waking any worker, so a later input cannot be
+            // signed below the first-use fee on a lagging validator.
+            let parent = validators[0].state.view();
+            let inputs = (0..size)
+                .map(|index| {
+                    accepted_instruction(
+                        &chain,
+                        &parent,
+                        &ALICE_KEYPAIR,
+                        Log::new(Level::INFO, format!("load {round}.{index}")).into(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            drop(parent);
+            let hashes = inputs
+                .into_iter()
+                .map(|accepted| submit_accepted(validators, accepted))
                 .collect::<Vec<_>>();
             wait_until(
                 validators,

@@ -9,6 +9,7 @@ synthetic MIR and always run. No test compiles Rust.
 import importlib
 import os
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -69,6 +70,23 @@ KERNEL = "&mut driver::Kernel"
 COMMITS = r"VecDeque::<std::sync::Arc<exec::Commit>>::"
 # the first call of a driver body that no exec or Kernel analysis reads
 WAKE_CALL = "_1 = std::sync::OnceLock::<Thread>::new() -> [return: bb1, unwind continue];"
+
+
+def test_scheduler_constructor_follows_done_and_checks_the_whole_signature(gate):
+    owner = "exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:901:1: 901:15>"
+    done = gate.Fn(owner + "::done", [(1, EXEC), (2, "u64"), (3, "ExecDone")],
+                   "std::option::Option<u64>", {}, {})
+    new = gate.Fn(owner + "::new", [(1, "u64"), (2, "Backoff"), (3, "ExecutionRegistrations")],
+                  "ExecSched", {}, {})
+    foreign = replace(new, name=new.name.replace("901:", "902:"))
+    assert gate.scheduler_constructor([foreign, done, new], done) is new
+    for candidates in (
+        [foreign], [new, new], [replace(new, ret="RetryGate")],
+        [replace(new, params=new.params[:2])],
+        [replace(new, params=[(1, "u64"), (2, "Backoff"), (3, "OtherRegistrations")])],
+    ):
+        with pytest.raises(gate.Unsupported, match="ExecSched::new"):
+            gate.scheduler_constructor(candidates, done)
 
 
 def test_publication_debug_span_follows_the_reviewed_derive(gate, monkeypatch, tmp_path):

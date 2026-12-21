@@ -23,7 +23,7 @@
 //! rather than computed here. Executables obtain it from
 //! `ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1)`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use iroha_schema::{IntoSchema, MetaMap, MetaMapEntry, Metadata};
 
@@ -89,54 +89,40 @@ pub enum WireRootDefect {
 /// types a reference names.
 #[must_use]
 pub fn wire_root_defects(schema: &MetaMap) -> Vec<WireRootDefect> {
-    let names = type_names(schema);
     let mut renderings = BTreeMap::new();
     let mut defects = BTreeSet::new();
     for (_, entry) in schema.iter() {
-        if references(&entry.metadata)
-            .iter()
-            .any(|reference| !names.contains_key(reference))
-        {
+        let rendered = CanonicalPreimage::for_entry(schema, entry);
+        if rendered.missing_reference {
             defects.insert(WireRootDefect::UnregisteredReference(entry.type_id.clone()));
         }
-        let (id, rendered) = render_entry(&names, entry);
-        if renderings
-            .insert(id, rendered.clone())
-            .is_some_and(|previous| previous != rendered)
-        {
-            defects.insert(WireRootDefect::AmbiguousIdentifier(id.to_owned()));
+        match renderings.entry(entry.type_id.as_str()) {
+            Entry::Vacant(slot) => {
+                slot.insert(rendered.bytes);
+            }
+            Entry::Occupied(slot) if slot.get() != &rendered.bytes => {
+                defects.insert(WireRootDefect::AmbiguousIdentifier(entry.type_id.clone()));
+            }
+            Entry::Occupied(_) => {}
         }
     }
     defects.into_iter().collect()
 }
 
-/// The schema identifier of every type one root describes.
-fn type_names(schema: &MetaMap) -> BTreeMap<core::any::TypeId, &str> {
-    schema
-        .iter()
-        .map(|(type_id, entry)| (*type_id, entry.type_id.as_str()))
-        .collect()
-}
-
 /// The rendered entries of one root against its own types.
 fn render_root(schema: &MetaMap) -> Vec<(&str, Vec<u8>)> {
-    let names = type_names(schema);
     schema
         .iter()
-        .map(|(_, entry)| render_entry(&names, entry))
+        .map(|(_, entry)| render_entry(schema, entry))
         .collect()
 }
 
 /// One entry's identifier and its canonical rendering (identifier, name, metadata).
-fn render_entry<'a>(
-    names: &BTreeMap<core::any::TypeId, &str>,
-    entry: &'a MetaMapEntry,
-) -> (&'a str, Vec<u8>) {
-    let mut rendered = CanonicalPreimage::default();
-    rendered.text(&entry.type_id);
-    rendered.text(&entry.type_name);
-    render_metadata(&mut rendered, names, &entry.metadata);
-    (entry.type_id.as_str(), rendered.0)
+fn render_entry<'a>(schema: &MetaMap, entry: &'a MetaMapEntry) -> (&'a str, Vec<u8>) {
+    (
+        entry.type_id.as_str(),
+        CanonicalPreimage::for_entry(schema, entry).bytes,
+    )
 }
 
 /// Hash rendered roots in order after the domain and ABI; each root's entries are
@@ -147,90 +133,81 @@ fn hash_rendered_roots(
     ivm_abi_hash: [u8; 32],
 ) -> [u8; 32] {
     let mut preimage = CanonicalPreimage::default();
-    preimage.bytes(WIRE_SCHEMA_HASH_DOMAIN_V1);
-    preimage.bytes(&ivm_abi_hash);
+    preimage.sized_bytes(WIRE_SCHEMA_HASH_DOMAIN_V1);
+    preimage.sized_bytes(&ivm_abi_hash);
     preimage.count(roots.len());
     for mut entries in roots {
         entries.sort_unstable();
         preimage.count(entries.len());
         for (_, rendered) in entries {
-            preimage.0.extend_from_slice(&rendered);
+            preimage.bytes.extend_from_slice(&rendered);
         }
     }
     preimage.tag("native-wire-formats");
     preimage.count(native_formats.len());
     for (name, descriptor) in native_formats {
         preimage.text(name);
-        preimage.bytes(descriptor);
+        preimage.sized_bytes(descriptor);
     }
-    iroha_crypto::Hash::new(preimage.0).into()
+    iroha_crypto::Hash::new(preimage.bytes).into()
 }
 
-/// The types one compiled description references.
-fn references(metadata: &Metadata) -> Vec<core::any::TypeId> {
-    match metadata {
-        Metadata::Struct(fields) => fields.declarations.iter().map(|field| field.ty).collect(),
-        Metadata::Tuple(fields) => fields.types.clone(),
-        Metadata::Enum(variants) => variants
-            .variants
-            .iter()
-            .filter_map(|variant| variant.ty)
-            .collect(),
-        Metadata::FixedPoint(fixed) => vec![fixed.base],
-        Metadata::Array(array) => vec![array.ty],
-        Metadata::Vec(vector) => vec![vector.ty],
-        Metadata::Map(map) => vec![map.key, map.value],
-        Metadata::Option(inner) => vec![*inner],
-        Metadata::Result(result) => vec![result.ok, result.err],
-        Metadata::Bitmap(bitmap) => vec![bitmap.repr],
-        Metadata::Int(_) | Metadata::Float(_) | Metadata::String | Metadata::Bool => Vec::new(),
-    }
-}
-
-/// Length-prefixed canonical byte stream; every item is self-delimiting.
+/// Length-prefixed canonical byte stream. Only the bytes enter the identity.
 #[derive(Default)]
-struct CanonicalPreimage(Vec<u8>);
+struct CanonicalPreimage {
+    bytes: Vec<u8>,
+    missing_reference: bool,
+}
 
 impl CanonicalPreimage {
-    fn count(&mut self, value: usize) {
-        self.0.extend_from_slice(&(value as u64).to_le_bytes());
+    fn for_entry(schema: &MetaMap, entry: &MetaMapEntry) -> Self {
+        let mut out = Self::default();
+        out.text(&entry.type_id);
+        out.text(&entry.type_name);
+        render_metadata(&mut out, schema, &entry.metadata);
+        out
     }
-    fn bytes(&mut self, value: &[u8]) {
+
+    fn count(&mut self, value: usize) {
+        self.bytes.extend_from_slice(&(value as u64).to_le_bytes());
+    }
+    fn sized_bytes(&mut self, value: &[u8]) {
         self.count(value.len());
-        self.0.extend_from_slice(value);
+        self.bytes.extend_from_slice(value);
     }
     fn text(&mut self, value: &str) {
-        self.bytes(value.as_bytes());
+        self.sized_bytes(value.as_bytes());
     }
     fn tag(&mut self, value: &str) {
         self.text(value);
     }
-    fn reference(&mut self, names: &BTreeMap<core::any::TypeId, &str>, id: core::any::TypeId) {
-        // `wire_root_defects` reports an unregistered edge; it still hashes
-        // deterministically but can never equal a closed schema.
-        self.text(names.get(&id).copied().unwrap_or("\0unregistered"));
+    fn reference(&mut self, schema: &MetaMap, id: core::any::TypeId) {
+        match schema.get_entry(id) {
+            Some(entry) => self.text(&entry.type_id),
+            None => {
+                // Record the defect at the same point that emits its deterministic marker.
+                self.missing_reference = true;
+                self.text("\0unregistered");
+            }
+        }
     }
 }
 
-fn render_metadata(
-    out: &mut CanonicalPreimage,
-    names: &BTreeMap<core::any::TypeId, &str>,
-    metadata: &Metadata,
-) {
+fn render_metadata(out: &mut CanonicalPreimage, schema: &MetaMap, metadata: &Metadata) {
     match metadata {
         Metadata::Struct(fields) => {
             out.tag("struct");
             out.count(fields.declarations.len());
             for field in &fields.declarations {
                 out.text(&field.name);
-                out.reference(names, field.ty);
+                out.reference(schema, field.ty);
             }
         }
         Metadata::Tuple(fields) => {
             out.tag("tuple");
             out.count(fields.types.len());
             for ty in &fields.types {
-                out.reference(names, *ty);
+                out.reference(schema, *ty);
             }
         }
         Metadata::Enum(variants) => {
@@ -238,11 +215,11 @@ fn render_metadata(
             out.count(variants.variants.len());
             for variant in &variants.variants {
                 out.text(&variant.tag);
-                out.bytes(&variant.discriminant.to_le_bytes());
+                out.sized_bytes(&variant.discriminant.to_le_bytes());
                 match variant.ty {
                     Some(ty) => {
                         out.tag("some");
-                        out.reference(names, ty);
+                        out.reference(schema, ty);
                     }
                     None => out.tag("none"),
                 }
@@ -260,39 +237,39 @@ fn render_metadata(
         Metadata::Bool => out.tag("bool"),
         Metadata::FixedPoint(fixed) => {
             out.tag("fixed");
-            out.reference(names, fixed.base);
-            out.bytes(&fixed.decimal_places.to_le_bytes());
+            out.reference(schema, fixed.base);
+            out.sized_bytes(&fixed.decimal_places.to_le_bytes());
         }
         Metadata::Array(array) => {
             out.tag("array");
-            out.reference(names, array.ty);
-            out.bytes(&array.len.to_le_bytes());
+            out.reference(schema, array.ty);
+            out.sized_bytes(&array.len.to_le_bytes());
         }
         Metadata::Vec(vector) => {
             out.tag("vec");
-            out.reference(names, vector.ty);
+            out.reference(schema, vector.ty);
         }
         Metadata::Map(map) => {
             out.tag("map");
-            out.reference(names, map.key);
-            out.reference(names, map.value);
+            out.reference(schema, map.key);
+            out.reference(schema, map.value);
         }
         Metadata::Option(inner) => {
             out.tag("option");
-            out.reference(names, *inner);
+            out.reference(schema, *inner);
         }
         Metadata::Result(result) => {
             out.tag("result");
-            out.reference(names, result.ok);
-            out.reference(names, result.err);
+            out.reference(schema, result.ok);
+            out.reference(schema, result.err);
         }
         Metadata::Bitmap(bitmap) => {
             out.tag("bitmap");
-            out.reference(names, bitmap.repr);
+            out.reference(schema, bitmap.repr);
             out.count(bitmap.masks.len());
             for mask in &bitmap.masks {
                 out.text(&mask.name);
-                out.bytes(&mask.mask.to_le_bytes());
+                out.sized_bytes(&mask.mask.to_le_bytes());
             }
         }
     }
@@ -378,6 +355,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn missing_edges_are_reported_once_per_entry_and_each_affects_the_rendering() {
+        let mut schema = Result::<u8, u16>::schema();
+        let expected = [WireRootDefect::UnregisteredReference(
+            "Result<u8, u16>".to_owned(),
+        )];
+        let render = |schema: &MetaMap| {
+            let entry = schema
+                .get_entry(core::any::TypeId::of::<Result<u8, u16>>())
+                .unwrap();
+            render_entry(schema, entry).1
+        };
+        let complete = render(&schema);
+        schema.remove::<u16>();
+        assert_eq!(wire_root_defects(&schema), expected);
+        let missing_err = render(&schema);
+        assert_ne!(missing_err, complete);
+        schema.remove::<u8>();
+        assert_eq!(wire_root_defects(&schema), expected);
+        assert_ne!(render(&schema), missing_err);
+    }
+
     /// Entries that share a schema identifier are ordered by their rendering, so the identity
     /// never depends on which `TypeId` each entry happens to have in this build.
     #[test]
@@ -387,21 +386,21 @@ mod tests {
             type_name: type_name.to_owned(),
             metadata,
         };
-        let names = BTreeMap::new();
+        let schema = MetaMap::new();
         let first = entry("First", Metadata::Bool);
         let second = entry("Second", Metadata::String);
         let forward = hash_rendered_roots(
             vec![vec![
-                render_entry(&names, &first),
-                render_entry(&names, &second),
+                render_entry(&schema, &first),
+                render_entry(&schema, &second),
             ]],
             &[],
             ABI,
         );
         let reverse = hash_rendered_roots(
             vec![vec![
-                render_entry(&names, &second),
-                render_entry(&names, &first),
+                render_entry(&schema, &second),
+                render_entry(&schema, &first),
             ]],
             &[],
             ABI,
@@ -409,8 +408,8 @@ mod tests {
         assert_eq!(forward, reverse);
         let other = hash_rendered_roots(
             vec![vec![
-                render_entry(&names, &first),
-                render_entry(&names, &first),
+                render_entry(&schema, &first),
+                render_entry(&schema, &first),
             ]],
             &[],
             ABI,
@@ -418,8 +417,8 @@ mod tests {
         assert_ne!(forward, other, "the content of each entry is bound");
         let split = hash_rendered_roots(
             vec![
-                vec![render_entry(&names, &first)],
-                vec![render_entry(&names, &second)],
+                vec![render_entry(&schema, &first)],
+                vec![render_entry(&schema, &second)],
             ],
             &[],
             ABI,
@@ -427,8 +426,8 @@ mod tests {
         assert_ne!(forward, split, "the root of each entry is bound");
         let renamed = entry("First<0..=1>", Metadata::Bool);
         assert_ne!(
-            hash_rendered_roots(vec![vec![render_entry(&names, &first)]], &[], ABI),
-            hash_rendered_roots(vec![vec![render_entry(&names, &renamed)]], &[], ABI),
+            hash_rendered_roots(vec![vec![render_entry(&schema, &first)]], &[], ABI),
+            hash_rendered_roots(vec![vec![render_entry(&schema, &renamed)]], &[], ABI),
             "the name of each entry is bound, including the length bounds a byte domain names"
         );
     }

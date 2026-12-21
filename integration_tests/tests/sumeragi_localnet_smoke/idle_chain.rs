@@ -30,8 +30,13 @@ async fn paid_transaction(
 async fn read_peer_blocks(
     peer: &iroha_test_network::NetworkPeer,
 ) -> Result<Vec<iroha::data_model::block::SignedBlock>> {
-    tokio::time::timeout(STATUS_POLL_TIMEOUT, async {
-        let height = status_retry::read(|| peer.status()).await?.blocks;
+    // A lost diagnostic GET can be repeated once. It shares the replay
+    // deadline and cannot restart a stream or replace a canonical block.
+    let deadline = tokio::time::Instant::now() + STATUS_POLL_TIMEOUT;
+    tokio::time::timeout_at(deadline, async {
+        let height = status_poll::read_until(deadline, || peer.status())
+            .await?
+            .blocks;
         ensure!(
             (1..=64).contains(&height),
             "idle-chain fixture has an unexpected replay height: {height}"

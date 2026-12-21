@@ -14,6 +14,7 @@ use iroha_sumeragi::types::Hash32;
 
 mod taira;
 pub(in crate::state) use taira::TairaCertifiedBlock;
+pub(crate) use taira::{advance_taira_current, taira_proof_error};
 
 /// One authenticated result observed during restoration, with its authority source explicit.
 pub(in crate::state) enum RestoredCertifiedBlock<'a> {
@@ -245,7 +246,7 @@ impl NativeExecutionTipSnapshot {
         observe: &mut dyn FnMut(RestoredCertifiedBlock<'_>) -> Result<(), TipRestoreError>,
     ) -> Result<RestoredNativeTip, TipRestoreError> {
         let height = u64::try_from(hashes.len()).map_err(|error| error.to_string())?;
-        if kura.taira_origin().is_some()
+        if kura.has_taira_archive()
             && kura
                 .taira_encoding_boundary()
                 .is_none_or(|cut| height <= cut.last_archived)
@@ -277,7 +278,7 @@ impl NativeExecutionTipSnapshot {
             .and_then(core::num::NonZeroUsize::new)
             .and_then(|successor| kura.get_block_hash(successor))
             .ok_or(TipRestoreError::SuccessorRequired { height })?;
-        if kura.taira_origin().is_some() {
+        if kura.has_taira_archive() {
             return self.restore_taira(budget, chain_id, network, hashes, kura, observe);
         }
         let mut observer_error = None;

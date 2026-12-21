@@ -404,6 +404,29 @@ fn spans(input: &str) -> Checked<BTreeMap<&str, Range<usize>>> {
     Ok(entries)
 }
 
+/// Recover the two independently ordered counters on both cuts. The source
+/// actions consumed revisions zero and one. An absent key must never be
+/// interpreted as the initial revision during adoption.
+pub(super) fn historical_revisions(raw: &str) -> Checked<[u64; 4]> {
+    use iroha_data_model::sccp::governance::SccpGovernanceSubjectV1 as Subject;
+    let fields = spans(raw)?;
+    let span = fields.get("sccp_governance_revisions").ok_or(641u32)?;
+    let source = &raw[span.clone()];
+    let revisions = table::<Subject, u64, u64>(source, |_, v| Ok(v))?;
+    if revisions.text != source {
+        return Err(642);
+    }
+    let route = Subject::Route(SccpNetworkV1::TonTestnet);
+    let client = Subject::LightClient(SccpNetworkV1::TonTestnet);
+    let at = |key: &Subject, before| revisions.get(key, before).copied().ok_or(643u32);
+    Ok([
+        at(&route, true)?,
+        at(&route, false)?,
+        at(&client, true)?,
+        at(&client, false)?,
+    ])
+}
+
 /// Convert precisely the three stores containing direct historical account
 /// references. The caller authenticates the donor and performs cold restore.
 pub(super) fn convert(raw: &str, addresses: &BTreeMap<String, String>) -> Checked<String> {

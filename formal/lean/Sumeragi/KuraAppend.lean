@@ -179,24 +179,46 @@ def appendOutputMerkle (f : Frame) (prepared : Option PreparedIdentity) (eligibl
     · simp [appendOutputMerkle, Frame.outputMerkleOk, usePrepared, h]
 
 /-- The index borrows the staged graph and its preparation through one store call.
-Their identities can differ on substitution. A public store or reload supplies none. -/
+Only a successful append validation in this call can supply the structure check.
+A public store or reload supplies no witness. -/
 structure IndexWitness where
   staged : Frame
   prepared : PreparedIdentity
+  checked : Bool
+  structureOk : checked = true →
+    (staged.hasResults && staged.proposalCommitmentsOk && staged.outputStructureOk) = true
 
-/-- Check both allocation links at the index boundary. Eligibility here includes
-the current archive limit, an unspecialized unmetered codec root and closed Network
-rows. It is independent of eligibility before durable I/O. -/
-def indexOutputsValid (f : Frame) (witness : Option IndexWitness) (eligible : Bool) : Bool :=
+/-- Both allocation links must still match. Structure reuse additionally requires
+an exact comparison, closed transfer rows and unchanged registry and codec scope.
+Eligibility is checked again after I/O. -/
+def indexOutputsValid (f : Frame) (witness : Option IndexWitness)
+    (eligible sameScope : Bool) : Bool :=
   let prepared := witness.bind fun w => if w.staged == f then some w.prepared else none
-  f.hasResults && f.proposalCommitmentsOk && appendOutputMerkle f prepared eligible
+  let reuse := witness.any fun w =>
+    w.staged == f && usePrepared f w.prepared eligible && w.checked && sameScope
+  if reuse then true
+  else f.hasResults && f.proposalCommitmentsOk && appendOutputMerkle f prepared eligible
 
-/-- For every fresh append or exact retry, the index's complete output verdict
-agrees with full validation, including when the witness or current scope differs. -/
-theorem indexOutputsValid_exact (f : Frame) (witness : Option IndexWitness) (eligible : Bool) :
-    indexOutputsValid f witness eligible =
+/-- Either reuse path agrees with full validation even on allocation substitution
+or a change in scope. The preparation proves the tree nodes independently. -/
+theorem indexOutputsValid_exact (f : Frame) (witness : Option IndexWitness)
+    (eligible sameScope : Bool) :
+    indexOutputsValid f witness eligible sameScope =
       (f.hasResults && f.proposalCommitmentsOk && f.outputMerkleOk) := by
-  simp [indexOutputsValid]
+  simp only [indexOutputsValid]
+  split
+  · rename_i reuse
+    cases witness with
+    | none => simp at reuse
+    | some w =>
+      simp [usePrepared] at reuse
+      obtain ⟨⟨⟨hs, _, hp⟩, hc⟩, _⟩ := reuse
+      have ok := w.structureOk hc
+      have nodes := w.prepared.nodes
+      rw [hs] at ok
+      rw [hp] at nodes
+      simp [Frame.outputMerkleOk, nodes, ok]
+  · simp
 
 structure Env where
   pool : Nat
@@ -613,14 +635,15 @@ private def publicationControls : Prop :=
     write {env with preparedIdentity := some prepared, reuseEligible := true} b qc =
       .ok (.appended f) ∧
     appendOutputMerkle badTree (some prepared) true = false ∧
-    indexOutputsValid badTree (some ⟨f,prepared⟩) true = false ∧
-    indexOutputsValid badTree (some ⟨badTree,prepared⟩) true = false ∧
-    indexOutputsValid badStructure (some ⟨badStructure,structurePrepared⟩) true = false ∧
+    indexOutputsValid f (some ⟨f,prepared,true,fun _ => rfl⟩) true true = true ∧
+    indexOutputsValid badTree (some ⟨f,prepared,true,fun _ => rfl⟩) true true = false ∧
+    indexOutputsValid badTree (some ⟨badTree,prepared,true,fun _ => rfl⟩) true true = false ∧
+    indexOutputsValid badStructure (some ⟨badStructure,structurePrepared,false,by simp⟩) true true = false ∧
     validate {env with preparedIdentity := some structurePrepared, reuseEligible := true}
       badStructure = .error invalid
 
 example : publicationControls := by
-  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
+  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
 
 private def Part.rustCheck : Part → String
   | .header => "norito::verify_exact_canonical_frame(body.header(), certificate.consensus_header())
@@ -672,6 +695,7 @@ private def writeRust := "pub(super) fn write(&self, body: &AvailableBody, qc: &
   "if result_of_preimage(certificate.result_preimage()) != Some(qc.result) {
             return Err(invalid(\"staged result preimage differs from the certified result\").into());
         }
+        let same_scope = ComparedProposal::validation_scope();
         let identity =
             super::execution::validate_for_append(executed, self.root_scope, prepared.as_ref())?;
         let Some(proposal) = matches_payload(executed, body.payload().as_slice())? else {
@@ -680,6 +704,7 @@ private def writeRust := "pub(super) fn write(&self, body: &AvailableBody, qc: &
         let witness = prepared.as_ref().map(|prepared| PreparedIndexWitness {
             block: executed,
             prepared,
+            checked: same_scope().then_some(CheckedStructure(&proposal)),
             proposal: Some(&proposal),
         });
         self.kura
@@ -1159,8 +1184,35 @@ def rustRules : List (String × String) := [
                         && row.completions.is_empty())
             })
     }"#),
+  ("kuraIndexStructure", r#"pub(crate) fn covers_structure(&self, indexed: &SignedBlock) -> bool {
+        std::ptr::eq(self.block.as_ref(), indexed)
+            && self.prepared.for_block(self.block).is_some()
+            && self
+                .checked
+                .as_ref()
+                .is_some_and(|checked| checked.0.covers_stored_wire(indexed))
+    }"#),
+  ("kuraIndexValidationScope", r#"pub fn validation_scope() -> impl FnOnce() -> bool {
+        let scope = (core::unmetered_encode_root() && core::effective_decode_flags().is_none())
+            .then(|| (parent::Registry::capture(), core::max_archive_len()));
+        move || {
+            scope.is_some_and(|(registry, limit)| {
+                core::unmetered_encode_root()
+                    && core::effective_decode_flags().is_none()
+                    && core::max_archive_len() == limit
+                    && registry.current()
+            })
+        }
+    }"#),
   ("kuraIndexValidation", r#"fn index_outputs_valid(block: &SignedBlock, witness: Option<PreparedIndexWitness<'_>>) -> bool {
-        if witness.is_some_and(|witness| witness.covers(block)) {
+        if witness
+            .as_ref()
+            .is_some_and(|witness| witness.covers_structure(block))
+        {
+            #[cfg(test)]
+            INDEX_STRUCTURE_REUSES.set(INDEX_STRUCTURE_REUSES.get() + 1);
+            true
+        } else if witness.is_some_and(|witness| witness.covers(block)) {
             #[cfg(test)]
             INDEX_TREE_REUSES.set(INDEX_TREE_REUSES.get() + 1);
             block.validate_execution_result_structure().is_ok()

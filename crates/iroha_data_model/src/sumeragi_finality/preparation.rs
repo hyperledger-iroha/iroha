@@ -40,10 +40,9 @@ pub(super) fn validate_outcome(
         );
     };
     current.validate_preparation(frozen).map_err(malformed)?;
+    let epoch_range = (outcome.epoch, outcome.first_height, outcome.last_height);
     need(
-        outcome.epoch == frozen.target_epoch
-            && outcome.first_height == frozen.first_height
-            && outcome.last_height == frozen.last_height
+        epoch_range == (frozen.target_epoch, frozen.first_height, frozen.last_height)
             && outcome.previous_authorization_id == frozen.preparing_authorization_id
             && outcome.transition_id == frozen.transition_id().map_err(malformed)?,
         "epoch outcome differs from the frozen transition",
@@ -170,7 +169,7 @@ mod tests {
             validate_outcome(current, next, None).is_err(),
             "activation requires the exact certified preparation"
         );
-        for change in 0..6 {
+        for change in 0..9 {
             let mut wrong = next.clone();
             match change {
                 0 => wrong.authorization.transition_id[0] ^= 1,
@@ -178,6 +177,9 @@ mod tests {
                 2 => wrong.authorization.authority_generation += 1,
                 3 => wrong.committee[0].proof_of_possession[0] ^= 1,
                 4 => wrong.authorization.version += 1,
+                5 => wrong.authorization.epoch += 1,
+                6 => wrong.authorization.first_height += 1,
+                7 => wrong.authorization.previous_authorization_id[0] ^= 1,
                 _ => wrong.authorization.beacon = current.authorization.beacon,
             }
             assert!(validate_outcome(current, &wrong, Some(preparation)).is_err());

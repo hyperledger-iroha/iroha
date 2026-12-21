@@ -299,13 +299,29 @@ def overlaps(path, roots):
     return any(path == Path(root) or path.is_relative_to(root) or Path(root).is_relative_to(path) for root in roots)
 
 
+def deployment_config_filename(deployment):
+    """Bind the unit command to the configuration selected by the deployment schema."""
+    schema = deployment.get("schema")
+    if schema == "taira.runtime-deployment.v1":
+        need("config_filename" not in deployment, "v1 deployment forbids a config filename override")
+        return "config.toml"
+    need(schema == "taira.runtime-deployment.v2", "unsupported deployment schema")
+    filename = deployment.get("config_filename")
+    need(filename in ("config.toml", "beacon.toml"), "invalid deployment config filename")
+    return filename
+
+
 def deployment_projection(plan):
     value = pin_json(plan["deployment"])
     need(value.get("provider") == plan["provider"] == "ovh"
          and not {"backing_ssh", "backing_path"}.intersection(value)
          and value["guest_ssh"] == plan["guest_ssh"] and value["edge_ssh"] == plan["edge_ssh"],
          "deployment route binding differs")
-    return {key: value[key] for key in ("runtime_root", "state_root", "config_root", "current", "roles")}
+    filename = deployment_config_filename(value)
+    projected = {key: value[key] for key in ("schema", "runtime_root", "state_root", "config_root", "current", "roles")}
+    if "config_filename" in value:
+        projected["config_filename"] = filename
+    return projected
 
 
 def unit_command(raw):
@@ -337,6 +353,7 @@ def current_bindings(plan, deployment):
     need(current_path.parent.parent == direct(deployment["runtime_root"])
          and re.fullmatch(r"assembly[1-9][0-9]*", current_path.parent.name)
          and current_path.name == "inventory.json", "current public inventory namespace required")
+    filename = deployment_config_filename(deployment)
     inventory = pin_json(plan["current_inventory"])
     protected = {deployment["state_root"], deployment["config_root"],
                  str(Path(deployment["current"]["daemon"]).parent), inventory["revision"]["source_root"],
@@ -348,7 +365,7 @@ def current_bindings(plan, deployment):
     for index, ref in enumerate(plan["units"], 1):
         raw = read(ref["path"], ref["sha256"])
         expected = [deployment["current"]["daemon"], "--config",
-                    str(Path(deployment["config_root"]) / f"taira-validator-{index}/current/config/config.toml"), "--sora"]
+                    str(Path(deployment["config_root"]) / f"taira-validator-{index}/current/config" / filename), "--sora"]
         need(unit_command(raw) == expected, "current daemon binding differs")
         fields = systemd_fields(Path(ref["path"]).name, ("FragmentPath", "DropInPaths", "Job"))
         need(fields == {"FragmentPath": ref["path"], "DropInPaths": "", "Job": ""}, "current unit has alternate or pending authority")

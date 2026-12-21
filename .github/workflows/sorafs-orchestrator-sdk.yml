@@ -219,21 +219,25 @@ jobs:
           cargo_target="$(cd "$cargo_target" && pwd -P)"
           rustc_path="$("$MOBILE_SDK_RUSTUP_BINARY" which --toolchain 1.99.1 rustc)"
           rustdoc_path="$("$MOBILE_SDK_RUSTUP_BINARY" which --toolchain 1.99.1 rustdoc)"
-          echo "CARGO_BUILD_JOBS=1" >> "$GITHUB_ENV"
-          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
-          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_DIR=$cargo_target" >> "$GITHUB_ENV"
-          echo "RUSTC=$rustc_path" >> "$GITHUB_ENV"
-          echo "RUSTDOC=$rustdoc_path" >> "$GITHUB_ENV"
+          {
+            echo "CARGO_BUILD_JOBS=1"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_NET_OFFLINE=true"
+            echo "CARGO_TARGET_DIR=$cargo_target"
+            echo "RUSTC=$rustc_path"
+            echo "RUSTDOC=$rustdoc_path"
+          } >> "$GITHUB_ENV"
       - name: Prepare external Apple native artifact roots
         run: |
           artifact_dir="$RUNNER_TEMP/iroha-sorafs-sdk-apple-artifacts"
           build_dir="$RUNNER_TEMP/iroha-sorafs-sdk-apple-build"
           mkdir -p "$artifact_dir" "$build_dir"
-          echo "MOBILE_SDK_APPLE_ARTIFACT_DIR=$artifact_dir" >> "$GITHUB_ENV"
-          echo "MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT=1" >> "$GITHUB_ENV"
-          echo "NORITO_BRIDGE_OUT_DIR=$artifact_dir" >> "$GITHUB_ENV"
-          echo "NORITO_BRIDGE_BUILD_DIR=$build_dir" >> "$GITHUB_ENV"
+          {
+            echo "MOBILE_SDK_APPLE_ARTIFACT_DIR=$artifact_dir"
+            echo "MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT=1"
+            echo "NORITO_BRIDGE_OUT_DIR=$artifact_dir"
+            echo "NORITO_BRIDGE_BUILD_DIR=$build_dir"
+          } >> "$GITHUB_ENV"
       - name: Materialize the authenticated external Apple Cargo lock
         shell: bash
         run: |
@@ -362,9 +366,11 @@ jobs:
           python3 -I scripts/check_native_sdk_artifact.py verify \
             --artifact "$artifact" --manifest "$manifest" \
             --source-root "$GITHUB_WORKSPACE"
-          echo "IROHA_NATIVE_LIBRARY_PATH=$native_dir" >> "$GITHUB_ENV"
-          echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen" >> "$GITHUB_ENV"
-          echo "SORAFS_MOBILE_NATIVE_MANIFEST=$manifest" >> "$GITHUB_ENV"
+          {
+            echo "IROHA_NATIVE_LIBRARY_PATH=$native_dir"
+            echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen"
+            echo "SORAFS_MOBILE_NATIVE_MANIFEST=$manifest"
+          } >> "$GITHUB_ENV"
       - name: Prepare canonical Kotlin test outputs
         shell: bash
         run: |

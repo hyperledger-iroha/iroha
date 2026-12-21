@@ -26,6 +26,7 @@ docker_bins = [
 # Internal dependency features are selected by the consuming crate. Keeping the
 # workspace declarations feature-free prevents focused builds from inheriting a
 # node-sized graph (or test-only features) accidentally.
+iroha_world_tables = { path = "crates/iroha_world_tables" }
 iroha_core = { path = "crates/iroha_core", default-features = false }
 iroha_core_zk = { path = "crates/iroha_core_zk", default-features = false }
 iroha_core_privacy = { path = "crates/iroha_core_privacy", default-features = false }
@@ -35,6 +36,7 @@ iroha_torii = { path = "crates/iroha_torii", default-features = false }
 iroha_torii_shared = { path = "crates/iroha_torii_shared" }
 
 iroha = { path = "crates/iroha" }
+iroha_payment = { path = "crates/iroha_payment" }
 iroha_private_settlement = { path = "crates/iroha_private_settlement" }
 iroha_contract_deploy = { path = "crates/iroha_contract_deploy" }
 iroha_cli_docs = { path = "crates/iroha_cli_docs" }
@@ -94,6 +96,7 @@ iroha_i18n = { path = "crates/iroha_i18n" }
 # Canonical JSON and governance model identities are unconditional.
 # Crates request HTTP, crypto implementations and transparent APIs locally.
 iroha_data_model = { path = "crates/iroha_data_model", default-features = false }
+iroha_mobile_payment = { path = "crates/iroha_mobile_payment" }
 iroha_model_base = { path = "crates/iroha_model_base", default-features = false }
 iroha_js_codec = { path = "crates/iroha_js_codec", default-features = false }
 iroha_service_model = { path = "crates/iroha_service_model" }
@@ -485,10 +488,12 @@ default-members = [
     "crates/iroha_p2p",
     "crates/iroha_panic_hook",
     "crates/iroha_core_zk",
+    "crates/iroha_world_tables",
     "crates/iroha_core",
     "crates/iroha_torii_shared",
     "crates/iroha_torii",
     "crates/iroha",
+    "crates/iroha_payment",
     "crates/irohad",
     "crates/iroha_cli",
     "crates/iroha_kagami",

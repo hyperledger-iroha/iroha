@@ -113,7 +113,10 @@ REQUIRED_SNIPPETS = {
         "iroha_panic_hook::catch_unwind_suppressed(dispatch)",
         "let shared = iroha_panic_hook::catch_unwind_suppressed(||",
         "record_local_batch_entry(&mut complete, hash, ||",
-        "complete.push((hash, ordinary_transaction_admission_worker_failure()))",
+        "complete.push(\n"
+        "                BatchEntryStatus::from_response(ordinary_transaction_admission_worker_failure())\n"
+        "                    .outcome(hash),\n"
+        "            );",
     ),
     "crates/iroha_torii/src/private_settlement.rs": (
         "crate::panic_recovery::spawn_blocking_recoverable",
@@ -280,6 +283,10 @@ AUDITED_SOURCE_PATHS = (
     Path("crates/irohad"),
     Path("crates/iroha_panic_hook/src"),
     Path("crates/iroha_core_zk/src"),
+    # Torii paid push recovery compiles these two driver fixtures via #[path].
+    # Other replay tests remain outside the audited module closure.
+    Path("crates/iroha_core/tests/sumeragi_driver_replay/joined.rs"),
+    Path("crates/iroha_core/tests/sumeragi_driver_replay/publication.rs"),
     Path("crates/iroha_kagemusha_proof/tests/common/proof_fixtures/omega_hard_fixture.rs"),
     Path("crates/sorafs_manifest/src/signer/final_promotion/tests/statement_fixture_support.rs"),
     Path("crates/sorafs_manifest/src/signer/final_promotion/tests/statement_fixture.message"),

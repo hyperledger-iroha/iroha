@@ -6,8 +6,10 @@ Use --plan-only for an offline preview or --deploy to stage the complete
 signed-source build and update all four validators. The phased workflow uses
 --prepare-artifacts followed by --apply-prepared with the same operation ID.
 No secret files are read. Failed attempts are never overwritten.
-For deployment use the same independently pinned --expected-signer as preparation.
-A historical --failed-start-chain is for offline review only.
+For staging and installation, use the same independently pinned --expected-signer
+as preparation. Use --failed-start-chain only with --plan-only for offline review.
+Exit 42 reports a confirmed incompatibility before any service stop.
+Only make deploy-taira handles the signed replacement and BPNG archive.
 The OVH validator and unprivileged edge accounts must pin the same host. Storage admission runs
 before transfers and again before apply; no cleanup or alternate route is inferred.
 --bind-edge-route authors a new local deployment record from an explicit
@@ -42,9 +44,13 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-GUEST_OPERATION_TIMEOUT_SECONDS = COHORT_MAX_TIMEOUT_SECONDS + 60 * 60 + MAX_FAILED_START_ATTEMPTS * 4 * 20
+# Four sequential original-Taira replays precede the cohort restart deadline.
+GUEST_OPERATION_TIMEOUT_SECONDS = 5 * COHORT_MAX_TIMEOUT_SECONDS + 60 * 60 + MAX_FAILED_START_ATTEMPTS * 4 * 20
 GUEST_PROGRESS_SECONDS = 30
 UPDATE_NAMES = tuple(name for name, _ in UPDATE_BINARIES)
+# This is a diagnostic outcome for the Taira deployment controller. The
+# standalone updater never changes genesis and never reports this as success.
+INCOMPATIBLE_EXIT = 42
 
 
 def need(value, reason):
@@ -531,6 +537,7 @@ def apply_plan(args, *, stage=False):
     plan = retry.decode(raw)
     reject_retired_worker_plan(plan)
     validate_update_plan_shape(plan)
+    need(plan['schema'] == 'taira.daemon-update.plan.v2', 'only v2 update plans can be applied')
     validate_deployment(plan['deployment'])
     build_raw = read_public(Path(plan['build_result_path']))
     need(sha(build_raw) == plan['build_result_sha256'], 'bound preparation result changed')
@@ -542,17 +549,6 @@ def apply_plan(args, *, stage=False):
     renderer = Path(plan.get('retained_renderer_path', ROOT / 'scripts/taira_validator_unit.py'))
     need(sha(read_public(renderer)) == plan['renderer_sha256'],
          'reviewed custody renderer changed')
-    if 'failed_start' in plan:
-        current = plan['deployment']['current']
-        prior = retry.decode(retry.public_record(current['local_plan'], current['local_plan_sha256']))
-        guest = module(HERE / 'taira_update_guest.py', 'runtime_update_recovery_validation')
-        reference = {key: value for key, value in plan['failed_start'].items() if key != 'installed'}
-        rebound = make_plan(retry.decode(build_raw), plan['deployment'], prior, guest,
-                            plan['operation'], reference,
-                            retained_renderer=plan.get('retained_renderer_path'))
-        need(rebound['failed_start'] == plan['failed_start'] and rebound['units'] == plan['units']
-             and rebound['retained_predecessor'] == plan['retained_predecessor'],
-             'failed-start recovery plan differs from its public inputs')
     need(args.output.is_absolute() and args.output.parent.resolve() == args.output.parent
          and not args.output.exists(), 'fresh absolute local output required')
     argv = retry.validate_ovh_guest(plan['deployment']['guest_ssh'])
@@ -588,7 +584,13 @@ def apply_plan(args, *, stage=False):
         guest_progress(args.output, started, 'failed', exit_code=process.returncode)
     need(process.returncode == 0, 'guest update failed; inspect owner-private attempt '
          + str(args.output) + ', never blindly reapply')
-    result = json.loads(read_public(args.output / 'stdout.json'))
+    result = retry.decode(read_public(args.output / 'stdout.json'))
+    if result.get('schema') == 'taira.replay-decision.v1':
+        from taira_update_guest import validate_incompatible_decision
+        validate_incompatible_decision(result, plan)
+        print('Candidate cannot replay the installed history. Validators are unchanged. '
+              f'Replay evidence in {args.output}', file=sys.stderr)
+        raise SystemExit(INCOMPATIBLE_EXIT)
     need(result.get('runtime_update_complete') is True and result.get('commit') == plan['commit']
          and result.get('network_id') == plan['network_id']
          and result.get('canary_applied_verified') is False, 'guest result differs')
@@ -644,7 +646,7 @@ def main():
     parser.add_argument('--installed-observation', type=Path,
                         help='actual maintained first-adoption observation; never a prior update receipt')
     parser.add_argument('--failed-start-chain', type=Path,
-                        help='ordered digest-bound failed attempts since the last completed deployment')
+                        help='review ordered, digest-bound failed attempts offline with --plan-only')
     parser.add_argument('--bind-edge-route', action='store_true',
                         help='author a fresh local deployment record with the pinned OVH edge route; no SSH')
     parser.add_argument('--edge-route', type=Path,
@@ -662,14 +664,15 @@ def main():
          'a preview digest requires its --operation and --deploy or --apply-prepared')
     need(args.expected_signer is None or args.prepared_result is not None,
          'the source signer applies only to a prepared release')
+    need(args.failed_start_chain is None or args.plan_only,
+         '--failed-start-chain is only available for offline review with --plan-only')
     if args.bind_edge_route:
         need(args.edge_route is not None
              and args.prepared_result is None and args.operation is None
-             and args.installed_observation is None
-             and args.failed_start_chain is None and args.retained_renderer is None,
+             and args.installed_observation is None and args.retained_renderer is None,
              'edge authoring requires only deployment, edge-route and fresh output')
     elif args.observe_installation:
-        need(args.prepared_result is None and args.operation is None and args.failed_start_chain is None
+        need(args.prepared_result is None and args.operation is None
              and args.installed_observation is None and args.edge_route is None
              and args.retained_renderer is None,
              'initial observation is a separate read-only command')

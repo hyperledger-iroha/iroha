@@ -70,8 +70,8 @@ use toml::{Table, Value as TomlValue};
 mod idle_chain;
 #[path = "../../crates/iroha_test_network/tests/support/multiroute.rs"]
 mod multiroute;
-#[path = "sumeragi_localnet_smoke/status_retry.rs"]
-mod status_retry;
+#[path = "support/status_poll.rs"]
+mod status_poll;
 use multiroute::{ROUTE_VALIDATOR_FEE_SEED_AMOUNT, route_fee_asset_definition_id};
 static LOCALNET_SMOKE_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
 const SMOKE_PIPELINE_TIME: Duration = Duration::from_secs(2);
@@ -4542,40 +4542,19 @@ async fn collect_statuses(
     network: &Network,
     status_timeout: Duration,
 ) -> Result<Vec<iroha_torii_shared::status::Status>> {
+    let deadline = tokio::time::Instant::now() + status_timeout;
     try_join_all(network.peers().iter().map(|peer| async move {
-        tokio::time::timeout(status_timeout, status_retry::read(|| peer.status()))
+        status_poll::read_until(deadline, || peer.status())
             .await
-            .map_or_else(
-                |_| {
-                    eprintln!(
-                        "status request timed out for peer {} after {:?} (best_effort={:?}, last_known_peers={:?}, stdout={:?})",
-                        peer.mnemonic(),
-                        status_timeout,
-                        peer.best_effort_block_height(),
-                        peer.last_known_peers(),
-                        peer.latest_stdout_log_path()
-                    );
-                    Err(eyre!(
-                        "status request timed out after {:?} for peer {}",
-                        status_timeout,
-                        peer.mnemonic()
-                    ))
-                },
-                |result| {
-                    result
-                        .map_err(|err| {
-                            eprintln!(
-                                "status request failed for peer {}: {err:?} (best_effort={:?}, last_known_peers={:?}, stdout={:?})",
-                                peer.mnemonic(),
-                                peer.best_effort_block_height(),
-                                peer.last_known_peers(),
-                                peer.latest_stdout_log_path()
-                            );
-                            err
-                        })
-                        .wrap_err_with(|| format!("status request failed for peer {}", peer.mnemonic()))
-                },
-            )
+            .wrap_err_with(|| {
+                format!(
+                    "status request failed for peer {} within {status_timeout:?} (best_effort={:?}, last_known_peers={:?}, stdout={:?})",
+                    peer.mnemonic(),
+                    peer.best_effort_block_height(),
+                    peer.last_known_peers(),
+                    peer.latest_stdout_log_path()
+                )
+            })
     }))
     .await
 }

@@ -127,6 +127,59 @@ fn durable_record_restores_through_actual_signature_and_rs16_verification() {
     ));
 }
 
+std::thread_local! {
+    pub(super) static PRUNE_PARENT_REPAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn prune_reuses_only_the_current_removal_barrier_and_repairs_absent_retries() {
+    #[derive(Default)]
+    struct RejectCompletion(AtomicBool);
+    impl Faults for RejectCompletion {
+        fn before(&self, step: FsStep, _: &Path) -> io::Result<()> {
+            if step == FsStep::SyncDir && self.0.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::other("prune completion refused"));
+            }
+            Ok(())
+        }
+    }
+
+    let root = test_root();
+    let (body, source, budget) = fixture(1025);
+    let (later, next) = fixture_in(1025, source.height() + 1, &budget);
+    let faults = Arc::new(RejectCompletion::default());
+    let store = FileBodyStore::open_with_faults(
+        root.path(),
+        &source.instance(),
+        Arc::new(BlsCrypto::new()),
+        BodyLimits::default(),
+        budget.clone(),
+        faults.clone(),
+    )
+    .unwrap();
+    store.put(&source.block_hash(), &body).unwrap();
+    store.put(&next.block_hash(), &later).unwrap();
+
+    PRUNE_PARENT_REPAIRS.set(0);
+    faults.0.store(true, Ordering::SeqCst);
+    let error = store.prune_through(source.height()).unwrap_err();
+    assert_eq!(error.to_string(), "prune completion refused");
+    assert_eq!(store.heights().unwrap(), [next.height()]);
+    assert_eq!(PRUNE_PARENT_REPAIRS.get(), 0);
+
+    // The failure left no original height to remove. Even a second handle
+    // must repair the parent before acknowledging completion.
+    let reopened = open(root.path(), &source, &budget);
+    reopened.prune_through(source.height()).unwrap();
+    assert_eq!(PRUNE_PARENT_REPAIRS.get(), 1);
+    assert_eq!(restored(&reopened, &next, &budget), later);
+    reopened.prune_through(next.height()).unwrap();
+    assert_eq!(PRUNE_PARENT_REPAIRS.get(), 1);
+    assert!(store.heights().unwrap().is_empty());
+    reopened.prune_through(next.height()).unwrap();
+    assert_eq!(PRUNE_PARENT_REPAIRS.get(), 2);
+}
+
 #[test]
 fn retirement_authority_is_local_monotonic_and_never_inferred_from_absence() {
     let root = test_root();
@@ -409,6 +462,41 @@ impl Faults for ReplaceBodyNamespace {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_rejects_parent_substitution_after_successful_height_removal() {
+    let root = test_root();
+    let (body, source, budget) = fixture(1025);
+    let faults = Arc::new(ReplaceBodyNamespace {
+        selected: root
+            .path()
+            .join("bodies")
+            .join(hex::encode(source.instance().0)),
+        original: root.path().join("original"),
+        boundary: FsStep::SyncDir,
+        armed: AtomicBool::new(false),
+    });
+    let store = FileBodyStore::open_with_faults(
+        root.path(),
+        &source.instance(),
+        Arc::new(BlsCrypto::new()),
+        BodyLimits::default(),
+        budget,
+        faults.clone(),
+    )
+    .unwrap();
+    store.put(&source.block_hash(), &body).unwrap();
+    faults.armed.store(true, Ordering::SeqCst);
+    store.prune_through(source.height()).unwrap_err();
+    assert!(!faults.armed.load(Ordering::SeqCst));
+    assert!(!faults.original.join(height_name(source.height())).exists());
+    assert_eq!(fs::read_dir(&faults.selected).unwrap().count(), 0);
+    fs::remove_dir(&faults.selected).unwrap();
+    fs::rename(&faults.original, &faults.selected).unwrap();
+    store.prune_through(source.height()).unwrap();
+    assert!(store.heights().unwrap().is_empty());
 }
 
 #[cfg(unix)]

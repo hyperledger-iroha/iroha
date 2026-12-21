@@ -19,7 +19,10 @@ use iroha_data_model::sumeragi_finality::{
 use iroha_fs::OwnerDirectory;
 use iroha_model_base::topology::{MAX_FAULTS_PER_HEIGHT, MAX_VALIDATORS_PER_HEIGHT};
 
-use crate::state::{GameSessionProofRetentionV1, State};
+use crate::{
+    execution_attempt::{ExecutionAttemptError as Attempt, canonical_decode_attempt_error},
+    state::{GameSessionProofRetentionV1, State},
+};
 
 use super::{
     FinalityReadError, IntentV1, NetworkId, NodeIdentity, PqVoteCollectorV1, PrivateDirectory,
@@ -126,7 +129,7 @@ impl PqArchivedDecisionV1 {
             return Err(invalid());
         }
         let bytes = archive.read_regular(native_name(height), Self::MAX_NATIVE_BYTES)?;
-        Self::decode_native(&bytes, height)
+        Self::decode_native(&bytes, height).map_err(|_| invalid())
     }
 
     // Offline input files are separate from the public native archive, signing
@@ -134,9 +137,9 @@ impl PqArchivedDecisionV1 {
     pub(crate) fn read_staged_taira(
         history: &PrivateDirectory,
         height: u64,
-    ) -> io::Result<SumeragiFinalityProof> {
+    ) -> Result<SumeragiFinalityProof, Attempt<io::Error>> {
         if height == 0 || history.read_optional(beacon_name(height), 1)?.is_some() {
-            return Err(invalid());
+            return Err(invalid().into());
         }
         let bytes = history.read(format!("{height}.norito"), Self::MAX_NATIVE_BYTES)?;
         let proof = Self::decode_native(&bytes, height)?;
@@ -144,8 +147,13 @@ impl PqArchivedDecisionV1 {
         Ok(proof)
     }
 
-    fn decode_native(bytes: &[u8], height: u64) -> io::Result<SumeragiFinalityProof> {
-        let proof: SumeragiFinalityProof = norito::decode_canonical_with_limits(
+    // Capture the original decoder refusal before leaving its scope. A Kura
+    // reader must be able to retry the same slot without declaring it corrupt.
+    fn decode_native(
+        bytes: &[u8],
+        height: u64,
+    ) -> Result<SumeragiFinalityProof, Attempt<io::Error>> {
+        let proof: SumeragiFinalityProof = norito::decode_canonical_for_admission(
             bytes,
             norito::DecodeLimits::new(
                 MAX_FINALITY_BLOCK_BYTES,
@@ -155,13 +163,13 @@ impl PqArchivedDecisionV1 {
                 32,
             ),
         )
-        .map_err(|_| invalid())?;
+        .map_err(|error| canonical_decode_attempt_error(error, |_| invalid()))?;
         if proof.height() != height
             || proof.block_wire.is_empty()
             || proof.block_wire.len() > MAX_FINALITY_BLOCK_BYTES
             || proof.committee.len() > MAX_VALIDATORS_PER_HEIGHT
         {
-            return Err(invalid());
+            return Err(invalid().into());
         }
         Ok(proof)
     }
@@ -1017,6 +1025,36 @@ mod tests {
         assert_eq!(retained.verify(&mut verifier).unwrap().height(), 2);
         assert_eq!(verifier.required_beacon_height(), Some(3));
         assert_eq!(verifier.tip_digest(), Some(challenge.message()));
+    }
+
+    #[test]
+    fn staged_taira_decode_distinguishes_an_enclosing_refusal_from_bad_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = OwnerDirectory::open(root.path())
+            .unwrap()
+            .create_private_child("taira-history")
+            .unwrap();
+        let bytes = include_bytes!("../../../../../../fixtures/sumeragi/taira-adoption/2.norito");
+        dir.write_atomic("2.norito", bytes, PublishMode::CreateNew)
+            .unwrap();
+        let read = || PqArchivedDecisionV1::read_staged_taira(&dir, 2);
+        let limited = norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64),
+            read,
+        );
+        let Err(Attempt::Deferred(original)) = limited else {
+            panic!("original enclosing decoder refusal must survive staging");
+        };
+        assert_eq!(
+            original.decode_refusal().unwrap().kind(),
+            norito::core::DecodeLocalRefusalKind::EnclosingLimit
+        );
+        assert_eq!(read().unwrap().height(), 2);
+        dir.write_atomic("2.norito", &bytes[..bytes.len() - 1], PublishMode::Replace)
+            .unwrap();
+        assert!(
+            matches!(read(), Err(Attempt::Rejected(error)) if error.kind() == io::ErrorKind::InvalidData)
+        );
     }
 
     #[test]

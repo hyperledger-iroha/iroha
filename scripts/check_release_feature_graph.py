@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "d1cf29a9b6452e2f904327a85eaa2221ca7576e4b86f1f1e42569bf3042acbfc"
+    "186557dd0d1ced002b5fe00523a782aa3b7069e80b5d73cc0e50880441aafdaf"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -237,6 +237,7 @@ SHIPPING_ROOT_FEATURE_ALLOWLIST = {
 # These are additional roots only for the dedicated Taira Docker build. Other
 # workflows, generic Docker arguments and ordinary release packages stay separate.
 TAIRA_DOCKER_FEATURES = (
+    "iroha_torii/taira-connect-bin",
     "iroha_torii/zk-proof-tags",
     "irohad/telegram-alerts",
     "irohad/profiling-endpoint",
@@ -1063,7 +1064,7 @@ def _dockerfile_binary_names(
     declared = _quoted_arg_words(source, "BINARIES", path, required=False)
     if declared:
         return tuple(dict.fromkeys((*profile_binaries, *declared)))
-    if declared == () and "workspace_metadata.docker_bins" in source:
+    if declared == () and "jq -er '.metadata.docker_bins | arrays |" in source:
         if not catalog.workspace_docker_bins:
             raise RuntimeError(f"{path}: workspace docker_bins metadata is empty")
         return tuple(dict.fromkeys((*profile_binaries, *catalog.workspace_docker_bins)))
@@ -1381,6 +1382,19 @@ def _validate_dockerfile_cargo_scope(source: str, path: Path) -> None:
     logical = re.sub(r"\\\s*\n", " ", uncommented)
     if re.search(r"(?<![A-Za-z0-9_-])--all-features(?![A-Za-z0-9_-])", logical):
         raise RuntimeError(f"{path}: hardcoded --all-features is not reviewable")
+    # The two standalone binaries have dedicated Cargo target selectors. Admit
+    # them only in the exact case arm for the binary being appended. A feature
+    # anywhere else remains subject to the general command mutation check.
+    if path == DOCKERFILE:
+        stock_loop = (
+            'for bin in ${build_bins}; do case "${bin}" in '
+            'iroha3d_pq) set -- "$@" --features irohad/pq-launcher-bin ;; '
+            'iroha-stock) set -- "$@" --features iroha_cli/stock-operator-bin ;; '
+            'esac; set -- "$@" --bin "${bin}"; done;'
+        )
+        compact = re.sub(r"[ \t]+", " ", logical)
+        if compact.count(stock_loop) == 1:
+            logical = compact.replace(stock_loop, "", 1)
     for line in logical.splitlines():
         for clause in re.split(r"\s*(?:;|&&|\|\|)\s*", line):
             if not re.search(r"\bset\s+--(?:\s|$)", clause) or "$@" not in clause:

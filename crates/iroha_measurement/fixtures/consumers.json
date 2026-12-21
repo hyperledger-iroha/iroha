@@ -89,6 +89,10 @@
         {
           "path": "crates/iroha_kagemusha_proof/tests/common/proof_fixtures/native_load_measurement_tests.rs",
           "use": "Accounting regression tests with injected process snapshots; registered only by the load_omega integration target."
+        },
+        {
+          "path": "crates/iroha_kagemusha_proof/tests/measure.rs",
+          "use": "On Windows the M12 integration harness reads process CPU time from ProcessSnapshot before and after each measured proof."
         }
       ]
     },

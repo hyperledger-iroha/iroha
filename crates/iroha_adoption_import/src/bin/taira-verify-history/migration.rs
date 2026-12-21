@@ -1,7 +1,12 @@
 //! Offline one-time migration checks. Files are inputs from the local operator,
 //! never trust roots supplied by a party collecting signatures.
+#[cfg(feature = "native-successor")]
+#[path = "migration/commission.rs"]
+mod commission;
 #[path = "migration/producer.rs"]
 mod producer;
+#[path = "readback.rs"]
+mod readback;
 // Exercise signed change-set and undo checks in the lightweight verifier tests too.
 #[cfg(all(test, not(feature = "native-successor")))]
 #[path = "migration/producer/native/runtime.rs"]
@@ -28,16 +33,45 @@ use iroha_data_model::{
     account::AccountId, parameter::system::ConsensusMode, permission::Permission,
     sumeragi_finality::pq::TAIRA_CHAIN_ID_V1,
 };
+use iroha_fs::PrivateDirectory;
 use sha2::{Digest, Sha256};
 use std::io::BufReader;
 
 const HISTORY_LIMIT: usize = 64 << 20;
 
-fn directory(dir: &Path) -> Result<()> {
+pub(super) fn directory(dir: &Path) -> Result<()> {
     if !dir.symlink_metadata()?.is_dir() || dir.join("INCOMPLETE").try_exists()? {
         return Err("expected complete proof directory".into());
     }
     Ok(())
+}
+
+fn check_complete(inputs: &PrivateDirectory) -> Result<()> {
+    if inputs.read_optional("INCOMPLETE", 1)?.is_some() {
+        return Err("incomplete handoff inputs".into());
+    }
+    inputs.revalidate()?;
+    Ok(())
+}
+
+pub(super) fn destination<'a>(
+    output: &'a Path,
+    sources: &[&Path],
+) -> Result<(PrivateDirectory, &'a std::ffi::OsStr)> {
+    let name = output.file_name().ok_or("expected a new output name")?;
+    let parent = output.parent().ok_or("missing output parent")?;
+    let parent = PrivateDirectory::open(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })?;
+    let root = parent.path().canonicalize()?;
+    for source in sources {
+        if root.starts_with(source.canonicalize()?) {
+            return Err("handoff output must be separate from inputs".into());
+        }
+    }
+    Ok((parent, name))
 }
 
 fn regular(path: &Path, limit: usize) -> Result<File> {
@@ -90,6 +124,7 @@ fn authenticate(
     result: [u8; 32],
     table: &Path,
     retain: bool,
+    mut readback: Option<&mut readback::Scan>,
 ) -> Result<Source> {
     directory(root)?;
     if last < 2 || last.checked_add(2).is_none() {
@@ -103,23 +138,29 @@ fn authenticate(
     let genesis = proof(root, 1)?;
     let mut audit = inventory.audit(&genesis)?;
     let mut originals = retain.then(OriginalBuilder::default);
-    if let Some(store) = &mut originals {
-        store.push(&inventory, &genesis)?;
-    }
+    // Inspect exactly the proofs accepted by the contiguous audit. Reopening
+    // files after the walk would lose the binding to those verified bytes.
+    let mut inspect = |proof: &SumeragiFinalityProof| -> Result<()> {
+        if let Some(store) = &mut originals {
+            store.push(&inventory, proof)?;
+        }
+        if let Some(scan) = &mut readback {
+            scan.collect(proof)?;
+        }
+        Ok(())
+    };
+    inspect(&genesis)?;
+    drop(genesis);
     for height in 2..last {
         let p = proof(root, height)?;
         audit
             .advance(&p)
             .map_err(|e| format!("height {height}: {e}"))?;
-        if let Some(store) = &mut originals {
-            store.push(&inventory, &p)?;
-        }
+        inspect(&p)?;
     }
     let before_last = audit.history().clone();
     audit.advance(&tip)?;
-    if let Some(store) = &mut originals {
-        store.push(&inventory, &tip)?;
-    }
+    inspect(&tip)?;
     #[cfg(feature = "native-successor")]
     let (anchor, consensus) = if last > FOUNDATION_HEIGHT {
         use iroha_core::{state::AllocationBudget, sumeragi::certified_chain::ArchivedTairaParent};
@@ -158,13 +199,18 @@ fn authenticate(
 
 const ISSUE_LIMIT: usize = 16 << 20;
 const USAGE: &str = "usage: taira-verify-history --migration ARCHIVE A A_BLOCK A_RESULT RECEIPTS.tsv \
-    (stage-history NEW | stage-consensus NEW | stage-stakes PRINCIPALS SHA256 NEW | \
+    (stage-history NEW | readback-history RESTORED_DIR NEW | \
+    stage-consensus NEW | stage-stakes PRINCIPALS SHA256 NEW | \
     (produce-records|produce-escrow|produce-custody) LOCAL SNAPSHOT_SHA256 INPUT_SHA256 NEW_DIR | \
     evidence LOCAL NEXT_BLOCK NEXT_RESULT NEW | statement LOCAL NEXT_BLOCK NEXT_RESULT NEW | \
     assemble LOCAL NEXT_BLOCK NEXT_RESULT SIGNATURES NEW | \
     boundary LOCAL NEXT_BLOCK NEXT_RESULT CURRENT CERTIFICATE NEW | \
     ACTION CURRENT_DIR A1_BLOCK A1_RESULT A2_BLOCK A2_RESULT LOCAL_EVIDENCE LOCAL_EVIDENCE_SHA256 TARGET_HISTORY TAIL)\n\
-    ACTION and TAIL: prepare-handoff NEW_SIGNING_BYTES | assemble-handoff SIG1 SIG2 SIG3 SIG4 NEW_CERTIFICATE | verify-handoff CERTIFICATE";
+    ACTION and TAIL: prepare-handoff NEW_SIGNING_BYTES | assemble-handoff SIG1 SIG2 SIG3 SIG4 NEW_CERTIFICATE | verify-handoff CERTIFICATE\n\
+    With native-successor, commissioning actions also accept the following arguments.\n\
+    commission-source SNAPSHOT_SHA256 NEW_DIR | \
+    commission-request SNAPSHOT_SHA256 LOCAL PACKAGE NEXT_BLOCK NEXT_RESULT NEW_DIR | \
+    commission-approve SNAPSHOT_SHA256 LOCAL PACKAGE NEXT_BLOCK NEXT_RESULT SIGNATURES NEW_DIR";
 
 fn file_digest(path: &Path, limit: usize) -> Result<[u8; 32]> {
     let mut file = regular(path, limit)?;
@@ -197,6 +243,53 @@ fn local_evidence(
     inventory: &RetainedHistory,
     consensus: &TransitionConsensus,
 ) -> Result<TairaMigrationEvidenceV1> {
+    let evidence = reconcile(dir, inventory, consensus)?;
+    let authorization = file_digest(&dir.join("authorization.norito"), ISSUE_LIMIT)?;
+    let release = file_digest(&dir.join("release.norito"), ISSUE_LIMIT)?;
+    directory(dir)?;
+    Ok(evidence.bind(authorization, release))
+}
+
+// An unsigned reconciliation is never a migration evidence object. Separate
+// the reconciled bytes from the two independently approved file digests.
+#[cfg_attr(feature = "native-successor", derive(norito::Encode, norito::Decode))]
+struct Reconciliation {
+    source_snapshot: [u8; 32],
+    published_source: [u8; 32],
+    monetary_rows: [u8; 32],
+    external_index: [u8; 32],
+    external_receipts: [u8; 32],
+    all_index: [u8; 32],
+    all_receipts: [u8; 32],
+    obligations: [u8; 32],
+    target_snapshot: [u8; 32],
+    published_target: [u8; 32],
+}
+
+impl Reconciliation {
+    fn bind(self, authorization: [u8; 32], release: [u8; 32]) -> TairaMigrationEvidenceV1 {
+        TairaMigrationEvidenceV1 {
+            source_snapshot: self.source_snapshot,
+            published_source: self.published_source,
+            monetary_rows: self.monetary_rows,
+            external_index: self.external_index,
+            external_receipts: self.external_receipts,
+            all_index: self.all_index,
+            all_receipts: self.all_receipts,
+            obligations: self.obligations,
+            target_snapshot: self.target_snapshot,
+            published_target: self.published_target,
+            authorization,
+            release,
+        }
+    }
+}
+
+fn reconcile(
+    dir: &Path,
+    inventory: &RetainedHistory,
+    consensus: &TransitionConsensus,
+) -> Result<Reconciliation> {
     directory(dir)?;
     // Every path that uses a migration statement must reconstruct the local
     // obligations, including the exact archive-derived NPoS projection.
@@ -236,7 +329,7 @@ fn local_evidence(
             .try_into()
             .map_err(|_| "expected a 32-byte published World root".into())
     };
-    let evidence = TairaMigrationEvidenceV1 {
+    let evidence = Reconciliation {
         source_snapshot: file_digest(&dir.join("source.snapshot"), 1 << 30)?,
         target_snapshot: file_digest(&dir.join("target.snapshot"), 1 << 30)?,
         published_source: root("source.world")?,
@@ -247,8 +340,6 @@ fn local_evidence(
         all_index,
         all_receipts,
         obligations: obligations(dir, &issue, consensus)?,
-        authorization: file_digest(&dir.join("authorization.norito"), ISSUE_LIMIT)?,
-        release: file_digest(&dir.join("release.norito"), ISSUE_LIMIT)?,
     };
     directory(dir)?;
     Ok(evidence)
@@ -593,7 +684,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     };
     let last = height.parse::<u64>()?;
     let archive = Path::new(root);
-    let load = |retain| {
+    let load = |retain, readback: Option<&mut readback::Scan>| {
         authenticate(
             archive,
             last,
@@ -601,8 +692,19 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             digest(result)?,
             Path::new(table),
             retain,
+            readback,
         )
     };
+    if action == "readback-history" {
+        let [restored, output] = options else {
+            return Err(USAGE.into());
+        };
+        let mut scan = readback::Scan::open(Path::new(restored), last)?;
+        let source = load(false, Some(&mut scan))?;
+        scan.publish(archive, &source.inventory, Path::new(output))?;
+        println!("verified_readback_through={last}");
+        return Ok(());
+    }
     // Handoff verification consumes an existing certificate. Only the artifact
     // commands below always end in a new output path.
     if matches!(
@@ -611,18 +713,24 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     ) {
         let pins = Handoff::parse(action, options)?;
         pins.preflight(archive, last)?;
-        return pins.run(archive, load(false)?);
+        return pins.run(archive, load(false, None)?);
     }
     let (output, extras) = options.split_last().ok_or(USAGE)?;
-    if !matches!(
-        (action.as_str(), extras.len()),
-        ("stage-history" | "stage-consensus", 0)
-            | ("produce-records" | "produce-escrow" | "produce-custody", 3)
-            | ("stage-stakes", 2)
-            | ("statement" | "evidence", 3)
-            | ("assemble", 4)
-            | ("boundary", 5)
-    ) {
+    #[cfg(feature = "native-successor")]
+    let commissioning = commission::accepts(action, extras.len());
+    #[cfg(not(feature = "native-successor"))]
+    let commissioning = false;
+    if !commissioning
+        && !matches!(
+            (action.as_str(), extras.len()),
+            ("stage-history" | "stage-consensus", 0)
+                | ("produce-records" | "produce-escrow" | "produce-custody", 3)
+                | ("stage-stakes", 2)
+                | ("statement" | "evidence", 3)
+                | ("assemble", 4)
+                | ("boundary", 5)
+        )
+    {
         return Err(USAGE.into());
     }
     if last <= FOUNDATION_HEIGHT {
@@ -650,7 +758,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    let source = load(produce)?;
+    let source = load(produce, None)?;
     let inventory = &source.inventory;
     let consensus = &source.consensus;
     let next = consensus.next()?;
@@ -667,6 +775,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     );
     if let Some(inputs) = production {
         return producer::run(source, inputs, path);
+    }
+    #[cfg(feature = "native-successor")]
+    if commissioning {
+        return commission::run(&source, action, extras, path);
     }
     if action == "stage-history" {
         publish(path, &inventory.to_bytes()?)?;

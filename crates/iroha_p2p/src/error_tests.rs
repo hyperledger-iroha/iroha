@@ -149,7 +149,7 @@ fn cases() -> [(Error, String, bool); 25] {
             Error::HandshakeNodeAlgorithmMismatch {
                 found: Algorithm::Ed25519,
             },
-            "Node identity handshakes require BLS-normal, but `Ed25519` was supplied locally".into(),
+            "Node identity handshakes require BLS-normal or ML-DSA-65, but `Ed25519` was supplied locally".into(),
             false,
         ),
         (

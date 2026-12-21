@@ -148,10 +148,12 @@ proof bytes for compatibility. Move still-used utility importers before deleting
 drivers. Each caller adopts the canonical owner with its capability; aggregate
 deletion never becomes a prerequisite for a consumer.
 
-M.1–M.3 cover the whole IVM invocation: all 90 currently inventoried opcodes and
-every final ABI syscall, typed state/memory/calls/gas/faults, cryptographic precompiles,
-parallel/vector behavior, continuations/recursion and private-trace masking. Include
-every trap and numeric fault. Bind actual initialized inputs, current code/manifest,
+M.1–M.3 cover all 58 opcodes admitted by `wide::is_valid_opcode` and every final
+ABI syscall. Prove the whole invocation, including typed state, memory, calls, gas,
+every trap and numeric fault, cryptographic precompiles, continuations, recursion
+and private-trace masking. Compare scalar execution with accelerated hosts,
+including vectorized and parallel implementations, under the seeded minima in M.3.
+Bind actual initialized inputs, current code/manifest,
 entrypoint, finalized context, complete reads, returns/effects/events/gas.
 `VRF_EPOCH_SEED` needs authenticated point/range/absence reads, fallback and conflict
 checks; a header field is insufficient. Later triggers require proof of their actual
