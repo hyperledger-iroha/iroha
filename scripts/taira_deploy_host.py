@@ -22,6 +22,7 @@ CONFIG = Path("/srv/taira")
 STATE = Path("/var/lib/taira")
 UNITS = Path("/etc/systemd/system")
 ROLES = tuple(f"taira-validator-{index}" for index in range(1, 5))
+CATALOG_UNITS = tuple(f"taira-public-catalog8-validator-{index}.service" for index in range(1, 5))
 JOURNALS = ("storage/blocks/canonical/blocks.hashes", "storage/kura/blocks/canonical/blocks.hashes")
 ORIGIN = "https://taira.sora.org"
 
@@ -38,6 +39,11 @@ def unit_path(role):
 
 def vacant():
     """Only independently provisioned, empty seats can enter fresh genesis."""
+    for name in CATALOG_UNITS:
+        guest.need(not os.path.lexists(UNITS / name), f"{name} occupies Taira")
+        loaded = guest.command(["/usr/bin/systemctl", "show", "--property=LoadState",
+                                "--value", name], timeout=15, allowed_exit_codes=(0, 4))
+        guest.need(loaded.strip() == b"not-found", f"{name} already has a systemd definition")
     private_dir(RUNTIME / "authority")
     for role in ROLES:
         state = STATE / role
@@ -177,6 +183,10 @@ def verify_running(network_id, ports, renderer_sha256, commit, digests):
 
 def inspect_host(network_id, ports, renderer_sha256, commit):
     """Hold deployment locks for the entire selection, including vacancy checks."""
+    # The BPNG installation predates the native lock directories. This early
+    # observation can only report occupancy. Recheck vacancy under the locks.
+    if any(os.path.lexists(UNITS / name) for name in CATALOG_UNITS):
+        return {"action": "catalog8-occupied"}
     request = {"deployment": {"provider": "ovh", "runtime_root": str(RUNTIME)}}
     with guest.deployment_locks(request):
         observed = installation(network_id, ports, renderer_sha256)
@@ -262,6 +272,7 @@ def initialize(commit, result_sha, operation, digests, decision=None):
     from taira_deploy_reset import check_occupied, check_vacant, deploy_reset
 
     if decision is None:
+        vacant()
         check_vacant(custody)
     else:
         from taira_deploy_history import capture, verify_archive

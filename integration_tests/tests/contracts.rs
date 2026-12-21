@@ -1868,23 +1868,30 @@ async fn contract_application_follows_only_the_original_peer_and_hash() -> Resul
         )),
         ..ErrorDetails::default()
     });
-    let status = |kind: &str, source: &str, height: u64| {
+    let status = |source: &str, status: norito::json::Value| {
         norito::json::to_vec(&norito::json!({
             "hash": (hash.to_string()),
             "scope": "local",
             "resolved_from": source,
-            "status": {"kind": kind, "block_height": height}
+            "status": status
         }))
+    };
+    let at_height = |kind: &str, source: &str, height: u64| {
+        status(
+            source,
+            norito::json!({"kind": kind, "block_height": height}),
+        )
     };
     let observer = Arc::new(Observer {
         hash,
         reads: Mutex::new(
             [
-                (200, status("Queued", "cache", 1)?),
+                (200, at_height("Queued", "cache", 1)?),
                 (404, norito::json::to_vec(&absence)?),
-                (200, status("Applied", "cache", 7)?),
-                (200, status("Applied", "state", 8)?),
-                (200, status("Applied", "state", 0)?),
+                (200, at_height("Applied", "cache", 7)?),
+                (200, at_height("Applied", "state", 8)?),
+                (200, at_height("Applied", "state", 0)?),
+                (200, status("state", norito::json!({"kind": "Applied"}))?),
             ]
             .into(),
         ),
@@ -1897,10 +1904,21 @@ async fn contract_application_follows_only_the_original_peer_and_hash() -> Resul
         wait_for_tx_applied(&client, hash, budget, "hajimari").await?,
         8
     );
-    let missing = wait_for_tx_applied(&client, hash, budget, "verify")
-        .await
-        .expect_err("height zero cannot establish application");
-    assert!(missing.to_string().contains("no valid height"));
+    for case in ["zero", "missing"] {
+        let error = wait_for_tx_applied(&client, hash, budget, "verify")
+            .await
+            .expect_err("local application requires a positive height");
+        assert!(
+            matches!(
+                error.downcast_ref::<iroha::Error>(),
+                Some(iroha::Error::ResponseBinding {
+                    operation: "pipeline.transaction_status",
+                    field: "status.block_height",
+                })
+            ),
+            "{case} height: {error:#}"
+        );
+    }
     assert!(observer.reads.lock().unwrap().is_empty());
     Ok(())
 }

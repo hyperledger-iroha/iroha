@@ -358,6 +358,7 @@ use crate::smartcontracts::isi::sorafs_authority::{
     SorafsAuthorityHeadV1, SorafsAuthorityLeaseV1, SorafsAuthorityProposalRecordV1,
 };
 pub mod upgrade_checkpoint;
+pub mod taira_successor;
 #[cfg(test)]
 mod world_view_admission_parameters_tests;
 pub use native_execution_tip::NativeExecutionTip;
@@ -48855,6 +48856,17 @@ pub(crate) mod deserialize {
     use iroha_model_base::topology::LaneId;
     include!("state/deserialize_core.rs");
     include!("state/deserialize_world.rs");
+
+    /// Reopen a locally built World through the ordinary bounded index and
+    /// native validation path. A component has no certified height or tip.
+    pub(super) fn reopen_taira_world(
+        input: &str,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<World, StateRestoreError> {
+        let ivm = IVM::new(0);
+        let map = SnapshotJsonMap::parse_admitted(input, "world", canonical_world_field_order(), budget)?;
+        parse_world_for_chain(budget, map, &IvmSeed { ivm: &ivm, _marker: PhantomData }, None)
+    }
 }
 include!("state/default_oracle.rs");
 #[cfg(test)]

@@ -78,7 +78,16 @@ impl MetaMap {
     }
     /// Return a reference to the value corresponding to the [`core::any::TypeId`] of the schema type
     pub fn get<K: 'static>(&self) -> Option<&Metadata> {
-        self.0.get(&Self::key::<K>()).map(|value| &value.metadata)
+        self.get_entry(Self::key::<K>())
+            .map(|entry| &entry.metadata)
+    }
+    /// Resolve a Rust type reference from [`Metadata`] to its registered entry.
+    ///
+    /// Use the entry's `type_id` or `type_name` when writing a schema. The Rust
+    /// [`core::any::TypeId`] itself is local to the running program.
+    #[must_use]
+    pub fn get_entry(&self, rust_type: core::any::TypeId) -> Option<&MetaMapEntry> {
+        self.0.get(&rust_type)
     }
     /// Iterate over all registered schema entries.
     pub fn iter(&self) -> impl Iterator<Item = (&core::any::TypeId, &MetaMapEntry)> {
@@ -713,6 +722,22 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn entry_lookup_resolves_nested_references_in_the_current_map() {
+        let mut schema = Vec::<Box<u8>>::schema();
+        let Some(Metadata::Vec(vector)) = schema.get::<Vec<Box<u8>>>() else {
+            panic!("vector schema");
+        };
+        let element = vector.ty;
+        let entry = schema.get_entry(element).expect("registered element");
+        assert_eq!(entry.type_id, "Box<u8>");
+        assert_eq!(entry.type_name, "u8");
+        assert_eq!(Some(&entry.metadata), schema.get::<Box<u8>>());
+        assert!(schema.remove::<Box<u8>>());
+        assert!(schema.get_entry(element).is_none());
+        assert!(schema.get::<u8>().is_some());
+    }
 
     #[test]
     fn insert_replaces_only_the_same_rust_type_and_evaluates_both_names_in_order() {

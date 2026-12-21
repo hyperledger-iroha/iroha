@@ -37,7 +37,7 @@ SOURCES = (
       for name in ("ballot", "ballot/admission", "ballot/block", "board", "context", "corpus", "inputs")),
     *(f"crates/iroha_parliament_ballot_proof/src/{name}.rs" for name in ("credential", "framing", "profile")),
 )
-SOURCE_SHA256 = "3492269407868f9006811254371a1de0d7ae7145ce0cfa35d9ada0a78beae77e"
+SOURCE_SHA256 = "979828cd965939ad1e07296b910fa236ea7a9ee91fbcbce8a98a41c1b883f4ee"
 HEADER = 40
 PROOF = 233_012
 ENVELOPE_CAP = 262_144

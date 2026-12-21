@@ -317,8 +317,14 @@ fn generate_localnet(
         .arg(block_cadence)
         .arg("--out-dir")
         .arg(out_dir);
-    let output = test_process::output_with_timeout(command, test_process::process_timeout())
-        .wrap_err("run kagami localnet")?;
+    // Generation executes genesis and validates every peer config. Give that
+    // work the same budget as startup while honoring a process timeout override.
+    let timeout = integration_tests::timeouts::read_env_duration(
+        test_process::PROCESS_TIMEOUT_ENV,
+        READY_TIMEOUT,
+    );
+    let output =
+        test_process::output_with_timeout(command, timeout).wrap_err("run kagami localnet")?;
     ensure!(
         output.status.success(),
         "kagami localnet failed: {}",

@@ -142,7 +142,21 @@ cases. Each late-invalid pair must share the exact context, choice and
 proof with its valid fixture except for the generator's one-bit coefficient
 change. The nonce and Norito checksum can differ. Use a build record with
 explicit `profile` set to `release` and
-`qualification` set to false. Each call runs in a new supervised process.
+`qualification` set to false. The cold runner requires two files beside that
+record, bound by its `features_sha256` and `source_manifest_sha256` fields.
+
+* `features.json` is the array of Cargo compiler artifacts projected to
+  `target` (the target name) and `features` (the enabled feature names).
+  Use the build's JSON messages. The probe, proof and VOLE targets must
+  agree on `accel`.
+* `source.sha256` lists local build inputs in the format of
+  `shasum -a 256` with checkout-relative paths. Include the workspace lock,
+  manifests, dependency sources, examples and build inputs. Each listed
+  digest is compared before launch and after the last call.
+
+These checks detect drift and inconsistent reports. Source completeness
+and the correspondence of the binaries to those build records still need
+review. Each call runs in a new supervised process.
 The accelerated diagnostic fails on any verification at or above 250 ms.
 Malformed evidence, missing calls and source or binary drift fail in both modes.
 OS cache state, scheduling, thermal conditions and baseline identity require
@@ -230,7 +244,7 @@ caps, budget, trusted-identity and fatal-allocation controls. Overall `pass`
 requires all four fixture identities and all supplied cases to pass. A timeout
 or missing/contradictory evidence is operational failure, never a proof result.
 
-The final candidate passes 19 probe and six fixture-generator unit tests,
+The focused suite runs 21 probe and seven fixture-generator unit tests,
 including an isolated three-case hook-cleanup subprocess test. Both portable
 and accelerated builds pass the same 55 genuine-input/control cases; exact
 inputs, exits and complete reports match. The

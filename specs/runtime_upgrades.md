@@ -657,6 +657,11 @@ uses the isolated Parliament campaign and its ordinary-daemon refusal control.
 Citizens sign their own bonds after the native key ceremony. The original ledger
 reader verifies rows at the candidate's keyed State selection. No scope grant
 is requested from the separate certificate bound to the deployed selection.
+The Parliament driver retries a status read at most three times on typed
+`status_state_busy` contention. It uses only a fresh clock and height, honors
+retry hints up to one second and stops on longer hints or other errors. No
+signed action is repeated by this read retry.
+
 The single-genesis fixture installs the ballot family and G3 together. It then
 requires separate public findings, jury votes, G3 schedules and validator
 statements for C10, the lifecycle kernel and each of the three Stock steps.

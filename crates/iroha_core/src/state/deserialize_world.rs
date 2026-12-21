@@ -6072,7 +6072,7 @@ fn invalid_global_beacon_persistence(message: impl Into<String>) -> json::Error 
     }
 }
 
-fn validate_global_beacon_persistence(world: &World) -> Result<(), json::Error> {
+pub(super) fn validate_global_beacon_persistence(world: &World) -> Result<(), json::Error> {
     let dkg = world.global_beacon_dkg.view();
     let key_sessions = world.global_beacon_key_sessions.view();
     let active_sessions = world.global_beacon_active_session.view();

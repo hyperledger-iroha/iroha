@@ -15,8 +15,16 @@ def arguments(root, *, mode="accel", samples=1, names=cold.REQUIRED):
     """Create disposable test data. No binary or timing here is qualification evidence."""
     worker = root / "worker"
     worker.write_bytes(b"test worker")
+    features = root / "features.json"
+    features.write_text(json.dumps([{"target": name, "features": ["accel"] if mode == "accel" else []}
+                                    for name in cold.FEATURE_TARGETS]))
+    source = root / "source.sha256"
+    source.write_text("".join(f"{hashlib.sha256((cold.ROOT / path).read_bytes()).hexdigest()}  {path}\n"
+                              for path in sorted(cold.REQUIRED_SOURCES)))
     build = root / "build.json"
     build.write_text(json.dumps({"mode": mode, "worker_sha256": hashlib.sha256(worker.read_bytes()).hexdigest(),
+                                 "source_manifest_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                                 "features_sha256": hashlib.sha256(features.read_bytes()).hexdigest(),
                                  "profile": "release", "qualification": False}))
     args = ["--worker", str(worker), "--build-record", str(build), "--samples", str(samples),
             "--output", str(root / "out")]
@@ -26,6 +34,8 @@ def arguments(root, *, mode="accel", samples=1, names=cold.REQUIRED):
         directory = root / name
         directory.mkdir()
         manifest = {**fixture(), "seats": seats, "variant": variant, "maximum_context": seats == 1000,
+                    "body_role": "confirmation-jury" if seats == 1000 else "policy-jury",
+                    "target_seats": 1000 if seats == 1000 else 500,
                     "envelope_bytes": 233_455, "context_bytes": {3: 1352, 500: 65963, 1000: 130995}[seats]}
         envelope = bytearray([seats % 256]) * manifest["envelope_bytes"]
         if variant == "late-invalid":
@@ -146,7 +156,7 @@ def test_failures_retained_and_digest_drift_rejected(tmp_path, monkeypatch, fail
 
 @pytest.mark.parametrize("problem", [
     "digest", "mode", "profile", "qualification", "private", "duplicate", "relabel", "missing", "maximum", "width", "pair",
-    "mask", "offset", "extra-proof-byte", "other-choice",
+    "mask", "offset", "extra-proof-byte", "other-choice", "jury", "target",
 ])
 def test_strict_preflight_precedes_worker_launch(tmp_path, monkeypatch, problem):
     names = cold.REQUIRED if problem != "missing" else cold.REQUIRED[:3] + ("s3-late-invalid",)
@@ -185,6 +195,10 @@ def test_strict_preflight_precedes_worker_launch(tmp_path, monkeypatch, problem)
         manifest = json.loads((valid / "manifest.json").read_text())
         if problem == "private":
             manifest["public_fixture_only"] = False
+        elif problem == "jury":
+            manifest["body_role"] = "policy-jury"
+        elif problem == "target":
+            manifest["target_seats"] = 1000.0
         elif problem == "maximum":
             manifest["maximum_context"] = False
         elif problem == "width":
@@ -266,3 +280,66 @@ def test_retained_standalone_timings_keep_the_release_failures_and_deploy_maxima
                 misses.extend([name, key, i, n] for i, n in enumerate(values) if n >= cold.LIMIT_NS)
         assert run["all_observed_cold_below_limit"] is (max(maxima) < cold.LIMIT_NS)
         assert sorted(misses) == sorted(run["misses"])
+
+
+@pytest.mark.parametrize("problem", [
+    "features-digest", "sources-digest", "missing", "duplicate", "parent", "changed",
+    "wrong-mode", "mixed", "omitted", "wrong-type", "wrong-shape",
+])
+def test_refuse_build_or_source_mismatch_before_launch(tmp_path, monkeypatch, problem):
+    args = arguments(tmp_path)
+    build = tmp_path / "build.json"
+    metadata = json.loads(build.read_bytes())
+    features = tmp_path / "features.json"
+    manifest = tmp_path / "source.sha256"
+    rows = json.loads(features.read_bytes())
+    lines = manifest.read_text().splitlines()
+    if problem == "missing":
+        lines.pop()
+    elif problem == "duplicate":
+        lines.append(lines[-1])
+    elif problem == "parent":
+        lines.append("0" * 64 + "  ../Cargo.toml")
+    elif problem == "changed":
+        lines[0] = "0" * 64 + lines[0][64:]
+    elif problem == "mixed":
+        rows.append({**rows[0], "features": []})
+    elif problem == "wrong-mode":
+        metadata["mode"] = "portable"
+    elif problem == "omitted":
+        rows.pop()
+    elif problem == "wrong-type":
+        rows[-1]["features"] = "accel"
+    elif problem == "wrong-shape":
+        rows = [None]
+    features.write_text(json.dumps(rows))
+    manifest.write_text("\n".join(lines) + "\n")
+    metadata["source_manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    metadata["features_sha256"] = hashlib.sha256(features.read_bytes()).hexdigest()
+    if problem == "features-digest":
+        metadata["features_sha256"] = "0" * 64
+    if problem == "sources-digest":
+        metadata["source_manifest_sha256"] = "0" * 64
+    build.write_text(json.dumps(metadata))
+    calls = simulate(monkeypatch)
+    assert cold.main(args) == 1 and not calls and not (tmp_path / "out").exists()
+
+
+def test_source_change_during_measurement_voids_results(tmp_path, monkeypatch):
+    root = tmp_path / "checkout"
+    for name in cold.REQUIRED_SOURCES:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"test input")
+    monkeypatch.setattr(cold, "ROOT", root)
+    args = arguments(tmp_path)
+
+    def change(*_):
+        (root / "Cargo.lock").write_bytes(b"changed")
+
+    calls = simulate(monkeypatch, action=change)
+    assert cold.main(args) == 1 and len(calls) == 4
+    summary = json.loads((tmp_path / "out/summary.json").read_bytes())
+    assert not summary["digests_unchanged"] and not summary["correctness_pass"]
+    for name in ("features.json", "source.sha256"):
+        assert (tmp_path / "out" / name).read_bytes() == (tmp_path / name).read_bytes()

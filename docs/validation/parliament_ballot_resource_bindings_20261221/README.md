@@ -30,7 +30,14 @@ Only provenance fields changed in these two reports. Their qualification
 requests still refuse. The dates on engineering records do not assert an
 independent review date.
 
-## Current local observations
+## Local observations
+
+The [refreshed inventory](inventory/README.md) binds the subsequent
+lockfile and JSON schema edits. Its runner also checks reported Cargo
+features and local source hashes before and after measurement. Both sets
+of results remain available, including all misses.
+
+### Initial campaign
 
 The [receipt](cold.json) includes all 186 canonical timings in launch order,
 separate process intervals, both release build commands, digests of the six

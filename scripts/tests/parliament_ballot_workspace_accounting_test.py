@@ -106,3 +106,27 @@ def test_changed_mapping_or_routing_requires_new_review(tmp_path):
         with pytest.raises(ValueError, match="workspace source changed"):
             storage.report(tmp_path)
         shutil.copyfile(ROOT / name, path)
+
+
+@pytest.mark.parametrize("row", ["candidate", "comparator"])
+@pytest.mark.parametrize("accel", [False, True])
+def test_only_product_vector_varies_across_all_vote_rosters(row, accel):
+    """Compare every lifetime trace and both placement bounds for each rounded size."""
+    trace = storage.backend.backend_trace(row, "vote", 1000, accel)
+    products, = (event for event in trace
+                 if event["op"] == "alloc" and event["id"] == "backend.relation.products")
+    assert products["size"] == 40_000 and products["align"] == 8
+    prefix = (20 if row == "candidate" else 8) << 20
+    maximum = storage.placement(trace, prefix)["max_block_end_upper_bound"]
+    limit = storage.largest_sufficient_prefix(trace)
+    ends = {}
+    for seats in range(3, 1001):
+        actual = storage.backend.backend_trace(row, "vote", seats, accel)
+        products["size"] = 40 * seats
+        assert actual == trace
+        block = storage.block_bytes(40 * seats, 8)
+        if block not in ends:
+            ends[block] = storage.placement(actual, prefix)["max_block_end_upper_bound"]
+            assert storage.largest_sufficient_prefix(actual) == limit
+    assert list(ends) == [1 << bits for bits in range(7, 17)]
+    assert list(ends.values()) == [maximum - (1 << 16)] * 9 + [maximum]

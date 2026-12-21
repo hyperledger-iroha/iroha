@@ -83,6 +83,16 @@ def test_claim_services_use_base_codec_without_production_key_generation() -> No
     assert "iroha_crypto" not in manifest["dev-dependencies"]
 
 
+def test_adoption_tools_only_link_core_for_the_native_successor() -> None:
+    manifest = _guarded_document("iroha_adoption_import")
+    assert manifest["features"]["adoption-tools"] == []
+    for package in ("iroha_core", "iroha_core_privacy"):
+        dependency = manifest["dependencies"][package]
+        assert dependency["optional"] is True
+        assert dependency.get("default-features") is False
+        assert f"dep:{package}" in manifest["features"]["native-successor"]
+
+
 def _guarded_errors(package: str, document: dict) -> list[str]:
     return FEATURE_HYGIENE._check_expected_features(document, _manifest_path(package))
 

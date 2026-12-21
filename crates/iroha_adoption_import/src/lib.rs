@@ -67,11 +67,13 @@ use self::predecessor::{
     predecessor_i105, predecessor_id_bytes, predecessor_non_signing_key,
 };
 
+pub mod genesis_stakes;
 pub mod issued_assets;
 pub mod predecessor;
 pub mod retained_history;
 pub mod sora2_claim;
 pub mod taira_parliament;
+pub mod transition_consensus;
 pub mod xor_balances;
 pub mod xor_checkpoint;
 

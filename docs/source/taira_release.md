@@ -23,6 +23,11 @@ SSH-signed releases use `~/.ssh/id_ed25519.pub` by default for transfer.
 `python3 scripts/deploy_taira.py --plan-only` prints the local build scope
 without contacting hosts or validating the installation.
 
+The BPNG installation uses `taira-public-catalog8-validator-*` units with
+separate state and storage roots. These units indicate occupied validators
+even when the native directories are absent. First commissioning requires
+an owner-authorized transition to the native reset guards.
+
 - **Compatible release.** The controller discovers the four running validators,
   builds all nine executables and [checks replay](#updating-an-initialized-testnet)
   on private copies before stopping services. A compatible update retains the

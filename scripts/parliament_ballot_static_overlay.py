@@ -21,8 +21,8 @@ VALUE_BITS = 2112
 FRAMING = "scripts/parliament_ballot_write_framing.py"
 LOOKUP = "scripts/parliament_ballot_oracle_log_circuit.py"
 PINS = {
-    FRAMING: "41c9decf5228f11bf5f3306d29abe20bc7780ca7572f853549bc39ff6d11202c",
-    LOOKUP: "66976e0d6dffbb9b51a1dd484f092f6e7b7af0d5fb582aea63950219bf303c96",
+    FRAMING: "f5e5b10f31602563479f594652d253a592c323b50167b94e1aede7f9ead55137",
+    LOOKUP: "8283f94882d58c1cc3bc650f51ad039d7e2f76ee8c5e7ad0f1361c5ef016d89f",
 }
 
 

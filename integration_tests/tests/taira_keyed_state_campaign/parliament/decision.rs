@@ -220,22 +220,7 @@ fn create_certified(
         .ok_or_else(|| eyre!("no certified creator height"))?;
     bootstrap::governed::await_height_on_every_peer(&f.network, height)?;
     let cut = certified_cut(f, height)?;
-    let proof = f.network.peers()[0]
-        .client()
-        .client()
-        .get_sumeragi_finality_proof(cut.header().height(), cut.root_scope())?;
-    let block = iroha_data_model::block::decode_framed_signed_block(&proof.block_wire)?;
-    ensure!(
-        proof
-            .decode_checked(cut.root_scope().into())?
-            .matches_native_execution_decision(
-                &cut.header().hash(),
-                cut.core_hash().0,
-                cut.result().0,
-                cut.commitment()
-            ),
-        "creator block differs from certified decision"
-    );
+    let block = cut.block();
     let (index, tx) = block
         .external_entrypoints_cloned()
         .enumerate()
@@ -470,6 +455,22 @@ pub(super) fn certified_cut(fixture: &Fixture, height: u64) -> Result<VerifiedSu
     Ok(cut)
 }
 
+/// A transient refusal of proof capacity does not invalidate the certified decision.
+/// Reissue only the signed read, with a fresh nonce, within the capture attempt budget.
+fn row_read_backoff(error: &iroha::Error, round: u32) -> Option<Duration> {
+    let iroha::Error::Http {
+        operation: "ledger.state_rows.read",
+        status: 429,
+        retry_after,
+        ..
+    } = error
+    else {
+        return None;
+    };
+    let delay = Duration::from_millis(250 << round.min(4)).max(retry_after.unwrap_or_default());
+    (delay <= Duration::from_secs(10)).then_some(delay)
+}
+
 /// Torii proves rows only at its current execution tip. Acquire all four original batches
 /// before walking the signed history; a tip overtaken during acquisition gets a fresh cut.
 pub(super) fn current_rows(
@@ -481,7 +482,8 @@ pub(super) fn current_rows(
         peers.len() == 4,
         "expected four independently served batches"
     );
-    for _ in 0..8 {
+    const ROUNDS: u32 = 8;
+    'capture: for round in 0..ROUNDS {
         let height = tip(&fixture.network.client())?;
         bootstrap::governed::await_height_on_every_peer(&fixture.network, height)?;
         let mut rows = Vec::with_capacity(peers.len());
@@ -493,6 +495,13 @@ pub(super) fn current_rows(
             {
                 Ok(batch) => rows.push(batch),
                 Err(error) => {
+                    if round + 1 < ROUNDS
+                        && let Some(delay) = row_read_backoff(&error, round)
+                    {
+                        // Discard partial batches in case publication moved the tip.
+                        std::thread::sleep(delay);
+                        continue 'capture;
+                    }
                     if tip(&client)? == height {
                         return Err(error).wrap_err_with(|| {
                             format!("cannot serve certified rows at height {height}")
@@ -509,6 +518,30 @@ pub(super) fn current_rows(
     Err(eyre!(
         "failed to capture four original keyed batches at one current tip"
     ))
+}
+
+#[test]
+fn row_backoff_respects_proof_capacity_and_never_retries_an_authority_error() {
+    let error = |operation, status, retry_after| iroha::Error::Http {
+        operation,
+        status,
+        retry_after,
+        body: vec![],
+    };
+    let op = "ledger.state_rows.read";
+    let busy = error(op, 429, None);
+    assert_eq!(row_read_backoff(&busy, 0), Some(Duration::from_millis(250)));
+    assert_eq!(row_read_backoff(&busy, 6), Some(Duration::from_secs(4)));
+    let hint = Some(Duration::from_secs(6));
+    assert_eq!(row_read_backoff(&error(op, 429, hint), 1), hint);
+    for err in [
+        error(op, 429, Some(Duration::from_secs(11))),
+        error(op, 403, None),
+        error(op, 500, None),
+        error("different.operation", 429, None),
+    ] {
+        assert_eq!(row_read_backoff(&err, 0), None);
+    }
 }
 
 /// Cross-check the witness schema built from public descriptors against Core's selected storage owners.

@@ -512,13 +512,32 @@ fn not_retained(floor: u64) -> crate::Error {
 /// Where the ledger's KAGEMUSHA records are read from: the committed World, or a test table.
 trait LedgerRecords {
     fn record(&self, key: &KagemushaWalletLedgerKeyV1) -> Option<&[u8]>;
+    fn issuance(&self, key: &KagemushaWalletLedgerKeyV1) -> Result<Option<Issuance>, crate::Error>
+    where
+        Self: Sized,
+    {
+        read_record(self, key)
+    }
 }
 
-struct WorldLedger<'world, W: ?Sized>(&'world W);
+struct WorldLedger<'view, 'state>(&'view iroha_core::state::StateView<'state>);
 
-impl<W: WorldReadOnly + ?Sized> LedgerRecords for WorldLedger<'_, W> {
+impl LedgerRecords for WorldLedger<'_, '_> {
     fn record(&self, key: &KagemushaWalletLedgerKeyV1) -> Option<&[u8]> {
-        self.0.kagemusha_wallet_ledger().get(key).map(Vec::as_slice)
+        self.0
+            .world()
+            .kagemusha_wallet_ledger()
+            .get(key)
+            .map(Vec::as_slice)
+    }
+    fn issuance(&self, key: &KagemushaWalletLedgerKeyV1) -> Result<Option<Issuance>, crate::Error> {
+        iroha_core::kagemusha_wallet_v1::committed_issuance(
+            self.0,
+            key,
+            usize::try_from(transaction_history_byte_limit(BLOCK_ORIGINAL_WORK))
+                .map_err(|_| record_error("issuance read limit overflow"))?,
+        )
+        .map_err(|error| record_error(format!("invalid issuance: {error}")))
     }
 }
 
@@ -785,7 +804,7 @@ fn offline_instruction_movements(
             if !credited.insert(key) {
                 return Ok(());
             }
-            let Some(issuance) = read_record::<Issuance>(ledger, &key)? else {
+            let Some(issuance) = ledger.issuance(&key)? else {
                 return Ok(());
             };
             // Only the original execution issues; a later reuse of the request id fails.
@@ -999,7 +1018,7 @@ fn fold_block(
                     &transaction,
                     block_height,
                     world,
-                    &WorldLedger(world),
+                    &WorldLedger(&view),
                     network,
                     &mut budget,
                 ) {

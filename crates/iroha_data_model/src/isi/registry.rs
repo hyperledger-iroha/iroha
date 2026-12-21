@@ -3,6 +3,8 @@ mod wire_ids;
 
 #[cfg(test)]
 mod native_capture;
+#[cfg(test)]
+mod payload_shape;
 use crate::{
     isi::{
         InstructionRegistry, account_recovery, alias_setup, asset_alias, asset_transfer_control,
@@ -87,79 +89,19 @@ pub(super) fn payload_layout<T: iroha_schema::IntoSchema>() -> String {
 
 #[cfg(test)]
 fn schema_layout(schema: &iroha_schema::MetaMap) -> String {
-    use iroha_schema::{FloatMode, IntMode, Metadata};
     use sha2::{Digest, Sha256};
-    let ids: std::collections::BTreeMap<core::any::TypeId, &str> = schema
-        .iter()
-        .map(|(rust_type_id, entry)| (*rust_type_id, entry.type_id.as_str()))
-        .collect();
-    let id = |rust_type_id: &core::any::TypeId| {
-        *ids.get(rust_type_id)
-            .expect("a schema references only types of its own map")
-    };
-    let list = |items: Vec<String>| items.join(",");
+
     // `String` and `Box<str>` share a stable identifier; identical lines collapse.
     let entries: std::collections::BTreeSet<String> = schema
         .iter()
         .map(|(_, entry)| {
-            let shape = match &entry.metadata {
-                Metadata::Struct(fields) => format!(
-                    "struct{{{}}}",
-                    list(
-                        fields
-                            .declarations
-                            .iter()
-                            .map(|field| format!("{}:{}", field.name, id(&field.ty)))
-                            .collect()
-                    )
-                ),
-                Metadata::Tuple(fields) => format!(
-                    "tuple({})",
-                    list(fields.types.iter().map(|ty| id(ty).to_owned()).collect())
-                ),
-                Metadata::Enum(variants) => format!(
-                    "enum{{{}}}",
-                    list(
-                        variants
-                            .variants
-                            .iter()
-                            .map(|variant| match &variant.ty {
-                                Some(ty) => {
-                                    format!("{}#{}({})", variant.tag, variant.discriminant, id(ty))
-                                }
-                                None => format!("{}#{}", variant.tag, variant.discriminant),
-                            })
-                            .collect()
-                    )
-                ),
-                Metadata::Int(IntMode::FixedWidth) => "int".to_owned(),
-                Metadata::Int(IntMode::Compact) => "compact-int".to_owned(),
-                Metadata::Float(FloatMode::Binary32) => "binary32".to_owned(),
-                Metadata::Float(FloatMode::Binary64) => "binary64".to_owned(),
-                Metadata::String => "string".to_owned(),
-                Metadata::Bool => "bool".to_owned(),
-                Metadata::FixedPoint(fixed) => {
-                    format!("fixed({};{})", id(&fixed.base), fixed.decimal_places)
-                }
-                Metadata::Array(array) => format!("array[{};{}]", id(&array.ty), array.len),
-                Metadata::Vec(vector) => format!("vec<{}>", id(&vector.ty)),
-                Metadata::Map(map) => format!("map<{},{}>", id(&map.key), id(&map.value)),
-                Metadata::Option(ty) => format!("option<{}>", id(ty)),
-                Metadata::Result(result) => {
-                    format!("result<{},{}>", id(&result.ok), id(&result.err))
-                }
-                Metadata::Bitmap(bitmap) => format!(
-                    "bitmap<{}>{{{}}}",
-                    id(&bitmap.repr),
-                    list(
-                        bitmap
-                            .masks
-                            .iter()
-                            .map(|mask| format!("{}={}", mask.name, mask.mask))
-                            .collect()
-                    )
-                ),
-            };
+            let shape = payload_shape::render(&entry.metadata, ",", |ty| {
+                schema
+                    .get_entry(ty)
+                    .expect("a schema references only types of its own map")
+                    .type_id
+                    .as_str()
+            });
             format!("{}\t{}\t{shape}\n", entry.type_id, entry.type_name)
         })
         .collect();

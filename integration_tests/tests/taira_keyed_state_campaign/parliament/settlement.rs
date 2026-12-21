@@ -454,6 +454,7 @@ fn replay_stopped_copies(f: &Fixture) -> Result<CertifiedCut> {
             .arg("--check-replay")
             .env_remove("KURA_STORE_DIR")
             .env_remove("SNAPSHOT_STORE_DIR")
+            .env_remove("SNAPSHOT_MODE")
             .env("IROHA_SKIP_BIND_CHECKS", "1")
             .current_dir(dir)
             .output()?;

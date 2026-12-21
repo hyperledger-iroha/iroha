@@ -14,13 +14,13 @@ from pathlib import Path
 import types
 
 CIRCUIT = "scripts/parliament_ballot_oracle_log_circuit.py"
-ACCOUNTING = "docs/validation/parliament_ballot_resource_bindings_20261221/ideal_sampler_accounting/report.json"
-RECEIPT = "docs/validation/parliament_ballot_resource_bindings_20261221/oracle_log_circuit/receipt.json"
+ACCOUNTING = "docs/validation/parliament_ballot_resource_bindings_20261221/inventory/ideal_sampler_accounting/report.json"
+RECEIPT = "docs/validation/parliament_ballot_resource_bindings_20261221/inventory/oracle_log_circuit/receipt.json"
 PINS = {
-    CIRCUIT: "66976e0d6dffbb9b51a1dd484f092f6e7b7af0d5fb582aea63950219bf303c96",
-    ACCOUNTING: "f63e3c4f2f9c01fbdb1137f156a898a12f0335eaf8fa0df168330a3547386017",
-    RECEIPT: "244cd6b751945b97e9dd68d315027e0401ac3dbf1de4ac433bbfb5165f9aaaa9",
-    "docs/validation/parliament_ballot_resource_bindings_20261221/oracle_log_circuit/report.json": "1a18b42d83ba67ee2e3a0c8dcf69fe14a9b666cecd29a7f5e14f184d41d40435",
+    CIRCUIT: "8283f94882d58c1cc3bc650f51ad039d7e2f76ee8c5e7ad0f1361c5ef016d89f",
+    ACCOUNTING: "70cbd77338b4a60b3ed47e4b634592b20673045ea37109b76cfdd2019f95f2d8",
+    RECEIPT: "d176534cf55f38f7be6f23fbb03f2f30486b77ccb45bcc7b8271708b24c0e351",
+    "docs/validation/parliament_ballot_resource_bindings_20261221/inventory/oracle_log_circuit/report.json": "32a51e3a1fe105274268ad4d5917d41f5d468c77a5f34c50d47726f67cb586f5",
     "specs/parliament_ballot_b6_oracle_log_circuit.md": "de33b603bfc281238b348f082a2316a645f1d236894e7837ee95078ddbc1d673",
 }
 PREFIX = b"PARL/FAEST/v1"

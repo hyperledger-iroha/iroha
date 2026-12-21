@@ -29,7 +29,7 @@ RUST_REVISION = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 # See docs/validation/parliament_ballot_resource_bindings_20261221. The field
 # multiplier still takes one carry-less product per ordered pair of limbs.
 # clmul64_calls_upper_bound counts those logical products on both paths.
-REVIEWED_RUST_SOURCE_SHA256 = "7e939dcc27f7adceeba67c5faef9d9115b4c350f64aba7ac16d458d4623937d2"
+REVIEWED_RUST_SOURCE_SHA256 = "9f996f4ad929bf165ebda71498183664ebe7da32476e1fe9deff8fec7deb6e06"
 PROVIDER_LAYOUT_RECEIPT = Path(
     "docs/validation/parliament_ballot_resource_accounting_20261104/provider-layout.json"
 )

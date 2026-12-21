@@ -39,7 +39,7 @@ SOURCES = (
     )),
 )
 # Review the corresponding field layout and admission rule before updating.
-REVIEWED_SOURCE_SHA256 = "7d30f467b9089e9f0d1eee095fae80f19bb7c3a7a4723ac8bc142abf88897d66"
+REVIEWED_SOURCE_SHA256 = "fe8cb4f386c8459802ffc37738f4eff2784afbce20d5453d34505bff4093b574"
 HEADER = 40
 COUNT = 8
 ENUM = 4

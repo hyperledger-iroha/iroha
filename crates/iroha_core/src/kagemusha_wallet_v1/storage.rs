@@ -365,10 +365,34 @@ pub fn validate_snapshot<'a>(
         seen: Vec::new(),
     };
     let mut reconstruction = super::redemption::Reconstruction::default();
+    let mut adopted_origin = None;
     for (row_key, bytes) in rows {
-        validate_row(row_key, bytes)?;
+        let (kind, scheme, asset, entry) = row_key.components();
+        if kind == super::adopted::KIND {
+            // A companion is never a valid standalone instruction row.
+            // The earlier issuance must have consumed these exact bytes.
+            if lookup(&issuance_key(scheme, asset, entry)).is_none()
+                || lookup(row_key) != Some(bytes.as_slice())
+            {
+                return Err(Error::Binding);
+            }
+            continue;
+        }
+        if kind == ISSUANCE
+            && let Some(proof) = lookup(&super::adopted::key(row_key))
+        {
+            let row: Issuance = decode(bytes, bytes.len())?;
+            let origin = super::adopted::validate_pair(row_key, &row, proof, &lookup)?;
+            if adopted_origin
+                .replace(origin)
+                .is_some_and(|previous| previous != origin)
+            {
+                return Err(Error::Binding);
+            }
+        } else {
+            validate_row(row_key, bytes)?;
+        }
         reconstruction.record(row_key, bytes, &lookup)?;
-        let (kind, scheme, asset, _) = row_key.components();
         match kind {
             super::artifacts::KIND => {
                 let value: super::artifacts::VerifierInstallation =

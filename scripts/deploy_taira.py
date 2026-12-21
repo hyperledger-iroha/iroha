@@ -324,6 +324,9 @@ def deploy(args):
     inputs = (network, list(range(profile["base_port"], profile["base_port"] + 4)),
               update.sha(retry.public_record(HERE / "taira_validator_unit.py")))
     observed = remote(transport, attempt, "inspection", "inspect_host", *inputs, commit)
+    need(observed["action"] != "catalog8-occupied",
+         "The BPNG catalog8 validators occupy Taira. An owner-authorized transition to "
+         "the native reset guards is required before replacing this installation.")
     fresh = observed["action"] == "initialize"
     if fresh:
         need(not os.path.lexists(anchor), "this controller already has a Taira ledger. Refusing fresh genesis")

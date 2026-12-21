@@ -151,6 +151,13 @@ class Controller(unittest.TestCase):
                 deploy.routes(dict(self.profile, edge_user=edge))
         self.remote.assert_not_called()
 
+    def test_catalog8_requires_owner_transition(self):
+        self.remote.return_value = {"action": "catalog8-occupied"}
+        with self.assertRaisesRegex(RuntimeError, "BPNG catalog8"):
+            deploy.deploy(self.args)
+        self.build.assert_not_called()
+        self.local.assert_not_called()
+
     def test_discovered_installation_builds_observes_updates_and_pins_network(self):
         phases = []
         def child(script, arguments, attempt, phase):
@@ -435,9 +442,21 @@ class Host(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "no native positive-height"):
                 self.inspect(REV)
 
+    def test_catalog8_cannot_be_confused_with_an_empty_host(self):
+        unit = host.UNITS / "taira-public-catalog8-validator-3.service"
+        unit.touch()
+        self.assertEqual(self.inspect(), {"action": "catalog8-occupied"})
+        self.locks.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "occupies Taira"):
+            host.vacant()
+        unit.unlink()
+        self.command.return_value = b"loaded\n"
+        with self.assertRaisesRegex(RuntimeError, "catalog8"):
+            self.inspect()
+
     def test_only_positive_vacancy_allows_fresh(self):
         self.assertEqual(self.inspect(), {"action": "initialize"})
-        self.assertEqual(self.command.call_count, 4)
+        self.assertEqual(self.command.call_count, 8)
         self.command.return_value = b"loaded\n"
         with self.assertRaisesRegex(RuntimeError, "systemd"):
             self.inspect()
@@ -582,7 +601,7 @@ class Host(unittest.TestCase):
         manifest = output / "source-manifest.json"
         public = dict(completed=True, commit=REV, network_id=NETWORK, qualification_scope="full_inrou")
         genesis = dict(network_id=NETWORK)
-        self.command.side_effect = [REV.encode() + b"\n", b""]
+        self.command.side_effect = [REV.encode() + b"\n", b""] + [b"not-found\n"] * 8
         with patch.object(host.guest, "require_ovh_host"), patch.object(sys, "path", sys.path.copy()), \
              contextlib.chdir(self.root), patch.object(reset, "check_vacant") as check, \
              patch.object(host.subprocess, "run") as run, \

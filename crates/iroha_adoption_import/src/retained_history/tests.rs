@@ -133,6 +133,54 @@ fn inventory(proofs: &[SumeragiFinalityProof; 3]) -> Inventory {
 }
 
 #[test]
+fn retained_transaction_store_preserves_every_original_and_refuses_substitution() {
+    use super::producer::{OriginalBuilder, ReplayOwnersV1};
+    let proofs = edges();
+    let data = inventory(&proofs);
+    let source =
+        RetainedHistory::from_target(data.through, data.external_index, data.receipts).unwrap();
+    let mut builder = OriginalBuilder::default();
+    for p in &proofs {
+        builder.push(&source, p).unwrap();
+    }
+    let mut store = builder.finish(&source).unwrap();
+    assert_eq!(store.readback(&source).unwrap(), source);
+    let original = store.membership.clone();
+    let mut membership: ReplayOwnersV1 = norito::decode_canonical_with_limits(
+        &original,
+        norito::canonical_decode_limits(original.len()),
+    )
+    .unwrap();
+    membership.height -= 1;
+    store.membership = norito::encode_canonical(&membership).unwrap();
+    assert!(store.readback(&source).is_err());
+    store.membership = original;
+    let last = store.pages.pop().unwrap();
+    assert!(store.readback(&source).is_err());
+    store.pages.push(last.clone());
+    store.pages.push(last.clone());
+    assert!(store.readback(&source).is_err());
+    store.pages.pop();
+    let mut altered = last;
+    *altered.last_mut().unwrap() ^= 1;
+    *store.pages.last_mut().unwrap() = altered;
+    assert!(store.readback(&source).is_err());
+    let mut partial = OriginalBuilder::default();
+    partial.push(&source, &proofs[0]).unwrap();
+    assert!(partial.push(&source, &proofs[2]).is_err());
+    assert!(partial.push(&source, &proofs[1]).is_err());
+    assert!(partial.finish(&source).is_err());
+}
+
+#[test]
+fn owner_split_includes_rejected_intents_and_excludes_anonymous_ballots() {
+    let source = RetainedHistory::read(sample().as_bytes(), 2).unwrap();
+    let owners = producer::ReplayOwnersV1::from_inventory(&source);
+    assert_eq!(owners.blocks, BTreeMap::from([([1; 32], 1)]));
+    assert_eq!(owners.latest_block, vec![[3; 32]]);
+}
+
+#[test]
 fn authentic_archive_reconstructs_original_genesis_and_certified_receipt_roots() {
     let proofs = edges();
     let image = inventory(&proofs);
@@ -154,7 +202,16 @@ fn authentic_archive_reconstructs_original_genesis_and_certified_receipt_roots()
     audit.advance(&proofs[1]).unwrap();
     let prefix = audit.history().clone();
     audit.advance(&proofs[2]).unwrap();
-    let anchor = audit.finish().unwrap();
+    let (previous, anchor, consensus) = audit.finish_with_archive_parent().unwrap();
+    assert_eq!(previous.height(), 2);
+    assert_eq!(
+        anchor.header().prev_block_hash(),
+        Some(previous.block_hash())
+    );
+    assert_eq!(anchor.core_header().parent_hash.0, previous.core_hash());
+    assert_eq!(anchor.core_header().parent_result.0, previous.result());
+    assert_eq!(consensus.schedule().tip(), Some(anchor.height()));
+    assert_eq!(consensus.next().unwrap().height, 4);
     assert_eq!(prefix.tip().0, 2);
     assert_eq!(anchor.height(), 3);
     assert_eq!(anchor.block_hash(), proofs[2].block_header.hash());

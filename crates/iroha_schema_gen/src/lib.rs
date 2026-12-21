@@ -392,35 +392,42 @@ mod tests {
     // Stored metadata edges determine schema closure. Nominal type parameters
     // can be phantom (HashOf<T>) or fully represented by leaf metadata (Compact<T>).
     fn find_missing_schema_references(schemas: &MetaMap) -> BTreeMap<&str, Vec<core::any::TypeId>> {
-        let registered: HashSet<_> = schemas.iter().map(|(id, _)| *id).collect();
         let mut missing = BTreeMap::new();
         // Iterating registered nodes once also handles cycles without recursion.
         for (_, entry) in schemas.iter() {
-            let references: Vec<_> = match &entry.metadata {
-                Metadata::Struct(fields) => {
-                    fields.declarations.iter().map(|field| field.ty).collect()
+            let mut absent = Vec::new();
+            let mut check = |id| {
+                if schemas.get_entry(id).is_none() {
+                    absent.push(id);
                 }
-                Metadata::Tuple(fields) => fields.types.clone(),
+            };
+            match &entry.metadata {
+                Metadata::Struct(fields) => {
+                    for field in &fields.declarations {
+                        check(field.ty);
+                    }
+                }
+                Metadata::Tuple(fields) => fields.types.iter().copied().for_each(check),
                 Metadata::Enum(variants) => variants
                     .variants
                     .iter()
-                    .filter_map(|variant| variant.ty)
-                    .collect(),
-                Metadata::FixedPoint(fixed) => vec![fixed.base],
-                Metadata::Array(array) => vec![array.ty],
-                Metadata::Vec(vector) => vec![vector.ty],
-                Metadata::Map(map) => vec![map.key, map.value],
-                Metadata::Option(inner) => vec![*inner],
-                Metadata::Result(result) => vec![result.ok, result.err],
-                Metadata::Bitmap(bitmap) => vec![bitmap.repr],
-                Metadata::Int(_) | Metadata::Float(_) | Metadata::String | Metadata::Bool => {
-                    Vec::new()
+                    .filter_map(|v| v.ty)
+                    .for_each(check),
+                Metadata::FixedPoint(fixed) => check(fixed.base),
+                Metadata::Array(array) => check(array.ty),
+                Metadata::Vec(vector) => check(vector.ty),
+                Metadata::Map(map) => {
+                    check(map.key);
+                    check(map.value);
                 }
-            };
-            let absent: Vec<_> = references
-                .into_iter()
-                .filter(|id| !registered.contains(id))
-                .collect();
+                Metadata::Option(inner) => check(*inner),
+                Metadata::Result(result) => {
+                    check(result.ok);
+                    check(result.err);
+                }
+                Metadata::Bitmap(bitmap) => check(bitmap.repr),
+                Metadata::Int(_) | Metadata::Float(_) | Metadata::String | Metadata::Bool => {}
+            }
             if !absent.is_empty() {
                 missing.insert(entry.type_id.as_str(), absent);
             }
@@ -481,16 +488,12 @@ mod tests {
     fn no_extra_or_missing_schemas() {
         // NOTE: Skipping Box<str> until schema generation supports unsized string boxes.
         let exceptions: [core::any::TypeId; 1] = [core::any::TypeId::of::<Box<str>>()];
-        let schemas_types = super::build_schemas()
+        let schemas = super::build_schemas();
+        let missing_types: BTreeSet<_> = generate_test_map()
             .into_iter()
-            .collect::<HashMap<_, _>>();
-        let map_types = generate_test_map();
-        let mut missing_types = HashSet::new();
-        for (type_id, type_name) in &map_types {
-            if !schemas_types.contains_key(type_id) && !exceptions.contains(type_id) {
-                missing_types.insert(type_name);
-            }
-        }
+            .filter(|(id, _)| schemas.get_entry(*id).is_none() && !exceptions.contains(id))
+            .map(|(_, name)| name)
+            .collect();
         assert!(
             missing_types.is_empty(),
             "Missing types: {missing_types:#?}",

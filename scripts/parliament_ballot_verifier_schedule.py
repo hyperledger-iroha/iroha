@@ -40,7 +40,7 @@ SHARED = {
     "sponge_permutations", "parse_rust_array", "matrix_weight", "table_inventory",
     "relation_operations", "backend_schedule", "proof_layout",
 }
-REVIEWED = "3b95a70181ffa6f15251203e5e20cb22dc8459b95cef470bdf7db4c8721dda2d"
+REVIEWED = "133317d82774a2575cdd827f11206a2ecd7fded9802195d0d0baf524a50a8d5c"
 
 
 def _module(relative: str):

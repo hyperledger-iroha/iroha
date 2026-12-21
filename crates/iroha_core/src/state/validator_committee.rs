@@ -370,7 +370,7 @@ pub fn validate_persisted_progress(world: &impl WorldReadOnly) -> Result<(), Str
 }
 
 /// Match the currently effective authorization to the exact persisted signing session.
-fn validate_current_beacon(
+pub(super) fn validate_current_beacon(
     world: &impl WorldReadOnly,
     authority: &ValidatorGenerationV1,
     authorization: &ValidatorEpochAuthorizationV1,

@@ -21,6 +21,15 @@ import sys
 import check_parliament_ballot_canonical_resources as probe
 
 
+ROOT = Path(__file__).resolve().parents[1]
+FEATURE_TARGETS = ("canonical_resource_probe", "iroha_parliament_ballot_proof", "iroha_zkp_vole")
+REQUIRED_SOURCES = {
+    "Cargo.lock", "Cargo.toml",
+    "crates/iroha_parliament_ballot/examples/canonical_resource_probe.rs",
+    "crates/iroha_parliament_ballot/examples/canonical_resource_probe/workspace.rs",
+    *(f"crates/{name}/{path}" for name in ("iroha_parliament_ballot", *FEATURE_TARGETS[1:])
+      for path in ("Cargo.toml", "src/lib.rs")),
+}
 LIMIT_NS = 250_000_000
 REQUIRED = ("s3-valid", "s500-valid", "s1000-valid", "s1000-late-invalid")
 FULL = REQUIRED + ("s3-late-invalid", "s500-late-invalid")
@@ -72,6 +81,10 @@ def load_fixtures(paths: list[Path], originals: dict[Path, str]) -> dict:
         probe.validate_fixture(manifest, envelope, context)
         seats, variant = manifest["seats"], manifest["variant"]
         name = f"s{seats}-{variant}"
+        role, target = ("confirmation-jury", 1000) if seats == 1000 else ("policy-jury", 500)
+        if (manifest.get("body_role") != role or type(manifest.get("target_seats")) is not int
+                or manifest["target_seats"] != target):
+            raise ValueError(f"{name} does not match the generator jury and target")
         if (manifest.get("maximum_context") is not (seats == 1000)
                 or len(context) != CONTEXT_BYTES[seats] or len(envelope) != 233_455):
             raise ValueError(f"{name} requires the exact public wire size and maximum-context marker")
@@ -115,6 +128,38 @@ def unchanged(expected: dict[Path, str]) -> bool:
         return False
 
 
+def build_inputs(record: Path, build: dict, originals: dict[Path, str]) -> dict[str, bytes]:
+    """Check reported Cargo feature selection and every listed local input before launch."""
+    files = {}
+    for name, key in (("features.json", "features_sha256"), ("source.sha256", "source_manifest_sha256")):
+        path = record.with_name(name)
+        data = path.read_bytes()
+        if probe.digest(data) != build.get(key):
+            raise ValueError(f"build record does not bind {name}")
+        files[name] = data
+        originals[path] = build[key]
+    artifacts = probe.strict_json(files["features.json"].decode())
+    if not isinstance(artifacts, list) or not all(isinstance(item, dict) for item in artifacts):
+        raise ValueError("expected Cargo compiler artifact records")
+    for target in FEATURE_TARGETS:
+        flags = [item.get("features") for item in artifacts if item.get("target") == target]
+        if not flags or any(not isinstance(row, list) or not all(isinstance(f, str) for f in row)
+                            or ("accel" in row) != (build["mode"] == "accel") for row in flags):
+            raise ValueError(f"missing or contradictory Cargo feature evidence for {target}")
+    sources = {}
+    for line in files["source.sha256"].decode().splitlines():
+        digest, separator, relative = line.partition("  ")
+        path = ROOT / relative
+        if (not separator or not relative or Path(relative).is_absolute() or ".." in Path(relative).parts
+                or Path(relative).as_posix() != relative or path in sources or path.resolve() != path):
+            raise ValueError("invalid or duplicate local source path")
+        sources[path] = digest
+    if not all(ROOT / name in sources for name in REQUIRED_SOURCES) or not unchanged(sources):
+        raise ValueError("missing or changed build inputs")
+    originals.update(sources)
+    return files
+
+
 def campaign(args: argparse.Namespace) -> dict:
     """Retain every invocation and include the first launch in the decision."""
     record = args.build_record.read_bytes()
@@ -125,6 +170,7 @@ def campaign(args: argparse.Namespace) -> dict:
             or build.get("profile") != "release" or build.get("qualification") is not False):
         raise ValueError("build record and unqualified release worker must agree")
     originals = {args.worker: build["worker_sha256"], args.build_record: probe.digest(record)}
+    inputs = build_inputs(args.build_record, build, originals)
     fixtures = load_fixtures(args.fixture, originals)
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
     root = args.output.resolve()
@@ -133,6 +179,9 @@ def campaign(args: argparse.Namespace) -> dict:
     worker.chmod(0o500)
     (root / "build-record.json").write_bytes(record)
     retained = {worker: build["worker_sha256"], root / "build-record.json": probe.digest(record)}
+    for name, content in inputs.items():
+        (root / name).write_bytes(content)
+        retained[root / name] = probe.digest(content)
     for script in (Path(__file__), Path(probe.__file__), Path(probe.supervisor.__file__)):
         content = script.read_bytes()
         copy = root / script.name
@@ -190,6 +239,7 @@ def campaign(args: argparse.Namespace) -> dict:
         "verification_limit_exclusive_ns": LIMIT_NS, "timing_gate_applies": accelerated,
         "worker_sha256": build["worker_sha256"], "build_mode_label": build["mode"],
         "build_record_sha256": probe.digest(record), "digests_unchanged": stable,
+        "source_manifest_sha256": build["source_manifest_sha256"], "features_sha256": build["features_sha256"],
         "fixture_sha256": {name: item[2] for name, item in fixtures.items()},
         "samples_per_fixture": args.samples, "full_six_case_coverage": correct and tuple(fixtures) == FULL,
         "host": {"os": platform.system(), "release": platform.release(), "machine": platform.machine()},

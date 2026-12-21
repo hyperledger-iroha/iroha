@@ -1,9 +1,9 @@
-//! Private metadata borrowed only from native receipts or sealed portable ancestry.
+//! Private metadata borrowed from authenticated native, portable or Taira ancestry.
 
 use super::*;
 use iroha_data_model::sumeragi_finality::PortableCertifiedBlockV1;
 
-/// This private trait has exactly two authenticated owners and grants no body custody.
+/// Only authenticated ancestry can lend this metadata. It grants no body custody.
 pub(super) trait ParentServiceBlock {
     fn height(&self) -> u64;
     fn block_hash(&self) -> HashOf<IrohaHeader>;

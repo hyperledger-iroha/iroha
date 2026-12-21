@@ -4098,9 +4098,8 @@ pub use execution_read::{
 };
 #[cfg(any(test, feature = "iroha-core-tests", feature = "bench"))]
 pub(crate) use state_certificate::admit_parent_service_fixture;
-pub(crate) use state_certificate::{
-    ParentServiceError, ParentServicePreparation, VerifiedParentService,
-};
+pub use state_certificate::{ArchivedTairaParent, ParentServiceError};
+pub(crate) use state_certificate::{ParentServicePreparation, VerifiedParentService};
 
 #[cfg(test)]
 pub(crate) use state_certificate::{

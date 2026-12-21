@@ -214,17 +214,24 @@ maximum of those ends and a fixed bound on all live frontend allocations.
 A request rounded to B bytes has a free aligned block by offset
 `ceil(H/B)*B` if that block fits. Eager coalescing and leftmost placement
 bound its end by `ceil(H/B)*B+B`. Releasing an owner removes its bound.
-A provider loop can reuse one allocation only after the full allocator state
-is restored. The [workspace model](../scripts/parliament_ballot_workspace_accounting.py)
+A provider loop can reuse one allocation when each iteration restores the
+free-block topology and live owners. Peak and allocation counters remain
+cumulative. The [workspace model](../scripts/parliament_ballot_workspace_accounting.py)
 checks these conditions for the normal backend. The candidate vote needs
 at most 31,768,576 bytes of heap address space under the 20 MiB retained
 prefix premise, including alignment and holes. The end recurrence is monotone
 in the retained prefix. Searching in 64-byte increments gives a largest
 sufficient prefix of 22,001,664 bytes for the candidate and 12,449,792 bytes
 for the comparator. One additional block exhausts this proof in either case.
-The worker records the actual
-greatest occupied end over the entire call. A finite observed prefix cannot
-establish the premise for all typed inputs or native runtime paths.
+The roster regression checks all 998 vote sizes. Only the product vector
+changes size. Its ten rounded block sizes yield the same sufficient prefix
+for each row. The 65,536-byte block first appears at 820 seats and raises
+the maximum end bound by 65,536 bytes at the stated retained prefixes.
+
+The worker records the greatest routed buddy-block end over the charged
+interval. That includes backend allocations. A larger observed end alone
+cannot identify frontend use, and finite observations cannot establish the
+premise for all typed inputs or native runtime paths.
 
 The [cold runner](../scripts/check_parliament_ballot_cold.py) preserves first
 launches and reports both verification and supervised elapsed times. A fresh
