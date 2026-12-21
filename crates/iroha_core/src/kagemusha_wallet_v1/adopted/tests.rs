@@ -1,6 +1,94 @@
 use super::*;
 use iroha_crypto::{Algorithm, PublicKey};
 
+fn boundary() -> TairaEncodingBoundaryV1 {
+    let block = |value| HashOf::from_untyped_unchecked(Hash::new([value]));
+    TairaEncodingBoundaryV1 {
+        network: NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed(
+            TAIRA_NETWORK_ID_V1,
+        ))),
+        foundation_height: 2,
+        foundation_block: block(2),
+        last_archived: 3,
+        archived_block: block(3),
+        archived_result: [3; 32],
+        current_block: block(4),
+        current_result: [4; 32],
+    }
+}
+
+#[test]
+fn adopted_reads_require_the_original_global_chain() {
+    let pins = boundary();
+    let genesis = HashOf::from_untyped_unchecked(Hash::prehashed(TAIRA_NETWORK_ID_V1));
+    let second = HashOf::from_untyped_unchecked(Hash::new(b"second"));
+    let hashes = [
+        genesis,
+        pins.foundation_block,
+        pins.archived_block,
+        pins.current_block,
+        second,
+    ];
+    let check = |network, chain: &str, scope| {
+        require_published_cut(network, chain, scope, &hashes, &pins, second)
+    };
+    let global = Some(SumeragiRootScope::Global);
+    check(pins.network, TAIRA_CHAIN_ID_V1, global).unwrap();
+    let other = NetworkId::from_genesis_hash(pins.current_block);
+    assert!(check(other, TAIRA_CHAIN_ID_V1, global).is_err());
+    assert!(check(pins.network, "another-chain", global).is_err());
+    assert!(check(pins.network, TAIRA_CHAIN_ID_V1, None).is_err());
+    let private = SumeragiRootScope::Dataspace {
+        parent_network_id: pins.network,
+        dataspace_id: iroha_model_base::topology::DataSpaceId::new(7),
+    };
+    assert!(check(pins.network, TAIRA_CHAIN_ID_V1, Some(private)).is_err());
+}
+
+#[test]
+fn only_the_first_current_cut_may_leave_the_verified_successor_outside_the_view() {
+    let pins = boundary();
+    let genesis = HashOf::from_untyped_unchecked(Hash::prehashed(TAIRA_NETWORK_ID_V1));
+    let second = HashOf::from_untyped_unchecked(Hash::new(b"second"));
+    let check = |hashes: &dyn BlockHashRead| {
+        require_published_cut(
+            pins.network,
+            TAIRA_CHAIN_ID_V1,
+            Some(SumeragiRootScope::Global),
+            hashes,
+            &pins,
+            second,
+        )
+    };
+    let mut hashes = vec![genesis, pins.foundation_block, pins.archived_block];
+    assert!(check(&hashes).is_err());
+    hashes.push(pins.current_block);
+    check(&hashes).unwrap();
+    hashes.push(second);
+    check(&hashes).unwrap();
+    hashes.push(HashOf::from_untyped_unchecked(Hash::new(b"third")));
+    check(&hashes).unwrap();
+    for index in [2, 3, 4] {
+        let mut changed = hashes.clone();
+        changed[index] = genesis;
+        assert!(check(&changed).is_err());
+    }
+    // A missing interior slot must not get the first-snapshot exception.
+    struct MissingSecond(Vec<HashOf<BlockHeader>>);
+    impl BlockHashRead for MissingSecond {
+        fn hash_count(&self) -> usize {
+            self.0.len()
+        }
+        fn hash_at(&self, index: usize) -> Option<&HashOf<BlockHeader>> {
+            self.0.get(index).filter(|_| index != 4)
+        }
+        fn hash_range(&self, start: usize, end: usize) -> crate::state::BlockHashIter<'_> {
+            self.0.hash_range(start, end)
+        }
+    }
+    assert!(check(&MissingSecond(hashes)).is_err());
+}
+
 fn payer() -> AccountController {
     let point =
         hex::decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").unwrap();

@@ -35,10 +35,12 @@ mod contracts;
 mod identities;
 #[path = "native/owners.rs"]
 mod owners;
+#[path = "native/parliament.rs"]
+mod parliament;
 #[path = "native/policy.rs"]
 mod policy;
 #[path = "native/reconstruct.rs"]
-mod reconstruct;
+pub(in crate::migration) mod reconstruct;
 #[path = "native/runtime.rs"]
 mod runtime;
 #[path = "native/sccp.rs"]
@@ -710,7 +712,7 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
     let (private, currency, out, donor) = match options {
         [dest] if !whole => (None, None, dest, None),
         [custody, aliases, rest @ .., dest]
-            if (!whole && rest.len() <= 1) || (whole && rest.len() == 3) =>
+            if (!whole && rest.len() <= 1) || (whole && (3..=5).contains(&rest.len())) =>
         {
             (
                 Some((
@@ -721,7 +723,7 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
                     .map(|folder| PrivateDirectory::open(Path::new(folder)))
                     .transpose()?,
                 dest,
-                if let [_, folder, pin] = rest {
+                if let [_, folder, pin, ..] = rest {
                     Some((PrivateDirectory::open(Path::new(folder))?, digest(pin)?))
                 } else {
                     None
@@ -875,11 +877,33 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
             .next()
             .ok_or("missing escrow")?
             .account();
-        let committee = rows.consensus.schedule
+        let committee = rows
+            .consensus
+            .schedule
             .ready(g.height.checked_add(1).ok_or("invalid donor height")?)
             .map_err(|_| "missing authenticated committee")?
-            .epoch.committee.iter().map(|seat| seat.validator.public_key().clone())
+            .epoch
+            .committee
+            .iter()
+            .map(|seat| seat.validator.public_key().clone())
             .collect::<Vec<_>>();
+        let mut manifests = contracts::Review::default();
+        let prepare = match options {
+            [_, _, _, _, _, _] => false,
+            [_, _, _, _, _, flag, _] if flag == "--prepare-manifests" => true,
+            [_, _, _, _, _, flag, directory, _] if flag == "--manifest-approvals" => {
+                let dir = PrivateDirectory::open(Path::new(directory))?;
+                if dir.entries(2)?.len() != 1 {
+                    return Err("expected exactly one approvals file".into());
+                }
+                let raw = dir.read("manifest-approvals.json", 64 << 20)?;
+                manifests = contracts::Review::from_approvals(str::from_utf8(&raw)?)
+                    .map_err(|_| "invalid manifest approvals")?;
+                dir.revalidate()?;
+                false
+            }
+            _ => return Err(reconstruct::USAGE.into()),
+        };
         let review = reconstruct::check(
             &donor,
             donor_pin,
@@ -890,13 +914,18 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
             escrow_account,
             &originals,
             &committee,
+            &mut manifests,
         )
         .map_err(|code| {
             eprintln!("native_state_error={code}");
             "offline state reconstruction refused"
         })?;
         donor.revalidate()?;
-        return reconstruct::publish(destination, g.height, &review);
+        let requests = prepare
+            .then(|| manifests.requests())
+            .transpose()
+            .map_err(|_| "no complete manifest signing request set")?;
+        return reconstruct::publish(destination, g.height, &review, requests.as_deref());
     }
     let manifest = Components {
         record_generation: pin,

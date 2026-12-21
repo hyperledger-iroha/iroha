@@ -6,10 +6,18 @@
 //! Historical reads additionally require this Kura's signed, published migration.
 
 use super::{storage, *};
-use crate::state::{StateReadOnly as _, StateView, TransactionsReadOnly as _, WorldReadOnly as _};
+use crate::state::{
+    BlockHashRead, StateReadOnly as _, StateView, TransactionsReadOnly as _, WorldReadOnly as _,
+};
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
-    account::AccountController, sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
+    NetworkId,
+    account::AccountController,
+    block::{BlockHeader, consensus::SumeragiRootScope},
+    sumeragi_finality::{
+        pq::{TAIRA_CHAIN_ID_V1, TAIRA_NETWORK_ID_V1},
+        taira_history::TairaEncodingBoundaryV1,
+    },
     transaction::TransactionEntrypoint,
 };
 use mv::storage::StorageReadOnly as _;
@@ -26,6 +34,8 @@ pub(super) const KIND: u8 = 23;
 struct Opening {
     source_snapshot: Digest,
     through: u64,
+    // The importer reopens the original row and compares the complete opening.
+    // Core authenticates this metadata via the published World.
     source_row_sha256: Digest,
     receipt: Digest,
     payer: AccountController,
@@ -160,6 +170,33 @@ pub(super) fn validate_pair<'a>(
     Ok((proof.source_snapshot, proof.through))
 }
 
+// The first current snapshot ends at A+1. Its A+2 certificate is in Kura's
+// verified successor, outside the snapshot. Every later view must also carry
+// that exact A+2 hash in its own journal.
+fn require_published_cut(
+    network: NetworkId,
+    chain: &str,
+    scope: Option<SumeragiRootScope>,
+    hashes: &dyn BlockHashRead,
+    pins: &TairaEncodingBoundaryV1,
+    second: HashOf<BlockHeader>,
+) -> Result<()> {
+    let archived = usize::try_from(pins.last_archived).map_err(|_| Error::Overflow)?;
+    let first = archived.checked_add(1).ok_or(Error::Overflow)?;
+    if network != pins.network
+        || network.as_bytes() != &TAIRA_NETWORK_ID_V1
+        || chain != TAIRA_CHAIN_ID_V1
+        || scope != Some(SumeragiRootScope::Global)
+        || hashes.len() < first
+        || hashes.get(archived.checked_sub(1).ok_or(Error::Binding)?) != Some(&pins.archived_block)
+        || hashes.get(archived) != Some(&pins.current_block)
+        || hashes.get(first) != (hashes.len() > first).then_some(&second)
+    {
+        return Err(Error::NotCommitted);
+    }
+    Ok(())
+}
+
 /// Read exactly one committed issuance, including commissioned account openings
 /// where present. A returned record is historical data and grants no credit.
 ///
@@ -195,21 +232,17 @@ pub fn committed_issuance(
     let (source, second) = kura
         .published_taira_source_snapshot()
         .ok_or(Error::NotCommitted)?;
-    let archived = usize::try_from(pins.last_archived).map_err(|_| Error::Overflow)?;
+    require_published_cut(
+        *view.network_id(),
+        view.chain_id().as_str(),
+        crate::sumeragi::lanes::routing::committed_root_scope(view.world()),
+        &view.block_hashes,
+        pins,
+        second,
+    )?;
     let tip = view.native_execution_tip().ok_or(Error::NotCommitted)?;
-    if *view.network_id() != pins.network
-        || pins.network.as_bytes() != &TAIRA_NETWORK_ID_V1
-        || tip.height() != u64::try_from(view.height()).map_err(|_| Error::Overflow)?
+    if tip.height() != u64::try_from(view.height()).map_err(|_| Error::Overflow)?
         || Some(tip.iroha_hash()) != view.latest_block_hash()
-        || view
-            .block_hashes
-            .get(archived.checked_sub(1).ok_or(Error::Binding)?)
-            != Some(&pins.archived_block)
-        || view.block_hashes.get(archived) != Some(&pins.current_block)
-        || view
-            .block_hashes
-            .get(archived.checked_add(1).ok_or(Error::Overflow)?)
-            .is_some_and(|h| *h != second)
     {
         return Err(Error::NotCommitted);
     }

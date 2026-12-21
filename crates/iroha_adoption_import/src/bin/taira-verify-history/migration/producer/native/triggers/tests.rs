@@ -1,6 +1,7 @@
 //! Synthetic triggers. No signing keys or chain payloads are captured.
 use super::*;
 use iroha_crypto::{Algorithm, KeyPair};
+use iroha_data_model::events::{data::DataEventFilter, execute_trigger::ExecuteTriggerEventFilter};
 
 fn fixture() -> (BTreeMap<String, String>, String) {
     let key = KeyPair::from_seed(vec![4; 32], Algorithm::Ed25519);

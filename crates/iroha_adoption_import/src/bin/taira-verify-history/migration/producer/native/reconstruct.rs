@@ -13,7 +13,7 @@ use super::{
 use iroha_core::state::taira_successor::{cold, encoding};
 use iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
 
-pub(super) const USAGE: &str = "native-state GENERATION SHA256 SOURCE RECEIPTS CATALOG CATALOG_SHA256 CUSTODY ALIASES CURRENCY DONOR DONOR_SHA256 NEW_DIR";
+pub(super) const USAGE: &str = "native-state GENERATION SHA256 SOURCE RECEIPTS CATALOG CATALOG_SHA256 CUSTODY ALIASES CURRENCY DONOR DONOR_SHA256 [--prepare-manifests | --manifest-approvals DIRECTORY] NEW_DIR";
 const LIMIT: usize = 1 << 30;
 const REPORT_LIMIT: usize = 65_536;
 type Checked<T> = std::result::Result<T, u32>;
@@ -23,7 +23,7 @@ type Status = BTreeMap<String, &'static str>;
 // Retain large contract tables, signatures, fixed records and their undo
 // images byte-for-byte. A DOM round trip could change numeric spelling or
 // field order in authenticated data. Only decode the typed owners we change.
-fn parts(input: &str) -> Checked<Parts<'_>> {
+pub(in crate::migration) fn parts(input: &str) -> Checked<Parts<'_>> {
     let mut parser = json::Parser::new(input);
     let mut map = json::MapVisitor::new(&mut parser).map_err(|_| 1u32)?;
     if map.total_entries() > 1024 {
@@ -362,7 +362,13 @@ fn wallet(
     if &decode_wallet(raw)? != originals {
         return Err(76);
     }
-    let merged = super::wallet::merge(originals, &decode_wallet(projection)?, addresses, history, source_snapshot)?;
+    let merged = super::wallet::merge(
+        originals,
+        &decode_wallet(projection)?,
+        addresses,
+        history,
+        source_snapshot,
+    )?;
     encoding::wallet_generation(&merged).map_err(|_| 77u32)?;
     let field = encode_wallet(&merged)?;
     if decode_wallet(&field)? != merged {
@@ -459,6 +465,27 @@ fn check_transitions(original: &str, staged: &str) -> Checked<()> {
     Ok(())
 }
 
+// The original signed donor remains immutable. This path can only review
+// a candidate in memory. It cannot publish a reduced governance history.
+fn historical_ballots(world: &Parts<'_>, sccp: &str, height: u64) -> Checked<[String; 4]> {
+    let get = |k| world.get(k).map(|v| v.as_ref()).ok_or(1105u32);
+    let [attempts, boards, registrations, proposals] = super::parliament::FIELDS;
+    super::parliament::project(
+        height,
+        [
+            get(attempts)?,
+            get(boards)?,
+            get(registrations)?,
+            get(proposals)?,
+        ],
+        get("parliament_anonymous_due")?,
+        world
+            .get("parliament_anonymous_runtime_enactments")
+            .map(|s| s.as_ref()),
+        super::sccp::historical_revisions(sccp)?,
+    )
+}
+
 fn materialize(
     input: &str,
     g: &Generation,
@@ -466,6 +493,7 @@ fn materialize(
     escrow: &AccountId,
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
+    review: &mut super::contracts::Review,
 ) -> Checked<(Status, Census, Refusals)> {
     let (state_names, world_names) = cold::schema();
     let mut status = Status::new();
@@ -473,6 +501,7 @@ fn materialize(
     let mut state = checked_source(input, "state", state_names, &mut status)?;
     let donor_world = state.remove("world").ok_or(44u32)?;
     let mut world = checked_source(&donor_world, "world", world_names, &mut status)?;
+    let ballots = historical_ballots(&world, state.get("sccp").ok_or(82u32)?, g.height);
     let component = |name: &str| -> Checked<&str> {
         std::str::from_utf8(files.get(name).ok_or(45u32)?).map_err(|_| 46)
     };
@@ -489,42 +518,58 @@ fn materialize(
         match super::policy::convert(name, input, &census.addresses) {
             Ok(text) => {
                 fields.insert(name, Cow::Owned(text));
-                status.insert(key,"converted");
+                status.insert(key, "converted");
             }
-            Err(code) => diagnostic.reject(&mut status,key,code),
+            Err(code) => diagnostic.reject(&mut status, key, code),
         }
     }
     const CHANGES: &str = "runtime_change_sets";
     match super::runtime::convert(
         world.get(CHANGES).ok_or(1101u32)?,
         world.get("runtime_selection").ok_or(1102u32)?,
-        g.height, committee,
+        g.height,
+        committee,
     ) {
         Ok(text) => {
-            world.insert(CHANGES,Cow::Owned(text));
-            status.insert(format!("world.{CHANGES}"),"converted");
+            world.insert(CHANGES, Cow::Owned(text));
+            status.insert(format!("world.{CHANGES}"), "converted");
         }
-        Err(code) => diagnostic.reject(&mut status,format!("world.{CHANGES}"),code),
+        Err(code) => diagnostic.reject(&mut status, format!("world.{CHANGES}"), code),
     }
     const MANIFESTS: &str = "contract_manifests";
-    match super::contracts::convert(MANIFESTS,world.get(MANIFESTS).ok_or(1103u32)?,&census.addresses) {
+    match super::contracts::convert(
+        MANIFESTS,
+        world.get(MANIFESTS).ok_or(1103u32)?,
+        &census.addresses,
+        review,
+    ) {
         Ok(text) => {
-            world.insert(MANIFESTS,Cow::Owned(text));
-            status.insert(format!("world.{MANIFESTS}"),"converted");
+            world.insert(MANIFESTS, Cow::Owned(text));
+            status.insert(format!("world.{MANIFESTS}"), "converted");
         }
-        Err(code) => diagnostic.reject(&mut status,format!("world.{MANIFESTS}"),code),
+        Err(code) => diagnostic.reject(&mut status, format!("world.{MANIFESTS}"), code),
     }
-    const PRIVACY: [&str;4] = ["privacy_commitments","privacy_roots","privacy_nullifiers","privacy_root_heads"];
+    const PRIVACY: [&str; 4] = [
+        "privacy_commitments",
+        "privacy_roots",
+        "privacy_nullifiers",
+        "privacy_root_heads",
+    ];
     let store = |name| world.get(name).map(|v| v.as_ref()).ok_or(1104u32);
-    match super::contracts::privacy(store(PRIVACY[0])?,store(PRIVACY[1])?,
-        store(PRIVACY[2])?,store(PRIVACY[3])?,&census.addresses) {
+    match super::contracts::privacy(
+        store(PRIVACY[0])?,
+        store(PRIVACY[1])?,
+        store(PRIVACY[2])?,
+        store(PRIVACY[3])?,
+        &census.addresses,
+    ) {
         Ok(tables) => {
-            for (name,text) in PRIVACY.into_iter().zip(tables) {
-                world.insert(name,Cow::Owned(text));
-                status.insert(format!("world.{name}"),"converted");
+            for (name, text) in PRIVACY.into_iter().zip(tables) {
+                world.insert(name, Cow::Owned(text));
+                status.insert(format!("world.{name}"), "converted");
             }
         }
-        Err(code) => diagnostic.reject(&mut status,"world.privacy_commitments".into(),code),
+        Err(code) => diagnostic.reject(&mut status, "world.privacy_commitments".into(), code),
     }
     const TRIGGERS: &str = "triggers";
     match super::triggers::convert(world.get(TRIGGERS).ok_or(817u32)?, &census.addresses) {
@@ -622,6 +667,26 @@ fn materialize(
                     _ => 68,
                 };
                 diagnostic.reject(&mut status, key, code);
+            }
+        }
+    }
+    // Check the ordinary proposal owner conversion even for terminal
+    // proposals. Archive the set atomically only if every check succeeded.
+    let ballot_fields = super::parliament::FIELDS;
+    let owner_rejected = ballot_fields
+        .iter()
+        .any(|k| status.get(&format!("world.{k}")) == Some(&"rejected"));
+    match ballots {
+        Ok(projected) if !owner_rejected => {
+            for (name, bytes) in ballot_fields.into_iter().zip(projected) {
+                world.insert(name, Cow::Owned(bytes));
+                status.insert(format!("world.{name}"), "converted");
+            }
+        }
+        error => {
+            let code = error.err().unwrap_or(1106);
+            for name in ballot_fields {
+                diagnostic.reject(&mut status, format!("world.{name}"), code);
             }
         }
     }
@@ -749,6 +814,7 @@ pub(super) fn check(
     escrow: &AccountId,
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
+    review: &mut super::contracts::Review,
 ) -> Checked<Vec<u8>> {
     if donor_pin != g.source_snapshot
         || g.network != TAIRA_NETWORK_ID_V1
@@ -761,7 +827,8 @@ pub(super) fn check(
         return Err(63);
     }
     let raw = std::str::from_utf8(&bytes).map_err(|_| 64u32)?;
-    let (status, counts, diagnostic) = materialize(raw, g, files, escrow, originals, committee)?;
+    let (status, counts, diagnostic) =
+        materialize(raw, g, files, escrow, originals, committee, review)?;
     let mut report = json::Map::new();
     macro_rules! put {
         ($name:literal,$val:expr) => {
@@ -790,18 +857,29 @@ pub(super) fn check(
         .into_bytes())
 }
 
-pub(super) fn publish(dest: &Path, height: u64, report: &[u8]) -> super::Result<()> {
+pub(super) fn publish(
+    dest: &Path,
+    height: u64,
+    report: &[u8],
+    requests: Option<&str>,
+) -> super::Result<()> {
     let parent = PrivateDirectory::open(dest.parent().ok_or("missing private parent")?)?;
-    let child = parent.publish_private_child(
-        dest.file_name().ok_or("invalid output path")?,
-        &[("state-review.json", report)],
-    )?;
+    let mut files = vec![("state-review.json", report)];
+    if let Some(requests) = requests {
+        files.push(("manifest-requests.json", requests.as_bytes()));
+    }
+    let child =
+        parent.publish_private_child(dest.file_name().ok_or("invalid output path")?, &files)?;
     let reopened = PrivateDirectory::open(dest)?;
     if child.identity()? != reopened.identity()?
-        || reopened.entries(2)?.len() != 1
-        || reopened.read("state-review.json", REPORT_LIMIT)?.as_slice() != report
+        || reopened.entries(files.len() + 1)?.len() != files.len()
     {
         return Err("state review readback mismatch".into());
+    }
+    for (name, bytes) in files {
+        if reopened.read(name, bytes.len())?.as_slice() != bytes {
+            return Err("state review file mismatch".into());
+        }
     }
     parent.revalidate()?;
     println!(

@@ -116,8 +116,15 @@ fn whole_state_requires_all_authenticated_inputs_and_never_overwrites() {
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let out = tmp.path().canonicalize().unwrap().join("review");
-    publish(&out, 1, b"{}").unwrap();
-    assert!(publish(&out, 1, b"changed").is_err());
+    publish(&out, 1, b"{}", None).unwrap();
+    assert!(publish(&out, 1, b"changed", None).is_err());
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    let requests = tmp.path().canonicalize().unwrap().join("requests");
+    publish(&requests, 1, b"{}", Some("request")).unwrap();
+    assert_eq!(
+        std::fs::read(requests.join("manifest-requests.json")).unwrap(),
+        b"request"
+    );
     assert_eq!(std::fs::read(out.join("state-review.json")).unwrap(), b"{}");
     assert!(super::super::run(&[], true).is_err());
 }
