@@ -19,6 +19,8 @@ pub use parent_service_copy::{
 };
 use parent_service_qc::ParentServiceQcPreparation;
 mod parent_service_context;
+mod taira_parent;
+pub use taira_parent::ArchivedTairaParent;
 mod parent_service_signers;
 use parent_service_context::{
     ParentServiceBlock, parent_service_authority, verify_service_boundary,
@@ -936,12 +938,16 @@ mod allocation_tests {
 /// A local original-source refusal or an invalid consensus-carried parent proof.
 #[derive(Debug, thiserror::Error)]
 pub enum ParentServiceError {
+    /// The consensus-carried proof failed verification.
     #[error("invalid parent service proof: {0}")]
     Invalid(String),
+    /// The original proposal or its authenticated ancestry could not be read.
     #[error("parent service original source is unavailable: {0}")]
     Source(QueryExecutionFail),
+    /// The native chain reader could not supply a required decision.
     #[error("parent service native source: {0}")]
     NativeSource(ChainReadError),
+    /// A local resource limit prevented verification on this attempt.
     #[error("parent service authentication deferred: {0}")]
     Deferred(crate::execution_attempt::ExecutionDeferred),
 }

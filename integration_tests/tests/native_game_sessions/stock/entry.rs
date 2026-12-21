@@ -112,6 +112,7 @@ pub(super) async fn play(
     evidence: Evidence<'_>,
     browser_post: bool,
 ) -> Result<(ReplayGameSessionV1, SignedTransaction)> {
+    selection::check(network).await?;
     let session_id = Hash::new(b"stock-retained-checkpoint-four-validator-gate-v1");
     let mut rules = manifest(stock_application_id_v1(), stock_replay_profile_id_v1());
     rules.payout_policy = GamePayoutPolicyV1::EqualWinnersOrRefund;

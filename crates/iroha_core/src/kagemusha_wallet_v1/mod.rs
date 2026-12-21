@@ -10,6 +10,8 @@ use iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLoadReceiptV1;
 use iroha_data_model::{account::AccountId, asset::AssetBalanceScope, kagemusha::*};
 use norito::{Decode, Encode};
 
+mod adopted;
+pub use adopted::{committed_issuance, stage_adopted_load};
 pub(crate) mod artifacts;
 mod committed;
 pub(crate) mod custody;

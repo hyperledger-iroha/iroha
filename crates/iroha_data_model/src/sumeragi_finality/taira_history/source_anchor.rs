@@ -4,11 +4,12 @@
 use super::{FinalityReadError, SumeragiFinalityProof, TairaHistoryV1};
 use crate::{
     NetworkId,
-    block::BlockHeader,
+    block::{BlockHeader, CommitCertificate},
     sumeragi::epoch::ValidatorCommitteeMemberV1,
     sumeragi_finality::{ExecutionResultCommitment, KeyedStateRoot},
 };
 use iroha_crypto::{Hash, HashOf};
+use iroha_sumeragi::message::BlockHeader as CoreHeader;
 
 /// The authenticated decision and exact BLS electorate at one archived
 /// height. There is deliberately no public constructor or wire decoder.
@@ -19,6 +20,9 @@ use iroha_crypto::{Hash, HashOf};
 pub struct TairaSourceAnchorV1 {
     genesis_hash: HashOf<BlockHeader>,
     header: BlockHeader,
+    core_header: CoreHeader,
+    certificate: CommitCertificate,
+    active_result: bool,
     core_hash: [u8; 32],
     result: [u8; 32],
     commitment: ExecutionResultCommitment,
@@ -36,11 +40,15 @@ impl TairaHistoryV1 {
         &mut self,
         proof: &SumeragiFinalityProof,
     ) -> Result<TairaSourceAnchorV1, FinalityReadError> {
-        let (_, commitment) = self.advance_archive(proof)?.into_parts();
+        let edge = self.advance_archive(proof)?;
+        let (result_header, commitment) = edge.certified_result.into_parts();
         let (_, core_hash, result) = self.tip();
         Ok(TairaSourceAnchorV1 {
             genesis_hash: self.native.genesis.hash(),
             header: proof.block_header,
+            core_header: edge.header,
+            certificate: edge.certificate,
+            active_result: result_header.is_active(),
             core_hash,
             result,
             commitment,
@@ -71,6 +79,27 @@ impl TairaSourceAnchorV1 {
     #[must_use]
     pub fn header(&self) -> BlockHeader {
         self.header
+    }
+
+    /// Original consensus header authenticated against the parent, scheduled
+    /// authority, availability table and proposal on this archive walk.
+    #[must_use]
+    pub fn core_header(&self) -> &CoreHeader {
+        &self.core_header
+    }
+
+    /// Original canonical certificate in the archive exporter’s container.
+    /// This includes the QC of this height, independent of any earlier QC
+    /// embedded in its payload. Reading this grants no native body custody.
+    #[must_use]
+    pub fn archive_certificate(&self) -> &CommitCertificate {
+        &self.certificate
+    }
+
+    /// Activity of the exact certified result header at this height.
+    #[must_use]
+    pub fn active_result(&self) -> bool {
+        self.active_result
     }
 
     /// Ledger block hash at H.

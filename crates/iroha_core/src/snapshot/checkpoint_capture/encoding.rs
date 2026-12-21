@@ -15,15 +15,23 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    fn new(maximum: usize) -> Self {
+    pub(in crate::snapshot) fn new(maximum: usize) -> Self {
         Self {
             output: String::new(),
             maximum,
         }
     }
 
+    pub(in crate::snapshot) fn finish(self) -> String {
+        self.output
+    }
+
+    pub(in crate::snapshot) fn remaining(&self) -> usize {
+        self.maximum.saturating_sub(self.output.len())
+    }
+
     fn admit(&mut self, bytes: usize) -> Result<(), json::BoundedJsonError> {
-        if bytes > self.maximum.saturating_sub(self.output.len()) {
+        if bytes > self.remaining() {
             return Err(json::BoundedJsonError::BodyTooLarge);
         }
         self.output

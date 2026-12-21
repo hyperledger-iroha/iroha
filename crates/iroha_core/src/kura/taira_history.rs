@@ -1,6 +1,8 @@
 //! Strict adoption source for the original Taira testnet. The predecessor
 //! prefix is audited as archived commitments, never decoded as current bodies.
 
+mod commission;
+
 use std::{num::NonZeroUsize, sync::Arc};
 
 use iroha_allocation::AllocationBudget;
@@ -31,6 +33,7 @@ const ENCODING_PINS: &str = "taira-encoding.norito";
 /// can admit this history. This owner grants no runtime or signing authority.
 pub struct TairaArchiveV1 {
     origin: TairaOriginV1,
+    commission: Option<commission::Commission>,
     directory: PrivateDirectory,
     pub(super) checkpoint: UpgradeCheckpointV1,
     pub(super) boundary: TairaEncodingBoundaryV1,
@@ -91,6 +94,7 @@ impl TairaArchiveV1 {
         boundary
             .validate(network, checkpoint.height, checkpoint.block_hash)
             .map_err(|e| e.to_string())?;
+        let commission = commission::Commission::read(root, &boundary)?;
         let directory = root
             .open_child("taira-history")
             .map_err(|e| e.to_string())?;
@@ -111,6 +115,7 @@ impl TairaArchiveV1 {
         }
         Ok(Self {
             origin,
+            commission,
             directory,
             checkpoint,
             boundary,
@@ -200,6 +205,72 @@ impl Kura {
     pub fn taira_encoding_boundary(&self) -> Option<&TairaEncodingBoundaryV1> {
         self.taira_origin()?;
         self.taira_history.as_ref().map(|history| &history.boundary)
+    }
+
+    /// Source payload and certified second current header on this Kura.
+    /// Unavailable until the signed source and both publications verify.
+    pub(crate) fn published_taira_source_snapshot(
+        &self,
+    ) -> Option<([u8; 32], HashOf<BlockHeader>)> {
+        self.taira_encoding_boundary()?;
+        self.taira_history
+            .as_ref()?
+            .commission
+            .as_ref()?
+            .published_source_snapshot()
+    }
+
+    /// The initial current-format snapshot must be the actual payload
+    /// covered by the local migration statement. The archive walk below
+    /// independently verifies the statement against all four seats.
+    pub(crate) fn verify_taira_migration_snapshot(
+        &self,
+        height: u64,
+        tip: Option<HashOf<BlockHeader>>,
+        payload_sha256: [u8; 32],
+    ) -> Result<(), String> {
+        let Some(source) = self.taira_history.as_ref() else {
+            return Ok(());
+        };
+        source
+            .commission
+            .as_ref()
+            .ok_or("uncommissioned Taira migration")?
+            .verify_snapshot(&source.boundary, height, tip, payload_sha256)
+    }
+
+    /// Verify every migration signature against the electorate that finalized
+    /// the last archived block. No signer is selected by a snapshot.
+    pub(crate) fn verify_taira_migration_source(
+        &self,
+        anchor: &iroha_data_model::sumeragi_finality::taira_history::TairaSourceAnchorV1,
+    ) -> Result<(), String> {
+        let source = self
+            .taira_history
+            .as_ref()
+            .ok_or("Taira history unavailable")?;
+        source
+            .commission
+            .as_ref()
+            .ok_or("uncommissioned Taira migration")?
+            .verify_source(&source.boundary, anchor)
+    }
+
+    /// Check publication at both sides of the format transition. This is
+    /// additional to ordinary block verification and cold State recovery.
+    pub(crate) fn verify_taira_migration_publication(
+        &self,
+        current: &iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
+    ) -> Result<(), String> {
+        let source = self
+            .taira_history
+            .as_ref()
+            .ok_or("Taira history unavailable")?;
+        source
+            .commission
+            .as_ref()
+            .ok_or("uncommissioned Taira migration")?
+            .verify_publication(&source.boundary, current)
     }
 
     // A staged proof has no authority until the contiguous history verifies it.

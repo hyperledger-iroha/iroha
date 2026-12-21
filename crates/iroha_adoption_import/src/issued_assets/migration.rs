@@ -2,6 +2,9 @@
 //! the source before using it and reads the target independently after staging.
 //! An image is not a grant of authority or a snapshot of the entire World.
 
+/// Materialize and independently read a migrated issue in current storage order.
+pub mod producer;
+
 use super::{InventoryError, IssuedDefinition, IssuedHolding, IssuedInventory};
 use crate::{AdoptionRekey, retired_controller};
 use iroha_data_model::{
@@ -119,6 +122,63 @@ pub struct IssueMigration {
 }
 
 impl IssueMigration {
+    /// Rebuild all keys, controllers, balance scopes and supply from the
+    /// locally authenticated source projection. A byte comparison alone
+    /// could accept the same malformed image exported on both sides.
+    ///
+    /// # Errors
+    /// Refuses inconsistent, noncanonical or ambiguous source projections.
+    pub fn from_projection(source: &MigratedIssueV1) -> Result<Self, MigrationRefusal> {
+        let by_id: BTreeMap<_, _> = source
+            .accounts
+            .iter()
+            .map(|row| (&row.account, &row.retired))
+            .collect();
+        if by_id.len() != source.accounts.len() {
+            return Err(MigrationRefusal::Controller);
+        }
+        let original = |id: &AccountId| {
+            by_id
+                .get(id)
+                .map(|old| old.to_vec())
+                .ok_or(MigrationRefusal::Controller)
+        };
+        let definition = IssuedDefinition {
+            id: source.id.clone(),
+            owner: original(&source.owner)?,
+            spec: source.spec,
+            policy: source.policy,
+            supply: source.supply.clone(),
+        };
+        let holdings = source
+            .holdings
+            .iter()
+            .map(|(asset, amount)| {
+                Ok(IssuedHolding {
+                    holder: original(asset.account())?,
+                    definition: asset.definition().clone(),
+                    scope: *asset.scope(),
+                    amount: amount.as_numeric().clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, MigrationRefusal>>()?;
+        let reserves = source
+            .accounts
+            .iter()
+            .filter(|row| row.reserve)
+            .map(|row| row.retired.clone())
+            .collect();
+        let expected = Self::stage(
+            definition,
+            holdings,
+            source.accounts.iter().map(|row| row.retired.clone()),
+            &reserves,
+            source.controls,
+        )?;
+        expected.compare(source)?;
+        Ok(expected)
+    }
+
     /// Map every signing controller, including historical counterparties and
     /// currently unfunded authorities. Protocol custody needs its own typed
     /// owner adapter and must not be passed as a signing controller.

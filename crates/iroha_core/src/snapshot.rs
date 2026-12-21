@@ -50,6 +50,8 @@ pub(crate) mod checkpoint_store;
 pub mod checkpoints;
 mod errors;
 mod startup_recovery;
+/// Offline extraction of the certified first current Taira State, before commissioning.
+pub mod taira_candidate;
 /// Transfer retained checkpoint bytes with body-independent certified history.
 pub mod transfer;
 pub use startup_recovery::StartupRecovery;
@@ -252,6 +254,22 @@ impl CapturedStateSnapshot {
         releases: &mut crate::state::StateViewReleases<'_>,
         after_serialization: impl FnOnce(),
     ) -> Result<Self, SnapshotCaptureError> {
+        Self::capture_with_encoder(releases, after_serialization, |state, view| {
+            // TODO: Bound the ordinary snapshot serializer's allocation while
+            // preserving the exact JSON encoding.
+            let mut json = String::new();
+            serialize_state_snapshot(state, view, &mut json)?;
+            Ok(json)
+        })
+    }
+    fn capture_with_encoder(
+        releases: &mut crate::state::StateViewReleases<'_>,
+        after_serialization: impl FnOnce(),
+        encode: impl FnOnce(
+            &State,
+            &crate::state::StateView<'_>,
+        ) -> Result<String, SnapshotCaptureError>,
+    ) -> Result<Self, SnapshotCaptureError> {
         let state = releases.state();
         let publication = state.view_publication_release();
         let generation = state.state_view_generation();
@@ -268,10 +286,7 @@ impl CapturedStateSnapshot {
             }
             error => SnapshotCaptureError::Read(error),
         })?;
-        // TODO: Bound the serializer's allocation while preserving the exact JSON
-        // encoding. The existing writer resource limits run after this allocation.
-        let mut json = String::new();
-        serialize_state_snapshot(state, &view, &mut json)?;
+        let json = encode(state, &view)?;
         after_serialization();
         let after = state.state_view_generation();
         if generation != after || !after.is_multiple_of(2) {
@@ -2605,6 +2620,17 @@ fn validate_snapshot_json_resources(
         .map_err(|_| TryReadError::Serialization(json::Error::InvalidUtf8))?;
     SnapshotJsonBudgetScanner::new(input, policy).scan()
 }
+
+/// Use startup's byte and structural limits for a local Taira migration candidate.
+/// No header, signed owner or execution authority follows from this scan.
+pub(crate) fn validate_taira_snapshot_resources(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() <= iroha_config::parameters::defaults::snapshot::MAX_PAYLOAD_BYTES.get()
+        && validate_snapshot_json_resources(bytes, SnapshotResourcePolicy::default()).is_ok_and(
+            |summary| summary.has_space_directory_manifests && summary.block_hash_count.is_some(),
+        )
+}
+
 fn snapshot_object_field_raw<'a>(
     object: &'a str,
     wanted: &str,
@@ -3475,6 +3501,12 @@ where
     }
     verify_signature_hex(signature_hex, &bundle_digest, verification_key)?;
     require_certified_successor(&fast_manifest, block_count)?;
+    kura.verify_taira_migration_snapshot(
+        fast_manifest.committed_height,
+        fast_manifest.tip_hash,
+        signed_payload_digest,
+    )
+    .map_err(TryReadError::InvalidSnapshotBoundary)?;
     let payload = read_bound_snapshot_payload(&generation.payload, read_buffer_budget)?.0;
     let bytes = payload.as_slice();
     let bytes_len = bytes.len();
@@ -5392,6 +5424,13 @@ fn try_write_snapshot_payload_with_limit_locked(
         ));
     }
     ensure_snapshot_commit_evidence(state, &geometry_checkpoint, &identity)?;
+    let digest_bytes: [u8; 32] = Sha256::digest(snapshot_bytes).into();
+    // Bind the very first current payload before signing or publishing it.
+    // Later generations still need their own authenticated native execution.
+    state
+        .kura()
+        .verify_taira_migration_snapshot(state_height, identity.tip, digest_bytes)
+        .map_err(TryWriteError::PublicationIntegrity)?;
     let mut store_builder = std::fs::DirBuilder::new();
     store_builder.recursive(true);
     #[cfg(unix)]
@@ -5405,7 +5444,6 @@ fn try_write_snapshot_payload_with_limit_locked(
     let store_dir = store_dir.as_ref();
     let directory_identity = direct_snapshot_directory_identity(store_dir)
         .map_err(|error| snapshot_publication_error("bind snapshot directory", error))?;
-    let digest_bytes: [u8; 32] = Sha256::digest(snapshot_bytes).into();
     let digest_vec = digest_bytes.to_vec();
     let digest_hex = hex::encode(&digest_vec);
     let merkle = SnapshotMerkleMetadata::from_bytes(snapshot_bytes, merkle_chunk_size);
@@ -5517,7 +5555,15 @@ fn ensure_snapshot_commit_evidence(
             "serialized native tip differs from its original State generation".into(),
         ));
     }
+    let taira = state.kura().taira_origin().is_some()
+        || identity.network_id.as_bytes()
+            == &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
     if checkpoint.height == 0 {
+        if taira {
+            return Err(failure(
+                "Taira requires a current certified snapshot".into(),
+            ));
+        }
         if identity.native_tip.is_some() || identity.native_tip_undo.is_some() {
             return Err(failure(
                 "empty snapshot cannot carry native execution authority".into(),
@@ -5532,6 +5578,30 @@ fn ensure_snapshot_commit_evidence(
         return Err(failure(
             "snapshot height/hash differs from its original native execution".into(),
         ));
+    }
+    // A current genesis reader cannot authenticate the original archived
+    // bodies. A missing archive on this network must fail closed.
+    if taira {
+        return checkpoint
+            .native_tip
+            .verify_taira_write(
+                &state.ivm_execution_budget(),
+                &identity.chain_id,
+                &identity.network_id,
+                &checkpoint.block_hashes,
+                state.kura(),
+            )
+            .map_err(|error| match error {
+                crate::execution_attempt::ExecutionAttemptError::Rejected(reason) => {
+                    failure(reason)
+                }
+                crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                    TryWriteError::CommitEvidenceResourceDeferred {
+                        height: checkpoint.height,
+                        reason,
+                    }
+                }
+            });
     }
     if state.kura().checkpoint_prefix_height() == Some(checkpoint.height) {
         let portable = state
@@ -6311,6 +6381,32 @@ mod native_snapshot_publication_tests {
             captured.identity.serialized_hash
         );
         assert!(!chain.kura().store_root().join("v2_finality").exists());
+    }
+
+    #[test]
+    fn taira_write_rejects_current_only_history_without_the_original_archive() {
+        use iroha_data_model::sumeragi_finality::pq::{TAIRA_CHAIN_ID_V1, TAIRA_NETWORK_ID_V1};
+
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+        chain.commit(Vec::new());
+        let mut captured = CapturedStateSnapshot::capture(chain.state()).unwrap();
+        let mut checkpoint = geometry_checkpoint_from_snapshot(captured.json.as_bytes()).unwrap();
+        ensure_snapshot_commit_evidence(chain.state(), &checkpoint, &captured.identity).unwrap();
+
+        // Even matching tip and undo from a fully certified current-format
+        // history cannot authorize an original Taira network claim.
+        captured.identity.network_id = NetworkId::from_genesis_hash(
+            HashOf::from_untyped_unchecked(Hash::from_marked_bytes(TAIRA_NETWORK_ID_V1).unwrap()),
+        );
+        captured.identity.chain_id = ChainId::from(TAIRA_CHAIN_ID_V1);
+        checkpoint.network_id = captured.identity.network_id;
+        checkpoint.chain_id = captured.identity.chain_id.clone();
+        assert!(matches!(
+            ensure_snapshot_commit_evidence(chain.state(), &checkpoint, &captured.identity),
+            Err(TryWriteError::CommitEvidence { reason, .. })
+                if reason.contains("original strict archive")
+        ));
     }
 
     #[test]

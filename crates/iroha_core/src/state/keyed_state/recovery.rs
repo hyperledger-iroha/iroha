@@ -379,6 +379,69 @@ impl State {
         drop(block);
         drop(chain);
         drop(view);
+        self.verify_cold_publication(&cut, execution, header)
+    }
+
+    /// Compare an isolated publication with the execution authenticated by the
+    /// archive walk. A restored publication without an original execution cannot
+    /// produce this evidence. This operation neither installs a cut nor claims it.
+    pub(crate) fn verify_taira_candidate_roots(
+        &self,
+        previous: NativeExecutionTip,
+        tip: NativeExecutionTip,
+        header: BlockHeader,
+        predecessor: KeyedStateRoot,
+        executed: KeyedStateRoot,
+    ) -> Result<KeyedStateRoot, WorldStateVerificationError> {
+        use WorldStateVerificationError as Error;
+        let view = self
+            .try_view_once()
+            .map_err(|e| Error::Capture(e.to_string()))?;
+        if !runtime::keyed_state::selected(view.world().runtime_selection())
+            || view.native_execution_tip() != Some(tip)
+            || view.latest_block_hash() != Some(tip.iroha_hash())
+            || header.hash() != tip.iroha_hash()
+            || header.prev_block_hash() != Some(previous.iroha_hash())
+            || previous.height().checked_add(1) != Some(tip.height())
+            || header.height().get() != tip.height()
+        {
+            return Err(Error::Capture(
+                "unrelated native candidate publication".into(),
+            ));
+        }
+        let cut = self
+            .keyed_versions
+            .lock()
+            .current
+            .as_ref()
+            .filter(|cut| cut.tip == tip)
+            .cloned()
+            .ok_or_else(|| Error::Capture("missing current keyed publication".into()))?;
+        drop(view);
+        let execution = cut
+            .execution
+            .as_ref()
+            .ok_or_else(|| Error::Capture("missing original candidate execution".into()))?;
+        if executed.payload() != &execution.root() {
+            return Err(Error::Capture("candidate execution root differs".into()));
+        }
+        // Check the exact H−1 publication retained by this execution. The
+        // pre-keyed case instead checks the original World accumulator and undo.
+        drop(
+            self.pq_predecessor_world(previous, tip, predecessor)
+                .map_err(Error::Capture)?,
+        );
+        self.verify_cold_publication(&cut, execution, header)
+    }
+
+    fn verify_cold_publication(
+        &self,
+        cut: &KeyedCut,
+        execution: &KeyedStateTreeV1,
+        header: BlockHeader,
+    ) -> Result<KeyedStateRoot, WorldStateVerificationError> {
+        use WorldStateVerificationError as Error;
+        let tip = cut.tip;
         let (schema, cold) = self.cold_committed_keyed_image(tip, header)?;
         if cut.schema.digest != schema.digest
             || execution.schema_digest() != schema.digest
