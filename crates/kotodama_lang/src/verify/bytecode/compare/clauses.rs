@@ -4,6 +4,7 @@
 //! shared for fallback and are the only basis for reporting a counterexample.
 use kotodama_verify::term::{Arena, FormulaId, FormulaNode};
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
@@ -160,15 +161,22 @@ impl Postings {
 
 struct Prefix {
     path: Rc<[FormulaId]>,
-    facts: Facts,
+    facts: OnceCell<Facts>,
 }
 
 impl Prefix {
     fn new(path: &[FormulaId]) -> Self {
         Self {
             path: path.into(),
-            facts: path.iter().copied().collect(),
+            facts: OnceCell::new(),
         }
+    }
+
+    // A segmented replay often examines only the nominal failures.
+    // Keep the ordered path (including duplicates) for full obligations.
+    fn facts(&self) -> &Facts {
+        self.facts
+            .get_or_init(|| self.path.iter().copied().collect())
     }
 }
 
@@ -182,17 +190,16 @@ impl Index {
         Self::from_paths(arena, checks.iter().map(|c| c.prefix.as_slice()).collect())
     }
     pub(super) fn from_paths(arena: &Arena, checks: Vec<&[FormulaId]>) -> Self {
-        let mut clauses = Clauses::default();
-        let facts: Facts = checks
-            .iter()
-            .flat_map(|check| check.iter().copied())
-            .collect();
-        for fact in facts {
-            clauses.add(arena, fact);
+        // Long shared prefixes made sorting the full multiset dominate
+        // source replay. Expand each distinct formula once. The posting
+        // lists remain ordered by FormulaId regardless of encounter order.
+        let mut postings = Postings::default();
+        for path in &checks {
+            postings.extend(arena, path);
         }
         Self {
             checks: checks.iter().map(|c| Prefix::new(c)).collect(),
-            clauses,
+            clauses: postings.clauses,
         }
     }
 
@@ -253,8 +260,8 @@ impl Failures<'_> {
                 let facts = self.source.clauses.contradict(
                     arena,
                     self.clauses,
-                    &check.facts,
-                    &self.path.facts,
+                    check.facts(),
+                    self.path.facts(),
                     failed,
                 )?;
                 Some((
@@ -276,7 +283,7 @@ impl Failures<'_> {
         facts.retain(|p| *p != failed);
         if !facts
             .iter()
-            .all(|p| self.path.facts.contains(p) || check.facts.contains(p))
+            .all(|p| self.path.facts().contains(p) || check.facts().contains(p))
         {
             return None;
         }
@@ -286,8 +293,8 @@ impl Failures<'_> {
     /// Candidate proof of disjoint paths, from actual path facts only.
     pub(super) fn conflict(&self, arena: &mut Arena, index: usize) -> Option<Vec<FormulaId>> {
         let check = self.source.checks.get(index)?;
-        let a = &self.path.facts;
-        let b = &check.facts;
+        let a = self.path.facts();
+        let b = check.facts();
         for p in check
             .path
             .iter()
@@ -361,8 +368,8 @@ impl Failures<'_> {
         failed: FormulaId,
     ) -> Option<(Vec<FormulaId>, Full)> {
         let check = self.source.checks.get(index)?;
-        let a = &self.path.facts;
-        let b = &check.facts;
+        let a = self.path.facts();
+        let b = check.facts();
         let mut facts = self
             .clauses
             .contradict(arena, &self.source.clauses, a, b, failed)
@@ -436,6 +443,45 @@ mod tests {
         assert_eq!(short, expected);
         assert!(matches!(refute(arena, short), Verdict::Proved(_)));
         assert!(matches!(refute(arena, all), Verdict::Proved(_)));
+    }
+
+    #[test]
+    fn source_postings_match_sorted_union_and_preserve_each_ordered_path() {
+        let mut arena = Arena::new();
+        let a = arena.bool_var("a");
+        let b = arena.bool_var("b");
+        let c = arena.bool_var("c");
+        let disjunction = arena.or(vec![a, b]);
+        let negative = arena.not(disjunction);
+        let conjunction = arena.and(vec![c, disjunction]);
+        let paired = arena.not(conjunction);
+        let mut shared = [paired, negative, c, disjunction, a].repeat(128);
+        let short = [disjunction, b, a, b];
+        shared.push(negative);
+        let paths: Vec<&[FormulaId]> = vec![&shared, &short, &[], &shared];
+        let mut reference = Clauses::default();
+        for fact in paths
+            .iter()
+            .flat_map(|xs| xs.iter().copied())
+            .collect::<super::Facts>()
+        {
+            reference.add(&arena, fact);
+        }
+
+        let index = Index::from_paths(&arena, paths.clone());
+        assert_eq!(index.clauses.positive, reference.positive);
+        assert_eq!(index.clauses.negative, reference.negative);
+        assert_eq!(index.clauses.paired, reference.paired);
+        assert_eq!(index.checks.len(), paths.len());
+        for (check, path) in index.checks.iter().zip(paths) {
+            assert!(check.facts.get().is_none());
+            assert_eq!(&*check.path, path);
+            assert_eq!(
+                check.facts(),
+                &path.iter().copied().collect::<super::Facts>()
+            );
+            assert_eq!(&*check.path, path);
+        }
     }
 
     #[test]
