@@ -23,6 +23,16 @@ sys.modules[SPEC.name] = seal
 SPEC.loader.exec_module(seal)
 
 
+class NoritoBridgeWorkspaceGraphTests(unittest.TestCase):
+    def test_tracked_cargo_lock_matches_the_external_graph_declaration(self) -> None:
+        # Fixture graphs cannot detect a stale digest after a workspace dependency change.
+        root = SCRIPT.resolve().parents[1]
+        self.assertEqual(
+            seal.canonical_cargo_lock_sha256(root),
+            seal.lockfile_identity(root / "Cargo.lock")[-1],
+        )
+
+
 class NoritoBridgeVendoredOriginalManifestTests(unittest.TestCase):
     """Packaged Cargo originals retain byte custody and exact-path admission."""
 
@@ -1565,7 +1575,7 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
             "IROHA_GIT_COMMIT_HASH": "1" * 40,
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
-            "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY": "bpng-taira-v7",
+            "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY": "boi-taira-v1",
             "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX": "3" * 64,
             "NORITO_SKIP_BINDINGS_SYNC": "1",
             "PATH": f"{tools}:/usr/bin:/bin",
@@ -1785,7 +1795,7 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
             "HOME": str(self.root),
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
-            "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY": "bpng-taira-v7",
+            "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY": "boi-taira-v1",
             "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX": "3" * 64,
             "NORITO_SKIP_BINDINGS_SYNC": "1",
             "PATH": f"{tools}:/usr/bin:/bin",

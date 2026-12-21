@@ -367,14 +367,14 @@ fn global_staking_eligibility_follows_the_authenticated_npos_epoch() {
     // misses that boundary's frozen election, even when its registration is earlier.
     for (ready, expected) in [(2, 21), (9, 21), (10, 31), (15, 31), (20, 41)] {
         assert_eq!(
-            validator_eligibility_height(&view, LaneId::SINGLE, 2, ready).unwrap(),
+            validator_eligibility_height(&view, LaneId::SINGLE, 2, ready, None).unwrap(),
             expected,
             "key ready {ready}"
         );
     }
-    assert!(validator_eligibility_height(&view, LaneId::SINGLE, 2, 1).is_err());
-    assert!(validator_eligibility_height(&view, LaneId::SINGLE, 0, 0).is_err());
-    assert!(validator_eligibility_height(&view, LaneId::SINGLE, 11, 11).is_err());
+    assert!(validator_eligibility_height(&view, LaneId::SINGLE, 2, 1, None).is_err());
+    assert!(validator_eligibility_height(&view, LaneId::SINGLE, 0, 0, None).is_err());
+    assert!(validator_eligibility_height(&view, LaneId::SINGLE, 11, 11, None).is_err());
 }
 
 #[test]
@@ -384,7 +384,8 @@ fn global_staking_eligibility_requires_committed_npos_parameters() {
         iroha_config::parameters::actual::Nexus::default(),
         LiveQueryStore::start_test(),
     );
-    let error = validator_eligibility_height(&state.view(), LaneId::SINGLE, 2, 2).unwrap_err();
+    let error =
+        validator_eligibility_height(&state.view(), LaneId::SINGLE, 2, 2, None).unwrap_err();
     assert!(
         error.to_string().contains("committed NPoS parameters"),
         "{error}"
@@ -427,13 +428,13 @@ fn global_staking_eligibility_rejects_uncertified_preparation_intervals() {
     // Complete local preparation credentials cannot replace the authenticated
     // current epoch from committed history, even when their network matches.
     let state = state_on(network);
-    assert!(validator_eligibility_height(&state.view(), LaneId::SINGLE, 15, 15).is_err());
-    assert!(validator_eligibility_height(&state.view(), LaneId::SINGLE, 20, 20).is_err());
+    assert!(validator_eligibility_height(&state.view(), LaneId::SINGLE, 15, 15, None).is_err());
+    assert!(validator_eligibility_height(&state.view(), LaneId::SINGLE, 20, 20, None).is_err());
     // Foreign local credentials likewise grant no interval.
     let foreign = state_on(iroha_data_model::NetworkId::from_genesis_hash(
         HashOf::from_untyped_unchecked(Hash::new(b"staking-foreign-network")),
     ));
-    assert!(validator_eligibility_height(&foreign.view(), LaneId::SINGLE, 15, 15).is_err());
+    assert!(validator_eligibility_height(&foreign.view(), LaneId::SINGLE, 15, 15, None).is_err());
 }
 
 #[test]
@@ -448,7 +449,7 @@ fn global_staking_preparation_rejects_a_zero_validity_window() {
     // Fund the global registration at its signed self-bond floor, so this
     // reaches the preparation-window checks with an eligible recipient.
     let (_, recipient, _, _) = configure_reward_fixture(&mut stx, LaneId::SINGLE, 1_000);
-    let error = validator_eligibility_height(&stx, LaneId::SINGLE, 2, 2).unwrap_err();
+    let error = validator_eligibility_height(&stx, LaneId::SINGLE, 2, 2, None).unwrap_err();
     assert!(matches!(
         error,
         Attempt::Rejected(Error::InvariantViolation(message))

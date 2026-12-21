@@ -1,14 +1,8 @@
 //! Deterministic, independently governed pools and signed barriers for State machine tests.
 use super::*;
-use crate::{
-    kura::Kura, private_settlement::protocol::private_settlement_prepare_barrier_v1,
-    query::store::LiveQueryStore, state::State,
-};
+use crate::{kura::Kura, query::store::LiveQueryStore, state::State};
 use iroha_data_model::block::BlockHeader;
-use iroha_model_base::{
-    chain::ChainId,
-    topology::{DataSpaceId, LaneId},
-};
+use iroha_model_base::chain::ChainId;
 use std::num::NonZeroU64;
 
 pub(super) fn prepare_barrier(
@@ -17,110 +11,14 @@ pub(super) fn prepare_barrier(
     pool_ids: std::ops::RangeInclusive<u8>,
     expiry_height: u64,
 ) -> (PrivateSettlementPrepareBarrierV1, Vec<KeyPair>) {
-    let mut keys = fixture.validator_keys.clone();
-    keys.sort_by_cached_key(|key| {
-        crate::sumeragi::schedule::consensus_key(&PeerId::from(key.public_key().clone()))
-            .expect("committee key")
-    });
-    let validators: Vec<_> = keys
-        .iter()
-        .map(|k| PeerId::from(k.public_key().clone()))
-        .collect();
-    let roster = PrivateSettlementCommitteeAuthorityV1 {
-        route: fixture.sidecar.authority.route,
-        validator_set_hash: HashOf::new(&validators),
-        validators,
-        validator_pops: keys
-            .iter()
-            .map(|k| iroha_crypto::bls_normal_pop_prove(k.private_key()).unwrap())
-            .collect(),
-    };
-
-    let mut manifest = fixture.sidecar.manifest.clone();
-    manifest.expiry_height = expiry_height;
-    let template_leg = manifest.legs[0];
-    manifest.legs.clear();
-    let mut authorities = Vec::new();
-    let mut deltas = Vec::new();
-
-    for (index, id) in pool_ids.enumerate() {
-        let ordinal = u8::try_from(index).unwrap();
-        let route_id = ordinal + 1;
-        let route = PrivateSettlementRouteV1 {
-            dataspace_id: DataSpaceId::new(u64::from(route_id)),
-            lane_id: LaneId::new(u32::from(route_id)),
-            lane_incarnation: Hash::new([route_id]),
-        };
-        let pool_id = PrivacyPoolIdV1::new([id; 32]);
-        let mut policy_body = fixture.sidecar.policy.body.clone();
-        policy_body.dataspace_id = route.dataspace_id;
-        let policy = PrivateSettlementAuditPolicyV1::new(policy_body).expect("participant policy");
-        let governance = PrivateSettlementPoolGovernanceV1::from_restricted_mapping(
-            route,
-            pool_id,
-            fixture.pool_governance.body.asset_definition_id.clone(),
-            [id; 32],
-            &policy,
-            fixture.pool_governance.body.lifecycle,
-        )
-        .expect("governed pool");
-        state
-            .bootstrap_pool(
-                &governance,
-                &[PrivacyCommitmentV1::new([0xE1; 32])],
-                governance.body.lifecycle.activation_height,
-            )
-            .unwrap();
-        let pool = &state.pools[&PrivateSettlementPoolKeyV1::new(route, pool_id).unwrap()];
-        let mut delta = fixture.sidecar.payload.delta.clone();
-        delta.leg_ordinal = ordinal;
-        delta.route = route;
-        delta.pool_id = pool_id;
-        delta.asset_binding_commitment = governance.body.asset_binding_commitment;
-        delta.audit_policy_digest = policy.policy_digest;
-        // Nullifiers and commitments are pool-scoped. Recipient IDs are globally unique.
-        for (slot, output) in delta.encrypted_outputs.iter_mut().enumerate() {
-            let mut recipient = [id; 32];
-            recipient[0] = u8::try_from(slot).unwrap();
-            output.recipient = PrivacyRecipientIdV1::new(recipient);
-        }
-        delta.anchor_epoch = pool.epoch();
-        delta.anchor_root = pool.root();
-        let mut leg = template_leg;
-        leg.ordinal = ordinal;
-        leg.route = route;
-        leg.pool_id = pool_id;
-        leg.audit_policy_digest = policy.policy_digest;
-        leg.asset_binding_commitment = governance.body.asset_binding_commitment;
-        manifest.legs.push(leg);
-        authorities.push(PrivateSettlementCommitteeAuthorityV1 {
-            route,
-            ..roster.clone()
-        });
-        deltas.push(delta);
-    }
-    manifest.bundle_id = manifest.computed_bundle_id().unwrap();
-    for (leg, delta) in manifest.legs.iter_mut().zip(&mut deltas) {
-        delta.bundle_id = manifest.bundle_id;
-        leg.delta_digest = delta.digest().unwrap();
-    }
-    let prepares = deltas
-        .iter()
-        .zip(&authorities)
-        .map(|(delta, authority)| {
-            certificate(
-                &manifest,
-                delta,
-                authority,
-                &keys,
-                PrivateSettlementPhaseV1::Prepare,
-                private_settlement_reserved_prepared_bundle_digest_v1(),
-            )
-        })
-        .collect();
-    let barrier = private_settlement_prepare_barrier_v1(manifest, &authorities, deltas, prepares)
-        .expect("complete Prepare barrier");
-    (barrier, keys)
+    registration_fixture::prepare_barrier(
+        state,
+        &fixture.sidecar,
+        &fixture.validator_keys,
+        &fixture.pool_governance,
+        pool_ids,
+        expiry_height,
+    )
 }
 
 pub(super) fn fixture_node(

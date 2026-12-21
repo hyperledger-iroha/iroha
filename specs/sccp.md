@@ -1288,9 +1288,10 @@ chain's ordinary carrier only, in this order under the shared budget
 `gov.governance_block_start_work_units` (default 64, range 43–4 096; genesis
 and parameter updates enforce the range). The minimum funds, in one pass, one
 recurring height-progress ticket (1 unit), the largest Parliament item, a
-complete generation draw (32), all six possible SCCP conclusions (1 each) and
-one enactment (4): 1 + 32 + 6 + 4 = 43. It does not promise that every
-enactment fits a busy pass; the maximum bounds the work of one block start.
+complete generation draw (32), six SCCP conclusions (1 each) and one
+enactment (4). Four registered external networks allow eight panel rounds.
+With the ticket, draw and eight conclusions, 41 units are spent and a
+43-unit pass must defer enactment. Deferred rounds retain their due flags.
 
 - **Prelude** `EstablishCastingClock`: for every casting window opened in the
   parent block, `closing_ms = t(B) + casting_window_ms` at `h_open + 1`
@@ -1434,7 +1435,7 @@ carries it carries nothing else.
 | K2 | **Must apply due work.** A block that contains a `Keepalive` is valid only if `governance_due_applied` holds, or SCCP exists, `BEAT` (§4.2.2) holds at that block and the parent's `sccp_degraded_run < 2`. Otherwise it is `Invalid` (`KeepaliveNotDue`). The verdict is deterministic, from content, parent state and block time. It is keyed on `BEAT`, not on G2 actually running, so a block that degrades at its own height cannot make an honest heartbeat keepalive invalid. This predicate is included in CT5's original-parent due-work guard; CT5 also covers authenticated Global AMX Begin/Decision writes (§4.3). |
 | K3 | **Fees.** Exempt, from any Ed25519 authority, registered or not, with no fee field (§4.19). |
 | K4 | **Honest proposer.** It includes a keepalive only if its candidate block `B` will satisfy K2, which it decides without executing, because the pass depends only on the parent state, `t(B)` and the pulses `B` carries; in particular a keepalive due only because of a pulse request at slot `h` is included only if `B` carries that pulse. It includes at most one: the due one with the latest `creation_time` not above its clock plus drift. If its candidate would satisfy K2 with `local_now − t(B) > sumeragi.due_work_max_lag_ms / 2`, it replaces any keepalive with a fresh one of its own, which satisfies CT5. It drops keepalives that are no longer due. |
-| K5 | **Admission** (Torii and P2P ingress): the exact shape; `c ≤ local_wall_ms + max_clock_drift_ms`; and `keepalive_due(tip, tip + 1, c + 1)`. The pulse leg counts a request at slot `tip + 1`; whether the block carries the pulse is the builder's decision (K4). The queue drops a pending keepalive when a newer tip makes it not due. Peers MAY deduplicate locally. |
+| K5 | **Admission** (Torii and P2P ingress): the exact shape; `c ≤ local_wall_ms + max_clock_drift_ms`; and `keepalive_due(tip, tip + 1, c + 1)`. The pulse leg counts a request at slot `tip + 1`; whether the block carries the pulse is the builder's decision (K4). After publishing a newer tip, the queue drops each pending keepalive for which the signed `c + 1` is no longer due, regardless of the submitting authority. It retains a keepalive at the inclusive deadline or when the new schedule cannot be established. Peers MAY deduplicate locally. |
 
 **Guarantees.** Through CT1 a keepalive cannot advance Taira time: its block
 waits until honest clocks reach `c − max_clock_drift_ms`. Through CT5 and K4,
@@ -1892,16 +1893,23 @@ deadline and destination commitment. A deferred refund may change its hold
 reason. Its void kind and proof height stay fixed until discharge, and a
 completed refund or stranded transfer cannot reopen. Every bounce creates
 one fresh escrow transfer to the burn sender for the actual payout. Neither
-another burn nor a later block can reuse that transfer.
+another burn nor a later block can reuse that transfer. If the destination
+revision was already `InboundOnly` in the parent, its only new outbound
+transfers are bounces of its own burns. A pending burn cannot carry the
+outbound-only reason `RefundDeferred`. In each image a pending `Frozen`
+void requires the freeze on that revision, even when the tip settles it.
 
 A newly recorded deployment registration, transfer, burn proof, void
 proof or settlement must carry the tip height. An event already present
 in the predecessor must predate the tip, including the registration of
-a staged deployment removed in this block. At height zero there can be
-no such events or block commitments. These checks use the Taira execution
-height, independent of the external event's source height. A retry that
-changes a hold reason keeps the original proof height. A burn proof cannot
-predate its deployment's registration.
+a staged deployment removed in this block. In each image registration
+heights cannot decrease with revision id. Several registrations can share
+one block and removing a staged revision can leave a gap. At height zero
+there can be no such events, destination word reservations or block
+commitments. This also applies to the parent of block one. These checks
+use the Taira execution height, independent of the external event's
+source height. A retry that changes a hold reason keeps the original proof
+height. A burn proof cannot predate its deployment's registration.
 
 Restore walks the retained block commitments in height order. For each
 block it resolves the indexed controls and transfers in execution order,
@@ -2589,8 +2597,41 @@ verify the deployment before the vote (§4.14.4).
     mismatch it builds `SubmitSccpForgeryEvidenceV1` straight from the
     published certificate (recompressing EVM's 192-byte `σ`), adds an anchor
     witness from local Kura, and submits it. It alerts before both the last
-    safe send time and expiry (§7.4).
-    Watching is node-local duty, not a consensus rule.
+    safe send time and expiry (§7.4). Watching is a node-local duty.
+
+    On EVM, a poll inspects one recent range and then at most one older
+    range. A first read or failover below the saved range starts at the
+    reported tip. The recent range must pass inspection before the keeper
+    publishes its bounds or updates the observed committee deadline. A catch-up
+    range ending below the tip advances to the next block and keeps the
+    previous deadline. At the tip the next poll rechecks up to 64 blocks
+    of the completed range. Older ranges walk down toward genesis. A failed
+    backfill preserves completed recent work.
+
+    Each range can use up to four receipt pages for one busy block under
+    the original poll deadline. The first page selects up to 16 matching
+    events. Keeper continuations select up to 256, with one additional
+    adjacent rotation allowed on either kind of page. The keeper saves
+    separate recent and backfill positions after inspection. A pending
+    submission or interrupted read retains the first uninspected page.
+    A changed block or receipt discards the affected continuation. A
+    partial block never advances the range or the committee deadline.
+
+    A certificate from a generation ahead of local State cannot authorize
+    a submission. The keeper continues looking for the original rotation
+    (§5.1 step 12). For each deployment it saves the lowest such generation
+    and the newest affected page. Once the committed Taira generation
+    reaches that number, the descending scan revisits that page and older
+    ones, including already inspected prefixes of partial blocks. Each
+    certificate must pass the native verifier on that visit.
+
+    The transport handles RPC failover. When a deadline interrupts a
+    round, the next poll starts at the first untried endpoint. The watch
+    rotates the endpoint once if its own checks reject served data.
+    A busy local State or refused allocation leaves the endpoint choice
+    unchanged. Shutdown signals the workers and expires their RPC budgets.
+    Workers check the original poll deadline before publishing page
+    progress and again before handing evidence to the queue.
 
   The keeper is its own supervised task and polls each network independently,
   so a slow, firewalled or hostile endpoint of one chain delays neither block
@@ -3538,6 +3579,27 @@ SccpPausePanelV1 { panel_seq: u64, pulse_id: [u8; 32], seated_height: u64, seate
   budget. Seating freezes and retains no bond: a seat holder whose bond falls
   below the floor, or who is slashed or suspended, only stops counting at the
   next eligibility recheck.
+- **Parent and current observations.** G0 takes account existence, citizenship
+  and restrictions from the same pre-block World and evaluates expiry at the
+  authenticated parent timestamp. The citizenship owner must match the account.
+  A restriction is a native Parliament cell under
+  `sc/native/parliament_citizen_v1/{slashed_until_ms,suspended_until_ms}/`
+  followed by the lowercase hex of the complete account ID bytes. V1 specifies
+  one fixed-width Norito `u64` exclusive deadline in milliseconds. Absence
+  means unrestricted. A zero, truncated or trailing value excludes that member.
+  User contracts cannot update these cells. No issuer is authorized by this
+  reader. Validator penalties, referendum locks and the chain-wide fast-pause
+  suspension have separate effects.
+  The governance score is the first 32 bytes of
+  `Blake2b512("iroha:beacon-sortition:v1:sccp:pause-panel|" ‖ seed ‖ Encode(account))`.
+  Visit keys in canonical order, retain the largest `3k` scores and break ties
+  by ascending account. A local resource refusal discards the overlay for
+  retry of the identical block. It cannot produce an unavailable-panel event.
+  Admission and reads use the committed tip. Execution, G2 certification and
+  G3 enactment each observe their current World at the block time. Each uses
+  the current `k` and quorum. If a parameter change leaves the draw outside
+  `[2k, 3k]`, G2 and G3 conclude `PanelChanged`. A still-compatible draw
+  uses the new seat boundaries and rechecks the role of every endorser.
 - **Seats and acceptance.** `AcceptSccpPausePanelSeatV1 { panel_seq }` is an
   account-signed transaction from a drawn member, paying the ordinary fee; it
   records acceptance (`SccpPausePanelSeatAccepted`), and an endorsement by a
@@ -3596,6 +3658,13 @@ against a later state. Preconditions, checked at admission and at execution:
   lazy and not due work. When the round's endorsers who still hold a seat and
   are eligible reach `quorum(k)`, `certify_due` is set; that is a G2 rank-3
   item due at `t(B)`, so the keepalive becomes due (§4.7.3).
+  The final Global overlay also sets this flag on an unexpired current-head
+  round when a bond returns, a restriction lapses, or a seat changes and the
+  existing signatures suffice. Check at most eight rounds of 27 signers with
+  one shared eligibility observation of the drawn accounts. This neither
+  creates a timer nor closes a round. A latched flag survives subsequent loss
+  of quorum until the positioned pass rechecks it. Local refusal rolls back
+  the overlay, including all flags.
 - **Both panels decide.** The first round to reach quorum certifies, and the
   other round of the network ends when the head changes at enactment. Failover
   to the backup is therefore automatic and unconditional: the backup can
@@ -6032,14 +6101,46 @@ the control step of step 5.
   To resume, select one deployment with `--network` and `--revision` and pass
   the matching report string unchanged. The cursor flags are mutually exclusive.
   - EVM reads at most 2,048 blocks and 16 new certificate positions per
-    pass. A malformed certificate consumes its position and holds the
-    cursor. The monitor still inspects other decodable certificates in
-    the page. It rechecks the supplied resume certificate separately. Supply
-    `next_evm` as `--evm-cursor BLOCK:LOG_INDEX` (both decimal). The cursor
-    is exclusive. Its certificate must still be present unless the index
-    is `18446744073709551615`, which marks the end of the entire queried
-    range, including an empty range. Removed, reordered, duplicate or
-    conflicting positions invalidate the page.
+    pass. The CLI and keeper halve a range if it exceeds 4,096 logs or
+    16 rotations, the provider explicitly refuses the result count or
+    size, or all transport attempts fail and at least one hits a byte or
+    JSON limit. A rate limit alone never triggers a split. A retry
+    keeps the newest block for initial reads and backfill, or the oldest
+    block on forward scans. At most 12 range queries reach a single block.
+    If that block still exceeds a limit, discovery reads its ordered
+    transaction hashes and streams up to eight receipts per page. The CLI
+    keeps up to 16 matching events plus an adjacent rotation so that a
+    checkpoint and its rotation stay together. It checks every log's
+    position, including unrelated events, the receipt status and gas
+    progression, and the final gas total. The reader processes the entire
+    receipt even when it exceeds 64 MiB. It retains up to 4,096 data
+    bytes per selected event. A larger matching event fails inspection.
+    For a larger unrelated event, the reader checks its encoding and
+    binds its length and digest to the continuation, even if the emitter
+    and topics follow the data. Missing or inconsistent receipts,
+    removed logs and invalid positions stop the page. Even on ordinary
+    pages, each rotation requires the complete successful receipt to agree
+    with the transaction's filtered history and its position in the block.
+
+    Pass `next_evm` unchanged as `--evm-cursor`. An ordinary
+    `BLOCK:LOG_INDEX` (both decimal) resumes after that certificate and
+    rechecks it. The reserved index `18446744073709551615` marks a
+    completed range, including an empty one. It resumes at the next block
+    once that block exists. A malformed certificate consumes a slot and
+    holds the cursor. The monitor still inspects other decodable
+    certificates on that page.
+
+    A `receipt:` continuation keeps the current block open even if this
+    page had no matches. It binds the filter, block, ordered transaction
+    list and position. When a transaction spans pages, discovery rereads
+    its entire receipt and compares the log digest before releasing the
+    next slice. A trailing `:recheck:LOG_INDEX` carries an outstanding
+    ordinary certificate check until that position is reached. If the
+    block changes, resume from the last completed block before it. For
+    example, after reviewing through block 41, restart block 42 with
+    `--evm-cursor 41:18446744073709551615`. These checks detect
+    inconsistent observations. Only original native state can
+    authenticate evidence.
   - TON discovery reads up to 16 linked transactions, newest first, one
     distinct root per transaction in a single bag of cells. The account
     cursor lookup accepts at most two distinct roots. These bounds apply
@@ -6085,8 +6186,9 @@ the control step of step 5.
   certificates through the keeper (§4.13.4). On EVM, the keeper and
   CLI use the same event decoder. A malformed certificate keeps the
   keeper's affected range pending while other decodable rows remain
-  eligible for inspection. The keeper stops on cancellation, expiry of
-  its poll budget, a native inspection error or a queued submission.
+  eligible for inspection. The keeper defers unknown generations as
+  described in §4.13.4. It stops on cancellation, expiry of its poll
+  budget, a local verification failure or a queued submission.
   Only a completed range advances its cursor.
 - **Light-client keeper.** This runs in validator nodes by default (§4.13.4).
   Anyone may also run `iroha sccp light-client advance --network <p>`.
@@ -6169,11 +6271,18 @@ the control step of step 5.
       the whole answer (a body that trickles in is cut off at the deadline, not
       merely between reads), and an optional per-poll budget (`PollBudget`)
       past which no attempt starts and no backoff sleeps;
-    - a byte cap per route sized to its real answers (beacon light-client
+    - a byte cap per buffered route sized to its real answers (beacon light-client
       updates scale with the requested count; `eth_getBlockReceipts` uses the
       64 MiB transport ceiling), and per TON query kind, checked against the
       announced size before reading;
-    - JSON admitted by an allocation-free lexical preflight (at most one value
+    - individual EVM receipt reads stream under the same deadlines. By
+      default their wire length is independent of the 64 MiB buffer budget.
+      An explicit `HttpConfig::max_response_bytes` also bounds the stream,
+      with or without `Content-Length`. Typed reads charge retained log
+      storage. Receipt proofs charge one canonical RLP spool at a time and
+      release unrelated receipts after hashing. The selected receipt and
+      proof path remain subject to their original proof limits;
+    - buffered JSON admitted by an allocation-free lexical preflight (at most one value
       per 8 bytes of the cap, nesting depth 32) and then built under a Norito
       decode budget of 6 × the cap. All limits derive from the cap alone, so
       every node applies the same bounds to the same route. Bodies over a cap
@@ -7125,8 +7234,9 @@ because only `iroha_crypto` produces that transcript.
    enactment and blockless lapse), per-revision hold and Parliament release,
    and original live finalize/control/void bundles cannot run end to end before
    the qualified post-quantum Parliament ballot supplies genuine authority and
-   routes. Its draw, eligibility, casting-open anchor and shared-pass positions
-   are external dependencies. The harness supplies no launch bypass.
+   routes. The parent draw, current eligibility, casting-open anchor and
+   shared-pass positions have component coverage. The harness supplies no
+   launch bypass.
 
 ### 11.5 Required tests
 
@@ -7373,13 +7483,13 @@ still missing is named separately from external authority and audit gates.
 | Self-contained penalty records, L3 release gate and daemon L1 refusal (§4.8–§4.9) | Implemented forgery evidence, immutable offence ownership, closed penalty records, liability release checks and configuration refusal. Unit tests and the four-peer earlier-generation forgery scenario cover delayed penalty/stake reduction. On the SCCP paths, the forgery event graph, penalty actions and slash amounts, evidence decode bounds, the certified-prefix authority, metadata and RS16 scratch, the BLS pairing scratch and the snapshot evidence index and comparison are charged to the captured original pool; exhaustion and allocator failure are typed local refusals that keep the original source (registered mutation controls in the reserved HC900–HC999 block). Dependency owned by the Sumeragi workstream (`specs/sumeragi_goals.md` S8/H3): original-pool custody of the block carrier for consensus effects, the live World evidence table, the generic staking and asset State tables, the vendored Concread trees and a shared admitted AccountId parser. External gate: liability audit. |
 | Committee generations, anchors, `X`, degradation/resync and pruning (§4.2, §4.5, §4.6, §4.11) | Implemented retained current/undo custody, genesis/key/heartbeat/resync transitions, destination clearance, original-parent anchors and sealed X publication. Tests cover bounded pruning, sparse generations and pending-penalty retention. Current-candidate combined qualification remains required. |
 | Shared Keepalive, `governance_due`, positions and millisecond clock (§4.7) | Implemented SCCP due predicates, quotas, certified-time handling and positioned rank-3 pause/reconciliation consumers, with boundary tests. Rank three and the pause enactments are items of the one positioned pass that Parliament's owner begins (`sccp::governance_clock::SccpPassOwnerV1`): they share its budget and positions with ranks 0–2, and `governance_due` reads Parliament's terms from that owner. A root whose selection does not install the anonymous family has no Parliament term; an observation that cannot be made is never an empty due set. The due index is bounded by `K`. Qualify keeper progress under full admitted load. |
-| Control leaf and fast-pause track (§3.4, §4.14.6–§4.14.7) | Implemented pause-only consumers for funded panels, acceptance/replacement, endorsements, certification, suspension, capacity/nonce checks, enactment, expiry and selective lift. Tests and shared fixtures bind certificate id/effect/s0 and the original pulse. External gates: qualified Parliament eligibility/draw, casting-open authority and shared-pass positions for the complete lifecycle. |
+| Control leaf and fast-pause track (§3.4, §4.14.6–§4.14.7) | G0 seats the independent panel from the original boundary pulse and parent electorate. Current checks cover reserve replacement, endorsement, certification and enactment. Expiry, suspension, capacity/nonce checks and selective lift remain pause-only. End-to-end lifecycle qualification requires an authorized route. |
 | Liability clock, L5, evidence and L1 checks (§4.8–§4.9) | Implemented parent-time clamping, generation parameter bounds, keeper L5 progress, forgery floors and release guards, with shared liability fixtures and component tests. External gates: liability audit and ballot-authorized monetary deployment/value qualification. |
 | Per-revision holds, quarantine and reconciliation (§4.10) | Implemented permanent causes, monotone floors, proof-window accounting and bounded due settlement, with forged-mint, reservation and refused-credit tests. External gates: qualified Parliament enactment/shared-pass authority and reconciliation audit. |
 | Launch gates (§10.2) | The root and release checks both return `false` without approved evidence. The separately checked latency is absent. Tests refuse proposal/registration without authority. Production genesis omits the §4.14.8 operator, and genesis creates no routes. Opening the Parliament gates requires the external qualified post-quantum ballot and authenticated shared pass. |
 | SCCP-owned governance specification | Implemented contract in this specification and `specs/governance_pipeline.md`: SCCP consumes certificate id, effect hash and source-bound casting-open s0, with no Parliament key or certificate cryptography in SCCP. The shared pass and G3 adapter require independent qualification. |
 | First-release retirement | Implemented removal of TRON, EIP-712 attestations, attestor rosters, bridge-key files/signature sets and obsolete readers. Live OpenAPI, inventory and test descriptions name native finality. Remaining rejection/removal references, native validator schedules and ordinary EVM signing/recovery serve distinct current purposes. |
-| Parliament post-quantum ballot | External launch dependency. Proof components do not supply the qualified binding ballot, authoritative eligibility/draw/due positions, casting-open anchor or finite attempt-latency contract. Both SCCP launch gates stay false until those authorities are integrated and qualified. |
+| Parliament post-quantum ballot | The shared pass supplies positions and the Policy Jury opening anchor. Both launch gates remain closed pending binding ballot qualification and a signed finite attempt-latency contract. Standing-panel eligibility confers no binding authority. |
 
 **Allocation boundary.** Original-pool custody is implemented for the penalty,
 forgery, certified-prefix, BLS and snapshot paths listed above. Settlement
@@ -7483,9 +7593,9 @@ version, since no backward compatibility is required).
    An epoch-length term remains a supported Parliament parameter change.
 2. **Parliament authority integration.** SCCP consumes the certificate id,
    effect hash and original casting-open `s0` through the implemented narrow
-   interface. The Parliament owner must still supply the qualified ballot,
-   standing-panel eligibility and draw, and service evidence for the attempt
-   bound. Qualify G1–G3 ordering, remaining capacity and original positions
+   interface. The Parliament owner must still supply the qualified ballot
+   and service evidence for the attempt bound. Qualify the independent
+   panel, G1–G3 ordering, remaining capacity and original positions
    together. The adapter refuses an unavailable casting-open anchor.
 3. **Reconciliation (launch blocker).** R1–R6 (§4.10) are normative: the
    quarantine's hold on settlement ends when enrollment closes. Registered

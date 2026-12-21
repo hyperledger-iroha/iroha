@@ -841,6 +841,28 @@ def check_pinned_history(root: Path, sources: Sources, inventory: dict) -> list[
         errors.append(f"{relative}: pinned history format must be {pinned['format']}")
     if not isinstance(blocks, list) or len(blocks) < 2:
         return errors + [f"{relative}: a pinned history is a genesis and at least one block"]
+    if not all(isinstance(block, dict) for block in blocks):
+        return errors + [f"{relative}: each pinned block must be an object"]
+    # Do not accept a checkpoint left over from a different capture. Rust's
+    # replay test also reconstructs every field from the actual genesis.
+    observer = manifest.get("observer_checkpoint")
+    genesis = blocks[0].get("block_hash")
+    chain = manifest.get("chain_id")
+    if (
+        not isinstance(observer, dict)
+        or type(observer.get("height")) is not int
+        or observer.get("height") != 1
+        or type(observer.get("wire_profile")) is not int
+        or observer.get("wire_profile") != 2
+        or not isinstance(genesis, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", genesis)
+        or observer.get("block_hash") != genesis
+        or observer.get("genesis_hash") != genesis
+        or not isinstance(chain, str)
+        or not chain
+        or observer.get("chain_id_hex") != chain.encode().hex()
+    ):
+        errors.append(f"{relative}: observer checkpoint must match this history's genesis and chain")
     history = hashlib.sha256()
     directory = (root / relative).parent
     for index, block in enumerate(blocks):

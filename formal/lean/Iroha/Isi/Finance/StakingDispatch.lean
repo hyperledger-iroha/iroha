@@ -50,7 +50,9 @@ isi "iroha.instruction.v1::staking::SlashPublicLaneValidator" where
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::pub(crate) fn apply_slash_to_validator(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn apply_slash_to_validator_inner(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn slashable_exposure_from_shares<'a>(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_custody.rs::pub fn retained_stake_custody_asset(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn slash_shares(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn slash_pending_unbonds(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn slash_lots(",
@@ -72,6 +74,6 @@ isi "iroha.instruction.v1::staking::SlashPublicLaneValidator" where
   effects := [slash_within]
   authority := [slash_permissionless]
   conservation := [slash_conservation]
-  invariant := [slash_bounded,slash_bound_to_exposure]
+  invariant := [slash_bounded,slash_bound_to_exposure,slash_preserves_opening]
 
 end Iroha.Isi.Finance.Staking

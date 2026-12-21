@@ -5,8 +5,8 @@
 
 use crate::{
     kagemusha_spartan_native::{
-        FutureRuntime, KagemushaWalletFsV1, KagemushaWalletPlatformV1, ProviderError,
-        custody_archive::storage_error, native,
+        FutureRuntime, KagemushaWalletFsV1, KagemushaWalletPlatformV1, PreparedReview,
+        ProviderError, custody_archive::storage_error,
     },
     kagemusha_wallet_advance_v1::KagemushaWalletSlotIdV1 as Slot,
     kagemusha_wallet_state_v1 as state,
@@ -151,7 +151,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
         verifier: &SumeragiPqVerifierV1,
         expected_keys: &[PublicKey],
         evidence: LoadEvidence<'_>,
-    ) -> Result<native::PreparedOperation, ProviderError> {
+    ) -> Result<PreparedReview, ProviderError> {
         let payer = self.payout_account(slot)?;
         let plan = self
             .ledger_load_plan(slot, request_id, None)?
@@ -164,6 +164,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
             &plan,
         )?;
         self.prepare_wallet_action(slot, &action)
+            .map(PreparedReview)
     }
 }
 

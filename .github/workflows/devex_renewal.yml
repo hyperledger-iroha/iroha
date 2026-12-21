@@ -33,10 +33,15 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: 1.99.1
-  GIT_CONFIG_COUNT: "1"
+  RUSTUP_TOOLCHAIN: ${{ inputs.target == 'x86_64-pc-windows-msvc' && '1.99.1-x86_64-pc-windows-msvc' || '1.99.1' }}
+  # Keep checkout and each subsequent source verification on the same Git policy.
+  GIT_CONFIG_COUNT: "3"
   GIT_CONFIG_KEY_0: core.autocrlf
   GIT_CONFIG_VALUE_0: "false"
+  GIT_CONFIG_KEY_1: core.symlinks
+  GIT_CONFIG_VALUE_1: "true"
+  GIT_CONFIG_KEY_2: core.longpaths
+  GIT_CONFIG_VALUE_2: "true"
   RENEWAL_TEST: managed::tests::installed_renewal::installed_default_custody_renews_three_providers_and_preserves_paid_restart_evidence
 
 jobs:
@@ -64,7 +69,8 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test "$WORKFLOW_SHA" = "$EXPECTED_SHA"
-          test -z "$(git status --porcelain)"
+          changes="$(git status --porcelain)"
+          test -z "$changes"
           profile=defaults/developer/network-profiles.nrt
           git ls-files --error-unmatch -- "$profile" >/dev/null
           test -f "$profile" && test ! -L "$profile"
@@ -72,10 +78,13 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
         with:
           cache: "false"
-          toolchain: 1.99.1
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.11"
+      - name: Verify native MSVC tools and checkout links
+        if: inputs.target == 'x86_64-pc-windows-msvc'
+        run: python scripts/windows_native_consumers.py --check-host
       - name: Check native host and resource floor
         env:
           EXPECTED_TARGET: ${{ inputs.target }}
@@ -199,7 +208,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          test -z "$(git status --porcelain)"
+          changes="$(git status --porcelain)"
+          test -z "$changes"
           cargo test --locked --release -p iroha_deploy --lib "$RENEWAL_TEST" -- --exact --ignored --test-threads=1 --nocapture
       - name: Verify source remained unchanged
         if: always()
@@ -208,7 +218,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          test -z "$(git status --porcelain)"
+          changes="$(git status --porcelain)"
+          test -z "$changes"
       - name: Retain public source, host and bundle inventory only
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

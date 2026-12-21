@@ -25,16 +25,19 @@ use iroha_data_model::soranet::{
     privacy_metrics::SoranetPrivacyModeV1,
     vpn::{VPN_CELL_LEN, VpnExitClassV1, VpnRouteV1},
 };
+use iroha_fs::FileMetadata;
 use norito::{
     DecodeLimits,
     derive::{JsonDeserialize, JsonSerialize},
     json,
 };
 use soranet_pq::MlDsaSuite;
+#[cfg(any(unix, test))]
+use std::fs;
 use std::{
     collections::BTreeSet,
     fmt,
-    fs::{self, File, Metadata as FsMetadata, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, Read as _},
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
@@ -152,51 +155,20 @@ pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
     ))
 ))]
 compile_error!("soranet-relay requires a defined no-follow open flag on this Unix target");
-#[cfg(unix)]
-type ConfigFileIdentity = (u64, u64);
 #[cfg(windows)]
-type ConfigFileIdentity = (Option<u32>, Option<u64>);
-#[cfg(not(any(unix, windows)))]
-type ConfigFileIdentity = ();
-#[cfg(unix)]
-fn config_file_identity(metadata: &FsMetadata) -> ConfigFileIdentity {
-    use std::os::unix::fs::MetadataExt as _;
-    (metadata.dev(), metadata.ino())
-}
-#[cfg(windows)]
-fn config_file_identity(metadata: &FsMetadata) -> ConfigFileIdentity {
-    use std::os::windows::fs::MetadataExt as _;
-    (metadata.volume_serial_number(), metadata.file_index())
-}
-#[cfg(not(any(unix, windows)))]
-fn config_file_identity(_metadata: &FsMetadata) -> ConfigFileIdentity {}
-#[cfg(unix)]
-const fn config_file_identity_available(_identity: ConfigFileIdentity) -> bool {
-    true
-}
-#[cfg(windows)]
-const fn config_file_identity_available(identity: ConfigFileIdentity) -> bool {
-    identity.0.is_some() && identity.1.is_some()
-}
-#[cfg(not(any(unix, windows)))]
-const fn config_file_identity_available(_identity: ConfigFileIdentity) -> bool {
-    false
-}
-#[cfg(windows)]
-fn config_file_is_reparse_point(metadata: &FsMetadata) -> bool {
+fn config_file_is_reparse_point(metadata: &FileMetadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 #[cfg(not(windows))]
-fn config_file_is_reparse_point(_metadata: &FsMetadata) -> bool {
+fn config_file_is_reparse_point(_metadata: &FileMetadata) -> bool {
     false
 }
-fn validate_direct_regular_file(metadata: &FsMetadata, artifact: &str) -> io::Result<()> {
+fn validate_direct_regular_file(metadata: &FileMetadata, artifact: &str) -> io::Result<()> {
     if metadata.file_type().is_symlink()
         || config_file_is_reparse_point(metadata)
         || !metadata.file_type().is_file()
-        || !config_file_identity_available(config_file_identity(metadata))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -230,9 +202,9 @@ fn open_direct_regular_file(_path: &Path) -> io::Result<File> {
     ))
 }
 #[cfg(unix)]
-fn config_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> bool {
+fn config_file_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    config_file_identity(left) == config_file_identity(right)
+    left.identity() == right.identity()
         && left.len() == right.len()
         && left.mtime() == right.mtime()
         && left.mtime_nsec() == right.mtime_nsec()
@@ -241,21 +213,21 @@ fn config_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> bool
         && left.mode() == right.mode()
 }
 #[cfg(windows)]
-fn config_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> bool {
+fn config_file_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
-    config_file_identity_available(config_file_identity(left))
-        && config_file_identity(left) == config_file_identity(right)
+    left.identity() == right.identity()
+        && left.links() == right.links()
         && left.file_size() == right.file_size()
         && left.last_write_time() == right.last_write_time()
         && left.creation_time() == right.creation_time()
         && left.file_attributes() == right.file_attributes()
 }
 #[cfg(not(any(unix, windows)))]
-fn config_file_metadata_unchanged(_left: &FsMetadata, _right: &FsMetadata) -> bool {
+fn config_file_metadata_unchanged(_left: &FileMetadata, _right: &FileMetadata) -> bool {
     false
 }
 #[cfg(unix)]
-fn validate_private_file_permissions(metadata: &FsMetadata, artifact: &str) -> io::Result<()> {
+fn validate_private_file_permissions(metadata: &FileMetadata, artifact: &str) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let owner = metadata.uid();
     let effective_uid = effective_uid()?;
@@ -283,7 +255,7 @@ fn validate_private_file_permissions(metadata: &FsMetadata, artifact: &str) -> i
 }
 #[cfg(unix)]
 fn validate_trusted_config_file_permissions(
-    metadata: &FsMetadata,
+    metadata: &FileMetadata,
     artifact: &str,
 ) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -543,7 +515,32 @@ pub(crate) fn trusted_private_directory_path(path: &Path, artifact: &str) -> io:
     }
     Ok(canonical)
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn absolute_custody_path<'a>(path: &'a Path, artifact: &str) -> io::Result<&'a Path> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{artifact} path must be absolute"),
+        ));
+    }
+    Ok(path)
+}
+/// Retain the existing private NTFS directory for the whole storage operation.
+#[cfg(windows)]
+pub(crate) fn open_trusted_private_directory(
+    path: &Path,
+    artifact: &str,
+) -> io::Result<iroha_fs::PrivateDirectory> {
+    iroha_fs::PrivateDirectory::open(absolute_custody_path(path, artifact)?)
+}
+#[cfg(windows)]
+pub(crate) fn trusted_private_directory_path(path: &Path, artifact: &str) -> io::Result<PathBuf> {
+    // Configuration keeps only the name. Storage must acquire and retain its own owner.
+    Ok(open_trusted_private_directory(path, artifact)?
+        .path()
+        .to_owned())
+}
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn trusted_private_directory_path(_path: &Path, artifact: &str) -> io::Result<PathBuf> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -552,65 +549,11 @@ pub(crate) fn trusted_private_directory_path(_path: &Path, artifact: &str) -> io
         ),
     ))
 }
-#[cfg(not(unix))]
-fn trusted_private_file_path(_path: &Path, artifact: &str) -> io::Result<PathBuf> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!(
-            "{artifact} cannot be loaded securely on this platform because Unix owner/mode custody checks are unavailable"
-        ),
-    ))
-}
-#[cfg(not(unix))]
-fn trusted_config_file_path(_path: &Path, artifact: &str) -> io::Result<PathBuf> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!(
-            "{artifact} cannot be loaded securely on this platform because Unix owner/mode custody checks are unavailable"
-        ),
-    ))
-}
-#[cfg(not(unix))]
-fn validate_private_file_permissions(_metadata: &FsMetadata, artifact: &str) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!(
-            "{artifact} cannot be loaded securely on this platform because Unix owner/mode custody checks are unavailable"
-        ),
-    ))
-}
-#[cfg(not(unix))]
-fn validate_trusted_config_file_permissions(
-    _metadata: &FsMetadata,
-    artifact: &str,
-) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!(
-            "{artifact} cannot be loaded securely on this platform because Unix owner/mode custody checks are unavailable"
-        ),
-    ))
-}
 #[derive(Clone, Copy)]
 enum DirectRegularFilePolicy {
     Ambient,
     Private,
     TrustedConfig,
-}
-fn validate_direct_regular_file_policy(
-    metadata: &FsMetadata,
-    artifact: &str,
-    policy: DirectRegularFilePolicy,
-) -> io::Result<()> {
-    validate_direct_regular_file(metadata, artifact)?;
-    match policy {
-        DirectRegularFilePolicy::Ambient => {}
-        DirectRegularFilePolicy::Private => validate_private_file_permissions(metadata, artifact)?,
-        DirectRegularFilePolicy::TrustedConfig => {
-            validate_trusted_config_file_permissions(metadata, artifact)?;
-        }
-    }
-    Ok(())
 }
 #[cfg(test)]
 static BOUNDED_FILE_READ_REPLACEMENT: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
@@ -650,9 +593,8 @@ pub fn read_bounded_direct_regular_file(
 /// identity checks as [`read_bounded_direct_regular_file`].
 ///
 /// Every Unix metadata observation in the open/read chain must have no group or other permission
-/// bits. This binds the permission decision to the descriptor that supplies the returned bytes
-/// instead of trusting a separate path inspection. Other platforms fail closed until an equivalent
-/// owner/ACL and stable-path custody policy is implemented.
+/// bits. On Windows the retained NTFS file must belong to the relay user and have a protected
+/// user-only DACL. Both policies bind custody to the descriptor supplying the returned bytes.
 pub fn read_bounded_private_regular_file(
     path: &Path,
     maximum: usize,
@@ -717,11 +659,11 @@ pub fn clear_sensitive_bytes(bytes: &mut Vec<u8>) {
 }
 /// Read a trusted relay configuration snapshot.
 ///
-/// The complete named parent chain must be direct and owned by root or the
-/// relay user without unsafe writes. The leaf must have the same trusted owner,
-/// exactly one link, and no group/other write bits. Read access may be broader
-/// because the configuration is not itself secret, but its pinned WSS origins
-/// are security authority.
+/// The complete parent chain and single-link leaf must have trusted owners and
+/// exclude unsafe writes. Unix checks user/root ownership and mode bits. Windows
+/// retains the NTFS chain and checks user/system ownership and native DACLs.
+/// Broader read access is allowed because the configuration is not itself
+/// secret, but its pinned WSS origins are security authority.
 pub fn read_bounded_trusted_config_file(
     path: &Path,
     maximum: usize,
@@ -740,35 +682,107 @@ fn read_bounded_direct_regular_file_with_policy(
     artifact: &str,
     policy: DirectRegularFilePolicy,
 ) -> io::Result<Vec<u8>> {
+    // Pin every ancestor and exclude write/delete sharing before inspecting
+    // the leaf. Never reopen the selected name for the actual read.
+    #[cfg(windows)]
+    let retained = match policy {
+        DirectRegularFilePolicy::Ambient => None,
+        DirectRegularFilePolicy::Private => Some(iroha_fs::RetainedFile::open_private(
+            absolute_custody_path(path, artifact)?,
+        )?),
+        DirectRegularFilePolicy::TrustedConfig => Some(iroha_fs::RetainedFile::open_regular(
+            absolute_custody_path(path, artifact)?,
+        )?),
+    };
+    #[cfg(windows)]
+    if let Some(mut retained) = retained {
+        let opened = FileMetadata::of(retained.file())?;
+        validate_direct_regular_file(&opened, artifact)?;
+        validate_file_size(&opened, maximum, artifact)?;
+        #[cfg(test)]
+        replace_bounded_file_for_test(path)?;
+        let bytes = read_bounded_file_bytes(retained.file_mut(), &opened, maximum, artifact)?;
+        // Recheck the native snapshot, DACL, link count, name and ancestry while
+        // the buffer is still scrubbed automatically on every failure.
+        retained.revalidate()?;
+        return Ok(bytes.into_vec());
+    }
+    #[cfg(not(any(unix, windows)))]
+    if !matches!(policy, DirectRegularFilePolicy::Ambient) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{artifact} requires native owner and file custody checks"),
+        ));
+    }
+    #[cfg(unix)]
     let trusted_path = match policy {
         DirectRegularFilePolicy::Ambient => None,
         DirectRegularFilePolicy::Private => Some(trusted_private_file_path(path, artifact)?),
         DirectRegularFilePolicy::TrustedConfig => Some(trusted_config_file_path(path, artifact)?),
     };
+    #[cfg(unix)]
     let path = trusted_path.as_deref().unwrap_or(path);
-    let before = fs::symlink_metadata(path)?;
-    validate_direct_regular_file_policy(&before, artifact, policy)?;
-    let maximum_u64 = u64::try_from(maximum).unwrap_or(u64::MAX);
-    if before.len() > maximum_u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{artifact} is {} bytes; first-release limit is {maximum} bytes",
-                before.len()
-            ),
-        ));
-    }
+    let validate = |metadata: &FileMetadata| -> io::Result<()> {
+        validate_direct_regular_file(metadata, artifact)?;
+        #[cfg(unix)]
+        match policy {
+            DirectRegularFilePolicy::Ambient => {}
+            DirectRegularFilePolicy::Private => {
+                validate_private_file_permissions(metadata, artifact)?;
+            }
+            DirectRegularFilePolicy::TrustedConfig => {
+                validate_trusted_config_file_permissions(metadata, artifact)?;
+            }
+        }
+        Ok(())
+    };
+    let before = FileMetadata::symlink_metadata(path)?;
+    validate(&before)?;
+    validate_file_size(&before, maximum, artifact)?;
     #[cfg(test)]
     replace_bounded_file_for_test(path)?;
     let mut file = open_direct_regular_file(path)?;
-    let opened = file.metadata()?;
-    validate_direct_regular_file_policy(&opened, artifact, policy)?;
+    let opened = FileMetadata::of(&file)?;
+    validate(&opened)?;
     if !config_file_metadata_unchanged(&before, &opened) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{artifact} changed between inspection and open"),
         ));
     }
+    let bytes = read_bounded_file_bytes(&mut file, &opened, maximum, artifact)?;
+    let after_file = FileMetadata::of(&file)?;
+    let after_path = FileMetadata::symlink_metadata(path)?;
+    validate(&after_file)?;
+    validate(&after_path)?;
+    if !config_file_metadata_unchanged(&opened, &after_file)
+        || !config_file_metadata_unchanged(&opened, &after_path)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{artifact} changed while being read"),
+        ));
+    }
+    Ok(bytes.into_vec())
+}
+fn validate_file_size(metadata: &FileMetadata, maximum: usize, artifact: &str) -> io::Result<()> {
+    if metadata.len() > u64::try_from(maximum).unwrap_or(u64::MAX) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{artifact} is {} bytes; first-release limit is {maximum} bytes",
+                metadata.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+fn read_bounded_file_bytes(
+    file: &mut File,
+    opened: &FileMetadata,
+    maximum: usize,
+    artifact: &str,
+) -> io::Result<SensitiveReadBuffer> {
     let expected_len = usize::try_from(opened.len()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -807,19 +821,7 @@ fn read_bounded_direct_regular_file_with_policy(
             format!("{artifact} grew while being read or exceeds its {maximum}-byte limit"),
         ));
     }
-    let after_file = file.metadata()?;
-    let after_path = fs::symlink_metadata(path)?;
-    validate_direct_regular_file_policy(&after_file, artifact, policy)?;
-    validate_direct_regular_file_policy(&after_path, artifact, policy)?;
-    if !config_file_metadata_unchanged(&opened, &after_file)
-        || !config_file_metadata_unchanged(&opened, &after_path)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{artifact} changed while being read"),
-        ));
-    }
-    Ok(bytes.into_vec())
+    Ok(bytes)
 }
 struct SensitiveReadBuffer(Vec<u8>);
 impl SensitiveReadBuffer {
@@ -1610,6 +1612,7 @@ impl VpnConfig {
         }
         let routes = self.parse_route_push()?;
         let dns_overrides = self.parse_dns_overrides()?;
+        self.require_runtime_available()?;
         self.receipt_spool_dir = self.parse_receipt_spool_dir()?;
         if self
             .helper_ticket_issuer_public_key_path
@@ -1687,12 +1690,11 @@ impl VpnConfig {
         meter_hash.copy_from_slice(&decoded);
         Ok(meter_hash)
     }
-    /// Guard ensuring the VPN overlay is compiled in when enabled.
+    /// Refuse an enabled VPN when the host cannot authenticate the backend.
     pub fn require_runtime_available(&self) -> Result<(), ConfigError> {
         if self.enabled && !vpn_runtime_available() {
             return Err(ConfigError::Vpn(
-                "vpn.enabled requires a tunnel runtime; rebuild with the VPN data-plane enabled"
-                    .to_string(),
+                "vpn.enabled requires Unix socket peer UID and GID authentication".to_string(),
             ));
         }
         Ok(())
@@ -1880,7 +1882,7 @@ impl VpnConfig {
     }
 }
 fn read_vpn_shared_secret(path: &Path, artifact: &str) -> Result<[u8; 32], ConfigError> {
-    let mut raw =
+    let raw =
         read_bounded_private_regular_file(path, VPN_SHARED_SECRET_FILE_MAX_BYTES_V1, artifact)
             .map_err(|error| {
                 ConfigError::Vpn(format!(
@@ -1888,6 +1890,12 @@ fn read_vpn_shared_secret(path: &Path, artifact: &str) -> Result<[u8; 32], Confi
                     path.display()
                 ))
             })?;
+    decode_vpn_shared_secret(raw, artifact)
+}
+fn decode_vpn_shared_secret(
+    mut raw: PrivateFileBytes,
+    artifact: &str,
+) -> Result<[u8; 32], ConfigError> {
     let mut bytes = [0u8; 32];
     let decoded = (|| {
         if raw.len() != 64
@@ -2072,9 +2080,9 @@ impl VpnCoverTrafficConfig {
         Ok(())
     }
 }
-/// Returns whether the VPN tunnel runtime is available.
+/// Whether the host supports the relay's Unix peer-credential transport.
 pub const fn vpn_runtime_available() -> bool {
-    true
+    cfg!(unix)
 }
 /// Proof-of-work policy.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
@@ -4270,4 +4278,104 @@ pub(crate) fn parse_signature_id(id: &str) -> Option<capability::SignatureId> {
 #[cfg(test)]
 mod tests {
     include!("config_tests.rs");
+
+    #[cfg(windows)]
+    #[test]
+    fn ntfs_readers_require_absolute_single_link_inputs_and_exclude_writers() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        let mut writer = iroha_fs::RetainedFile::create_new_private(&path).unwrap();
+        writer.file_mut().write_all(b"data").unwrap();
+        let read_private = |limit| read_bounded_private_regular_file(&path, limit, "secret");
+        let read_config = |limit| read_bounded_trusted_config_file(&path, limit, "config");
+        assert!(read_private(4).is_err());
+        assert!(read_config(4).is_err());
+        drop(writer.seal().unwrap());
+        assert_eq!(read_private(4).unwrap().as_ref(), b"data");
+        assert_eq!(read_config(4).unwrap(), b"data");
+        for error in [read_private(3).unwrap_err(), read_config(3).unwrap_err()] {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("first-release limit is 3"));
+        }
+        for name in ["child/../secret", "secret::$DATA"] {
+            let alias = dir.path().join(name);
+            for error in [
+                read_bounded_private_regular_file(&alias, 4, "secret").unwrap_err(),
+                read_bounded_trusted_config_file(&alias, 4, "config").unwrap_err(),
+            ] {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+        fs::hard_link(&path, dir.path().join("alias")).unwrap();
+        for error in [
+            read_private(4).unwrap_err(),
+            read_config(4).unwrap_err(),
+            read_bounded_private_regular_file(Path::new("secret"), 4, "secret").unwrap_err(),
+            read_bounded_trusted_config_file(Path::new("config"), 4, "config").unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ntfs_private_inputs_require_protected_dacls_even_under_a_private_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool");
+        assert!(trusted_private_directory_path(&spool, "spool").is_err());
+        assert!(!spool.exists());
+        iroha_fs::PrivateDirectory::open_or_create(&spool).unwrap();
+        assert_eq!(
+            trusted_private_directory_path(&spool, "spool").unwrap(),
+            spool
+        );
+        let input = spool.join("inherited");
+        fs::write(&input, b"config").unwrap();
+        assert_eq!(
+            read_bounded_trusted_config_file(&input, 6, "config").unwrap(),
+            b"config"
+        );
+        assert_eq!(
+            read_bounded_private_regular_file(&input, 6, "secret")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs::create_dir(spool.join("inherited-dir")).unwrap();
+        assert_eq!(
+            trusted_private_directory_path(&spool.join("inherited-dir"), "spool")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ambient_reader_rejects_replacement_with_identical_bytes() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("input");
+        let replacement = dir.path().join("replacement");
+        fs::write(&path, b"same").unwrap();
+        fs::write(&replacement, b"same").unwrap();
+        let read = || read_bounded_direct_regular_file(&path, 4, "test artifact");
+        assert_eq!(read().unwrap(), b"same");
+        *BOUNDED_FILE_READ_REPLACEMENT.lock().unwrap() = Some((path.clone(), replacement));
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn enabled_vpn_rejects_unsupported_host_before_opening_credentials() {
+        let mut config = VpnConfig::default();
+        config.validate().expect("VPN disabled by default");
+        assert!(!vpn_runtime_available());
+        config.enabled = true;
+        assert!(matches!(
+            VpnOverlay::try_from_config(config),
+            Err(ConfigError::Vpn(message)) if message.contains("Unix socket peer UID and GID")
+        ));
+    }
 }

@@ -64,6 +64,191 @@ fn budget_at(fixture: &Fixture, height: u64) -> MergeBudget {
     MergeBudget::at(fixture.chain.state().view().world(), height).expect("scheduled height")
 }
 
+/// Share the queue's original allocation pool between two independent fixtures.
+/// The casting fixture authenticates both ballots. The signed lane chain supplies
+/// its own schedule, accounts and routing and never acquires a governance row.
+fn with_verified_ballots(
+    output: Option<ExecutionOutputPolicyV1>,
+    before_admission: impl FnOnce(&Fixture, u64),
+) -> (
+    Fixture,
+    Arc<crate::queue::Queue>,
+    iroha_primitives::time::MockTimeHandle,
+    u64,
+) {
+    use crate::governance::parliament_anonymous::ballot_input::tests::{
+        AYE_0, AYE_1, CastingFixtureV1, envelope,
+    };
+    use iroha_primitives::time::TimeSource;
+
+    let casting = CastingFixtureV1::open();
+    let source = casting.state();
+    let genesis = casting.closing_ms() - 4_000;
+    let mut fixture = Fixture::start_with_policy_and_configure(policy(), |config| {
+        let accounts = [lane_user(), other_user()].map(|key| {
+            let id = AccountId::new(key.public_key().clone());
+            Account::new(id.clone()).build(&id)
+        });
+        config.world =
+            World::try_with_execution_budget([], accounts, [], &source.ivm_execution_budget())
+                .expect("one queue uses one original allocation pool");
+        config.genesis_time_ms = genesis;
+        if let Some(output) = output {
+            config
+                .genesis_parameters
+                .push(Parameter::Block(BlockParameter::ExecutionOutput(output)));
+        }
+    });
+    fixture.chain.commit(Vec::new());
+    fixture.chain.commit(Vec::new());
+    before_admission(&fixture, genesis);
+    let (clock, time) = TimeSource::new_mock(Duration::from_millis(genesis - 1_000));
+    let queue = Arc::new(crate::queue::Queue::test(
+        iroha_config::parameters::actual::Queue {
+            transaction_time_to_live: Duration::from_secs(100),
+            ..Default::default()
+        },
+        &time,
+    ));
+    let slots = || queue.reserved_ballot_slots(fixture.chain.state().world_view().parameters());
+    assert_eq!(slots(), 0);
+    for (expected, index) in [(1, AYE_0), (2, AYE_1)] {
+        let tx = AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(
+            TransactionEntrypoint::AnonymousBallot(envelope(index)),
+        ));
+        queue
+            .push(tx, source.view())
+            .expect("verified queue resident");
+        assert_eq!(slots(), expected);
+    }
+    // The lane inputs arrive later and outlive the verified carriers.
+    clock.advance(Duration::from_secs(4));
+    (fixture, queue, clock, genesis)
+}
+
+#[test]
+fn live_ballot_commitment_bounds_native_frames_and_the_optional_merge_prefix() {
+    use crate::sumeragi::lanes::global::QueueLaneTransactions;
+
+    let (fixture, queue, clock, genesis) = with_verified_ballots(None, |_, _| {});
+    let state = Arc::clone(fixture.chain.state());
+    let budget = budget_at(&fixture, 4);
+    let slots = || queue.reserved_ballot_slots(state.world_view().parameters());
+    assert_eq!(budget.fresh_capacity(slots()), 8);
+    let lane = QueueLaneTransactions::new(
+        &fixture.record(),
+        Arc::clone(&queue),
+        Arc::clone(&state),
+        clock.source(),
+    );
+    let expected: Vec<_> = (0..11)
+        .map(|i| fixture.log(&lane_user(), &format!("lane input {i}"), genesis - 1))
+        .map(TransactionEntrypoint::External)
+        .collect();
+    for tx in &expected {
+        let accepted = AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(tx.clone()));
+        queue.push_with_lane_with_state(accepted, &state).unwrap();
+    }
+    let execution = state.ivm_execution_budget();
+    let (first, lease) = lane
+        .candidates(4, usize::MAX, &BTreeSet::new(), &execution)
+        .unwrap();
+    assert_eq!(
+        first,
+        expected[..8],
+        "two reserved ballots and one direct opportunity"
+    );
+    assert!(lane.lease_is_current(&lease, &execution).unwrap());
+    fixture.certify_entrypoints(1, 3, first);
+    drop(lease);
+    fixture.certify_entrypoints(2, 3, expected[8..].to_vec());
+    let choose =
+        |scope: &mut ProposalReadScope| propose(&state.view(), &*fixture.stores, 4, scope).unwrap();
+    let mut original = ProposalReadScope::new();
+    original.reserve_direct_inputs(slots);
+    let reserved = choose(&mut original);
+    assert_eq!(reserved.transactions, 8);
+    assert_eq!(reserved.merges[0].to, 1);
+    clock.advance(Duration::from_millis(96_001));
+    assert_eq!(queue.cull_expired_entries_if_due(), 2);
+    assert_eq!(queue.active_len(), 11);
+    assert_eq!(slots(), 0);
+    assert_eq!(budget.fresh_capacity(slots()), 11);
+    original.reserve_direct_inputs(|| panic!("a retry must not re-probe the queue"));
+    let retry = choose(&mut original);
+    assert_eq!(retry.transactions, reserved.transactions);
+    assert_eq!(retry.merges, reserved.merges);
+    let mut fresh = ProposalReadScope::new();
+    fresh.reserve_direct_inputs(slots);
+    let released = choose(&mut fresh);
+    assert_eq!(released.transactions, 11);
+    assert_eq!(released.merges[0].to, 2);
+}
+
+#[test]
+fn a_preexisting_full_width_certified_frame_keeps_its_original_merge_cost() {
+    let (fixture, queue, _, _) = with_verified_ballots(None, |fixture, genesis| {
+        let full = (0..11)
+            .map(|i| fixture.log(&lane_user(), &format!("earlier input {i}"), genesis - 1))
+            .collect();
+        fixture.certify(1, 3, full);
+    });
+    let view = fixture.chain.state().view();
+    let mut request = ProposalReadScope::new();
+    request.reserve_direct_inputs(|| queue.reserved_ballot_slots(view.world().parameters()));
+    let proposed = propose(&view, &*fixture.stores, 4, &mut request).unwrap();
+    assert_eq!(proposed.transactions, 11);
+    assert_eq!(proposed.merges[0].to, 1);
+}
+
+#[test]
+fn reservation_defers_a_lane_singleton_without_early_global_rescue() {
+    use crate::sumeragi::lanes::global::QueueLaneTransactions;
+
+    let (fixture, queue, clock, genesis) = with_verified_ballots(Some(output_policy()), |_, _| {});
+    let state = Arc::clone(fixture.chain.state());
+    let lane = QueueLaneTransactions::new(
+        &fixture.record(),
+        Arc::clone(&queue),
+        Arc::clone(&state),
+        clock.source(),
+    );
+    let budget = budget_at(&fixture, 4);
+    let available =
+        budget.fresh_capacity(queue.reserved_ballot_slots(state.world_view().parameters()));
+    // The message alone fills the reduced budget. Its framing fits the
+    // original full budget and pushes this one input over the reduced one.
+    let text = "a".repeat(available * usize::try_from(budget.slot_bytes).unwrap());
+    let tx = TransactionEntrypoint::External(fixture.log(&lane_user(), &text, genesis + 2_000));
+    let accepted = AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(tx.clone()));
+    queue.push_with_lane_with_state(accepted, &state).unwrap();
+    let execution = state.ivm_execution_budget();
+    let candidates = || {
+        lane.candidates(4, usize::MAX, &BTreeSet::new(), &execution)
+            .unwrap()
+    };
+    assert!(candidates().0.is_empty());
+    assert!(
+        payload::select(
+            &state.view(),
+            &queue,
+            usize::MAX,
+            &MergeProposal::default(),
+            clock.source().now()
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(queue.active_len(), 3);
+    clock.advance(Duration::from_millis(96_001));
+    assert_eq!(
+        candidates().0,
+        [tx],
+        "the culling scan must release its own expired ballot reservation"
+    );
+    assert_eq!(queue.active_len(), 1);
+}
+
 #[test]
 fn frame_cost_takes_inputs_or_bytes_in_slots_whichever_is_larger() {
     let budget = MergeBudget::new(11, 11 * 10_000);

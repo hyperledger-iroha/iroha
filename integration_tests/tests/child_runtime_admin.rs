@@ -66,6 +66,7 @@ mod multisig_activation;
 
 const LABEL: &str = "child-runtime-admin";
 const HEIGHT_TIMEOUT: Duration = Duration::from_secs(240);
+const MULTISIG_REGISTRATION: &str = "iroha.multisig.derived_registration.v1";
 
 fn admins() -> Vec<KeyPair> {
     let mut keys: Vec<_> = (0x71..=0x73)
@@ -390,19 +391,10 @@ fn certificate(
 }
 
 fn draft(network: &Network, height: u64, marker: u8) -> Result<ChangeSetV1> {
-    draft_addition(
-        network,
-        "iroha.dataspace.restricted_read_delegation.v1",
-        height,
-        marker,
-    )
-}
-
-fn draft_addition(network: &Network, module: &str, height: u64, marker: u8) -> Result<ChangeSetV1> {
     let mut agreed = None;
     for peer in network.validators() {
         let response = peer.client().client().post_runtime_draft_upgrade_json(
-            module,
+            MULTISIG_REGISTRATION,
             height,
             &hex::encode([marker; 32]),
         )?;
@@ -535,7 +527,28 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
     let client = network.client();
     let original = foundation()?;
     let initial = policy();
-    let cancelled = draft(&network, harness::tip(&client)? + 14, 0x41)?;
+    let cancel_height = harness::tip(&client)? + 14;
+    // Restricted reads have no compiled successor for the child-admin bundle.
+    // Drafting must fail without publishing or selecting another implementation.
+    for peer in network.validators() {
+        let refusal = peer
+            .client()
+            .client()
+            .post_runtime_draft_upgrade_json(
+                "iroha.dataspace.restricted_read_delegation.v1",
+                cancel_height,
+                &hex::encode([0x41; 32]),
+            )
+            .expect_err("uncompiled child predecessor must be refused");
+        ensure!(
+            refusal
+                .to_string()
+                .contains("restricted-read predecessor composition is not compiled"),
+            "unexpected restricted-read drafting error: {refusal:#}"
+        );
+    }
+    let cancelled = draft(&network, cancel_height, 0x41)?;
+    ensure!(cancelled.predecessor == original && cancelled.successor != original);
     let cancelled_id = cancelled.id()?;
     let schedule = certificate(
         &network,
@@ -698,7 +711,6 @@ fn four_validators_authorize_support_activate_and_restart_child_runtime() -> Res
 
 #[test]
 fn four_validators_activate_derived_multisig_registration() -> Result<()> {
-    const MODULE: &str = "iroha.multisig.derived_registration.v1";
     let context = "four_validators_activate_derived_multisig_registration";
     let Some((network, runtime)) = sandbox::start_network_blocking_or_skip(builder()?, context)?
     else {
@@ -709,7 +721,7 @@ fn four_validators_activate_derived_multisig_registration() -> Result<()> {
     let client = network.client();
     let original = foundation()?;
     let initial = policy();
-    let change = draft_addition(&network, MODULE, harness::tip(&client)? + 12, 0x4d)?;
+    let change = draft(&network, harness::tip(&client)? + 12, 0x4d)?;
     ensure!(change.predecessor == original && change.successor != original);
     let id = change.id()?;
     let mut rebinds = change
@@ -724,7 +736,7 @@ fn four_validators_activate_derived_multisig_registration() -> Result<()> {
         .ok_or_else(|| eyre!("missing multisig binding"))?;
     ensure!(binding.wire_id == CustomInstruction::WIRE_ID && rebinds.next().is_none());
     let catalog = iroha_core::runtime::release_catalog()?;
-    ensure!(catalog.native_module(&binding.implementation) == Some(MODULE));
+    ensure!(catalog.native_module(&binding.implementation) == Some(MULTISIG_REGISTRATION));
 
     let schedule = certificate(
         &network,

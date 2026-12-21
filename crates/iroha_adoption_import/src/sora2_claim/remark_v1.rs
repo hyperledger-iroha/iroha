@@ -23,7 +23,7 @@ use super::{
         rekey_controller_id, retired_controller,
     },
     CLAIM_CHAIN_DISCRIMINANT, ClaimRecipient, RecipientReview, ResolvedRecipient,
-    has_surrounding_whitespace,
+    check_literal_whitespace,
 };
 
 /// The most I105 symbols a version 1 literal's payload may have after its
@@ -53,9 +53,7 @@ pub(super) fn resolve(
             PredecessorAddressError::DecodeResourceLimit,
         ));
     }
-    if has_surrounding_whitespace(literal) {
-        return Err(RecipientReview::SurroundingWhitespace);
-    }
+    check_literal_whitespace(literal)?;
     let retired = decode_retired_literal(literal, CLAIM_CHAIN_DISCRIMINANT)
         .map_err(RecipientReview::RetiredLiteral)?;
     if let Some(entry) = rekey.derived_entry(&retired) {

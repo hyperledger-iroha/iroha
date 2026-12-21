@@ -1,13 +1,23 @@
 //! Stable, bounded file reads for persistent `SoraNet` security snapshots.
 #![allow(unexpected_cfgs)]
 #[cfg(unix)]
-use std::{ffi::OsString, path::Component};
+use std::ffi::OsString;
+#[cfg(not(windows))]
+use std::path::PathBuf;
 use std::{
     fs,
     io::{self, Read as _, Seek as _, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path},
 };
+#[cfg(not(windows))]
 use tempfile::NamedTempFile;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(super) use windows::{
+    CustodiedSnapshotPath, Temporary, create_temporary_direct_regular_file,
+    persist_temporary_snapshot, read_optional_bounded_regular_file,
+};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(super) const SNAPSHOT_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -41,9 +51,8 @@ compile_error!(
 /// descendants are created owner-private and durably synced with their containing directories,
 /// and all later I/O uses the retained canonical path. This prevents a mutable parent symlink
 /// from switching a running ledger between snapshots.
-/// Persistent custody is currently supported only on Unix, where owner, mode,
-/// and link-count policy can be enforced; other targets fail with
-/// [`io::ErrorKind::Unsupported`].
+/// Unix enforces ownership, mode and link count. Windows uses retained native handles.
+#[cfg(not(windows))]
 #[derive(Debug)]
 pub(super) struct CustodiedSnapshotPath {
     destination: PathBuf,
@@ -52,6 +61,7 @@ pub(super) struct CustodiedSnapshotPath {
     #[cfg(unix)]
     owner_uid: u32,
 }
+#[cfg(not(windows))]
 impl CustodiedSnapshotPath {
     /// Prepare and pin the parent directory for `destination`.
     pub(super) fn prepare(destination: &Path) -> io::Result<Self> {
@@ -60,7 +70,7 @@ impl CustodiedSnapshotPath {
             let _ = destination;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "persistent SoraNet replay state requires Unix owner/mode/link custody checks",
+                "persistent SoraNet replay state requires Unix or Windows custody checks",
             ))
         }
         #[cfg(unix)]
@@ -149,6 +159,7 @@ impl CustodiedSnapshotPath {
     }
 }
 /// Read a missing or stable direct regular file under an exact byte ceiling.
+#[cfg(not(windows))]
 pub(super) fn read_optional_bounded_regular_file(
     custody: &CustodiedSnapshotPath,
     max_bytes: usize,
@@ -160,6 +171,7 @@ pub(super) fn read_optional_bounded_regular_file(
 ///
 /// The random create-new name avoids stale crash files blocking future writes;
 /// dropping the returned handle removes an uncommitted file automatically.
+#[cfg(not(windows))]
 pub(super) fn create_temporary_direct_regular_file(
     custody: &CustodiedSnapshotPath,
     subject: &'static str,
@@ -173,6 +185,7 @@ pub(super) fn create_temporary_direct_regular_file(
     Ok(file)
 }
 /// Atomically replace `destination` with a completed temporary snapshot.
+#[cfg(not(windows))]
 pub(super) fn persist_temporary_snapshot(
     file: NamedTempFile,
     custody: &CustodiedSnapshotPath,
@@ -229,7 +242,7 @@ impl<W: Write> Write for BoundedWriter<W> {
         self.inner.flush()
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn validate_absolute_ledger_path(path: &Path) -> io::Result<()> {
     if !path.is_absolute() {
         return Err(io::Error::new(
@@ -370,6 +383,7 @@ fn sync_direct_directory(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(not(windows))]
 fn validate_direct_directory(metadata: &fs::Metadata, subject: &'static str) -> io::Result<()> {
     if metadata_is_link(metadata) || !metadata.is_dir() {
         return Err(io::Error::new(
@@ -481,6 +495,7 @@ fn validate_owner_private_file(
     }
     Ok(())
 }
+#[cfg(not(windows))]
 fn read_optional_bounded_regular_file_with_hook(
     custody: &CustodiedSnapshotPath,
     max_bytes: usize,
@@ -510,12 +525,6 @@ fn read_optional_bounded_regular_file_with_hook(
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(SNAPSHOT_O_NOFOLLOW_FLAG);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let mut file = options.open(path)?;
     let opened_before = file.metadata()?;
@@ -633,6 +642,7 @@ fn verify_snapshot_bytes_unchanged(
     }
     Ok(())
 }
+#[cfg(not(windows))]
 fn validate_direct_regular_file(metadata: &fs::Metadata, subject: &'static str) -> io::Result<()> {
     if metadata_is_link(metadata) || !metadata.is_file() {
         return Err(io::Error::new(
@@ -654,27 +664,42 @@ fn changed(subject: &'static str, phase: &'static str) -> io::Error {
         format!("{subject} changed identity, type, or length {phase}"),
     )
 }
+#[cfg(not(windows))]
 fn metadata_is_link(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    }
-    #[cfg(not(windows))]
-    false
+    metadata.file_type().is_symlink()
 }
 #[cfg(unix)]
 fn metadata_identifies_same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     left.dev() == right.dev() && left.ino() == right.ino()
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn metadata_identifies_same_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
     false
+}
+#[cfg(test)]
+pub(super) fn write_private_test_file(path: &Path, bytes: &[u8]) {
+    #[cfg(windows)]
+    iroha_fs::OwnerDirectory::open(path.parent().unwrap())
+        .unwrap()
+        .write_private_atomic(
+            path.file_name().unwrap(),
+            bytes,
+            iroha_fs::PublishMode::Replace,
+        )
+        .expect("write private test file");
+    #[cfg(not(windows))]
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path).expect("open private test file");
+        file.write_all(bytes).expect("write private test file");
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -766,12 +791,12 @@ mod tests {
     fn custody_requires_an_absolute_path() {
         let error = CustodiedSnapshotPath::prepare(Path::new("relative/ledger.norito"))
             .expect_err("relative security-state paths must fail");
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert!(error.to_string().contains("must be absolute"));
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         }
@@ -877,9 +902,9 @@ mod tests {
             "retry must sync the surviving boundary and its entry before adding a child"
         );
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[test]
-    fn persistent_replay_custody_fails_closed_without_unix_policy() {
+    fn persistent_replay_custody_fails_closed_without_native_policy() {
         let error = CustodiedSnapshotPath::prepare(Path::new("C:\\replay\\ledger.norito"))
             .expect_err("persistent replay state must require an implemented custody policy");
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);

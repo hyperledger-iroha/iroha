@@ -174,6 +174,40 @@ fn native_bootstrap_skips_ordinary_history_and_preserves_exact_transport_and_pol
 }
 
 #[test]
+fn native_bootstrap_reuses_the_selecting_proof_across_a_voting_upgrade() {
+    let (fixture, proofs) = NativeFinalityFixture::short_npos_voting_upgrade_chain();
+    for (height, expected) in [(9, vec![1, 3, 6, 7, 8, 9]), (10, vec![1, 3, 6, 9, 8, 10])] {
+        let (client, raw) = transport(height, &proofs);
+        let verified = read_parent_checkpoint(
+            &profile(&fixture),
+            fixture.network_id(),
+            deadline(),
+            &client,
+        )
+        .unwrap();
+        assert_eq!(verified.checkpoint().height(), height);
+        assert_eq!(
+            verified.checkpoint().block_hash(),
+            proofs[height as usize - 1].block_header.hash()
+        );
+        let requests: Vec<u64> = raw
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|request| {
+                request
+                    .url
+                    .path()
+                    .strip_prefix("/native/v1/bridge/finality/")
+            })
+            .map(|height| height.parse().unwrap())
+            .collect();
+        assert_eq!(requests, expected);
+    }
+}
+
+#[test]
 fn native_bootstrap_authenticates_epoch_boundary_before_current_proofs() {
     let (fixture, proofs) =
         NativeFinalityFixture::short_npos_boundary_chain_with_explicit_parameters(4);

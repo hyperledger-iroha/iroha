@@ -55,7 +55,7 @@ pub enum XorBalanceError {
     #[error("XOR holding {asset} has nonpositive quantity {amount}")]
     NonPositive {
         /// Affected holding.
-        asset: AssetId,
+        asset: Box<AssetId>,
         /// Original checkpoint value.
         amount: Numeric,
     },
@@ -63,7 +63,7 @@ pub enum XorBalanceError {
     #[error("XOR holding {asset} exceeds the network precision with quantity {amount}")]
     Precision {
         /// Affected holding.
-        asset: AssetId,
+        asset: Box<AssetId>,
         /// Original quantity, including every fractional digit.
         amount: Numeric,
     },
@@ -91,7 +91,7 @@ pub enum XorBalanceError {
     #[error("imported XOR holding {asset} has a different quantity {amount}")]
     Changed {
         /// Affected holding.
-        asset: AssetId,
+        asset: Box<AssetId>,
         /// Exact quantity observed in the imported State.
         amount: Quantity,
     },
@@ -135,12 +135,12 @@ pub fn remap_xor_balances(
             .ok()
             .filter(|quantity| !quantity.is_zero())
             .ok_or_else(|| XorBalanceError::NonPositive {
-                asset: asset.clone(),
+                asset: Box::new(asset.clone()),
                 amount: amount.clone(),
             })?;
         let exact =
             XorQuantity::try_from_quantity(quantity).map_err(|_| XorBalanceError::Precision {
-                asset: asset.clone(),
+                asset: Box::new(asset.clone()),
                 amount,
             })?;
         total = total
@@ -222,7 +222,7 @@ impl XorBalances {
                 .ok_or_else(|| XorBalanceError::Missing(asset.clone()))?;
             if &amount != expected.as_quantity() {
                 return Err(XorBalanceError::Changed {
-                    asset: asset.clone(),
+                    asset: Box::new(asset.clone()),
                     amount,
                 });
             }

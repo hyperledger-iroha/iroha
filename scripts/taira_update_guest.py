@@ -40,6 +40,19 @@ COHORT_REMAINING_ACTIONS = ('observe_cohort', 'verify_strict_restore',
 FAILED_START_RECORDS = ('intent.json', 'before.json', 'checkpoint-stopped.json',
                       'start-intent.json', 'failure.json')
 OVH_TARGET = 'x86_64-unknown-linux-gnu'
+# The guest runs from a single source file over SSH. Keep this in release
+# order and check it against taira_release.BINARIES in the offline suite.
+UPDATE_BINARIES = (
+    ('iroha3d_taira', 'irohad'),
+    ('iroha', 'iroha_cli'),
+    ('sorafs-node', 'sorafs_node'),
+    ('kagami', 'iroha_kagami'),
+    ('attachment_sanitizer', 'iroha_torii'),
+    ('iroha-taira-connect', 'iroha_torii'),
+    ('taira_bootle_lantern_broker', 'irohad'),
+    ('sorafs_governance_dag', 'irohad'),
+    ('sorafs_external_software_signer', 'irohad'),
+)
 BOUND = False
 DEPLOYMENT_LOCK_FD = None
 CONFIG_RETIREMENT = None
@@ -62,7 +75,7 @@ def reject_retired_epoch_worker():
 
 def configure(plan):
     """Bind deployment-owned public paths once, before any guest observation."""
-    global BOUND, BASE, OLD, CANDIDATE_COMMIT, CONFIG_RELEASE, PREVIOUS_DAEMON, DAEMON, CLI, KAGAMI
+    global BOUND, BASE, OLD, CANDIDATE_COMMIT, CONFIG_RELEASE, PREVIOUS_DAEMON, DAEMON, CLI
     global ATTEMPT, NETWORK, ROLES, UNITS, REPLAY_BARRIER, PUBLIC_ORIGIN, CONFIG_RETIREMENT
     global STATE_ROOT, CONFIG_ROOT, GENESIS_MANIFEST, PORTS, PREDECESSOR, CONFIG_FILENAME, INITIAL_DAEMONS, KURA_HASH_JOURNAL
     need(not BOUND, 'one deployment per guest process')
@@ -86,7 +99,6 @@ def configure(plan):
     PREVIOUS_DAEMON = Path(installed['daemon']) if not INITIAL_DAEMONS else None
     DAEMON = BASE / ('release-' + plan['commit'] + '-' + plan['operation']) / 'bin/iroha3d_taira'
     CLI = DAEMON.with_name('iroha')
-    KAGAMI = DAEMON.with_name('kagami')
     ATTEMPT = BASE / plan['operation']
     NETWORK = deployment['network_id']
     ROLES = tuple(deployment['roles'])
@@ -242,13 +254,7 @@ def validate_failed_start_inputs(deployment, baseline, failed, records, operatio
         'intent_sha256': hashlib.sha256(json.dumps(baseline, sort_keys=True,
                                                    separators=(',', ':')).encode()).hexdigest()},
         'failed-start completed predecessor proof differs')
-    artifacts = failed.get('artifacts', [])
-    need([row.get('name') for row in artifacts] == ['iroha3d_taira', 'iroha', 'kagami']
-         and all(row.get('package') == package
-                 and re.fullmatch('[0-9a-f]{64}', row.get('sha256', ''))
-                 and type(row.get('size')) is int and 1_000_000 < row['size'] < 1024 ** 3
-                 for row, package in zip(artifacts, ('irohad', 'iroha_cli', 'iroha_kagami'), strict=True)),
-         'failed-start artifact identities differ')
+    artifact_identity(failed.get('artifacts'))
     installed = {'commit': commit, 'attempt_name': attempt,
                  'daemon': str(Path(deployment['runtime_root']) /
                                ('release-' + commit + '-' + attempt) / 'bin/iroha3d_taira')}
@@ -316,17 +322,18 @@ class FailedStartRecordBudget:
 
 def artifact_identity(artifacts):
     """Canonical identity ignores storage paths, never binary bytes or package identity."""
-    need(isinstance(artifacts, list) and len(artifacts) == 3,
-         'exact daemon, CLI and Kagami artifacts required')
+    need(isinstance(artifacts, list) and len(artifacts) == len(UPDATE_BINARIES),
+         'complete Taira release required')
     identity = []
-    for row, (name, package) in zip(artifacts,
-            (('iroha3d_taira', 'irohad'), ('iroha', 'iroha_cli'),
-             ('kagami', 'iroha_kagami')), strict=True):
-        need(row.get('name') == name and row.get('package') == package
+    for row, (name, package) in zip(artifacts, UPDATE_BINARIES, strict=True):
+        # Small optimized helpers can be under 1 MB. Keep the daemon floor
+        # and require room for an ELF64 header on every other executable.
+        minimum = 1_000_001 if name == 'iroha3d_taira' else 64
+        need(isinstance(row, dict) and row.get('name') == name and row.get('package') == package
              and isinstance(row.get('sha256'), str)
              and re.fullmatch('[0-9a-f]{64}', row['sha256'])
-             and type(row.get('size')) is int and 1_000_000 < row['size'] < 1024 ** 3,
-             'invalid ordered daemon, CLI or Kagami artifact identity')
+             and type(row.get('size')) is int and minimum <= row['size'] < 1024 ** 3,
+             'invalid ordered artifact identity: ' + name)
         identity.append((name, package, row['sha256'], row['size']))
     return tuple(identity)
 
@@ -338,7 +345,7 @@ def validate_candidate_transition(commit, artifacts, completed_commit, installed
     candidate = artifact_identity(artifacts)
     if commit == installed_plan['commit']:
         need(candidate == artifact_identity(installed_plan['artifacts']),
-             'same source commit has different prepared daemon, CLI or Kagami bytes')
+             'same source commit has different prepared release bytes')
 
 
 def failed_attempt_reference_identity(reference):
@@ -1581,10 +1588,9 @@ def retained_attempt(plan):
             for checkpoint in records['checkpoint-stopped.json']:
                 require_retained_tip(checkpoint['role'], checkpoint['kura_tip'])
         installed_plan, records = entries[-1]
-        for artifact, path in zip(installed_plan['artifacts'],
-                                  (PREVIOUS_DAEMON, PREVIOUS_DAEMON.with_name('iroha'),
-                                   PREVIOUS_DAEMON.with_name('kagami')), strict=True):
-            need(native_digest(path) == artifact['sha256'] and stamp(path)[6] == artifact['size'],
+        for name, _, digest, size in artifact_identity(installed_plan['artifacts']):
+            path = PREVIOUS_DAEMON.with_name(name)
+            need(native_digest(path) == digest and stamp(path)[6] == size,
                  'failed-start installed artifact differs')
         before, checkpoints = records['before.json'], records['checkpoint-stopped.json']
     validate_candidate_transition(plan['commit'], plan['artifacts'], PREDECESSOR['commit'],
@@ -1602,15 +1608,15 @@ def apply(plan, capacity_source):
     need(os.geteuid() == 0 and plan['network_id'] == NETWORK, 'guest or network differs')
     need(plan['commit'] != PREDECESSOR['commit'], 'candidate cannot repeat the completed runtime')
     need(tuple(row['role'] for row in plan['units']) == ROLES, 'four ordered roles required')
-    need([row['name'] for row in plan['artifacts']] == ['iroha3d_taira', 'iroha', 'kagami'],
-         'exact same-release daemon, CLI and Kagami required')
+    identity = artifact_identity(plan['artifacts'])
     capacity_before = storage_capacity(plan, capacity_source, 'apply')
     retained = retained_attempt(plan)
     # Installed unit bytes and retained config/state metadata bind the old cohort.
     # A crash-looping peer need not answer HTTP before the cohort is stopped.
-    for artifact, path in zip(plan['artifacts'], (DAEMON, CLI, KAGAMI), strict=True):
-        need(native_digest(path) == artifact['sha256'], 'candidate digest differs')
-        need(stamp(path)[6] == artifact['size'], 'candidate size differs')
+    for name, _, digest, size in identity:
+        path = DAEMON.with_name(name)
+        need(native_digest(path) == digest, 'candidate digest differs: ' + name)
+        need(stamp(path)[6] == size, 'candidate size differs: ' + name)
         candidate_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         try:
             require_ovh_elf(candidate_fd)
@@ -1826,7 +1832,7 @@ def apply(plan, capacity_source):
 
 
 def verify_prepared_artifacts(plan):
-    """Observe all three preprovisioned binaries; never create or replace one."""
+    """Observe the complete preprovisioned release without creating or replacing files."""
     import fcntl
     require_ovh_host(plan['deployment'])
     reject_retired_worker_plan(plan)

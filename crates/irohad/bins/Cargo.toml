@@ -14,7 +14,7 @@ documentation.workspace = true
 license.workspace = true
 keywords.workspace = true
 categories.workspace = true
-build = "../../build-support/script.rs"
+build = "build.rs"
 
 [lints]
 workspace = true
@@ -45,6 +45,11 @@ profiling-endpoint = ["irohad_lib/profiling-endpoint"]
 [[bin]]
 name = "iroha3d"
 path = "src/bin/iroha3d.rs"
+required-features = ["daemon"]
+
+[[bin]]
+name = "iroha3d_pq"
+path = "src/bin/iroha3d_pq.rs"
 required-features = ["daemon"]
 
 [[bin]]

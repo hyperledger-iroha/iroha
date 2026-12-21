@@ -2,9 +2,9 @@
 
 Iroha provides an application-independent multiplayer session protocol. Applications choose an immutable compiled execution-proof profile, opaque application parameters, participant and input limits, admission capability, and payout policy. The native lifecycle does not interpret tracks, cars, physics controls, rankings, or application result bytes. The first compiled adapter implements SORA Cars; additional execution relations reuse the same session instructions and custody rules.
 
-Wallets authorize an exact entry stake and a fresh Ed25519 input key. Input keys sign only session evidence. Any fee-paying transaction account can relay it. Awards remain bound to the original wallet; only that wallet can authorize a different withdrawal destination. There is no contract owner, administrator settlement signature, spending allowance, mandatory relay or trusted result server.
+Wallets authorize an exact entry stake and a distinct input key. The ordinary profile uses Ed25519. [Stock](stock_replay.md) requires ML-DSA-65 gameplay keys and a single-key ML-DSA-65 transaction authority. Input keys sign only session evidence. An eligible fee-paying account can relay it. Awards remain bound to the original wallet. Only that wallet can authorize a different withdrawal destination. There is no contract owner, administrator settlement signature, spending allowance, mandatory relay or trusted result server.
 
-The compiled catalog exposes only `RaceV1`. It remains **unqualified** pending cryptographic, resource, adversarial multiplayer and network review. Zero-stake development sessions may open. Funding and resource admission require a qualified profile. Endpoint discovery alone cannot grant this authority.
+The ordinary `RaceV1` proof profile remains **unqualified** pending cryptographic, resource, adversarial multiplayer and network review. Zero-stake development sessions may open. Funding and resource admission for this profile require qualification. The separate Stock release permits paid play through native replay after governed activation. Endpoint discovery alone cannot grant this authority.
 
 ## Generic interface
 
@@ -19,7 +19,8 @@ Every instruction exposes a public Rust `new` constructor and read-only getters,
 | `JoinGameSessionV1` | The transaction wallet approves the exact manifest hash, asset definition and stake, then pays precisely that stake and registers a distinct input key and opaque application data. |
 | `StakeGameItemV1` | An already-joined wallet explicitly reserves one selected NFT before start under its approved manifest; shares the native NFT custody guards with marketplace offers. |
 | `StartGameSessionV1` | Any payer starts a full session, or an expired admission window with the manifest's minimum participant count. Creates the actual adapter-defined genesis checkpoint. |
-| `CommitGameCheckpointV1` | Relays every original participant's signature over a cumulative checkpoint and optional pending commitment frontier. |
+| `CommitGameCheckpointV1` | Relays the installed two-field `SignedGameCheckpointV1` and optional pending commitment frontier for ordinary sessions. |
+| `CommitStockCheckpointV1` | Relays every original participant's signature and bounded replay prefix in `SignedStockCheckpointV1` for Stock sessions on a root that selected this release. |
 | `ChallengeGameSessionV1` | Relays a current active participant's signed challenge; opens a fixed checkpoint-selection window. |
 | `CommitGameInputsV1` | Relays an exact-slot signed commitment during forced progress. |
 | `RevealGameInputsV1` | Publishes opaque bounded input bytes and salt matching a retained commitment. |
@@ -52,7 +53,9 @@ TODO: Before activation, publish and select new governed definitions for the var
 
 ## Discovery and authentication
 
-`FindGameSessionById` is the typed singular query. Public routes are `GET /v1/games/capabilities`, `GET /v1/games/sessions?cursor=<exclusive-hash>` (optional `application_id` and `profile_id` filters) and `GET /v1/games/sessions/{session_id}`. A list scans at most 128 state keys and returns at most 32 public summaries. Capabilities include current consensus height, network id, fee-asset identifier, compiled profile descriptors and platform bounds. Session creation resolves the exact profile in the compiled catalog. `execution_transport_ready` checks this endpoint's actual Torii body, ledger transaction, Connect frame/buffer and P2P Connect/transaction-gossip caps against the bounded execution corridor. Missing required local services or any undersized cap returns false. This flag neither qualifies a proof nor authenticates other validators' transport settings; it is a browser readiness check and is never used by consensus instructions. Ordinary Torii JSON remains node evidence until a client authenticates ledger finality.
+`FindGameSessionById` returns the installed record for ordinary sessions. After cutover, `FindReplayGameSessionById` returns the complete selected row, including any Stock replay. The public list, by-id and proof routes use the selected table throughout staging and cutover.
+
+Public routes are `GET /v1/games/capabilities`, `GET /v1/games/sessions?cursor=<exclusive-hash>` (optional `application_id` and `profile_id` filters) and `GET /v1/games/sessions/{session_id}`. A list scans at most 128 state keys and returns at most 32 public summaries. Capabilities include current consensus height, network id, fee-asset identifier, selected profile descriptors and platform bounds. Session creation resolves the exact profile in the compiled catalog and checks admission. `execution_transport_ready` checks this endpoint's actual Torii body, ledger transaction, Connect frame/buffer and P2P Connect/transaction-gossip caps against the bounded execution corridor. Missing required local services or any undersized cap returns false. This browser readiness check does not qualify a proof, authenticate other validators' transport settings or control consensus. Ordinary Torii JSON remains node evidence until a client authenticates ledger finality.
 
 `GameSessionEventV1` carries session id, revision, phase, selected dispute root and exact per-slot payout claims. Full records retain the manifest, participants, checkpoint, forced history, liability, payout claims and terminal outcome; public summaries expose the outstanding liability and claims too. Invitation sessions are omitted from discovery; their direct ledger records remain publicly verifiable.
 
@@ -62,7 +65,14 @@ On a Global chain with the keyed State commitment, `GET /v1/games/sessions/{sess
 
 Use `Accept: application/x-norito` for a canonical `KeyedStateRowsV1` frame or `Accept: application/json` for its JSON representation. Torii applies heavy-query admission, memory and egress limits and returns `Cache-Control: private, no-store`. An unknown session returns 404. An unsupported commitment profile such as LtHash16, a missing original execution, or a changed cut during proof acquisition returns 503. A direct record cannot substitute for an unavailable proof.
 
-The client independently authenticates the block at the returned height and selects its pinned State schema. For PQ settlement the client must first verify the complete PQ finality prefix for that decision. Call `KeyedStateRowsV1::verify` with exactly one `StateKeyV1` whose table is `world.game_sessions` and whose key is the bare Norito encoding of the requested `Hash` (32 bytes). Require a present value, decode the exact bare `GameSessionRecordV1`, and check its network and session id. This establishes the record at that decision. The client must separately enforce any freshness or settlement conditions.
+The client independently authenticates the block at the returned height and selects its pinned State schema. For PQ settlement the client must first verify the complete PQ finality prefix for that decision. Call `KeyedStateRowsV1::verify` with exactly one `StateKeyV1` whose key is the bare Norito encoding of the requested `Hash` (32 bytes). The execution's authenticated selection determines the table and sole decoder before reading the value.
+
+| Selection | Table | Bare Norito value |
+| --- | --- | --- |
+| Installed, including migration staging | `world.game_sessions` | `GameSessionRecordV1` |
+| Stock replay after cutover, including admission restrictions | `world.replay_game_sessions` | `ReplayGameSessionV1` |
+
+Require a present value and check its network and session id. Stock settlement requires the replay table. The client must separately enforce any freshness or settlement conditions.
 
 Private admission uses `GameAccessV1::Invite(PublicKey)`. The invitation key signs a digest of session id, paying wallet, input key and participant data. The wallet separately signs its stake transaction. A disclosed invitation signature cannot be reused by another wallet or with substituted input authority. Applications may distribute the invitation key in a URL fragment; it has no wallet-spending power.
 

@@ -724,8 +724,9 @@ fn help_displays_top_level_usage() {
         stdout.contains("USAGE") || stdout.contains("Usage"),
         "help output did not contain a usage section: {stdout}"
     );
+    let synopsis = format!("iroha{} [OPTIONS] <COMMAND>", std::env::consts::EXE_SUFFIX);
     assert!(
-        stdout.contains("iroha [OPTIONS] <COMMAND>"),
+        stdout.contains(&synopsis),
         "unexpected help synopsis: {stdout}"
     );
 }
@@ -791,7 +792,7 @@ fn sorafs_fetch_help_is_accessible() {
 fn sorafs_repair_help_is_accessible() {
     expect_subcommand_help(
         &["app", "sorafs", "repair", "--help"],
-        "Repair queue helpers",
+        "Inspect repair tasks, plan replacements, claim, close or escalate",
     );
 }
 #[test]
@@ -4161,7 +4162,8 @@ fn account_get_command_against_torii_mock() {
                     "account_id": account_id,
                     "label": null,
                     "uaid": null,
-                    "opaque_ids": []
+                    "opaque_ids": [],
+                    "controller": { "status": "absent" }
                 }
             ]
         }),
@@ -4184,6 +4186,7 @@ fn account_get_command_against_torii_mock() {
         Some(account_id),
         "canonical account id mismatch"
     );
+    assert_eq!(payload["controller"], norito::json!({ "status": "absent" }));
     assert!(
         payload.get("linked_domains").is_none(),
         "account get should not expose linked_domains"

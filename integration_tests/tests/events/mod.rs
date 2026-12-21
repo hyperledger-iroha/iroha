@@ -7,6 +7,8 @@ mod notification;
 mod pipeline;
 /// Proof-related event coverage for ZK verification status.
 mod proof;
+/// Push delivery with token reassignment and validator restart.
+mod push;
 /// Server-sent events endpoint contract tests.
 mod sse_smoke;
 

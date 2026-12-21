@@ -371,8 +371,12 @@ mod startup_preparation_tests {
         let expected = fixture.genesis.0.hash();
         let runtime = runtime();
         let calls = Cell::new(0);
-        let (mut prepared, _) =
-            prepare_with_runtime_deps(&runtime, fixture.config, Some(fixture.genesis), |config| {
+        let (mut prepared, _) = prepare_with_runtime_deps(
+            &runtime,
+            fixture.config,
+            Some(fixture.genesis),
+            None,
+            |config| {
                 calls.set(calls.get() + 1);
                 assert!(
                     tokio::runtime::Handle::try_current().is_err(),
@@ -391,8 +395,9 @@ mod startup_preparation_tests {
                     "Torii is not active yet"
                 );
                 Ok(IrohaRuntimeDeps::default())
-            })
-            .expect("real original preparation");
+            },
+        )
+        .expect("real original preparation");
         assert_eq!(calls.get(), 1);
         assert_eq!(prepared.native.state.committed_height(), 1);
         assert_eq!(
@@ -411,10 +416,25 @@ mod startup_preparation_tests {
         assert!(state.upgrade().is_none());
         assert!(kura.upgrade().is_none());
         assert_nts_released(&config);
-        let (replayed, _) = prepare_with_runtime_deps(&runtime, config.clone(), None, |_| {
-            Ok(IrohaRuntimeDeps::default())
-        })
+        // An explicitly supplied PQ execution publisher does not change this
+        // chain's signed genesis policy or require a beacon directory.
+        let publication = iroha_core::sumeragi::finality::pq::archive::PqFinalityArchiveV1::deferred_with_public_sources(
+            |_| panic!("non-PQ genesis opened a beacon inbox"),
+            || panic!("non-Taira genesis opened archived history"),
+            |_, _| panic!("signing custody opened during replay"),
+        );
+        let (replayed, dependencies) = prepare_with_runtime_deps(
+            &runtime,
+            config.clone(),
+            None,
+            Some(Arc::clone(&publication)),
+            |_| Ok(IrohaRuntimeDeps::default()),
+        )
         .expect("Strict retry re-executes the retained exact genesis, with no local file");
+        assert!(Arc::ptr_eq(
+            dependencies.sumeragi_pq_finality.as_ref().unwrap(),
+            &publication,
+        ));
         assert_eq!(replayed.native.state.committed_height(), 1);
         let stored = replayed.native.stored_genesis_block.as_ref().unwrap();
         assert_eq!(stored.hash(), expected);
@@ -435,13 +455,18 @@ mod startup_preparation_tests {
         let config = fixture.config.clone();
         let expected = fixture.genesis.0.hash();
         let runtime = runtime();
-        let error =
-            prepare_with_runtime_deps(&runtime, fixture.config, Some(fixture.genesis), |_| {
+        let error = prepare_with_runtime_deps(
+            &runtime,
+            fixture.config,
+            Some(fixture.genesis),
+            None,
+            |_| {
                 assert!(tokio::runtime::Handle::try_current().is_err());
                 Err(Report::new(MainError::Config).attach("fixture provider refusal"))
-            })
-            .err()
-            .expect("provider refusal is returned");
+            },
+        )
+        .err()
+        .expect("provider refusal is returned");
         assert!(format!("{error:?}").contains("fixture provider refusal"));
         assert_nts_released(&config);
         let (kura, count) = reopen(&config);
@@ -477,11 +502,12 @@ mod startup_preparation_tests {
             .parliament_tle_key_lifecycle
             .session_lifetime_blocks += 1;
         let refuse = |genesis, expected_height| {
-            let report = prepare_with_runtime_deps(&runtime, drifted.clone(), genesis, |_| {
-                panic!("a genesis policy mismatch must precede provider resolution")
-            })
-            .err()
-            .expect("a different TLE policy must refuse startup");
+            let report =
+                prepare_with_runtime_deps(&runtime, drifted.clone(), genesis, None, |_| {
+                    panic!("a genesis policy mismatch must precede provider resolution")
+                })
+                .err()
+                .expect("a different TLE policy must refuse startup");
             let Some(NodeError::Startup(StartupError::InvalidGenesis(cause))) =
                 report.downcast_ref::<NodeError>()
             else {
@@ -499,7 +525,11 @@ mod startup_preparation_tests {
         };
         refuse(Some(fixture.genesis.clone()), 0);
         let prepared = runtime
-            .block_on(PreparedStartup::prepare(config, Some(fixture.genesis)))
+            .block_on(PreparedStartup::prepare(
+                config,
+                Some(fixture.genesis),
+                None,
+            ))
             .expect("signed policy admits the original genesis");
         assert_eq!(prepared.native.state.committed_height(), 1);
         runtime.block_on(prepared.close()).unwrap();
@@ -530,13 +560,18 @@ mod startup_preparation_tests {
         let config = fixture.config.clone();
         let runtime = runtime();
         let calls = Cell::new(0);
-        let error =
-            prepare_with_runtime_deps(&runtime, fixture.config, Some(fixture.genesis), |_| {
+        let error = prepare_with_runtime_deps(
+            &runtime,
+            fixture.config,
+            Some(fixture.genesis),
+            None,
+            |_| {
                 calls.set(calls.get() + 1);
                 Ok(IrohaRuntimeDeps::default())
-            })
-            .err()
-            .expect("semantically invalid signed genesis must fail native execution");
+            },
+        )
+        .err()
+        .expect("semantically invalid signed genesis must fail native execution");
         assert!(
             format!("{error:?}").contains("Sumeragi could not rebuild the state"),
             "{error:?}"
@@ -556,12 +591,15 @@ mod startup_preparation_tests {
         fixture.config.sumeragi.keys.allowed_algorithms.clear();
         let config = fixture.config.clone();
         let runtime = runtime();
-        let error =
-            prepare_with_runtime_deps(&runtime, fixture.config, Some(fixture.genesis), |_| {
-                panic!("key-policy admission precedes provider resolution")
-            })
-            .err()
-            .expect("a different local key policy must refuse after original H1 execution");
+        let error = prepare_with_runtime_deps(
+            &runtime,
+            fixture.config,
+            Some(fixture.genesis),
+            None,
+            |_| panic!("key-policy admission precedes provider resolution"),
+        )
+        .err()
+        .expect("a different local key policy must refuse after original H1 execution");
         assert!(
             format!("{error:?}").contains("configured Sumeragi key policy differs"),
             "{error:?}"
@@ -592,6 +630,7 @@ mod startup_preparation_tests {
             .block_on(PreparedStartup::prepare(
                 fixture.config,
                 Some(fixture.genesis),
+                None,
             ))
             .expect("original native preparation");
         let (state, kura, received) = custody_probe(&runtime, &mut prepared);
@@ -680,6 +719,7 @@ mod startup_preparation_tests {
             .block_on(PreparedStartup::prepare(
                 fixture.config,
                 Some(fixture.genesis),
+                None,
             ))
             .expect("original native preparation");
         let (state, kura, received) = custody_probe(&runtime, &mut prepared);
@@ -729,6 +769,7 @@ mod startup_preparation_tests {
             .block_on(PreparedStartup::prepare(
                 fixture.config,
                 Some(fixture.genesis),
+                None,
             ))
             .unwrap();
         runtime.block_on(prepared.close()).unwrap();
@@ -744,7 +785,7 @@ mod startup_preparation_tests {
             .map(|file| fs::read(root.join(file)).unwrap())
             .collect();
         config.kura.init_mode = InitMode::Fast;
-        let error = prepare_with_runtime_deps(&runtime, config.clone(), None, |_| {
+        let error = prepare_with_runtime_deps(&runtime, config.clone(), None, None, |_| {
             panic!("Fast without its exact signed snapshot cannot resolve providers")
         })
         .err()

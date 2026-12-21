@@ -18,11 +18,11 @@
 //! the caller's [`PollBudget`] deadline when that comes first. A body that
 //! trickles in is cut off at the deadline, not merely between reads.
 //!
-//! Bodies are bounded by their route's byte cap (see [`crate::limits`]),
-//! clipped to [`HttpConfig::max_response_bytes`]. JSON bodies are parsed with
-//! `norito::json` inside the attempt, under value, depth and allocation limits
-//! derived from that cap, so the typed decoders of the clients run inside the
-//! attempt too and their verdicts drive failover and rotation.
+//! Buffered bodies use the byte and JSON allocation caps in [`crate::limits`].
+//! Single EVM receipts stream through a bounded decoder under the same deadline.
+//! An explicit [`HttpConfig::max_response_bytes`] also limits bytes read on
+//! that path. Typed decoding runs inside the attempt so its verdict drives
+//! failover and rotation.
 //!
 //! The client follows no redirects (a redirect could carry an endpoint's secret
 //! headers to another host), ignores proxy environment variables (runtime
@@ -69,9 +69,8 @@ use crate::{
     },
 };
 
-/// Default ceiling on one response body (64 MiB). Each route has a smaller
-/// cap of its own ([`crate::limits`]); the ceiling also bounds incremental receipt
-/// decoding and routes without a smaller cap, such as `eth_getBlockReceipts`.
+/// Default byte budget for a buffered response, raw transaction, decoded
+/// receipt or canonical receipt spool. Discovery retains only selected events.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Most calls accepted in one JSON-RPC batch.
 pub const MAX_JSON_RPC_BATCH: usize = 100;
@@ -98,7 +97,7 @@ const ERROR_MESSAGE_LIMIT: usize = 256;
 const ERROR_BODY_LIMIT: usize = 16 * 1024;
 /// Bytes read from a body at a time; the attempt deadline is checked between
 /// reads.
-const READ_CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const READ_CHUNK_BYTES: usize = 64 * 1024;
 /// Longest transport error description kept in an error.
 const TRANSPORT_DETAIL_LIMIT: usize = 512;
 /// `User-Agent` of every request.
@@ -110,25 +109,33 @@ pub struct HttpConfig {
     /// Total wall-clock time of one request attempt (connecting, sending and
     /// reading the whole body) before failing over to the next endpoint.
     pub request_timeout: Duration,
-    /// Ceiling on every response body; each route's own cap is clipped to it
-    /// ([`crate::limits`]). Larger bodies are refused unread or cut off.
-    pub max_response_bytes: usize,
+    /// Explicit ceiling on all response bodies, including streamed receipts.
+    /// Without an override, buffered reads use [`DEFAULT_MAX_RESPONSE_BYTES`]
+    /// and single receipts are limited by time and retained data.
+    pub max_response_bytes: Option<usize>,
 }
 
 impl HttpConfig {
-    /// Limits for the in-node keeper: its `request_timeout` and the default
-    /// response ceiling.
+    /// Use the in-node keeper's request timeout and default buffer budget.
     pub fn from_keeper_config(keeper: &SccpLightClientKeeper) -> Self {
         Self {
             request_timeout: keeper.request_timeout,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_response_bytes: None,
         }
     }
 
-    /// The same limits with another response bound.
+    /// Byte budget for buffered reads and retained receipt output.
+    #[must_use]
+    pub fn buffer_limit(self) -> usize {
+        self.max_response_bytes
+            .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES)
+    }
+
+    /// Set an explicit ceiling for wire bytes and buffered output. This
+    /// includes streamed receipts, with or without a declared body length.
     #[must_use]
     pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
-        self.max_response_bytes = max_response_bytes;
+        self.max_response_bytes = Some(max_response_bytes);
         self
     }
 }
@@ -139,7 +146,7 @@ impl Default for HttpConfig {
             request_timeout: Duration::from_millis(
                 defaults::sccp::light_client_keeper::REQUEST_TIMEOUT_MS,
             ),
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_response_bytes: None,
         }
     }
 }
@@ -180,8 +187,8 @@ pub enum RpcError {
         /// Sanitized message from the error body, when one was found.
         message: Option<String>,
     },
-    /// The body exceeds its route's byte cap (at most
-    /// [`HttpConfig::max_response_bytes`]); this fails over.
+    /// The body exceeds its route's byte cap or an explicit response ceiling.
+    /// This fails over.
     ResponseTooLarge {
         /// Endpoint origin.
         endpoint: String,
@@ -221,6 +228,11 @@ pub enum RpcError {
     InvalidResponse {
         /// What is wrong, without echoing large values.
         detail: String,
+    },
+    /// A discovery continuation no longer identifies the same block, receipt or filter.
+    DestinationChanged {
+        /// Restart discovery at the beginning of this block.
+        block: u64,
     },
     /// A JSON-RPC error object.
     JsonRpc {
@@ -356,6 +368,10 @@ impl fmt::Display for RpcError {
                 content_type.as_deref().unwrap_or("no content type")
             ),
             Self::InvalidResponse { detail } => write!(formatter, "invalid RPC response: {detail}"),
+            Self::DestinationChanged { block } => write!(
+                formatter,
+                "destination receipt cursor changed at block {block}. Restart discovery at that block"
+            ),
             Self::JsonRpc {
                 endpoint,
                 code,
@@ -443,7 +459,7 @@ pub struct HttpResponse {
     /// Response body, at most `cap` bytes.
     pub body: Vec<u8>,
     /// The byte cap the body was read under: its route's cap clipped to
-    /// [`HttpConfig::max_response_bytes`]. [`Self::json`] derives its decode
+    /// [`HttpConfig::buffer_limit`]. [`Self::json`] derives its decode
     /// limits from it.
     pub cap: usize,
 }
@@ -548,7 +564,7 @@ impl HttpTransport {
                 "the request timeout must be nonzero".to_owned(),
             ));
         }
-        if config.max_response_bytes == 0 {
+        if config.max_response_bytes == Some(0) {
             return Err(RpcError::InvalidRequest(
                 "the response bound must be nonzero".to_owned(),
             ));
@@ -760,15 +776,19 @@ impl HttpTransport {
         )
     }
 
-    /// Decode an EVM receipt or raw transaction under the whole-response ceiling.
-    /// The streaming decoder owns its finite scratch/output bounds. Route-wide Value
-    /// limits do not apply because no JSON tree is materialized.
+    /// Only receipt decoders may consume a body larger than the default
+    /// buffer. Never use the wire length to size their output.
     pub(crate) fn evm_stream<T>(
         &self,
-        method: &str,
+        stream: EvmStream,
         hash: &[u8; 32],
         decode: impl Fn(&mut dyn io::Read, u64, &str, usize) -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
+        let cap = self.config.buffer_limit();
+        let (method, wire_limit) = match stream {
+            EvmStream::Receipt => ("eth_getTransactionReceipt", self.config.max_response_bytes),
+            EvmStream::RawTransaction => ("eth_getRawTransactionByHash", Some(cap)),
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = encode_json(&json_rpc_request(
             id,
@@ -782,11 +802,11 @@ impl HttpTransport {
             self.sleeper.as_ref(),
             self.budget.deadline(),
             |endpoint| {
-                let cap = self.config.max_response_bytes;
-                let (response, _, _, deadline) = self.send_open(endpoint, &spec)?;
-                if response
-                    .content_length()
-                    .is_some_and(|length| length > cap as u64)
+                let (response, _, content_type, deadline) = self.send_open(endpoint, &spec)?;
+                if let Some(limit) = wire_limit
+                    && response
+                        .content_length()
+                        .is_some_and(|length| length > limit as u64)
                 {
                     return Err(RpcError::ResponseTooLarge {
                         endpoint: endpoint.origin().to_owned(),
@@ -795,11 +815,18 @@ impl HttpTransport {
                 }
                 let mut input = ReceiptRead {
                     response,
-                    remaining: cap,
+                    remaining: wire_limit,
                     deadline,
                     refusal: None,
                 };
-                let result = decode(&mut input, id, endpoint.origin(), cap);
+                let mut result = decode(&mut input, id, endpoint.origin(), cap);
+                if let Err(RpcError::NotJson {
+                    content_type: media,
+                    ..
+                }) = &mut result
+                {
+                    *media = content_type.as_deref().map(media_type_of);
+                }
                 if let Some(refusal) = input.refusal {
                     return Err(match refusal {
                         BodyReadFailure::TooLarge => RpcError::ResponseTooLarge {
@@ -810,6 +837,11 @@ impl HttpTransport {
                             endpoint: endpoint.origin().to_owned(),
                         },
                         BodyReadFailure::Io(error) => read_error(endpoint.origin(), error),
+                    });
+                }
+                if Instant::now() >= deadline {
+                    return Err(RpcError::Timeout {
+                        endpoint: endpoint.origin().to_owned(),
                     });
                 }
                 result
@@ -878,9 +910,8 @@ impl HttpTransport {
         spec: &RequestSpec<'_>,
         decode: impl Fn(HttpResponse) -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
-        let cap = spec.cap.map_or(self.config.max_response_bytes, |cap| {
-            cap.min(self.config.max_response_bytes)
-        });
+        let ceiling = self.config.buffer_limit();
+        let cap = spec.cap.map_or(ceiling, |cap| cap.min(ceiling));
         run_with_failover(
             &self.endpoints,
             &self.policy,
@@ -964,9 +995,15 @@ impl HttpTransport {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum EvmStream {
+    Receipt,
+    RawTransaction,
+}
+
 struct ReceiptRead {
     response: Response,
-    remaining: usize,
+    remaining: Option<usize>,
     deadline: Instant,
     refusal: Option<BodyReadFailure>,
 }
@@ -982,18 +1019,24 @@ impl io::Read for ReceiptRead {
                 "receipt response deadline",
             ));
         }
-        let maximum = buffer.len().min(self.remaining.saturating_add(1));
+        // A capped response needs one lookahead byte to distinguish an
+        // exact-length body from an oversize close-delimited response.
+        let maximum = self.remaining.map_or(buffer.len(), |left| {
+            buffer.len().min(left.saturating_add(1))
+        });
         match self.response.read(&mut buffer[..maximum]) {
-            Ok(count) if count <= self.remaining => {
-                self.remaining -= count;
+            Ok(count) => {
+                if let Some(left) = &mut self.remaining {
+                    let Some(rest) = left.checked_sub(count) else {
+                        self.refusal = Some(BodyReadFailure::TooLarge);
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "EVM response byte limit",
+                        ));
+                    };
+                    *left = rest;
+                }
                 Ok(count)
-            }
-            Ok(_) => {
-                self.refusal = Some(BodyReadFailure::TooLarge);
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "receipt response byte limit",
-                ))
             }
             Err(error) => {
                 self.refusal = Some(BodyReadFailure::Io(error));
@@ -2051,8 +2094,13 @@ mod tests {
         };
         let config = HttpConfig::from_keeper_config(&keeper);
         assert_eq!(config.request_timeout, Duration::from_millis(1_500));
-        assert_eq!(config.max_response_bytes, DEFAULT_MAX_RESPONSE_BYTES);
-        assert_eq!(config.with_max_response_bytes(7).max_response_bytes, 7);
+        assert_eq!(config.max_response_bytes, None);
+        assert_eq!(config.buffer_limit(), DEFAULT_MAX_RESPONSE_BYTES);
+        assert_eq!(config.with_max_response_bytes(7).buffer_limit(), 7);
+        assert_eq!(
+            config.with_max_response_bytes(7).max_response_bytes,
+            Some(7)
+        );
         assert_eq!(
             HttpConfig::default().request_timeout,
             Duration::from_secs(10)

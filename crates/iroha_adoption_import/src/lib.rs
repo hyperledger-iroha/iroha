@@ -1,4 +1,12 @@
-//! One-time Minamoto import of XOR balances and SORA 2 claim rights.
+//! One-time adoption checks for Minamoto and Taira.
+//!
+//! The `taira-proof-export` binary converts the predecessor BLS
+//! certificate container into untrusted, current-format proof files. It never
+//! authorizes a checkpoint. [`taira_parliament`] checks two archived decisions,
+//! their SCCP effects and the original wallet records. Remove the Taira tools
+//! after adoption.
+//!
+//! Minamoto retains XOR balances and SORA 2 claim rights.
 //! See `specs/account_id_commitment.md` sections 9.3.2 through 9.3.6.
 //!
 //! `R` maps a predecessor account ID (`specs/account_structure.md` §2.3:
@@ -31,9 +39,10 @@
 //!
 //! TODO: delete this crate after Minamoto's adoption. `AGENTS.md` requires
 //! every bridge or import used up to and including adoption to be deleted
-//! afterwards. The version 1 remark parser goes at the version 1 issuance end
-//! (plan step 6) if that comes first; after adoption the claim path keeps it
-//! outside this repository (section 9.3.6).
+//! afterwards. Delete the version 1 parser once the final recipient table
+//! has been reproduced and frozen (plan step 6). The independent
+//! [`iroha_claim_issuer`] library retains the approved lookup and current
+//! issuance logic. No retired decoder is needed for a restart.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
@@ -58,8 +67,11 @@ use self::predecessor::{
     predecessor_i105, predecessor_id_bytes, predecessor_non_signing_key,
 };
 
+pub mod issued_assets;
 pub mod predecessor;
+pub mod retained_history;
 pub mod sora2_claim;
+pub mod taira_parliament;
 pub mod xor_balances;
 pub mod xor_checkpoint;
 

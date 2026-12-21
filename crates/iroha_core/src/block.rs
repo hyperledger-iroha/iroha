@@ -604,7 +604,7 @@ fn expected_pipeline_dag_fingerprint(
 pub(crate) fn account_literal_refusal(
     error: iroha_data_model::account::address::AccountAddressError,
 ) -> Result<(), crate::sns::SnsError> {
-    crate::execution_attempt::account_address_refusal(error)
+    crate::execution_attempt::i105_address_refusal(error)
         .map_or(Ok(()), |reason| Err(crate::sns::SnsError::Deferred(reason)))
 }
 pub(crate) fn parse_account_literal_with_world(
@@ -696,9 +696,13 @@ pub(crate) fn committed_network_xor_asset_definition(
 ) -> Result<Option<AssetDefinitionId>, crate::execution_attempt::ExecutionDeferred> {
     use iroha_data_model::parameter::system::SumeragiNposParameters;
 
-    let parameter_id = SumeragiNposParameters::parameter_id();
-    if let Some(custom) = world.parameters().custom().get(&parameter_id) {
-        if custom.id() != &parameter_id {
+    // Only the well-known key is constant. Every lookup still reads and
+    // validates this World overlay, including the caller's JSON budget.
+    static KEY: std::sync::LazyLock<iroha_data_model::parameter::custom::CustomParameterId> =
+        std::sync::LazyLock::new(SumeragiNposParameters::parameter_id);
+    let parameter_id = &*KEY;
+    if let Some(custom) = world.parameters().custom().get(parameter_id) {
+        if custom.id() != parameter_id {
             return Ok(None);
         }
         let params = match norito::json::from_str::<SumeragiNposParameters>(custom.payload().get())
@@ -773,6 +777,10 @@ fn network_xor_resolver_requires_exact_committed_identity() {
     )
     .expect("valid fixture parameters");
     parameters.commit();
+    assert_eq!(
+        committed_network_xor_asset_definition(&crate::state::World::new().view()).unwrap(),
+        Some(AssetDefinitionId::parse_address_literal(&canonical).unwrap()),
+    );
     assert_eq!(
         committed_network_xor_asset_definition(&world.view()).unwrap(),
         Some(other.clone()),
@@ -1723,6 +1731,8 @@ impl From<crate::state::StateBlockStartError<BlockValidationError>> for BlockVal
 /// Errors occurred on block validation
 #[derive(Debug, displaydoc::Display, Error)]
 pub enum BlockValidationError {
+    /// Required public evidence for the next PQ beacon decision is still unavailable locally
+    PqBeaconPending,
     /// Native source publication changed; reacquire and authenticate before retrying ({authenticated_generation} -> {observed_generation})
     #[expect(
         clippy::doc_markdown,
@@ -2353,8 +2363,10 @@ pub fn check_genesis_block(
 }
 pub(crate) mod genesis_child_runtime;
 pub(crate) mod genesis_crypto_policy;
+mod genesis_keyed_state;
 pub(crate) mod genesis_policies;
 pub(crate) mod genesis_staking_policy;
+pub mod pq_beacon;
 
 /// Authenticate the immutable genesis intent before any bootstrap instruction executes.
 ///
@@ -2407,6 +2419,7 @@ impl AuthenticatedGenesisOutputSource {
             }
         })?;
         Ok(AuthenticatedGenesisTransaction {
+            keyed_intent: genesis_keyed_state::select(block, index, transaction)?,
             header: self.header,
             entrypoint_hash: input.hash(),
             signed_hash: HashOf::new(transaction),
@@ -2417,10 +2430,11 @@ impl AuthenticatedGenesisOutputSource {
 
 /// Admission authority for one signed input of the configured, authenticated genesis.
 ///
-/// A height-one header or component overlay cannot construct this capability. It only
-/// exempts the exact bootstrap input from runtime fraud-assessment metadata, which
-/// canonical genesis transactions cannot carry.
+/// A height-one header or component overlay cannot construct this capability. It owns
+/// the exact bootstrap input's fraud-metadata exemption and any original signed intent
+/// to schedule the two keyed State changes.
 pub(crate) struct AuthenticatedGenesisTransaction {
+    keyed_intent: Option<Box<genesis_keyed_state::KeyedIntent>>,
     header: BlockHeader,
     entrypoint_hash: HashOf<TransactionEntrypoint>,
     signed_hash: HashOf<SignedTransaction>,
@@ -8443,6 +8457,98 @@ pub(crate) mod valid {
         include!("block/parallel_account_profile_tests.rs");
         mod native_validation_tests {
             include!("block/native_validation_tests.rs");
+
+            #[test]
+            fn native_event_projection_matches_full_validation_before_witness_extraction() {
+                use crate::block::event::EventProducer;
+
+                let fixture = NativeValidationFixture::new();
+                let absent = KeyPair::from_seed(vec![0x7C; 32], Algorithm::Ed25519);
+                let rejected = fixture.chain.sign(
+                    &absent,
+                    [InstructionBox::from(Log::new(
+                        Level::INFO,
+                        "absent".to_owned(),
+                    ))],
+                    2_002,
+                );
+                let proposal = fixture.proposal(
+                    vec![fixture.transaction(2_001, None), rejected],
+                    fixture.cadence(),
+                );
+                let mut events = Vec::new();
+                let (valid, overlay) = fixture
+                    .validate(proposal)
+                    .unpack_native(|event| events.push(event))
+                    .unwrap();
+                assert!(valid.measured_execution_wire().is_some());
+                assert!(overlay.verified_valid_execution_output(&valid).is_ok());
+                assert_eq!(events, valid.produce_events().collect::<Vec<_>>());
+                assert_eq!(events.len(), 3);
+                let approved = |i| {
+                    valid
+                        .as_ref()
+                        .network_output_at(i)
+                        .unwrap()
+                        .1
+                        .result
+                        .is_ok()
+                };
+                assert!(approved(0));
+                assert!(!approved(1));
+
+                let mut metered = Vec::new();
+                let (mut valid, overlay) = norito::with_decode_limits_scope(
+                    norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+                    || {
+                        assert!(valid.measured_execution_wire().is_none());
+                        WithEvents::new(Ok::<_, Error>((valid, overlay)))
+                            .unpack_native(|event| metered.push(event))
+                            .unwrap()
+                    },
+                );
+                assert_eq!(metered, events);
+
+                // A changed body loses its measurement. It must still pass the complete
+                // Merkle validation before any event, even with the original overlay.
+                let mut header = valid.as_ref().header();
+                header.merkle_root = None;
+                valid.as_mut().replace_header_for_testing(header);
+                assert!(valid.measured_execution_wire().is_none());
+                assert!(valid.as_ref().validate_output_merkle_cache().is_err());
+                let replay = WithEvents::new(Ok::<_, Error>((valid, overlay)));
+                let _ = replay
+                    .unpack_native(|_| panic!("malformed body emitted a validation event"))
+                    .unwrap();
+            }
+
+            #[test]
+            fn native_event_projection_retains_authenticated_rejection_only() {
+                let fixture = NativeValidationFixture::new();
+                let mut tx = fixture.transaction(2_001, None);
+                tx.set_signature(fixture.transaction(2_002, None).signature().clone());
+                let proposal = fixture.proposal(vec![tx], fixture.cadence());
+                let (header, bytes) = fixture.header(&proposal);
+                let mut events = Vec::new();
+                assert!(
+                    fixture
+                        .validate_bound(proposal.clone(), &header, &bytes)
+                        .unpack_native(|event| events.push(event))
+                        .is_err()
+                );
+                assert!(matches!(
+                    events.as_slice(),
+                    [PipelineEventBox::Block(event)]
+                        if event.header == proposal.header()
+                            && event.status == BlockStatus::Rejected(Reason::TransactionValidationFailed)
+                ));
+                assert!(
+                    fixture
+                        .validate_bound(proposal, &header, &[])
+                        .unpack_native(|_| panic!("unbound proposal emitted a rejection"))
+                        .is_err()
+                );
+            }
         }
         include!("block/post_execution_tail_tests.rs");
         include!("block/sccp_call_site_tests.rs");
@@ -10363,6 +10469,28 @@ mod event {
             }
         }
     }
+    impl<'state, U>
+        WithEvents<Result<(ValidBlock, Box<StateBlock<'state>>), (U, Box<BlockValidationError>)>>
+    {
+        /// Collect validation events while the original attachment and its sealed overlay
+        /// are still together. Recheck the seal here before witness extraction. Finishing
+        /// independently checks it again when building the finality commitment.
+        pub(crate) fn unpack_native(
+            self,
+            emit: impl FnMut(PipelineEventBox),
+        ) -> Result<(ValidBlock, Box<StateBlock<'state>>), (U, Box<BlockValidationError>)> {
+            if self.1.is_none()
+                && let Ok((valid, overlay)) = &self.0
+                && norito::core::unmetered_encode_root()
+                && valid.measured_execution_wire().is_some()
+                && let Ok(verified) = overlay.verified_valid_execution_output(valid)
+            {
+                valid.produce_verified_events(&verified).for_each(emit);
+                return self.0;
+            }
+            self.unpack(emit)
+        }
+    }
     impl WithEvents<Result<iroha_data_model::block::BlockSignatures, SignatureVerificationError>> {
         pub fn unpack<F: FnMut(PipelineEventBox)>(
             self,
@@ -10404,12 +10532,7 @@ mod event {
         /// replaced since. The check is reused only for that exact allocation and only while no
         /// codec meter is active; otherwise the original validation runs. The events, their
         /// order and any logged refusal equal [`EventProducer::produce_events`].
-        #[expect(
-            dead_code,
-            reason = "The executor caller lands with block-fixed's move of event production to \
-                      Finishing (requests/validate-to-block-fixed-verified-events.md)"
-        )]
-        pub(crate) fn produce_verified_events<'a>(
+        fn produce_verified_events<'a>(
             &'a self,
             verified: &crate::state::VerifiedExecutionOutput<'_>,
         ) -> impl Iterator<Item = PipelineEventBox> + use<'a> {
@@ -10544,7 +10667,8 @@ mod event {
     ) -> Option<iroha_data_model::block::error::BlockRejectionReason> {
         use iroha_data_model::block::error::BlockRejectionReason as Reason;
         Some(match err {
-            BlockValidationError::NativeSourceChanged { .. }
+            BlockValidationError::PqBeaconPending
+            | BlockValidationError::NativeSourceChanged { .. }
             | BlockValidationError::NativeHistory(_)
             | BlockValidationError::DaIndexHydration(_)
             | BlockValidationError::LocalStorageRecoveryRequired { .. }
@@ -11407,6 +11531,20 @@ pub(crate) mod tests {
                 .expect("both attempted proof instructions fit the fixture gas bound")
         );
     }
+    // A single-key authority without a recorded controller reserves its first write
+    // once, separately from instruction and VM work (account_id_commitment.md §7.1).
+    fn first_authority_record(
+        world: &impl WorldReadOnly,
+        authority: &AccountId,
+        keypair: &KeyPair,
+    ) -> (AccountController, u64) {
+        assert!(world.account_controller(authority).is_none());
+        let controller = AccountController::single(keypair.public_key().clone());
+        assert!(authority.is_bound_to(&controller));
+        let gas = crate::gas::account_controller_record_gas(&controller);
+        (controller, gas)
+    }
+
     #[test]
     fn ordinary_prepared_overlay_block_cap_prevents_post_cap_execution() {
         for parallel_apply in [false, true] {
@@ -11424,12 +11562,12 @@ pub(crate) mod tests {
             let state = native_chain.state();
             let instruction =
                 InstructionBox::from(Log::new(Level::INFO, "meter ordinary overlay".into()));
-            let expected_gas = crate::gas::meter_instructions(
+            let instruction_gas = crate::gas::meter_instructions(
                 core::slice::from_ref(&instruction),
-                &crate::gas::DEFAULT_ZK_GAS,
+                &state.view().zk().gas,
             )
             .expect("completed fixture gas quote");
-            assert!(expected_gas > 0, "the fixture must consume gas");
+            assert!(instruction_gas > 0, "the fixture must consume gas");
             let accepted = [0_u64, 1_u64, 2_u64]
                 .into_iter()
                 .map(|creation_time_ms| {
@@ -11462,7 +11600,15 @@ pub(crate) mod tests {
             let (mut state_block, state_block_recorder) =
                 crate::block::ValidBlock::start_component_execution(&block.clone().into(), state)
                     .expect("original writer-first component execution");
+            let (controller, record_gas) =
+                first_authority_record(&state_block.world, &authority, &keypair);
+            let expected_gas = instruction_gas + record_gas;
             state_block.gas_limit_per_block = expected_gas;
+            // The next signed input reuses the recorded controller and needs only its own work.
+            let cap_error = format!(
+                "block gas limit exceeded: {} > {expected_gas}",
+                expected_gas + instruction_gas
+            );
 
             let valid = block
                 .validate_and_record_transactions(&mut state_block, state_block_recorder)
@@ -11495,11 +11641,15 @@ pub(crate) mod tests {
                         result,
                         Err(TransactionRejectionReason::Validation(
                             ValidationFail::NotPermitted(message)
-                        )) if message.contains("block gas limit exceeded")
+                        )) if message == &cap_error
                     ))
                     .count(),
                 2,
                 "every overlay after the cap must fail before execution with parallel_apply={parallel_apply}: {results:?}"
+            );
+            assert_eq!(
+                state_block.world.account_controller(&authority),
+                Some(&controller)
             );
             assert_eq!(
                 state_block.gas_used_in_block, expected_gas,
@@ -11524,15 +11674,15 @@ pub(crate) mod tests {
             "rejected_overlay_marker".parse().expect("metadata key"),
             Json::new("must roll back"),
         ));
-        let expected_gas = crate::gas::meter_instructions(
+        let instruction_gas = crate::gas::meter_instructions(
             core::slice::from_ref(&instruction),
-            &crate::gas::DEFAULT_ZK_GAS,
+            &state.view().zk().gas,
         )
         .expect("completed fixture gas quote");
-        assert!(expected_gas > 0, "the fixture must consume gas");
+        assert!(instruction_gas > 0, "the fixture must consume gas");
         let transaction = TransactionBuilder::new(
             state.network_id,
-            authority,
+            authority.clone(),
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_instructions([instruction])
@@ -11552,7 +11702,8 @@ pub(crate) mod tests {
         let (mut state_block, state_block_recorder) =
             crate::block::ValidBlock::start_component_execution(&block.clone().into(), state)
                 .expect("original writer-first component execution");
-        state_block.gas_limit_per_block = expected_gas.saturating_mul(4);
+        let (_, record_gas) = first_authority_record(&state_block.world, &authority, &keypair);
+        state_block.gas_limit_per_block = instruction_gas + record_gas;
 
         let valid = block
             .validate_and_record_transactions(&mut state_block, state_block_recorder)
@@ -11574,7 +11725,9 @@ pub(crate) mod tests {
             .map(|(_, _, result)| result.0.clone())
             .collect::<Vec<_>>();
         assert!(matches!(results.as_slice(), [Err(_)]), "{results:?}");
-        assert_eq!(state_block.gas_used_in_block, expected_gas);
+        assert_eq!(state_block.gas_used_in_block, instruction_gas + record_gas);
+        // A fee-free rejection retains the work but rolls back the controller write.
+        assert!(state_block.world.account_controller(&authority).is_none());
     }
     fn add_pipeline_metadata_trigger(
         state: &State,

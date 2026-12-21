@@ -89,6 +89,7 @@ inductive NativeCheck where
   | contentInventory
   | sorafsNewlyEnabled
   | sorafsInventory
+  | redemptionTransition
   | spartanCutover
   | spartanTransition
   | parliament
@@ -114,6 +115,7 @@ def nativePass (n : NativeCheck → Bool) : Bool :=
   (n .rowBefore || !n .rowAfter || n .rowInventory) &&
   (n .contentBefore || !n .contentAfter || n .contentInventory) &&
   (!n .sorafsNewlyEnabled || n .sorafsInventory) &&
+  n .redemptionTransition &&
   (n .spartanCutover && n .spartanTransition) &&
   n .parliament &&
   n .consent &&
@@ -144,7 +146,7 @@ structure Observations where
   is true for Ok(None) (including no installation) and false for Ok(Some(reason)). -/
   support : Support
   native : NativeCheck → Bool
-  /-- All three fallible activated-branch World writes return successfully. -/
+  /-- The successor output check and all three fallible activated-branch World writes succeed. -/
   installs : Bool
 
 /-- Check each encoded identity before inserting its descriptor in the fresh BTreeMap. -/

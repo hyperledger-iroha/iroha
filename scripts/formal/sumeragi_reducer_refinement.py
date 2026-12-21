@@ -57,7 +57,12 @@ def programs(mir: str) -> dict[Path, str]:
                view_invariant, resend, verifier, verifier.tc, form_tc, build_state,
                restore_view, cache_writers, timeout_pool, sign_sites, record_check,
                vote_pool_writers, tmo_encoder, on_vote, timeout_link)
-    return {module.OUTPUT: module.generate(mir) for module in modules}
+    # The profile gate pins every whole-crate scan's caller. A comprehension
+    # adds a separate <dictcomp> frame on Python 3.11 and is inlined on 3.12+.
+    outputs = {}
+    for module in modules:
+        outputs[module.OUTPUT] = module.generate(mir)
+    return outputs
 
 
 def main() -> None:

@@ -156,7 +156,7 @@ platform default. When the exact four-peer beacon regression is focused, the
 diagnostic audits the complete shipping binary table but compiles only its
 runtime inputs: `iroha3d`, `iroha`, `iroha3d_taira`, and `kagami`. A future different network runtime selection
 uses the complete diagnostic shipping build. Authenticated `prepare`
-continues to compile and capture `sorafs-node` with all shipping binaries.
+builds and captures the [full Linux inventory](taira_release_transfer.md).
 
 Both scopes also require the signed stopped-predecessor controls: strict state
 decoding, retained directory identity across archive/restore, complete process
@@ -302,7 +302,8 @@ retention frontier, and reject corrupt or missing retained history. Discarded lo
 certificate history cannot be resurrected after replica application advances. The remaining startup
 groups collect their failures before stopping expensive work. On success, the
 four-peer fixture's shipping codegen builds the authoritative shipping binaries with
-default features, without test targets, a test profile or fixture-feature overrides.
+package defaults and `irohad/external-software-signer-bin` for the software
+signer. It excludes test targets, the test profile and fixture features.
 It preserves the warm target, tool environment and locks, and must observe every
 production binary. Core and Torii library artifact events must exclude their
 `iroha-core-tests` and `test-fixtures` features, so a dependency/default-feature
@@ -458,11 +459,13 @@ before running ordinary rollback; cache expiry never becomes a chain rejection.
 Keep the original fixed host dispatcher until rollback completes. Use the
 original journal digest again to resume an interrupted abandonment.
 
-Ordinary checks use the existing sibling `.taira-testnet-build-targets/routine`
-directory. `--target-dir` or `TAIRA_TESTNET_CARGO_TARGET_DIR` can select another
-existing development lane; both must agree if supplied. Ambient
-`CARGO_TARGET_DIR` does not select this lane. Neither command creates or cleans
-a Cargo target. Keep a stable lane for repeated checks.
+Ordinary checks create the sibling `.taira-testnet-build-targets/routine`
+directory privately on first use. `--target-dir` or
+`TAIRA_TESTNET_CARGO_TARGET_DIR` can select another existing development
+directory. Both options must agree if supplied. Ambient `CARGO_TARGET_DIR`
+does not select this directory. Both commands initialize the private
+`target/taira-release-cargo-home` in the checkout even when the build
+directory is external. They preserve existing build outputs.
 
 The focused native gate enables incremental compilation in that existing lane.
 Incremental native runs bypass sccache, which rejects `CARGO_INCREMENTAL=1`.
@@ -481,8 +484,9 @@ earlier combined graph shared by the contract test harnesses. Its log
 records the actual Cargo-selected native binary paths and profiles separately
 from the later Linux release artifacts.
 
-Authenticated `prepare` retains the repository's `target/` lane and its fixed
-Git-object source capture. The live preparation bootstrap must match its selected
+Authenticated `prepare` uses the repository's `target/` by default and creates
+it privately if missing after verifying the signed source. Its fixed Git-object
+source capture and the live preparation bootstrap must match the selected
 signed source. Build-only `prepare` does not run native qualification or select
 regression tests; optional development diagnostics use the checkout's current
 gate. Its explicit `--target-dir` override remains available;

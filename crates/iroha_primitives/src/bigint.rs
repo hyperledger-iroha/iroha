@@ -529,20 +529,7 @@ impl FastJsonWrite for BigInt {
 }
 impl JsonDeserialize for BigInt {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = parser.parse_string()?;
-        let parsed = value
-            .parse::<BigInt>()
-            .map_err(|err| json::Error::InvalidField {
-                field: "bigint".into(),
-                message: format!("invalid bigint `{value}`: {err}"),
-            })?;
-        if parsed.to_string() != value {
-            return Err(json::Error::InvalidField {
-                field: "bigint".into(),
-                message: format!("noncanonical bigint `{value}`"),
-            });
-        }
-        Ok(parsed)
+        crate::json::parse_canonical_number(&parser.parse_string()?, "bigint")
     }
 }
 impl fmt::Display for BigInt {

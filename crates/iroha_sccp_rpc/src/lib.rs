@@ -8,9 +8,9 @@
 //!   secret headers;
 //! - blocking HTTP over rustls with one wall-clock deadline per attempt, and
 //!   `norito::json` parsing under per-route byte caps and decode limits
-//!   ([`limits`]); receipt proofs instead decode JSON incrementally into a bounded
-//!   canonical RLP spool, retaining unrelated leaf hashes rather than receipt graphs.
-//!   The configured whole-response ceiling and attempt deadline still apply;
+//!   ([`limits`]). Single transaction receipts stream under the attempt deadline
+//!   and any explicit wire limit. Discovery keeps a bounded event page and proof
+//!   construction uses one bounded RLP spool, retaining unrelated leaf hashes;
 //! - EVM JSON-RPC, the beacon light-client API and a TON ADNL-TCP liteclient;
 //! - builders for light-client advances, backfills, bootstraps, inbound
 //!   proofs and void proofs.

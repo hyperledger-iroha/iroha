@@ -40,50 +40,50 @@ test("every entry point exports the account alias helpers", () => {
 });
 
 test("accountAliasScope is the text after `@`", () => {
-  assert.equal(accountAliasScope("alice@mibank.bpng"), "mibank.bpng");
-  assert.equal(accountAliasScope("alice@bpng"), "bpng");
-  for (const bad of ["alice", "@bpng", "alice@", 7, undefined]) {
+  assert.equal(accountAliasScope("alice@banka.paynet"), "banka.paynet");
+  assert.equal(accountAliasScope("alice@paynet"), "paynet");
+  for (const bad of ["alice", "@paynet", "alice@", 7, undefined]) {
     assert.throws(() => accountAliasScope(bad), TypeError, String(bad));
   }
 });
 
 test("accountsInAliasScope filters on one scope and selects what the decoder requires", () => {
-  const query = accountsInAliasScope("mibank.bpng", { limit: 500, cursor: "q1_abc" });
+  const query = accountsInAliasScope("banka.paynet", { limit: 500, cursor: "q1_abc" });
   assert.deepEqual(query.toQueryPairs(), [
-    ["filter", 'alias_scopes = "mibank.bpng"'],
+    ["filter", 'alias_scopes = "banka.paynet"'],
     ["select", "id,uaid,aliases"],
     ["limit", "500"],
     ["cursor", "q1_abc"],
   ]);
   assert.deepEqual(query.toJSON(), {
-    filter: { op: "eq", args: ["alias_scopes", "mibank.bpng"] },
+    filter: { op: "eq", args: ["alias_scopes", "banka.paynet"] },
     select: ["id", "uaid", "aliases"],
     limit: 500,
     cursor: "q1_abc",
   });
   assert(ListQuery.from(query) === query);
-  assert.deepEqual(accountsInAliasScope("bpng").toQueryPairs(), [
-    ["filter", 'alias_scopes = "bpng"'],
+  assert.deepEqual(accountsInAliasScope("paynet").toQueryPairs(), [
+    ["filter", 'alias_scopes = "paynet"'],
     ["select", "id,uaid,aliases"],
   ]);
   assert.equal(
-    accountsInAliasScope("mibank.bpng").filter.toString(),
-    field("alias_scopes").eq("mibank.bpng").toString(),
+    accountsInAliasScope("banka.paynet").filter.toString(),
+    field("alias_scopes").eq("banka.paynet").toString(),
   );
-  for (const bad of ["", " mibank.bpng", "alice@mibank.bpng", 5, undefined]) {
+  for (const bad of ["", " banka.paynet", "alice@banka.paynet", 5, undefined]) {
     assert.throws(() => accountsInAliasScope(bad), TypeError, String(bad));
   }
 });
 
 test("with accountId the query is a point lookup of that account in the scope", () => {
-  const query = accountsInAliasScope("mibank.bpng", { accountId: ACCOUNT, limit: 1 });
+  const query = accountsInAliasScope("banka.paynet", { accountId: ACCOUNT, limit: 1 });
   assert.deepEqual(query.toQueryPairs(), [
-    ["filter", `id = "${ACCOUNT}" and alias_scopes = "mibank.bpng"`],
+    ["filter", `id = "${ACCOUNT}" and alias_scopes = "banka.paynet"`],
     ["select", "id,uaid,aliases"],
     ["limit", "1"],
   ]);
   for (const bad of ["", ` ${ACCOUNT}`, 7, null]) {
-    assert.throws(() => accountsInAliasScope("mibank.bpng", { accountId: bad }), TypeError, String(bad));
+    assert.throws(() => accountsInAliasScope("banka.paynet", { accountId: bad }), TypeError, String(bad));
   }
 });
 
@@ -94,8 +94,8 @@ test("a page of rows decodes to frozen, exactly shaped accounts with their alias
         id: ACCOUNT,
         uaid: null,
         aliases: [
-          { alias: "alice@mibank.bpng", dataspace: "bpng", domain: "mibank", is_primary: true },
-          { alias: "shop@bpng", dataspace: "bpng", is_primary: false },
+          { alias: "alice@banka.paynet", dataspace: "paynet", domain: "banka", is_primary: true },
+          { alias: "shop@paynet", dataspace: "paynet", is_primary: false },
         ],
       },
       { id: `${ACCOUNT}x`, uaid: "uaid:abc", aliases: [] },
@@ -108,8 +108,8 @@ test("a page of rows decodes to frozen, exactly shaped accounts with their alias
       id: ACCOUNT,
       uaid: null,
       aliases: [
-        { alias: "alice@mibank.bpng", dataspace: "bpng", domain: "mibank", is_primary: true },
-        { alias: "shop@bpng", dataspace: "bpng", domain: null, is_primary: false },
+        { alias: "alice@banka.paynet", dataspace: "paynet", domain: "banka", is_primary: true },
+        { alias: "shop@paynet", dataspace: "paynet", domain: null, is_primary: false },
       ],
     },
     { id: `${ACCOUNT}x`, uaid: "uaid:abc", aliases: [] },
@@ -127,7 +127,7 @@ test("an absent uaid reads as null and a row may be missing nothing else", () =>
 });
 
 test("the decoders reject every malformed shape and name its place", () => {
-  const binding = { alias: "a@bpng", dataspace: "bpng", domain: null, is_primary: false };
+  const binding = { alias: "a@paynet", dataspace: "paynet", domain: null, is_primary: false };
   const cases = [
     [() => decodeAccountAliasRows({}), /items must be an array/],
     [() => decodeAccountAliasRows([null]), /items\[0\] must be an object/],
@@ -135,13 +135,13 @@ test("the decoders reject every malformed shape and name its place", () => {
     [() => decodeAccountAliasRows([{ id: ACCOUNT, uaid: 3, aliases: [] }]), /uaid must be a string or null/],
     [() => decodeAccountAliasRows([{ id: ACCOUNT, uaid: null, aliases: [], label: null }]), /unknown field `label`/],
     [() => decodeAccountAliasRows([{ id: ACCOUNT, uaid: null, aliases: [{ ...binding, lease: 1 }] }]), /aliases\[0\] contains unknown field `lease`/],
-    [() => decodeAccountAliases("a@bpng"), /must be an array/],
+    [() => decodeAccountAliases("a@paynet"), /must be an array/],
     [() => decodeAccountAliases([7]), /\[0\] must be an object/],
     [() => decodeAccountAliases([{ ...binding, alias: "" }]), /alias must be a non-empty string/],
     [() => decodeAccountAliases([{ ...binding, dataspace: 1 }]), /dataspace must be a non-empty string/],
     [() => decodeAccountAliases([{ ...binding, domain: "" }]), /domain must be a non-empty string/],
     [() => decodeAccountAliases([{ ...binding, is_primary: "yes" }]), /is_primary must be a boolean/],
-    [() => decodeAccountAliases([{ alias: "a@bpng", dataspace: "bpng", domain: null }]), /is_primary must be a boolean/],
+    [() => decodeAccountAliases([{ alias: "a@paynet", dataspace: "paynet", domain: null }]), /is_primary must be a boolean/],
   ];
   for (const [run, message] of cases) assert.throws(run, assertInvalidResponse(message));
 });

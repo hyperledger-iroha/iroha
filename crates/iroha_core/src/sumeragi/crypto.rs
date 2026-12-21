@@ -740,6 +740,8 @@ mod tests {
 
     use super::*;
 
+    mod paired;
+
     const I: Hash32 = Hash32([0x42; 32]);
     const EPOCH: EpochId = EpochId {
         epoch: 7,

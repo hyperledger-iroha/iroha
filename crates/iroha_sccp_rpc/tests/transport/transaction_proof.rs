@@ -139,7 +139,7 @@ fn transaction_proof_opens_exact_mixed_envelopes_at_each_index() {
     let block = block(&raw);
     for target in 0..raw.len() {
         let server = MockServer::start(replies(&raw, target));
-        let (client, _guard) = proof_client(&server, HttpConfig::default().max_response_bytes);
+        let (client, _guard) = proof_client(&server, HttpConfig::default().buffer_limit());
         let deadline = client.transport().budget().deadline();
         let proof = client
             .block_transaction_proof(&block, target as u64, 4096)
@@ -276,7 +276,7 @@ fn transaction_proof_refuses_invalid_header_target_limits_and_count_without_io()
             _ => target = u64::MAX,
         }
         let server = MockServer::start(vec![]);
-        let (client, _guard) = proof_client(&server, HttpConfig::default().max_response_bytes);
+        let (client, _guard) = proof_client(&server, HttpConfig::default().buffer_limit());
         assert!(
             client
                 .block_transaction_proof(&block, target, limit)
@@ -396,7 +396,7 @@ fn transaction_proof_enforces_native_per_node_bound() {
     let raw = vec![vec![0x7f; MAX_MPT_NODE_BYTES]];
     let block = block(&raw);
     let server = MockServer::start(replies(&raw, 0));
-    let (client, _guard) = proof_client(&server, HttpConfig::default().max_response_bytes);
+    let (client, _guard) = proof_client(&server, HttpConfig::default().buffer_limit());
     let error = client
         .block_transaction_proof(&block, 0, MAX_MPT_PROOF_BYTES)
         .unwrap_err();
@@ -488,14 +488,12 @@ fn transaction_trie_acquisition_shares_one_deadline_across_all_requests() {
     let replies = raws
         .iter()
         .enumerate()
-        .map(|(index, raw)| Reply::Drip {
-            body: format!(
-                r#"{{"jsonrpc":"2.0","id":{},"result":"{}"}}"#,
+        .map(|(index, raw)| {
+            Reply::split_result(
                 index + 1,
-                format_data(raw)
+                &format!(r#""{}""#, format_data(raw)),
+                Duration::from_millis(350),
             )
-            .into_bytes(),
-            interval: Duration::from_millis(2),
         })
         .collect();
     let server = MockServer::start(replies);
@@ -565,6 +563,7 @@ fn raw_transaction_stream_enforces_whole_body_ceiling_and_attempt_deadline() {
     )
     .into_bytes();
     let server = MockServer::start(vec![Reply::Drip {
+        chunk_size: 1,
         body,
         interval: Duration::from_millis(20),
     }]);

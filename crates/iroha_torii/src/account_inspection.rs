@@ -218,8 +218,8 @@ fn inspect(
                     "account_id exceeds the native inspection literal bound",
                 ));
             }
-            // Native admission enforces the configured chain discriminant, exact roundtrip,
-            // checksum, address header/controller and cryptographic public-key rules.
+            // The native codec enforces the configured discriminant, checksum and
+            // ID header. The commitment carries no public key or controller.
             let address = AccountAddress::from_i105(&request.account_id).map_err(|_| {
                 invalid("account_id is not a canonical native account for this network")
             })?;
@@ -430,6 +430,34 @@ mod tests {
         );
         assert_eq!(json["controller"].as_object().unwrap().len(), 2);
         assert_eq!(json.as_object().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn account_inspection_matches_ml_dsa_65_browser_testnet_vector() {
+        // The browser SDK uses this same public vector for a prefix-369
+        // inspection. An unknown ledger account still has a valid ID.
+        let _guard = iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
+        let network = network(0x65);
+        let vectors: norito::json::Value = norito::json::from_slice(include_bytes!(
+            "../../../fixtures/account/id_commitment_vectors.json"
+        ))
+        .unwrap();
+        let vector = vectors["positive"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"].as_str() == Some("single-ml-dsa-65"))
+            .unwrap();
+        let literal = vector["i105"]["test"].as_str().unwrap();
+        let (json, _) = respond(&network, literal, &World::new());
+        assert_eq!(json["account_id"].as_str(), Some(literal));
+        assert_eq!(json["account_id_hex"], vector["canonical_hex"]);
+        assert_eq!(json["kind"].as_str(), Some("single_key"));
+        assert_eq!(json["curve_id"].as_u64(), Some(2));
+        assert_eq!(json["algorithm"].as_str(), Some("ml-dsa"));
+        assert_eq!(json["controller"], norito::json!({ "status": "absent" }));
+        let foreign = vector["i105"]["sora"].as_str().unwrap();
+        assert!(inspect(&network, &body(&network, foreign)).is_err());
     }
 
     #[test]

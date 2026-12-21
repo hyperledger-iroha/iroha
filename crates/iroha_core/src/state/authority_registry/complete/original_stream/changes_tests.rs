@@ -3,6 +3,60 @@
 type CapturedChange = (&'static str, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 #[test]
+fn storage_row_retries_only_the_refused_value_and_keeps_absence_distinct() {
+    let world = World::new();
+    let mut block = world.block();
+    let key = path("rows/retry");
+    let value = vec![3_u8, 4];
+    block
+        .smart_contract_state
+        .insert(key.clone(), value.clone());
+    let budget = AllocationBudget::new(1 << 20);
+    let mut output = Collector::new(budget.clone(), limits(), CaptureIntent::Changes).unwrap();
+    let id = "world.smart_contract_state";
+    output.executing = true;
+    let calls = std::cell::Cell::new(0);
+    let capture = |out: &mut Collector| {
+        out.storage(
+            id,
+            &block.smart_contract_state,
+            &world.smart_contract_state,
+            block.parameters.mode(),
+            |v, writer| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    return Err(norito::core::Error::LengthMismatch);
+                }
+                bare(v, writer)
+            },
+        )
+    };
+    assert!(matches!(
+        capture(&mut output),
+        Err(CaptureError::Codec(norito::core::Error::LengthMismatch))
+    ));
+    let pending = output.pending.as_ref().unwrap();
+    let retained = pending.key.as_ref().unwrap().bytes();
+    let address = retained.as_ptr();
+    assert_eq!(retained, norito::codec::encode_adaptive(&key));
+    assert_eq!(output.payload_bytes, retained.len());
+    capture(&mut output).unwrap();
+    assert_eq!(calls.get(), 4);
+    let field = find(&output, id);
+    let current = &field.current.as_slice()[0];
+    let undo = &field.undo.as_slice()[0];
+    assert_eq!(current.key.bytes().as_ptr(), address);
+    assert_eq!(current.key.bytes(), undo.key.bytes());
+    assert_eq!(
+        current.value.as_ref().unwrap().bytes(),
+        norito::codec::encode_adaptive(&value)
+    );
+    assert!(undo.value.is_none());
+    drop(output);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn storage_rows_encode_each_present_value_twice_across_capture_modes() {
     // Only these three one-byte values belong to the encoder census. State
     // startup also installs the mandatory SNS policies in this same table.

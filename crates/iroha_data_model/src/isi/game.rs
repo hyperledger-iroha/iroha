@@ -238,34 +238,76 @@ impl CommitGameCheckpointV1 {
 }
 impl<'a> norito::core::DecodeFromSlice<'a> for CommitGameCheckpointV1 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let session_id = super::decode_aos_canonical_field::<iroha_crypto::Hash>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let checkpoint = super::decode_aos_canonical_field::<crate::game::SignedGameCheckpointV1>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let frontier = super::decode_aos_canonical_field::<Option<crate::game::GameCommitmentSetV1>>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                session_id,
-                checkpoint,
-                frontier,
-            },
-            offset,
-        ))
+        decode_checkpoint_instruction(bytes, Self::new)
     }
+}
+isi! {
+ /// Submit a Stock replay checkpoint under the governed replay release.
+ #[derive (crate :: DeriveJsonSerialize , crate :: DeriveJsonDeserialize)]
+ #[norito (deny_unknown_fields)]
+ #[norito_schema(name = "iroha_data_model::isi::game::CommitStockCheckpointV1")]
+ pub struct CommitStockCheckpointV1 {
+  /// Exact immutable session identifier.
+  pub session_id: iroha_crypto::Hash,
+  /// Stock checkpoint, participant signatures and canonical input prefix.
+  pub checkpoint: crate::game::SignedStockCheckpointV1,
+  /// Certified pending input frontier, if any.
+  pub frontier: Option<crate::game::GameCommitmentSetV1>,
+ }
+}
+impl crate::seal::Instruction for CommitStockCheckpointV1 {}
+impl CommitStockCheckpointV1 {
+    /// Release addition wire identity. The installed game instruction keeps its own layout.
+    pub const WIRE_ID: &'static str = "iroha.instruction.v1::game::CommitStockCheckpointV1";
+
+    /// Bind a signed Stock replay to its session and certified pending frontier.
+    #[must_use]
+    pub fn new(
+        session_id: iroha_crypto::Hash,
+        checkpoint: crate::game::SignedStockCheckpointV1,
+        frontier: Option<crate::game::GameCommitmentSetV1>,
+    ) -> Self {
+        Self {
+            session_id,
+            checkpoint,
+            frontier,
+        }
+    }
+}
+impl<'a> norito::core::DecodeFromSlice<'a> for CommitStockCheckpointV1 {
+    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
+        decode_checkpoint_instruction(bytes, Self::new)
+    }
+}
+
+// The wire ID selects a single payload type before any fields are read.
+fn decode_checkpoint_instruction<C, I>(
+    bytes: &[u8],
+    new: fn(iroha_crypto::Hash, C, Option<crate::game::GameCommitmentSetV1>) -> I,
+) -> Result<(I, usize), norito::core::Error>
+where
+    C: for<'de> norito::core::DeserializePayload<'de> + norito::core::SerializePayload,
+{
+    let flags =
+        norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags);
+    let mut offset = 0usize;
+    let session_id = super::decode_aos_canonical_field(
+        super::read_aos_field(bytes, &mut offset, flags)?,
+        flags,
+    )?;
+    let checkpoint = super::decode_aos_canonical_field::<C>(
+        super::read_aos_field(bytes, &mut offset, flags)?,
+        flags,
+    )?;
+    let frontier = super::decode_aos_canonical_field(
+        super::read_aos_field(bytes, &mut offset, flags)?,
+        flags,
+    )?;
+    if offset != bytes.len() {
+        return Err(norito::core::Error::LengthMismatch);
+    }
+    norito::core::note_payload_access(bytes, offset);
+    Ok((new(session_id, checkpoint, frontier), offset))
 }
 isi! {
  /// Native `ChallengeGameSessionV1` operation with complete authorization in Core.

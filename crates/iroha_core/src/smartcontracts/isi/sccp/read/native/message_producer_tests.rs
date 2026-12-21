@@ -163,6 +163,7 @@ fn native_message_binds_real_odd_leaf_path_and_older_history_to_original_x() {
         assert!(native.certified_result().header().is_active());
         let request = chain.state().ivm_execution_budget();
         let occupied = request.reserved_bytes();
+        crate::unit_test_support::exercise_fixture_reclamation();
         for (id, expected_height, expected_count, index) in [(first, 2, 3, 2), (second, 3, 1, 0)] {
             let retained = message_proof(
                 &view,

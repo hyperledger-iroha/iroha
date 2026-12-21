@@ -273,6 +273,7 @@ impl H {
             Box::new(self.v.crypto.clone()),
             self.budget.clone(),
             self.now,
+            &[],
         )
         .expect("valid test configuration");
         self.core = core;
@@ -1169,6 +1170,7 @@ fn placeholder_core(
         Box::new(v.crypto.clone()),
         iroha_allocation::AllocationBudget::new(1 << 30),
         0,
+        &[],
     )
     .expect("valid test configuration")
     .0

@@ -766,7 +766,7 @@ fn fee_stage_heights_require_every_exact_funding_field() -> Result<()> {
 
 #[test]
 fn fee_command_requires_exact_selections_and_rejects_abc_phase() -> Result<()> {
-    let reference = norito::json!({"path":"/private/original", "sha256":(hash(b"original"))});
+    let reference = norito::json!({"path":(absolute_fixture_path("/private/original")), "sha256":(hash(b"original"))});
     let value = norito::json!({"schema":"iroha.kagemusha.real-network-command.v1", "phase":"fee-settlement",
         "setup_sha256":(hash(b"setup")), "previous_sha256":(hash(b"funded")),
         "producer":(reference.clone()), "target":(reference.clone()), "verifier_pack":reference});

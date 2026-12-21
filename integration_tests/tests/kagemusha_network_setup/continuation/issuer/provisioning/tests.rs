@@ -3,7 +3,7 @@ use super::*;
 
 fn request() -> Request {
     let reference = |name: &str, byte: u8| Original {
-        path: PathBuf::from(name),
+        path: std::path::absolute(name).unwrap(),
         sha256: hex::encode([byte; 32]),
     };
     Request {
@@ -49,8 +49,8 @@ fn documents(request: &Request) -> (Value, Value, Value) {
     let handoff = norito::json!({"schema":"iroha.kagemusha.network-controller-issuer-request.v1",
         "setup_sha256":(request.setup.sha256.clone()), "registered_sha256":(request.registered.sha256.clone()),
         "scheme_id":(hex::encode([11;32])), "manifest_digest":(hex::encode([12;32])),
-        "verifier_pack":{"path":"/private/campaign/catalog/engineering-verifier-pack.norito", "sha256":(hex::encode([13;32]))},
-        "selection_path":"/private/campaign/issuer-selection.json", "scope":"DATA"});
+        "verifier_pack":{"path":(absolute_fixture_path("/private/campaign/catalog/engineering-verifier-pack.norito")), "sha256":(hex::encode([13;32]))},
+        "selection_path":(absolute_fixture_path("/private/campaign/issuer-selection.json")), "scope":"DATA"});
     let setup = norito::json!({"schema":"iroha.kagemusha.executed-ledger-setup.v1"});
     let registered = norito::json!({"schema":"iroha.kagemusha.network-registered.v1",
         "setup_sha256":(request.setup.sha256.clone()), "scheme_id":(hex::encode([11;32])),
@@ -179,11 +179,44 @@ fn issuer_platform_uses_selected_originals_and_preserves_default_off_controls() 
     request.android.roots[0].family = "google-ca1".into();
     request.worker.attestation_root = Some(path.clone());
     assert!(platform(&request, [21; 32], &mut Inputs(Vec::new())).is_err());
-    fs::write(&path, b"replaced selected input").unwrap();
+    invalidate_original(&inputs, &path, b"replaced selected input");
     assert!(inputs.revalidate().is_err());
 }
 
-fn private_test_directory_in(parent: &Path) -> tempfile::TempDir {
+pub(super) fn invalidate_original(inputs: &Inputs, path: &Path, replacement: &[u8]) {
+    inputs.revalidate().unwrap();
+    #[cfg(not(windows))]
+    fs::write(path, replacement).unwrap();
+    #[cfg(windows)]
+    {
+        // The original NTFS handle excludes data writers. A second link changes
+        // custody without needing to release or replace any retained handle.
+        let original = fs::read(path).unwrap();
+        let error = fs::write(path, replacement).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(32));
+        assert_eq!(fs::read(path).unwrap(), original);
+        inputs.revalidate().unwrap();
+        fs::hard_link(path, path.with_extension("alias")).unwrap();
+    }
+}
+
+#[cfg(not(windows))]
+use tempfile::TempDir as PrivateTestDirectory;
+
+#[cfg(windows)]
+struct PrivateTestDirectory {
+    _cleanup: tempfile::TempDir,
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl PrivateTestDirectory {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn private_test_directory_in(parent: &Path) -> PrivateTestDirectory {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -192,11 +225,21 @@ fn private_test_directory_in(parent: &Path) -> tempfile::TempDir {
             .tempdir_in(parent)
             .unwrap()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let cleanup = tempfile::tempdir_in(parent).unwrap();
+        let path = cleanup.path().canonicalize().unwrap().join("private");
+        PrivateDirectory::open_or_create(&path).unwrap();
+        PrivateTestDirectory {
+            _cleanup: cleanup,
+            path,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     tempfile::tempdir_in(parent).unwrap()
 }
 
-fn private_test_directory() -> tempfile::TempDir {
+fn private_test_directory() -> PrivateTestDirectory {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../target/qualification/issuer-provisioning-tests");
     fs::create_dir_all(&base).unwrap();
@@ -215,6 +258,19 @@ fn issuer_output_parent_is_bound_to_current_qualification_before_creation() {
     assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 0);
     parent.revalidate().unwrap();
     drop(parent);
+    #[cfg(windows)]
+    {
+        let inherited = temporary.path().join("inherited");
+        fs::create_dir(&inherited).unwrap();
+        request.private_parent = inherited.clone();
+        let error = selected_output_parent(&request).err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(PrivateDirectory::open_exact(&inherited).is_err());
+        assert_eq!(fs::read_dir(&inherited).unwrap().count(), 0);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -350,7 +406,7 @@ fn selected_inputs_require_exact_bounded_bytes_and_private_custody() {
             )
             .is_err()
     );
-    fs::write(&path, b"modified DATA").unwrap();
+    invalidate_original(&inputs, &path, b"modified DATA");
     assert!(inputs.revalidate().is_err());
 }
 
@@ -544,7 +600,8 @@ fn selection_is_published_only_after_originals_and_never_overwrites() {
             .write_atomic("issuer.toml", configuration, PublishMode::CreateNew)
             .unwrap();
         if alter_input {
-            fs::write(temporary.path().join("selected"), b"changed DATA").unwrap();
+            invalidate_original(&inputs, &temporary.path().join("selected"), b"changed DATA");
+            assert!(inputs.revalidate().is_err());
             assert!(publish_selection(&request, &output_path, configuration, &mut inputs).is_err());
             assert!(!temporary.path().join("issuer-selection.json").exists());
             continue;

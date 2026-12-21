@@ -37,6 +37,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 import iroha_torii_client as torii_module  # noqa: E402
 import iroha_torii_client.client as client_module  # noqa: E402
+from iroha_torii_client.errors import ToriiUnavailableError  # noqa: E402
 from iroha_torii_client import (  # noqa: E402  (import depends on sys.path mutation)
     ContractCallDraftIntent,
     ContractCallResponse,
@@ -4407,12 +4408,13 @@ def test_list_telemetry_peers_info_rejects_camelcase_config_fields() -> None:
 
 def test_get_health_status_returns_plain_text() -> None:
     session = RecordingSession()
-    session.queue(StubResponse(text="Healthy"))
+    session.queue(StubResponse(text="Healthy", headers={"Content-Type": "text/plain; charset=utf-8"}))
     client = ToriiClient("http://node.test", session=session)
 
     assert client.get_health_status() == "Healthy"
-    assert session.calls[0]["url"].endswith("/v1/health")
+    assert session.calls[0]["url"] == "http://node.test/health"
     assert session.calls[0]["method"] == "GET"
+    assert session.calls[0]["headers"]["Accept"] == "text/plain"
 
 
 def test_retired_runtime_upgrade_manifest_surface_is_absent() -> None:
@@ -4433,14 +4435,40 @@ def test_retired_runtime_upgrade_manifest_surface_is_absent() -> None:
     assert "GovernanceRuntimeUpgradeManifest" not in torii_module.__all__
 
 
-def test_get_node_version_returns_string() -> None:
+def test_get_node_version_returns_signed_block_wire_version_as_text() -> None:
     session = RecordingSession()
-    session.queue(StubResponse(text="2.1.0-dev"))
+    session.queue(StubResponse(text="1", headers={"Content-Type": "text/plain; charset=utf-8"}))
     client = ToriiClient("http://node.test", session=session)
 
-    assert client.get_node_version() == "2.1.0-dev"
-    assert session.calls[0]["url"].endswith("/v1/version")
+    assert client.get_node_version() == "1"
+    assert session.calls[0]["url"] == "http://node.test/v1/api/version"
     assert session.calls[0]["method"] == "GET"
+    assert session.calls[0]["headers"]["Accept"] == "text/plain, application/json"
+
+
+def test_get_node_version_rejects_unapplied_genesis() -> None:
+    session = RecordingSession()
+    session.queue(StubResponse(503, text="genesis not applied"))
+    client = ToriiClient("http://node.test", session=session)
+
+    with pytest.raises(ToriiUnavailableError) as error:
+        client.get_node_version()
+    assert error.value.status == 503
+    assert [call["url"] for call in session.calls] == ["http://node.test/v1/api/version"]
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("get_health_status", "/health"), ("get_node_version", "/v1/api/version")],
+)
+def test_plain_text_probes_reject_empty_responses(method: str, path: str) -> None:
+    session = RecordingSession()
+    session.queue(StubResponse(text=" \r\n"))
+    client = ToriiClient("http://node.test", session=session)
+
+    with pytest.raises(RuntimeError, match=f"^{path} response was empty$"):
+        getattr(client, method)()
+    assert [call["url"] for call in session.calls] == ["http://node.test" + path]
 
 
 def test_get_time_now_parses_snapshot() -> None:

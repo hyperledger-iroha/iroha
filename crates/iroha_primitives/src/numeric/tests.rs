@@ -250,12 +250,28 @@ fn check_json_roundtrip() {
     assert_eq!(s, "\"10.02\"");
     let num2 = norito::json::from_str(&s).expect("failed to deserialize numeric");
     assert_eq!(num1, num2);
+    // Canonicality applies to the decoded text, including escaped digits.
+    assert_eq!(json::from_str::<Numeric>(r#""1\u0030.02""#).unwrap(), num1);
     for noncanonical in ["+1", "01", "-0", "1.0", ".5", "1."] {
         let source = format!("\"{noncanonical}\"");
         assert!(
             norito::json::from_str::<Numeric>(&source).is_err(),
             "alternate decimal spelling must be rejected: {source}"
         );
+    }
+}
+#[test]
+fn numeric_json_distinguishes_invalid_and_noncanonical_text() {
+    for (source, expected) in [
+        (
+            r#""NaN""#,
+            format!("invalid numeric `NaN`: {}", NumericError::Malformed),
+        ),
+        (r#""1.0""#, "noncanonical numeric `1.0`".to_owned()),
+    ] {
+        let error = json::from_str::<Numeric>(source).unwrap_err();
+        assert!(matches!(error, json::Error::InvalidField { field, message }
+            if field == "numeric" && message == expected));
     }
 }
 #[test]
@@ -278,6 +294,40 @@ fn numeric_spec_json_roundtrip() {
         duplicate,
         norito::json::Error::DuplicateField { ref field } if field == "scale"
     ));
+    assert_eq!(
+        json::from_str::<NumericSpec>(r#"{"extra":[{}],"sc\u0061le":5}"#).unwrap(),
+        NumericSpec::fractional(5)
+    );
+    assert!(matches!(
+        json::from_str::<NumericSpec>(r#"{"sc\u0061le":null,"scale":0}"#),
+        Err(json::Error::DuplicateField { field }) if field == "scale"
+    ));
+}
+
+#[test]
+fn integer_conversions_respect_width_sign_and_scale() {
+    for number in [
+        Numeric::from(i64::MIN),
+        Numeric::from(u32::MAX),
+        Numeric::from(u64::MAX),
+        Numeric::new(i128::MIN, 0),
+        Numeric::new(i128::MAX, 0),
+        Numeric::new(u128::MAX, 0),
+        Numeric::new(signed_minimum(), 0),
+        Numeric::new(signed_maximum(), MAX_DECIMAL_SCALE),
+        decimal("0.00"),
+        decimal("1.00"),
+        decimal("0.01"),
+        decimal("4294967296"),
+        decimal("18446744073709551616"),
+    ] {
+        let text = number.to_string();
+        let mantissa = number.mantissa().to_string();
+        assert_eq!(number.try_mantissa_i128(), mantissa.parse().ok());
+        assert_eq!(number.try_mantissa_u128(), mantissa.parse().ok());
+        assert_eq!(u32::try_from(number.clone()).ok(), text.parse().ok());
+        assert_eq!(u64::try_from(number).ok(), text.parse().ok());
+    }
 }
 #[test]
 fn numeric_spec_rejects_scales_outside_the_v1_domain_on_every_boundary() {

@@ -38,3 +38,9 @@ This includes both direct trigger registration and callbacks installed by a
 manifest. Both trigger families use the same ABI V1 program checks. In a
 transaction that mixes them, the failing registration instruction determines
 how its admission error is reported.
+
+At block start Core checks committed output capacity against the selected
+terminal layouts at maximum permitted trigger growth. C10 terminal capacity
+remains necessary while a registered C10 contract or trigger can execute,
+including after closure. An unsupported node stops before publishing the
+block. This check leaves the governed outcome and the committed limits intact.

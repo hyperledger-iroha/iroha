@@ -137,7 +137,15 @@ theorem settle_stock {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome} {w w' : 
 /-- Changing the entry asset cannot change a settlement or its rejection. -/
 theorem settle_entry_asset (ctx : Ctx A) (asset : Option AssetDefId) (id : Nat)
     (p : Proof) (o : Outcome) (w : World (State A)) :
-    (settle { ctx with entryAsset := asset } id p o).run w = (settle ctx id p o).run w := by
+    (settle { ctx with policy := { ctx.policy with asset := asset } } id p o).run w =
+      (settle ctx id p o).run w := by
+  with_unfolding_all rfl
+
+/-- Closing Stock admission preserves both accepted and refused settlement outcomes. -/
+theorem settle_through_restriction (ctx : Ctx A) (id : Nat) (p : Proof) (o : Outcome)
+    (w : World (State A)) :
+    (settle { ctx with policy := ⟨ctx.policy.asset, .restricted⟩ } id p o).run w =
+      (settle { ctx with policy := ⟨ctx.policy.asset, .admitting⟩ } id p o).run w := by
   with_unfolding_all rfl
 
 isi "iroha.instruction.v1::game::SettleGameSessionV1" where
@@ -148,7 +156,10 @@ isi "iroha.instruction.v1::game::SettleGameSessionV1" where
     "crates/iroha_data_model/src/game.rs::fn validate_for_algorithm",
     "crates/iroha_data_model/src/game.rs::pub fn gameplay_algorithm",
     "crates/iroha_data_model/src/game.rs::pub fn game_custody_account_v1",
-    "crates/iroha_data_model/src/game.rs::pub fn game_dispute_root_v1",
+    "crates/iroha_data_model/src/game.rs::pub fn replay_game_dispute_root_v1",
+    "crates/iroha_data_model/src/game.rs::fn dispute_root(",
+    "crates/iroha_data_model/src/game.rs::pub fn from_replay_session",
+    "crates/iroha_data_model/src/game.rs::fn from_admission_parts",
     "crates/iroha_data_model/src/game.rs::pub fn game_winner_amounts_v1",
     "crates/iroha_data_model/src/game/stock.rs::pub fn stock_source_commitment_v1",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn derive_stock_settlement_v1",
@@ -160,7 +171,7 @@ isi "iroha.instruction.v1::game::SettleGameSessionV1" where
   model := settle
   characterization := [settle_ok]
   effects := [settle_within]
-  authority := [settle_authority, settle_stock, settle_entry_asset]
+  authority := [settle_authority, settle_stock, settle_entry_asset, settle_through_restriction]
   conservation := [settle_conserves]
 
 /-! ## Lobby expiry -/
@@ -277,7 +288,14 @@ theorem expire_permissionless (ctx : Ctx A) (id : Nat) (w m : World (State A)) {
 /-- Refunds use the recorded stake asset even if the entry policy has changed. -/
 theorem expire_entry_asset (ctx : Ctx A) (asset : Option AssetDefId) (id : Nat)
     (w : World (State A)) :
-    (expire { ctx with entryAsset := asset } id).run w = (expire ctx id).run w := by
+    (expire { ctx with policy := { ctx.policy with asset := asset } } id).run w =
+      (expire ctx id).run w := by
+  with_unfolding_all rfl
+
+/-- Restricting new Stock entries leaves lobby refunds available under their original terms. -/
+theorem expire_through_restriction (ctx : Ctx A) (id : Nat) (w : World (State A)) :
+    (expire { ctx with policy := ⟨ctx.policy.asset, .restricted⟩ } id).run w =
+      (expire { ctx with policy := ⟨ctx.policy.asset, .admitting⟩ } id).run w := by
   with_unfolding_all rfl
 
 isi "iroha.instruction.v1::game::ExpireGameSessionV1" where
@@ -286,7 +304,7 @@ isi "iroha.instruction.v1::game::ExpireGameSessionV1" where
   model := expire
   characterization := [expire_ok]
   effects := [expire_within]
-  authority := [expire_permissionless, expire_entry_asset]
+  authority := [expire_permissionless, expire_entry_asset, expire_through_restriction]
   conservation := [expire_conserves]
   invariant := [expire_unstartable]
 

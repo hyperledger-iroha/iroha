@@ -424,7 +424,13 @@ fn recover_original_decision_after_rotation(setup: &mut RotationSetup) -> Result
     let custody = perform_second_rotation_handoff(setup, &pending, first)?;
     let receipts = release_original_rotation_payment(&mut setup.exchange, &pending)?;
     let handoffs = evidence::wait_bank_handoffs(&setup.exchange, &custody.boundaries)?;
-    verify_final_rotation_effects(&setup.exchange, &setup.workload, &receipts, &handoffs)
+    verify_final_rotation_effects(
+        &setup.exchange,
+        &setup.workload,
+        &receipts,
+        &handoffs,
+        &custody.boundaries,
+    )
 }
 
 #[inline(never)]
@@ -439,7 +445,11 @@ fn freeze_original_rotation_payment(
     exchange
         .runtime
         .block_on(exchange.roots[0].restart_service())?;
-    let (transaction, approvals) = exchange.begin(300, 0xA3, false)?;
+    // Both owners sign before approval and Begin. Reserve room in that same intent
+    // for admission, the deliberate relay pause and funding, and restart through
+    // decision. These three rotation windows fit the signed 1 s cadence policy.
+    // Individual waits and the signed height deadline remain independent bounds.
+    let (transaction, approvals) = exchange.begin((3 * WAIT).as_secs(), 0xA3, false)?;
     let original_prepare =
         evidence::pause_with_pending(exchange, transaction.id()?, PendingKind::Prepare)?;
     let prepare_fee = evidence::native_carrier_fee(&exchange.roots[2], &original_prepare)?;
@@ -469,12 +479,24 @@ fn freeze_original_rotation_payment(
     exchange
         .runtime
         .block_on(exchange.roots[0].restart_service())?;
-    let mut original = exchange.observe(
-        &transaction,
-        &approvals,
-        AmxOutcomeV1::Commit,
-        [true, false],
-    )?;
+    let tx = transaction.id()?;
+    let mut original = exchange
+        .observe(
+            &transaction,
+            &approvals,
+            AmxOutcomeV1::Commit,
+            [true, false],
+        )
+        .inspect_err(|_| {
+            for root in &exchange.roots {
+                if amx::progress::report_epoch_zero(root, tx, EPOCH).is_err() {
+                    eprintln!(
+                        "verified epoch-zero root={} progress unavailable",
+                        root.index
+                    );
+                }
+            }
+        })?;
     let old_decision = original.decisions[0]
         .take()
         .ok_or_else(|| eyre!("actual epoch-zero decision proof absent"))?;
@@ -491,7 +513,8 @@ fn freeze_original_rotation_payment(
                     .await
                     .map_err(Into::into)
             },
-        ))?
+        ))
+        .map_err(|error| error.wrap_err("reading the Global tip after Bank A settled"))?
         .blocks;
     ensure!(
         global_tip < EPOCH,
@@ -807,6 +830,7 @@ fn verify_final_rotation_effects(
     workload: &rotation_payments::CustomerWorkload,
     receipts: &amx::ExchangeReceipt,
     handoffs: &evidence::BankHandoffs,
+    boundaries: &[evidence::BoundaryId; 3],
 ) -> Result<()> {
     let final_heights = exchange.quiescent_heights()?;
     ensure!(
@@ -814,7 +838,15 @@ fn verify_final_rotation_effects(
         "the three-handoff workload must end at its exact first successor, without later Global traffic"
     );
     for (root, height) in exchange.roots.iter().zip(final_heights) {
-        fee_audit::audit(root, height, &exchange.runtime, receipts, handoffs)?;
+        fee_audit::audit(
+            root,
+            height,
+            &exchange.runtime,
+            receipts,
+            handoffs,
+            boundaries,
+            workload,
+        )?;
     }
     assert_final_customer_effects(exchange, workload)?;
     exchange.assert_no_background_blocks(final_heights)

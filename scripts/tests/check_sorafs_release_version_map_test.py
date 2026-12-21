@@ -31,7 +31,7 @@ def _write_package_sources(root: Path) -> list[dict[str, str]]:
     for identifier, ecosystem, relative, payload in sources:
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(payload, encoding="utf-8")
+        path.write_text(payload, encoding="utf-8", newline="\n")
         row = {
             "id": identifier,
             "ecosystem": ecosystem,
@@ -123,8 +123,9 @@ def test_accepts_canonical_prerelease_and_unpadded_or_padded_build_identifiers(
 
 def test_read_bytes_no_follow_rejects_symlink_and_non_regular(tmp_path: Path) -> None:
     regular = tmp_path / "regular"
-    regular.write_bytes(b"version")
-    assert version_map._read_bytes_no_follow(regular) == b"version"
+    raw = b"version\r\n\x1aend"
+    regular.write_bytes(raw)
+    assert version_map._read_bytes_no_follow(regular) == raw
 
     link = tmp_path / "link"
     link.symlink_to(regular)
@@ -424,6 +425,6 @@ def test_plain_semver_rejects_ambiguous_payloads(
     tmp_path: Path, payload: str
 ) -> None:
     source = tmp_path / "VERSION"
-    source.write_text(payload, encoding="ascii")
+    source.write_text(payload, encoding="ascii", newline="\n")
     with pytest.raises(ValueError, match="invalid or missing version"):
         version_map._read_declared_version(source, "plain-semver")

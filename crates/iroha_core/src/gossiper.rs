@@ -751,7 +751,7 @@ impl TransactionGossiper {
             GossipPass::Tick => self.defer_gossip(admissions),
             // Between ticks `deferred_index` names the slot the very next tick releases.
             // The next tick moves these admissions into the slot it fills after release.
-            GossipPass::Forward if cfg!(all(test, sumeragi_core_mutation = "HC1003")) => {
+            GossipPass::Forward if cfg!(all(test, sumeragi_core_mutation = "HC1024")) => {
                 self.defer_gossip(admissions);
             }
             GossipPass::Forward => self.forwarded.extend(admissions),
@@ -812,7 +812,7 @@ impl TransactionGossiper {
     /// Due resends stay with the periodic tick.
     fn forward_fresh_gossip(&mut self) -> worker::FreshBacklog {
         let now = Instant::now();
-        if !cfg!(all(test, sumeragi_core_mutation = "HC1005"))
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1026"))
             && self.gossip_backpressure_active(now, tx_gossip_relay_drop_count())
         {
             iroha_logger::trace!(
@@ -850,7 +850,7 @@ impl TransactionGossiper {
                 (
                     match pass {
                         GossipPass::Forward
-                            if !cfg!(all(test, sumeragi_core_mutation = "HC1007")) =>
+                            if !cfg!(all(test, sumeragi_core_mutation = "HC1028")) =>
                         {
                             self.queue.fresh_gossip_batch(size, view)
                         }

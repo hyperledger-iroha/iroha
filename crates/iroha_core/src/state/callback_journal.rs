@@ -290,7 +290,7 @@ impl super::StateTransaction<'_, '_> {
     /// into their reserved complete rows. This fixture adapter retains the same
     /// call ownership, deferrals, limits and completion ordering; it cannot
     /// authorize an ordinary execution-output row.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     pub(crate) fn complete_direct_callbacks(
         &mut self,
         call: Hash,

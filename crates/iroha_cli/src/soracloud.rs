@@ -15804,7 +15804,7 @@ fn sha256_file(path: &Path, label: &str, max_bytes: u64) -> Result<String> {
     let mut file = fs::File::open(path)
         .wrap_err_with(|| format!("failed to open {label} `{}`", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut buffer = crate::zeroed_stream_buffer()?;
     loop {
         let read = file
             .read(&mut buffer)

@@ -2,7 +2,7 @@
 
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
-use eyre::{Result, ensure, eyre};
+use eyre::{Result, WrapErr, ensure, eyre};
 use integration_tests::sandbox;
 use iroha::{
     client::{
@@ -44,6 +44,10 @@ mod allowance;
 mod concurrent_gateways;
 #[path = "native_payment_network/full_return.rs"]
 mod full_return;
+#[path = "support/paid_notification.rs"]
+mod notification;
+#[path = "native_payment_network/push.rs"]
+mod push;
 #[path = "native_payment_network/rejected_payment.rs"]
 mod rejected_payment;
 #[cfg(unix)]
@@ -226,24 +230,21 @@ async fn wait_for_applied_height(network: &Network, height: u64) -> Result<()> {
     // Kura can already contain this height while startup replay has not published State.
     // The live status owner reports its classified committed State height. Readiness here
     // never submits a transaction or needs a successor to the original payment.
-    tokio::time::timeout(Duration::from_secs(120), async {
-        loop {
-            let mut ready = true;
-            for peer in network.validators() {
-                let client = peer.client();
-                match client.client().status().get().await {
-                    Ok(status) if status.blocks >= height => {}
-                    _ => ready = false,
-                }
-            }
-            if ready {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let mut ready = true;
+        for (index, peer) in network.validators().iter().enumerate() {
+            let status = status_poll::read_until(deadline, || peer.status())
+                .await
+                .wrap_err_with(|| format!("validator {index} awaiting applied height {height}"))?;
+            ready &= status.blocks >= height;
         }
-    })
-    .await
-    .map_err(|_| eyre!("all four validators must publish applied State at height {height}"))
+        if ready {
+            return Ok(());
+        }
+        let wake = tokio::time::Instant::now() + Duration::from_millis(200);
+        tokio::time::sleep_until(wake.min(deadline)).await;
+    }
 }
 
 fn verifier(wire: &[u8], pins: &SignedGenesisPinsV1) -> Result<SumeragiFinalityVerifier> {
@@ -316,6 +317,19 @@ fn paid_payment_at_final_tip(label: &str, previous_controller: Option<KeyPair>) 
     } else {
         builder(&payer, &recipient)
     };
+    // The fixed-height push fixture observes the first post-genesis payment.
+    // The controller replacement case has a separate transaction at that height.
+    let (genesis, listener) = if previous_controller.is_none() {
+        let (recipe, listener) = notification::configure(genesis)?;
+        (
+            recipe.with_config_layer(|layer| {
+                layer.write(["torii", "push", "request_timeout_ms"], 300_000_i64);
+            }),
+            Some(listener),
+        )
+    } else {
+        (genesis, None)
+    };
     let (network, rt) =
         sandbox::start_network_blocking_or_skip(genesis, label)?.ok_or_else(|| {
             eyre!("required four-process native payment acceptance cannot skip startup")
@@ -335,8 +349,22 @@ fn paid_payment_at_final_tip(label: &str, previous_controller: Option<KeyPair>) 
         })?;
         let (genesis_wire, selected_pins) = pins(&network)?;
         let gateway = network.validators()[0].client_for(&payer, key(0x76).private_key().clone());
-        let genesis_height = rt.block_on(gateway.client().status().get())?.blocks;
+        let genesis_height = status_poll::read_client(&rt, &gateway)?.blocks;
         ensure!(genesis_height == 1);
+        let device = if let Some(listener) = listener {
+            let root = notification::register(
+                &network.validators()[2],
+                &rt,
+                &network.genesis().0.header(),
+                std::time::Instant::now() + Duration::from_secs(60),
+                &recipient,
+                &key(0x77),
+            )?;
+            let listener = rt.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
+            Some((root, listener))
+        } else {
+            None
+        };
         let fee_intent = FeePaymentIntent::authority(
             vec![FeeChargeLimit::new(
                 FeeChargeKind::Nexus,
@@ -452,6 +480,14 @@ fn paid_payment_at_final_tip(label: &str, previous_controller: Option<KeyPair>) 
             },
         ))?;
         ensure!(live_context == settled.receipt.context_id());
+        let delivery = if let Some((push_root, listener)) = device {
+            let mut provider =
+                push::Provider::new(&network, push_root, listener, &recipient, &settled.receipt)?;
+            let unacknowledged = rt.block_on(provider.accept_payment())?;
+            Some((provider, unacknowledged))
+        } else {
+            None
+        };
         let original_hash = settled.receipt.transaction_hash();
         let original_settlement = settled.receipt.settlement().clone();
         let destination = AssetId::of(principal(), recipient.clone());
@@ -476,6 +512,13 @@ fn paid_payment_at_final_tip(label: &str, previous_controller: Option<KeyPair>) 
         // Persisted completion and inbox bytes grant no verification status. Stop every node,
         // replay the same stores, and refetch the original proof through a different gateway.
         rt.block_on(network.shutdown());
+        let delivery = if let Some((provider, unacknowledged)) = delivery {
+            drop(unacknowledged);
+            let pending = provider.stopped(&network)?;
+            Some((provider, pending))
+        } else {
+            None
+        };
         // Exercise the same Strict replay as the maximum-size case on the
         // ordinary test stack, independently of the maximum transport budget.
         {
@@ -535,6 +578,9 @@ fn paid_payment_at_final_tip(label: &str, previous_controller: Option<KeyPair>) 
                     }
                 ))?
         );
+        if let Some((provider, pending)) = delivery {
+            provider.acknowledge(&rt, &pending, &recipient, &recovered)?;
+        }
         let inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(
             root.join("bank"),
         )?))?;
@@ -573,7 +619,7 @@ fn paid_payment_at_final_tip(label: &str, previous_controller: Option<KeyPair>) 
         for peer in network.validators() {
             let client = peer.client();
             ensure!(
-                rt.block_on(client.client().status().get())?.blocks == final_height,
+                status_poll::read_client(&rt, &client)?.blocks == final_height,
                 "receipt delivery or recovery produced unrelated traffic"
             );
             let payer_asset = client

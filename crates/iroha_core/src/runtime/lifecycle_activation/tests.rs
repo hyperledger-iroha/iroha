@@ -174,6 +174,7 @@ fn delayed_lifecycle_lineage_and_fingerprint_survive_certified_replay() {
         first_id > second_id,
         "the scheduled order must override identity order"
     );
+    assert_eq!(genesis_ms, first.approved_ms);
     let seed = |chain: &CertifiedTestChain| {
         chain.setup_world_at(genesis_ms + 1, |tx| {
             tx.world.runtime_change_sets.insert(first_id, first.clone());
@@ -186,6 +187,7 @@ fn delayed_lifecycle_lineage_and_fingerprint_survive_certified_replay() {
     chain.commit_at(genesis_ms + 2, vec![]);
     chain.commit_at(genesis_ms + 3, vec![]);
     assert_eq!(chain.committed(3).block_time_ms(), genesis_ms + 3);
+    assert!(!first.notice_elapsed(chain.committed(3).block_time_ms()));
     {
         let view = chain.state().view();
         assert_eq!(
@@ -200,6 +202,7 @@ fn delayed_lifecycle_lineage_and_fingerprint_survive_certified_replay() {
     }
     chain.commit_at(genesis_ms + 4, vec![]);
     assert_eq!(chain.committed(4).block_time_ms(), genesis_ms + 4);
+    assert!(first.notice_elapsed(chain.committed(4).block_time_ms()));
     let expected = CommittedLifecyclePolicy {
         selection: second.change_set.successor,
         active: true,

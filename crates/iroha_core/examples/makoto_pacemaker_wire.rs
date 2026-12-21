@@ -5,6 +5,8 @@
 //!
 //! Usage: `makoto_pacemaker_wire <out-dir>`. Writes `<n>.roster`, `<n>.pops` and `vectors.txt`.
 //! Each vector line is `op arg… = expected…`; byte arguments are hex and `-` is an absent value.
+//! `--check-justify <roster> <pops> <dump>` compares an independent Makoto
+//! justification run against the node's BLS verifier using those same roster files.
 use iroha_core::sumeragi::crypto::{BlsCrypto, core_key};
 use iroha_crypto::{Algorithm, KeyPair, bls::consensus, bls_normal_pop_prove};
 use iroha_sumeragi::{
@@ -369,26 +371,125 @@ fn tc_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
         (V + 1, Some(&forged)),
     ];
     for (view, justify) in cases {
-        let defect = match (view, justify) {
-            (0, None) => "None",
-            (0, Some(_)) => "UnexpectedJustify",
-            (_, None) => "MissingJustify",
-            (view, Some(tc)) => {
-                if tc.height != H
-                    || Some(tc.view) != view.checked_sub(1)
-                    || verifier.verify_tc(tc).is_err()
-                {
-                    "InvalidJustify"
-                } else {
-                    "None"
-                }
-            }
-        };
+        let defect = justify_defect(&verifier, H, view, justify);
         lines.push(format!(
             "justify {n} {view} {} = {defect}",
             justify.map_or_else(|| "-".to_owned(), |tc| hex(&enc(tc)))
         ));
     }
+}
+
+/// Mirror `Proposal::justify_defect` for the vector writer and dump reader.
+/// The verifier binds the certificate to the instance, epoch and exact quorum.
+fn justify_defect(
+    verifier: &Verifier<'_>,
+    height: u64,
+    view: u64,
+    justify: Option<&TimeoutCert>,
+) -> &'static str {
+    match (view, justify) {
+        (0, None) => "None",
+        (0, Some(_)) => "UnexpectedJustify",
+        (_, None) => "MissingJustify",
+        (view, Some(tc))
+            if tc.height == height
+                && Some(tc.view) == view.checked_sub(1)
+                && verifier.verify_tc(tc).is_ok() =>
+        {
+            "None"
+        }
+        _ => "InvalidJustify",
+    }
+}
+
+/// Read `Net::new`'s two public files. Admit each key with exactly its own proof,
+/// then require the canonical seat order used by the dumped certificates.
+fn read_roster(
+    roster: &[u8],
+    pops: &[u8],
+) -> Result<(BlsCrypto, Committee), Box<dyn std::error::Error>> {
+    let (count, entries) = roster
+        .split_first_chunk::<4>()
+        .ok_or("missing roster count")?;
+    let n = u32::from_be_bytes(*count) as usize;
+    if !(4..=31).contains(&n) || n % 3 != 1 || entries.len() != 50 * n || pops.len() != 96 * n {
+        return Err("expected a complete 3f + 1 BLS roster and proof list".into());
+    }
+    let crypto = BlsCrypto::new();
+    let mut keys = Vec::with_capacity(n);
+    for (row, pop) in entries.chunks_exact(50).zip(pops.chunks_exact(96)) {
+        let bytes = row.strip_prefix(&[0, 48]).ok_or("invalid BLS key width")?;
+        let pk = iroha_crypto::PublicKey::from_bytes(Algorithm::BlsNormal, bytes)?;
+        let key = crypto.admit(&pk, pop)?;
+        if keys.last().is_some_and(|last| last >= &key) {
+            return Err("roster keys must be unique and in canonical order".into());
+        }
+        keys.push(key);
+    }
+    Ok((crypto, Committee::new(keys)?))
+}
+
+/// Compare each Makoto case with the immediately following timeout certificate.
+/// An incomplete or empty dump cannot serve as a successful comparison.
+fn check_justify(
+    roster: &[u8],
+    pops: &[u8],
+    dump: &str,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let (crypto, committee) = read_roster(roster, pops)?;
+    let mut pending = None;
+    let mut total = 0usize;
+    for line in dump.lines() {
+        if let Some(case) = line.strip_prefix("case ") {
+            let (name, text) = case.split_once(": ").ok_or("missing case verdict")?;
+            let expected = match text.split(',').next() {
+                Some("makoto accept") => true,
+                Some("makoto refuse") => false,
+                _ => return Err(format!("invalid Makoto verdict for {name}").into()),
+            };
+            if pending.replace((name, expected)).is_some() {
+                return Err("missing certificate before next case".into());
+            }
+            continue;
+        }
+        let Some(row) = line.strip_prefix("dump ") else {
+            continue;
+        };
+        let (name, expected) = pending.take().ok_or("certificate without a case")?;
+        let mut fields = row.split_whitespace();
+        let mut next = || fields.next().ok_or("incomplete certificate context");
+        let mut instance = Hash32::ZERO;
+        hex::decode_to_slice(next()?, &mut instance.0)?;
+        let mut epoch = EpochId {
+            epoch: next()?.parse()?,
+            context: Hash32::ZERO,
+        };
+        hex::decode_to_slice(next()?, &mut epoch.context.0)?;
+        let height = next()?.parse()?;
+        let view = next()?.parse()?;
+        let wire = next()?;
+        if fields.next().is_some() {
+            return Err("trailing certificate fields".into());
+        }
+        let verifier = Verifier::new(&crypto, &instance, &epoch, &committee);
+        let defect = if wire == "-" {
+            "NotEncoded"
+        } else {
+            match WireMessage::decode(&hex::decode(wire)?, 1 << 20) {
+                Ok(WireMessage::Tc(tc)) => justify_defect(&verifier, height, view, Some(&tc)),
+                Ok(_) => "UnexpectedMessage",
+                Err(_) => "Undecodable",
+            }
+        };
+        if (defect == "None") != expected {
+            return Err(format!("case {name} disagrees with Rust ({defect})").into());
+        }
+        total += 1;
+    }
+    if pending.is_some() || total == 0 {
+        return Err("missing certificate dump".into());
+    }
+    Ok(total)
 }
 
 fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
@@ -593,8 +694,19 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     }
 }
 
-fn main() {
-    let destination = env::args().nth(1).expect("output directory");
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = env::args().skip(1);
+    let destination = args
+        .next()
+        .ok_or("expected an output directory or --check-justify")?;
+    if destination == "--check-justify" {
+        let roster = fs::read(args.next().ok_or("expected roster file")?)?;
+        let pops = fs::read(args.next().ok_or("expected proof file")?)?;
+        let dump = fs::read_to_string(args.next().ok_or("expected Makoto dump")?)?;
+        let total = check_justify(&roster, &pops, &dump)?;
+        println!("{total} certificates agree");
+        return Ok(());
+    }
     let out = Path::new(&destination);
     fs::create_dir_all(out).unwrap();
     let mut lines = Vec::new();
@@ -607,6 +719,32 @@ fn main() {
     }
     fs::write(out.join("vectors.txt"), lines.join("\n") + "\n").unwrap();
     eprintln!("{} vectors", lines.len());
+    Ok(())
+}
+
+#[test]
+fn makoto_dump_uses_the_certificates_original_context() {
+    let out = tempfile::tempdir().unwrap();
+    let net = Net::new(4, out.path());
+    let roster = fs::read(out.path().join("4.roster")).unwrap();
+    let mut pops = fs::read(out.path().join("4.pops")).unwrap();
+    let tc = form_lines(&net, &mut Vec::new()).pop().unwrap();
+    let wire = hex(&WireMessage::Tc(Box::new(tc)).encode().unwrap());
+    let context = hex(epoch().context.as_bytes());
+    let case = |view, expect| {
+        format!(
+            "case view-{view}: makoto {expect}, rust accept\ndump {I} 5 {context} {H} {view} {wire}\n"
+        )
+    };
+    let good = case(V + 1, "accept");
+    let dump = good + &case(V + 2, "refuse");
+    assert_eq!(check_justify(&roster, &pops, &dump).unwrap(), 2);
+    assert!(check_justify(&roster, &pops, &case(0, "accept")).is_err());
+    assert!(check_justify(&roster, &pops, "").is_err());
+    assert!(check_justify(&roster, &pops, "case incomplete: makoto refuse").is_err());
+    assert!(read_roster(&roster[1..], &pops).is_err());
+    pops[0] ^= 1;
+    assert!(read_roster(&roster, &pops).is_err());
 }
 
 #[test]

@@ -12,7 +12,8 @@ same Maven version through kotlin/gradlew. A leading release-tag v is removed
 once. Java consumers retain the canonical Kotlin JDK8 API checks.
 
 Required: MOBILE_SDK_ANDROID_ARTIFACT_DIR (existing canonical external build
-root), pinned native build inputs, JDK21, Android SDK and cosign.
+root), pinned native build inputs, JDK21, Android SDK, Python 3.12 and cosign.
+MOBILE_SDK_PYTHON_BINARY may name an absolute canonical Python 3.12 executable.
 Options:
   --repo-dir <path>    New external local Maven repository (default: build root/maven)
   --report-dir <path>  New external publication receipt directory

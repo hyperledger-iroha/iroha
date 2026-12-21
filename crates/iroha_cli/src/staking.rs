@@ -28,6 +28,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod committee;
+
 // A claim carries at most 64 record references and 64 exact custody sources.
 // Bound bytes and JSON geometry before allocating the typed signed payload.
 const MAX_STAKING_PLAN_BYTES: usize = 1024 * 1024;
@@ -40,6 +42,9 @@ const STAKING_PLAN_DECODE_LIMITS: norito::DecodeLimits = norito::DecodeLimits::n
 );
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
+    /// Collect original history pages and authenticate committee preparation evidence offline
+    #[command(subcommand)]
+    Committee(committee::Command),
     /// Observe an exact monetary plan, reported finalized tip and custody reserves before signing
     Prepare(PrepareArgs),
     /// Register a stake-elected validator on a public lane
@@ -64,6 +69,7 @@ pub enum Command {
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
+            Command::Committee(args) => args.run(context),
             Command::Prepare(args) => args.run(context),
             Command::Register(args) => args.run(context),
             Command::RegisterCandidate(args) => args.run(context),
@@ -223,7 +229,8 @@ pub struct RegisterCandidateArgs {
     /// Exact future election boundary authorized by this candidate peer
     #[arg(long, value_name = "HEIGHT")]
     pub activation_height: u64,
-    /// Absolute path to an owner-only mode-0600 BLS-normal peer private-key file
+    /// Absolute path to an owner-only mode-0600 ML-DSA-65 or BLS-normal peer
+    /// private-key file. Global candidates need the incumbent or scheduled voting suite.
     #[arg(long, value_name = "PATH")]
     pub peer_private_key_file: PathBuf,
 }
@@ -248,8 +255,10 @@ impl Run for RegisterCandidateArgs {
             registration.peer_id.public_key() == key_pair.public_key(),
             "--peer-id does not match --peer-private-key-file"
         );
-        let proof_of_possession = iroha_crypto::bls_normal_pop_prove(key_pair.private_key())
-            .wrap_err("--peer-private-key-file must contain a BLS-normal consensus key")?;
+        let proof_of_possession = iroha_crypto::consensus_pop_prove(key_pair.private_key())
+            .wrap_err(
+                "--peer-private-key-file must contain an ML-DSA-65 or BLS-normal consensus key",
+            )?;
         let authorization = PublicLaneCandidateAuthorization::new(
             self.network_id,
             registration.clone(),
@@ -575,8 +584,11 @@ pub fn load_committee_json(
     path: &Path,
     flag: &str,
 ) -> Result<iroha::data_model::nexus::ValidatorCommitteeOperationV1> {
+    use iroha::data_model::{
+        nexus::ValidatorCommitteeOperationV1, sumeragi::epoch::MAX_VALIDATORS,
+    };
     // The adaptive beacon proof's compressed G2 commitment is a 96-byte JSON
-    // array. Reward-list limits stay at 64; committee rosters contain at most 31.
+    // array. PQ signatures are base64 strings and never raise the array limit.
     let limits = norito::DecodeLimits::new(
         iroha_crypto::threshold_bls::THRESHOLD_BLS_PUBLIC_KEY_BYTES,
         STAKING_PLAN_DECODE_LIMITS.max_field_bytes(),
@@ -584,7 +596,20 @@ pub fn load_committee_json(
         STAKING_PLAN_DECODE_LIMITS.max_total_allocated_bytes(),
         STAKING_PLAN_DECODE_LIMITS.max_nesting_depth(),
     );
-    load_bounded_staking_json(path, flag, limits)
+    let operation = load_bounded_staking_json(path, flag, limits)?;
+    if let ValidatorCommitteeOperationV1::AdmitPqSeat(admission) = &operation {
+        // Only the authenticated target committee can verify this signature.
+        let seat = &admission.readiness;
+        eyre::ensure!(
+            admission.transition_id != [0; 32]
+                && admission.target_epoch >= 2
+                && usize::try_from(seat.validator_index).is_ok_and(|index| index < MAX_VALIDATORS)
+                && seat.signature.len() == iroha_crypto::ML_DSA_65_SIGNATURE_BYTES
+                && iroha_crypto::Signature::validate_payload(&seat.signature).is_ok(),
+            "{flag} must identify an exact PQ target seat and an ML-DSA-65 signature"
+        );
+    }
+    Ok(operation)
 }
 
 fn load_bounded_staking_json<T: norito::json::JsonDeserialize>(
@@ -731,6 +756,39 @@ mod tests {
     fn parse_command(args: &[&str]) -> clap::error::Result<Command> {
         Wrapper::try_parse_from(args).map(|wrapper| wrapper.command)
     }
+    #[test]
+    fn export_requires_independent_attempt_and_bounded_inputs() {
+        let id = "01".repeat(32);
+        let mut args = vec![
+            "committee",
+            "export-selection-evidence",
+            "--status",
+            "status.norito",
+            "--journal",
+            "history.norito",
+            "--target-epoch",
+            "7",
+            "--output",
+            "selection.norito",
+            "--transition-id",
+            &id,
+            "--verification-bytes",
+            "1",
+        ];
+        assert!(parse_command(&args).is_ok());
+        args[1] = "export-custody-evidence";
+        assert!(parse_command(&args).is_err());
+        args.extend(["--install", "install.json"]);
+        assert!(parse_command(&args).is_ok());
+        args[13] = "0";
+        assert!(parse_command(&args).is_err());
+        args[13] = "1";
+        let zero = "00".repeat(32);
+        for invalid in ["01", "foo", zero.as_str()] {
+            args[11] = invalid;
+            assert!(parse_command(&args).is_err());
+        }
+    }
     fn alice_literal() -> String {
         ALICE_ID.canonical_i105().expect("canonical I105")
     }
@@ -821,8 +879,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn register_candidate_signs_exact_registration_and_network() {
-        let key_pair = KeyPair::try_from_seed(vec![0x93; 32], Algorithm::BlsNormal)
-            .expect("candidate BLS key");
+        check_candidate_registration(Algorithm::BlsNormal);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn register_candidate_signs_ml_dsa_consent_and_possession_proof() {
+        check_candidate_registration(Algorithm::MlDsa);
+    }
+    #[cfg(unix)]
+    fn check_candidate_registration(algorithm: Algorithm) {
+        let key_pair =
+            KeyPair::try_from_seed(vec![0x93; 32], algorithm).expect("candidate consensus key");
         let key_file = tempfile::NamedTempFile::new().expect("private key file");
         fs::write(
             key_file.path(),
@@ -883,11 +950,12 @@ mod tests {
         };
         assert_eq!(instruction.registration, expected_registration);
         assert_eq!(instruction.activation_height, 3601);
-        iroha_crypto::bls_normal_pop_verify(
-            key_pair.public_key(),
-            &instruction.proof_of_possession,
-        )
-        .expect("valid peer proof of possession");
+        assert_eq!(
+            instruction.proof_of_possession.len(),
+            algorithm.signature_payload_len()
+        );
+        iroha_crypto::consensus_pop_verify(key_pair.public_key(), &instruction.proof_of_possession)
+            .expect("valid peer proof of possession");
         instruction
             .peer_signature
             .verify(
@@ -919,7 +987,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn register_candidate_rejects_wrong_peer_or_non_consensus_key() {
-        let key_pair = checked_staking_key_fixture();
+        // New default signing keys are valid ML-DSA consensus keys.
+        // Select a non-voting algorithm explicitly for the refusal case.
+        let key_pair = KeyPair::try_from_seed(vec![0x95; 32], Algorithm::Ed25519)
+            .expect("non-consensus signing key");
         let key_file = tempfile::NamedTempFile::new().expect("private key file");
         fs::write(
             key_file.path(),
@@ -939,7 +1010,7 @@ mod tests {
             ),
             (
                 PeerId::new(key_pair.public_key().clone()).to_string(),
-                "--peer-private-key-file must contain a BLS-normal consensus key",
+                "--peer-private-key-file must contain an ML-DSA-65 or BLS-normal consensus key",
             ),
         ] {
             let args = RegisterCandidateArgs {

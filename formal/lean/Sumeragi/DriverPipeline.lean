@@ -1,5 +1,6 @@
 import Sumeragi.DriverBarrier
 import Sumeragi.DriverPersistence
+import Sumeragi.PrepareReplay
 import Sumeragi.SigningRefinement
 
 /-! The ordered actions of one Core instance enter Kernel::route. This projection
@@ -73,6 +74,7 @@ def routeHeldRust := "gated => { if let Some(effect) = self.barrier.admit(gated)
 /-- `release_bodies` pushes the lock-superseded releases (§7.4 body durability) after the barrier
 release: `completeOk` followed by `Reached.release` steps. -/
 def completeOkRust := "Ok(()) => { let durable = self.persist.done(seq);
+  self.acknowledge_dispatched_prepare(seq, durable);
   for effect in self.barrier.release(" ++ releaseThrough.rust ++ ") { self.effect(effect); }
   #[cfg(not(all(test, sumeragi_core_mutation = \"HC826\")))]
   self.release_bodies(durable); }"
@@ -95,6 +97,23 @@ def Stage.token : Stage → String
   | .syncDir => "sync_dir(faults, dir)"
 
 def fileOrderRust := String.intercalate " " (stages.map Stage.token)
+
+/-- The NTFS writer uses the same five stages with a retained handle. A refusal
+after the handle rename can leave the complete record visible without an
+acknowledgement. Atomic same-volume rename, file flush and write-through
+directory metadata are filesystem hypotheses. -/
+def Stage.windowsToken : Stage → String
+  | .head => "before(AtomicWriteStep::WriteHead, &temporary)?; revalidate()?; file.write_all(head)?;"
+  | .tail => "before(AtomicWriteStep::WriteTail, &temporary)?; revalidate()?; file.write_all(tail)?;"
+  | .syncFile => "before(AtomicWriteStep::SyncFile, &temporary)?; revalidate()?; file.sync_all()?;
+    let staged = snapshot(&file, true, false)?; revalidate()?;"
+  | .rename => "before(AtomicWriteStep::Publish, &destination)?; revalidate()?;
+    rename_handle(&file, &destination, mode)?; published = true;"
+  | .syncDir => "before(AtomicWriteStep::Published, &destination)?; file.sync_all()?;
+    if staged.id != snapshot(&file, true, false)?.id { return Err(changed()); }
+    before(AtomicWriteStep::SyncDirectory, self.path())?; revalidate()?; self.sync()?;"
+
+def windowsFileOrderRust := String.intercalate " " (stages.map Stage.windowsToken)
 
 structure FileState where
   temporary : List UInt8 := []

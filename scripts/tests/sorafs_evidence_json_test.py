@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
 import json
 import os
@@ -97,6 +98,23 @@ def test_read_evidence_bytes_uses_no_follow_open_flags(
     evidence = tmp_path / "evidence.json"
     raw = b'{"schema":"test"}'
     evidence.write_bytes(raw)
+    if os.name == "nt":
+        import workspace_source_keeper_windows as native
+
+        opened = []
+        create = native._create
+
+        def capture(path, access, sharing, security, mode, flags, template):
+            if Path(path) in (tmp_path, evidence):
+                assert flags & native.OPEN_REPARSE_POINT
+                assert sharing == native.SHARE_READ
+                opened.append(Path(path))
+            return create(path, access, sharing, security, mode, flags, template)
+
+        monkeypatch.setattr(native, "_create", capture)
+        assert read_evidence_bytes(evidence, len(raw)) == raw
+        assert opened[0] == tmp_path and evidence in opened
+        return
     original_open = os.open
     captured: dict[str, int] = {}
 
@@ -113,6 +131,40 @@ def test_read_evidence_bytes_uses_no_follow_open_flags(
         assert captured["flags"] & os.O_NOFOLLOW
     if hasattr(os, "O_NONBLOCK"):
         assert captured["flags"] & os.O_NONBLOCK
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS evidence paths")
+def test_windows_evidence_requires_local_unambiguous_paths(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    raw = b'{"value":"x"}\r\n'
+    Path("input.json").write_bytes(raw)
+    assert read_evidence_bytes(Path("input.json"), len(raw)) == raw
+    for path in (
+        Path(tmp_path.drive + "input.json"),
+        Path(r"\input.json"),
+        Path(r"\\localhost\share\input.json"),
+        Path("sub/../input.json"),
+    ):
+        with pytest.raises(RuntimeError, match="evidence file cannot be inspected"):
+            read_evidence_bytes(path, len(raw))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS retained evidence handles")
+def test_windows_evidence_rejects_swap_before_capture(tmp_path: Path, monkeypatch) -> None:
+    import release_artifact_contract as contract
+
+    evidence = tmp_path / "input.json"
+    evidence.write_bytes(b"{}")
+    original = contract.stable_read_relative
+
+    def swap(*args, **kwargs):
+        evidence.rename(tmp_path / "original.json")
+        evidence.write_bytes(b"{}")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(contract, "stable_read_relative", swap)
+    with pytest.raises(ValueError, match=EVIDENCE_FILE_CHANGED_DIAGNOSTIC):
+        read_evidence_bytes(evidence, 2)
 
 
 def test_load_evidence_json_with_sha256_or_record_error_records_failure(
@@ -310,10 +362,21 @@ def test_read_evidence_bytes_rejects_same_inode_mutation(
         chunk = original_read(descriptor, size)
         if chunk and not mutated:
             mutated = True
-            evidence.write_bytes(raw + b" ")
+            if os.name == "nt":
+                with pytest.raises(PermissionError) as denied:
+                    evidence.write_bytes(raw + b" ")
+                assert denied.value.errno == errno.EACCES
+            else:
+                evidence.write_bytes(raw + b" ")
         return chunk
 
     monkeypatch.setattr(os, "read", read_and_mutate)
+
+    if os.name == "nt":
+        assert read_evidence_bytes(evidence, len(raw)) == raw
+        assert mutated and evidence.read_bytes() == raw
+        evidence.write_bytes(raw + b" ")
+        return
 
     try:
         read_evidence_bytes(evidence, 1024)
@@ -341,12 +404,22 @@ def test_read_evidence_bytes_rejects_ancestor_rebinding(
         chunk = original_read(descriptor, size)
         if chunk and not rebound:
             rebound = True
+            if os.name == "nt":
+                with pytest.raises(PermissionError) as denied:
+                    evidence_root.rename(displaced_root)
+                assert denied.value.winerror in (5, 32)
+                return chunk
             evidence_root.rename(displaced_root)
             evidence_root.mkdir()
             (evidence_root / evidence.name).write_bytes(raw)
         return chunk
 
     monkeypatch.setattr(os, "read", read_and_rebind)
+
+    if os.name == "nt":
+        assert read_evidence_bytes(evidence, len(raw)) == raw
+        assert rebound and not displaced_root.exists()
+        return
 
     try:
         read_evidence_bytes(evidence, 1024)
@@ -442,14 +515,11 @@ def test_load_evidence_json_with_sha256_or_record_error_records_runtime_failure(
 ) -> None:
     evidence = tmp_path / "evidence.json"
     evidence.write_text('{"schema":"test"}', encoding="utf-8")
-    original_open = os.open
 
-    def open_path(path: Path, flags: int, *args, **kwargs):
-        if path == evidence.name and kwargs.get("dir_fd") is not None:
-            raise RuntimeError("evidence read denied")
-        return original_open(path, flags, *args, **kwargs)
+    def refuse_read(descriptor: int, size: int) -> bytes:
+        raise RuntimeError("evidence read denied")
 
-    monkeypatch.setattr(os, "open", open_path)
+    monkeypatch.setattr(os, "read", refuse_read)
     errors: list[str] = []
 
     loaded = load_evidence_json_with_sha256_or_record_error(evidence, 1024, errors)

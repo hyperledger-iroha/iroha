@@ -3,6 +3,8 @@
 //! Only consensus fee collection, authenticated native oracle admission and the
 //! exact Parliament-enacted conversion effect plan can write this state.
 mod beneficiary;
+#[cfg(any(test, feature = "dev-tools"))]
+pub mod claim_evidence;
 mod exposure;
 #[cfg(test)]
 mod exposure_lifecycle_tests;

@@ -28,7 +28,9 @@ mod owned_transfer_diagnostic;
 mod public_seal;
 #[cfg(test)]
 mod statement_reservation;
-use public_seal::{SourceTranscriptSeal, seal_public_transcripts};
+use public_seal::SourceTranscriptSeal;
+#[cfg(test)]
+use public_seal::seal_public_transcripts;
 
 /// Complete local source projection captured by a validator's block execution.
 ///
@@ -362,63 +364,79 @@ impl StateBlock<'_> {
         entries
             .try_reserve_exact(sources.entries().len())
             .map_err(|_| "host cannot retain owned FASTPQ sources")?;
-        let mut identities = BTreeSet::new();
-        for source in sources.entries() {
-            let call = source.call();
-            if !identities.insert(call) {
-                return Err(
-                    "FASTPQ source inventory contains a duplicate execution identity".into(),
-                );
-            }
-            let expected = frozen
-                .capture_transcript(Some(call), call, source.lane(), Some(source.dataspace()), 0)
-                .map_err(|error| error.to_string())?;
-            if let Some(captured) = captures.get(&call)
-                && (captured.entry_hash() != call
-                    || captured.source() != expected.source()
-                    || captured.route() != expected.route()
-                    || captured.dataspace_id() != expected.dataspace_id()
-                    || captured.execution_kind() != expected.execution_kind())
-            {
-                return Err("FASTPQ block entry differs from its applied source context".into());
-            }
-            entries.push(FastpqSourceExecutionEntryV1 {
-                entry_hash: call,
-                execution_kind: expected.execution_kind(),
-                route: expected.route(),
-                dataspace_id: expected.dataspace_id(),
-            });
-        }
-        // Applied captures are already in hash order. An unknown execution call
-        // cannot manufacture an invocation omitted by the actual output owner.
-        for (hash, captured) in captures {
-            if captured.source() != frozen.source || captured.entry_hash() != *hash {
-                return Err("FASTPQ captured source differs from the frozen block scope".into());
-            }
-            if identities.contains(hash) {
-                continue;
-            }
-            if !captured.is_protocol_purpose() {
-                return Err("FASTPQ transcript has no owned execution call".into());
-            }
-            if entries.len() >= u32::MAX as usize {
-                return Err("FASTPQ additional source identity or count is invalid".into());
-            }
-            entries
-                .try_reserve(1)
-                .map_err(|_| "host cannot retain FASTPQ protocol sources")?;
-            entries.push(FastpqSourceExecutionEntryV1 {
-                entry_hash: *hash,
-                execution_kind: captured.execution_kind(),
-                route: captured.route(),
-                dataspace_id: captured.dataspace_id(),
-            });
-        }
+        let pool = self.state_ref.pipeline_parallelism().pool();
+        let (transcript_entry_hashes, transcript_seal) =
+            public_seal::seal_during_census(&self.fastpq_transcripts, pool.as_deref(), || {
+                let mut identities = BTreeSet::new();
+                for source in sources.entries() {
+                    let call = source.call();
+                    if !identities.insert(call) {
+                        return Err(
+                            "FASTPQ source inventory contains a duplicate execution identity"
+                                .into(),
+                        );
+                    }
+                    let expected = frozen
+                        .capture_transcript(
+                            Some(call),
+                            call,
+                            source.lane(),
+                            Some(source.dataspace()),
+                            0,
+                        )
+                        .map_err(|error| error.to_string())?;
+                    if let Some(captured) = captures.get(&call)
+                        && (captured.entry_hash() != call
+                            || captured.source() != expected.source()
+                            || captured.route() != expected.route()
+                            || captured.dataspace_id() != expected.dataspace_id()
+                            || captured.execution_kind() != expected.execution_kind())
+                    {
+                        return Err(
+                            "FASTPQ block entry differs from its applied source context".into()
+                        );
+                    }
+                    entries.push(FastpqSourceExecutionEntryV1 {
+                        entry_hash: call,
+                        execution_kind: expected.execution_kind(),
+                        route: expected.route(),
+                        dataspace_id: expected.dataspace_id(),
+                    });
+                }
+                // Applied captures are already in hash order. An unknown execution call
+                // cannot manufacture an invocation omitted by the actual output owner.
+                for (hash, captured) in captures {
+                    if captured.source() != frozen.source || captured.entry_hash() != *hash {
+                        return Err(
+                            "FASTPQ captured source differs from the frozen block scope".into()
+                        );
+                    }
+                    if identities.contains(hash) {
+                        continue;
+                    }
+                    if !captured.is_protocol_purpose() {
+                        return Err("FASTPQ transcript has no owned execution call".into());
+                    }
+                    if entries.len() >= u32::MAX as usize {
+                        return Err("FASTPQ additional source identity or count is invalid".into());
+                    }
+                    entries
+                        .try_reserve(1)
+                        .map_err(|_| "host cannot retain FASTPQ protocol sources")?;
+                    entries.push(FastpqSourceExecutionEntryV1 {
+                        entry_hash: *hash,
+                        execution_kind: captured.execution_kind(),
+                        route: captured.route(),
+                        dataspace_id: captured.dataspace_id(),
+                    });
+                }
+                Ok(captures.keys().copied().collect())
+            })?;
         Ok(FastpqSourceInventoryV1 {
             source: frozen.source,
             entries,
-            transcript_entry_hashes: captures.keys().copied().collect(),
-            transcript_seal: seal_public_transcripts(&self.fastpq_transcripts)?,
+            transcript_entry_hashes,
+            transcript_seal,
             tx_set_hash,
         })
     }

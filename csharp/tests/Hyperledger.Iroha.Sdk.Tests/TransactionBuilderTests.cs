@@ -1066,6 +1066,58 @@ public sealed class TransactionBuilderTests
         Assert.Throws<ArgumentException>(() => instruction.EncodeInstructionBox("soraQｹPﾁ\u0000EﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"));
     }
 
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(30, 0)]
+    [InlineData(0.0001, 1)]
+    [InlineData(30, 0.0001)]
+    [InlineData(5000000, 1)]
+    [InlineData(30, 5000000)]
+    public async Task LedgerClientRejectsUnusableWaitOptionsBeforeQuoteOrSubmission(double timeout, double interval)
+    {
+        var seed = Convert.FromHexString(FixtureSeedHex);
+        var builder = new TransactionBuilder(FixtureNetworkId, FixtureAccountId, EmptyAuthorityFeePayment)
+            .TransferAsset("62Fk4FPcMuLvW5QjDGNF2a4jAmjM", "15.75", FixtureAccountId)
+            .SetCreationTimeMilliseconds(1736000000000)
+            .SetTimeToLiveMilliseconds(3500)
+            .SetNonce(17);
+        var signed = builder.BuildSigned(seed);
+        var calls = new List<string>();
+        using var handler = new RecordingHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            calls.Add(path);
+            return path == "/v1/node/capabilities"
+                ? new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        ToriiClientTests.TransactionSubmissionCapabilitiesJson(), Encoding.UTF8, "application/json"),
+                }
+                : new HttpResponseMessage(HttpStatusCode.Accepted);
+        });
+        using var client = new IrohaClient(
+            new Uri("https://torii.example"),
+            new HttpClient(handler),
+            new ToriiClientOptions
+            {
+                NetworkId = FixtureNetworkId,
+                CanonicalRequestCredentials = new CanonicalRequestCredentials(FixtureAccountId, seed),
+            },
+            TransactionSubmissionTransportAssurance.OneShotWithoutRedirectsOrRetries);
+        var options = new PipelineSubmitOptions
+        {
+            Timeout = TimeSpan.FromSeconds(timeout),
+            PollInterval = TimeSpan.FromSeconds(interval),
+        };
+        var token = TestContext.Current.CancellationToken;
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            client.Ledger.SubmitAndWaitAsync(signed, options, token));
+        Assert.Empty(calls);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            client.Ledger.QuoteSignAndSubmitAsync(builder, seed, options, token));
+        Assert.Empty(calls);
+    }
+
     [Fact]
     public async Task LedgerClientSubmitAndWaitPollsUntilAuthoritativeFinality()
     {
@@ -1096,10 +1148,10 @@ public sealed class TransactionBuilderTests
 
             if (request.RequestUri!.AbsolutePath == "/v1/pipeline/transactions")
             {
-                return new HttpResponseMessage(HttpStatusCode.Accepted)
-                {
-                    Content = new ByteArrayContent(Array.Empty<byte>()),
-                };
+                var admission = new HttpResponseMessage(HttpStatusCode.Accepted);
+                admission.Headers.Add("x-iroha-entrypoint-hash", transactionHashHex);
+                admission.Headers.Add("x-iroha-signed-transaction-hash", transactionHashHex);
+                return admission;
             }
 
             statusPollCount++;
@@ -1219,6 +1271,15 @@ public sealed class TransactionBuilderTests
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
 
         public override long GetTimestamp() => Elapsed.Ticks;
+
+        // Simulate a busy runtime with the expiry callback still waiting for a thread.
+        public void AdvanceBeforeTimerDispatch(TimeSpan elapsed)
+        {
+            lock (gate)
+            {
+                nowTicks += elapsed.Ticks;
+            }
+        }
 
         public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch + Elapsed;
 
@@ -1340,6 +1401,42 @@ public sealed class TransactionBuilderTests
                     TestContext.Current.CancellationToken));
 
             Assert.Contains(kind, error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData("Applied")]
+    [InlineData("Rejected")]
+    [InlineData("error")]
+    public async Task LedgerClientWaitChecksElapsedTimeBeforeAcceptingLateReads(string kind)
+    {
+        var hash = new string('1', 64);
+        var clock = new SteppedTimeProvider(TimeSpan.Zero);
+        var options = new PipelineSubmitOptions { TimeProvider = clock, Timeout = TimeSpan.FromSeconds(1) };
+        using var handler = new RecordingHandler(_ =>
+        {
+            clock.AdvanceBeforeTimerDispatch(options.Timeout);
+            if (kind == "error")
+            {
+                throw new HttpRequestException("Late transport error");
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($$"""
+                    {
+                      "hash": "{{hash}}", "status": {"kind": "{{kind}}", "block_height": 9},
+                      "scope": "global", "resolved_from": "state"
+                    }
+                    """, Encoding.UTF8, "application/json"),
+            };
+        });
+        using var client = new IrohaClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var error = await Assert.ThrowsAsync<TimeoutException>(() =>
+            client.Ledger.WaitForAsync(hash, options, TestContext.Current.CancellationToken));
+        Assert.Contains(hash, error.Message, StringComparison.Ordinal);
+        if (kind == "error")
+        {
+            Assert.IsType<HttpRequestException>(error.InnerException);
         }
     }
 

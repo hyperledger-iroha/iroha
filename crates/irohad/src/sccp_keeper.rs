@@ -33,12 +33,14 @@
 //! route revisions fairly, without cloning their histories.
 //!
 //! **Destination watch** (`[sccp.keeper].watch`) reads bounded EVM log ranges and TON
-//! transaction pages, including older-history backfill. Discovered certificate bytes pass
-//! the original-state forgery verifier and retained anchor roots before submission; evidence
-//! that the §4.9 step-7 predicate finds duplicate retires its discovery item. Its queue
-//! admission skips the node-wide pairing bucket that remote floods share, but still pays the
-//! pairing. Cursor storage has a finite allocation pool; local refusal retains the discovery
-//! position.
+//! transaction pages, including older-history backfill. Dense EVM pages shrink toward
+//! the edge being scanned. A generation ahead of local State schedules a bounded rescan
+//! once the local committee catches up, so it cannot hide the original rotation.
+//! Before submission the keeper checks certificates against original State and the
+//! retained anchor roots. It retires duplicates under §4.9 step 7. Queue admission
+//! skips the node-wide pairing bucket shared by remote submissions and still verifies
+//! the pairing. Cursor storage has a finite allocation pool. Local refusal retains
+//! the discovery position.
 //!
 //! # Task structure of the light-client duty
 //!
@@ -575,6 +577,19 @@ fn submit_transaction_at(
     instruction: InstructionBox,
     creation_time_ms: u64,
 ) -> eyre::Result<()> {
+    submit_transaction_if(state, queue, key, instruction, creation_time_ms, || Ok(()))
+}
+
+/// A watch poll may be cancelled while routing, quoting or signing. Check
+/// its original control immediately before handing the transaction to the queue.
+fn submit_transaction_if(
+    state: &State,
+    queue: &Queue,
+    key: &KeyPair,
+    instruction: InstructionBox,
+    creation_time_ms: u64,
+    before_enqueue: impl FnOnce() -> eyre::Result<()>,
+) -> eyre::Result<()> {
     let authority = AccountId::new(key.public_key().clone());
     let mut payload = TransactionBuilder::new(
         *state.network_id_ref(),
@@ -635,6 +650,7 @@ fn submit_transaction_at(
         crate::accept_internal_transaction(transaction, state.network_id_ref(), &parameters)
     }
     .wrap_err("accept SCCP transaction")?;
+    before_enqueue()?;
     // The keeper's own submissions: forgery evidence skips the pairing bucket that remote
     // floods share, so forgers cannot delay it (§4.9 ingress).
     queue
@@ -1406,7 +1422,9 @@ mod fakes {
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroUsize, os::unix::fs::PermissionsExt as _, path::Path, time::Instant};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::{num::NonZeroUsize, path::Path, time::Instant};
 
     use iroha_config::parameters::actual::Queue as QueueConfig;
     use iroha_config_base::WithOrigin;
@@ -1610,6 +1628,7 @@ mod tests {
         SccpKeeper::defaults_for_kura_store_dir(&WithOrigin::inline(dir.to_path_buf()))
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         std::fs::symlink_metadata(path)
             .expect("metadata")
@@ -1645,8 +1664,16 @@ mod tests {
         // holds no registered key of any kind.
         assert!(started(&config, SccpLightClientKeeper::default()));
         let key_file = key_dir.join(key_store::KEY_FILE_NAME);
-        assert_eq!(mode(&key_dir), 0o700);
-        assert_eq!(mode(&key_file), 0o600);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&key_dir), 0o700);
+            assert_eq!(mode(&key_file), 0o600);
+        }
+        #[cfg(windows)]
+        iroha_fs::PrivateDirectory::open_exact(&key_dir)
+            .expect("owner-only keeper directory")
+            .open_retained_private(key_store::KEY_FILE_NAME)
+            .expect("single-link owner-only keeper key");
         let key = std::fs::read(&key_file).expect("key file");
 
         // Later starts keep the key, also when only the key is needed.
@@ -1654,6 +1681,12 @@ mod tests {
         assert!(
             started(&config, idle()),
             "heartbeat duty runs independently"
+        );
+        let mut heartbeat_only = config.clone();
+        heartbeat_only.watch = false;
+        assert!(
+            started(&heartbeat_only, idle()),
+            "local heartbeat alone runs"
         );
         let mut no_duties = config.clone();
         no_duties.keepalive = false;
@@ -1679,11 +1712,23 @@ mod tests {
         std::fs::write(&not_a_directory, b"x").expect("write file");
         unusable.key_dir = WithOrigin::inline(not_a_directory);
         assert!(!started(&unusable, SccpLightClientKeeper::default()));
-        let mut linked = config;
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&key_dir, &link).expect("symlink");
-        linked.key_dir = WithOrigin::inline(link);
-        assert!(!started(&linked, SccpLightClientKeeper::default()));
+        #[cfg(unix)]
+        {
+            let mut linked = config;
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&key_dir, &link).expect("symlink");
+            linked.key_dir = WithOrigin::inline(link);
+            assert!(!started(&linked, SccpLightClientKeeper::default()));
+        }
+        #[cfg(windows)]
+        {
+            let alias = key_dir.join("alias");
+            std::fs::hard_link(&key_file, &alias).expect("shared key fixture");
+            assert!(!started(&heartbeat_only, idle()));
+            std::fs::remove_file(alias).unwrap();
+            assert!(started(&heartbeat_only, idle()));
+            assert_eq!(std::fs::read(&key_file).unwrap(), key);
+        }
         shutdown.send();
     }
 
@@ -1872,7 +1917,20 @@ mod tests {
                 ));
             }
         }
+        // A cancelled poll must stop even after the key and transaction
+        // have passed ordinary admission, before queue pre-verification.
         let advance = empty_advance(SccpNetworkV1::EthereumMainnet);
+        let error = submit_transaction_if(
+            &state,
+            &queue,
+            &key,
+            InstructionBox::from(advance.clone()),
+            wall_clock_ms(),
+            || eyre::bail!("watch stopped"),
+        )
+        .expect_err("the watch was cancelled before enqueue");
+        assert_eq!(error.to_string(), "watch stopped");
+        assert_eq!(queue.queued_len(), 0);
         let error = submit_transaction(&state, &queue, &key, InstructionBox::from(advance))
             .expect_err("no light client is installed");
         let reason = format!("{error:#}");

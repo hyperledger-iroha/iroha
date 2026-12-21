@@ -47,6 +47,19 @@ class TimeoutRecordingSession(requests.Session):
         return self._response
 
 
+@pytest.mark.parametrize("code", ["route_unavailable", ""])
+def test_transaction_status_rejects_conflicting_absence_header(code: str) -> None:
+    response = StubResponse(404, _absence())
+    response.headers["x-iroha-reject-code"] = code
+    response.close = Mock()
+    client = ToriiClient("https://torii.example", session=RecordingSession(response), chain_discriminant=753)
+    callback = Mock()
+    with pytest.raises(RuntimeError, match="x-iroha-reject-code"):
+        client.wait_for_transaction_status(TRANSACTION_HASH, max_attempts=1, on_status=callback)
+    callback.assert_not_called()
+    response.close.assert_called_once()
+
+
 @pytest.mark.parametrize("timeout", [True, False])
 def test_transaction_submission_dispatches_once_under_post_retry_policy(
     monkeypatch: pytest.MonkeyPatch, timeout: bool

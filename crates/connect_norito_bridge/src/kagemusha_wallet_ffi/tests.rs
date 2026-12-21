@@ -477,18 +477,22 @@ fn callback_tri_state_bounds_anchor_policy_and_lifetime_are_explicit() {
         adapter.anchor_create(&slot, b"a"),
         advance::KagemushaWalletPublishOutcomeV1::Uncertain(U::Platform(0))
     );
-    *state.answer.lock().unwrap() = (
-        PlatformReply {
-            tag: 0,
-            length: 4,
-            ..PlatformReply::default()
-        },
-        b"/tmp".to_vec(),
-    );
-    assert_eq!(
-        adapter.custody_root().unwrap(),
-        std::path::Path::new("/tmp")
-    );
+    let root = if cfg!(windows) { r"C:\tmp" } else { "/tmp" };
+    for path in ["relative", root] {
+        *state.answer.lock().unwrap() = (
+            PlatformReply {
+                tag: 0,
+                length: path.len(),
+                ..PlatformReply::default()
+            },
+            path.as_bytes().to_vec(),
+        );
+        if path == root {
+            assert_eq!(adapter.custody_root().unwrap(), std::path::Path::new(root));
+        } else {
+            assert_eq!(adapter.custody_root(), Err(U::Platform(0)));
+        }
+    }
     drop(adapter);
     assert_eq!(state.released.load(Ordering::SeqCst), 1);
     let mut invalid = callbacks(&state);

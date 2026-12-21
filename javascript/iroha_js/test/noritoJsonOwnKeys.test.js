@@ -35,7 +35,7 @@ for (const value of [null, false, 0, "data", [], { own: true }]) {
 }
 
 test("own JSON data bypasses inherited setters without invoking them", () => {
-  const name = "bpngOwnKeyRegressionSentinel";
+  const name = "noritoOwnKeyRegressionSentinel";
   assert.equal(Object.getOwnPropertyDescriptor(Object.prototype, name), undefined);
   let setterCalls = 0;
   Object.defineProperty(Object.prototype, name, {
@@ -43,7 +43,7 @@ test("own JSON data bypasses inherited setters without invoking them", () => {
     set() { setterCalls += 1; throw new Error("inherited setter invoked"); },
   });
   try {
-    const payload = JSON.parse('{"bpngOwnKeyRegressionSentinel":{"ordinary":1}}');
+    const payload = JSON.parse('{"noritoOwnKeyRegressionSentinel":{"ordinary":1}}');
     assert.deepEqual(ownerInput({ Custom: { payload } }).Custom.payload, payload);
     assert.equal(setterCalls, 0);
   } finally { delete Object.prototype[name]; }

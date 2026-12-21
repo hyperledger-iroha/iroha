@@ -8,6 +8,14 @@ namespace Iroha.Isi.Runtime.Parameters
 
 def withSumeragi (s : State) (k : SumeragiKey) (v : Nat) : State := { s with sumeragi := s.sumeragi.set v k }
 
+def nativeContinuity (e : Env) (s : State) (k : SumeragiKey) (v : Nat) : Bool :=
+  (protectedService e s).all fun q =>
+    match k with
+    | .drift => q.covered && v == s.sumeragi.drift
+    | .dueLag => q.covered && v == s.sumeragi.dueLag
+    | .maxBlockBytes => q.covered && v == s.sumeragi.maxBlockBytes
+    | _ => true
+
 def sumeragiGuards (e : Env) (dflt : Clock) (k : SumeragiKey) (v : Nat) (s : State) : Guards :=
   let c := s.sumeragi
   (if k = .drift then
@@ -18,7 +26,8 @@ def sumeragiGuards (e : Env) (dflt : Clock) (k : SumeragiKey) (v : Nat) (s : Sta
      (!s.sccp || sccpEpoch v c.cadence, .policy)] else []) ++
   [(k != .drift || decide (v ≤ driftBound), .policy), (s.height == 1 || k != .demotion, .closed),
    (s.height == 1 || clockPolicy (c.set v k).dueLag (c.set v k).drift (c.set v k).cadence, .policy),
-   (s.height == 1 || chainOk (c.set v k), .policy), (e.admits (withSumeragi s k v), .policy)]
+   (s.height == 1 || chainOk (c.set v k), .policy), (nativeContinuity e s k v, .policy),
+   (e.admits (withSumeragi s k v), .policy)]
 
 def setSumeragi (e : Env) (dflt : Clock) (a : AccountId) (k : SumeragiKey) (v : Nat) : Prog State Unit :=
   update (fun w => admission canSet a w ++ sumeragiGuards e dflt k v w.fam) (fun w => withSumeragi w.fam k v)
@@ -64,14 +73,26 @@ theorem setSumeragi_sound {e dflt a k v} {w w' : World State} (hg : w.fam.height
     simp only [hf, Bool.false_or, Option.any_eq_true, Option.all_eq_true, beq_iff_eq] at this
     exact this
 
-/-- `MaxBlockBytes` is bounded by the transport limit alone: a value above the signed epoch layout's
-largest payload is accepted, although every height configuration with it is invalid. -/
+/-- Every native change preserves the timing and block limits of a qualified SCCP service. -/
+theorem setSumeragi_service {e dflt a k v q} {w w' : World State}
+    (active : protectedService e w.fam = some q)
+    (h : (setSumeragi e dflt a k v).run w = .ok ((), w')) :
+    w'.fam.sumeragi.drift = w.fam.sumeragi.drift ∧ w'.fam.sumeragi.dueLag = w.fam.sumeragi.dueLag ∧
+      w'.fam.sumeragi.maxBlockBytes = w.fam.sumeragi.maxBlockBytes ∧
+      w'.fam.sumeragi.cadence = w.fam.sumeragi.cadence := by
+  obtain ⟨_, g, rfl⟩ := (setSumeragi_ok ..).1 h
+  have keep := g (nativeContinuity e w.fam k v, .policy) (by simp [sumeragiGuards])
+  cases k <;> simp [nativeContinuity, active, withSumeragi, Sumeragi.set] at keep ⊢ <;> exact keep.2
+
+/-- Without a qualified service, an accepted `MaxBlockBytes` can exceed the signed epoch
+layout's largest payload, invalidating every height configuration using it. -/
 theorem setSumeragi_layout_counterexample : ∃ (e : Env) (dflt : Clock) (w w' : World State),
     (setSumeragi e dflt ⟨1⟩ .maxBlockBytes 16777216).run w = .ok ((), w') ∧
       w.fam.sumeragi.maxBlockBytes ≤ w.fam.layoutMax ∧ w'.fam.layoutMax < w'.fam.sumeragi.maxBlockBytes ∧
       w.fam.height = 10 := by
   let e : Env := ⟨fun _ => true, fun _ => true, fun _ _ => true, fun _ _ => true, fun _ => none, fun _ => none,
-    fun _ => none, fun _ => none, fun _ => none, fun _ => none, fun _ _ => true, fun _ _ => true, fun _ _ _ _ => true, fun _ p => p⟩
+    fun _ => none, fun _ => none, fun _ => none, fun _ => none, fun _ _ => true, fun _ _ => true, fun _ _ _ _ => true,
+    fun _ p => p, ⟨0, fun _ => none, fun _ => none, 0⟩, fun _ => none⟩
   let s : State := {
     height := 10, noHistory := false, authenticatedGlobalInput := false, sumeragi := ⟨0, 4000, 1000, 1, 1, 1048576, 100, 10, 1000⟩,
     block := ⟨1, 1, ⟨0, 1, 1⟩, 0⟩, transaction := fun _ => 1, contract := fun _ => 1, executor := fun _ => 1,

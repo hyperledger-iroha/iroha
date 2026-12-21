@@ -353,6 +353,12 @@ fn f06_large_committee_exercises_one_and_all_faulty_withholders() {
 }
 
 scenario_test!(f07_adversarial_tc_composition, "F7", scenarios::f07);
+
+/// This seed needs the full F7 observation window to make progress after healing.
+#[test]
+fn f07_seed6_full_length_progresses_after_heal() {
+    run(scenarios::f07(6)).unwrap_or_else(|report| panic!("{report}"));
+}
 scenario_test!(f08_split_brain, "F8", scenarios::f08);
 scenario_test!(f09_loss_dup_reorder, "F9", scenarios::f09);
 
@@ -618,6 +624,78 @@ fn det_s31f_f24_requires_the_corrupted_record_to_halt_on_restart() {
 }
 
 #[test]
+fn det_s31g_f24_requires_unanchored_restart_after_record_deletion() {
+    use super::scenario::Fault;
+
+    // Keep the original restart, but leave the installed record intact. The
+    // quorum progresses and the victim ends anchored without ever probing.
+    let mut scenario = scenarios::f24(25);
+    let before = scenario.script.len();
+    scenario
+        .script
+        .retain(|(_, fault)| !matches!(fault, Fault::DeleteRecord(_, 0)));
+    assert_eq!(scenario.script.len() + 1, before);
+    let Err(report) = run(scenario) else {
+        panic!("F24 must detect an intact record at the deletion restart");
+    };
+    assert!(
+        report.contains("expected an unanchored restart"),
+        "{report}"
+    );
+}
+
+#[test]
+fn det_s31h_f24_requires_the_deleted_replica_to_recover() {
+    use super::scenario::Fault;
+
+    // Three of the four validators still commit if the victim stays down.
+    let mut scenario = scenarios::f24(25);
+    let before = scenario.script.len();
+    scenario
+        .script
+        .retain(|(_, fault)| !matches!(fault, Fault::Restart(_)));
+    assert_eq!(scenario.script.len() + 1, before);
+    let Err(report) = run(scenario) else {
+        panic!("F24 must detect the missing restart of the deleted replica");
+    };
+    assert!(
+        report.contains("expected a live anchored replica"),
+        "{report}"
+    );
+
+    // Exercise each loss path even when the sweep is restricted to one seed.
+    // Replacing the record store or reinstalling the key loses both instances.
+    for (seed, losses) in [(1, 2), (3, 1), (4, 2), (5, 1), (6, 1), (13, 2), (25, 1)] {
+        let scenario = scenarios::f24(seed);
+        let mut lost = std::collections::BTreeSet::new();
+        for (_, fault) in &scenario.script {
+            match *fault {
+                Fault::DeleteRecord(m, i) => {
+                    lost.insert((m, i));
+                }
+                Fault::ReinstallKey(m) | Fault::ReplaceRecordStore(m) => {
+                    lost.extend((0..scenario.instances).map(|i| (m, i)));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(lost.len(), losses, "F24 seed {seed}");
+        let targets = &scenario.checks.required_reanchor;
+        assert_eq!(targets.len(), losses, "F24 seed {seed}");
+        assert_eq!(lost, targets.iter().copied().collect(), "F24 seed {seed}");
+        let world = run(scenario).unwrap_or_else(|report| panic!("{report}"));
+        for (machine, instance) in lost {
+            let r = world.replica_of(machine, instance).unwrap();
+            let status = world.replicas[r].host.core().unwrap().status();
+            assert!(
+                !status.unanchored && status.halted.is_none(),
+                "F24 seed {seed}"
+            );
+        }
+    }
+}
+
+#[test]
 fn det_s32d_f24_requires_the_forged_parent_to_halt_on_restart() {
     assert_f24_restart_halt(
         2,
@@ -753,6 +831,69 @@ fn det_s32g_f24_rejects_a_halt_only_on_a_later_restart() {
         report.contains(&format!("t={at} O-HALT: expected SafetyRecordInconsistent")),
         "{report}"
     );
+}
+
+#[test]
+fn det_s32h_f24_forges_an_existing_durable_parent() {
+    use super::scenario::Fault;
+    use crate::api::HaltReason;
+
+    // At the original crash time machine 7 has applied height 7 without
+    // persisting a non-genesis parent. A Kura tip alone cannot exercise R5.
+    let scenario = scenarios::f24(266);
+    let (at, victim) = scenario
+        .script
+        .iter()
+        .find_map(|(at, fault)| match fault {
+            Fault::Crash(m) => Some((*at, *m)),
+            _ => None,
+        })
+        .expect("F24 crash");
+    assert_eq!(at, 7_706);
+    let mut world = World::new(scenario);
+    world.run_until(at);
+    let drawn = &world.replicas[world.replica_of(7, 0).unwrap()];
+    assert_eq!(drawn.store.last().unwrap().1.height, 7);
+    assert!(
+        drawn
+            .records
+            .values()
+            .next()
+            .unwrap()
+            .record
+            .parent_commit_qc
+            .is_none()
+    );
+    assert!(victim != 7, "F24 must select a durable parent at seed 266");
+    assert_eq!(world.stats.crashes, 1);
+    assert!(!world.machines[victim].up);
+    let r = world.replica_of(victim, 0).unwrap();
+    let record = &world.replicas[r].records.values().next().unwrap().record;
+    let parent = record.parent_commit_qc.as_ref().unwrap().height;
+    assert_eq!(record.height, parent + 1);
+    world.run_until(at + 300);
+    let replica = &world.replicas[r];
+    assert_eq!(
+        replica.store.last().map_or(0, |(_, qc)| qc.height) + 1,
+        parent
+    );
+    let forged = replica
+        .records
+        .values()
+        .next()
+        .unwrap()
+        .record
+        .parent_commit_qc
+        .as_ref()
+        .unwrap();
+    assert_eq!(forged.height, parent);
+    assert_eq!(forged.block_hash, crate::types::Hash32([0x66; 32]));
+    world.run_until(at + 800);
+    assert_eq!(
+        world.replicas[r].host.core().unwrap().status().halted,
+        Some(HaltReason::SafetyRecordInconsistent)
+    );
+    world.run().unwrap_or_else(|report| panic!("{report}"));
 }
 
 #[test]

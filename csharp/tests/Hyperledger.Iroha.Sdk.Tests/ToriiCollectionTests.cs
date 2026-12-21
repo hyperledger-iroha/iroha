@@ -372,11 +372,46 @@ public sealed class ToriiCollectionTests
     }
 
     [Fact]
+    public async Task AccountRowsRetainControllerStatusAndAllowIdOnlyProjection()
+    {
+        var pages = new Queue<string>(
+        [
+            $$$"""{"items":[{"id":"{{{AccountId}}}","controller":{"status":"too_large"}}],"next_cursor":null}""",
+            $$"""{"items":[{"id":"{{AccountId}}"}],"next_cursor":null}""",
+        ]);
+        using var handler = new RecordingHandler(_ => Page(pages.Dequeue()));
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var account = Assert.Single(
+            (await client.Accounts.GetPageAsync(cancellationToken: TestContext.Current.CancellationToken)).Items);
+        Assert.Equal(AccountId, account.Id);
+        Assert.Same(ToriiAccountControllerRead.TooLarge, account.Controller);
+
+        var projected = await client.Accounts.Rows.GetPageAsync(
+            new ListQuery { Select = ["id"] }, TestContext.Current.CancellationToken);
+        Assert.Equal(AccountId, Assert.Single(projected.Items)["id"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"controller\":null}")]
+    [InlineData("{\"controller\":{\"status\":\"unknown\"}}")]
+    public async Task FullAccountRowsRequireController(string fields)
+    {
+        var row = JsonNode.Parse(fields)!.AsObject();
+        row["id"] = AccountId;
+        using var handler = new RecordingHandler(_ => Page($$"""{"items":[{{row.ToJsonString()}}],"next_cursor":null}"""));
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var error = await Assert.ThrowsAsync<JsonException>(() =>
+            client.Accounts.GetPageAsync(cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Contains("controller", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task AssetDefinitionRowsCarryTheDefinitionRecordAndAliasBinding()
     {
         using var handler = new RecordingHandler(_ => Page("""
             {"items":[{"id":"7ZepsJTHCVLKsrFFNZGSRGZgvBhv","name":"Digital Shekel","alias":"ds#boi.is",
-              "owned_by":"o","owning_domain":"boi.is","mintable":"Infinitely","description":null,
+              "owned_by":"o","owning_domain":"boi.is","owning_dataspace":null,"mintable":"Infinitely","description":null,
               "spec":{"scale":2},"balance_scope_policy":"Global",
               "alias_binding":{"alias":"ds#boi.is","status":"active","bound_at_ms":12},
               "metadata":{"tier":3}}],"next_cursor":null}
@@ -388,12 +423,28 @@ public sealed class ToriiCollectionTests
 
         Assert.Equal("Digital Shekel", definition.Name);
         Assert.Equal("boi.is", definition.OwningDomain);
+        Assert.Null(definition.OwningDataspace);
         Assert.Equal(2, definition.Spec!["scale"]!.GetValue<int>());
         Assert.Equal("Global", definition.BalanceScopePolicy!.GetValue<string>());
         Assert.Equal(12UL, definition.AliasBinding!.BoundAtMs);
         Assert.Null(definition.AliasBinding.LeaseExpiryMs);
         Assert.Equal(3, definition.Metadata!["tier"]!.GetValue<int>());
         Assert.Equal("""{}""", Assert.Single(handler.Requests).Body);
+    }
+
+    [Fact]
+    public async Task AssetDefinitionRowReadsDirectDataSpaceExactly()
+    {
+        using var handler = new RecordingHandler(_ => Page("""
+            {"items":[{"id":"7ZepsJTHCVLKsrFFNZGSRGZgvBhv","owning_domain":null,
+              "owning_dataspace":"8648377547929788715"}],"next_cursor":null}
+            """));
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var definition = Assert.Single(
+            (await client.AssetDefinitions.GetPageAsync(cancellationToken: TestContext.Current.CancellationToken)).Items);
+
+        Assert.Equal(8648377547929788715UL, definition.OwningDataspace);
+        Assert.Null(definition.OwningDomain);
     }
 
     [Fact]

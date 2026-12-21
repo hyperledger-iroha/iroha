@@ -402,7 +402,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
             val executor = RecordingExecutor()
             executor.response = { request -> CompletableFuture.completedFuture(TransportResponse(
                 if (failure == 0) 503 else if (failure == 6) 202 else 200,
-                if (failure == 1) ByteArray(256 * 1024 + 1) else byteArrayOf(1), "",
+                if (failure == 1) ByteArray(if (epoch) 1_048_577 else 262_145) else byteArrayOf(1), "",
                 mapOf("Content-Type" to listOf(if (failure == 2) "application/json" else "application/x-norito")) +
                     if (failure == 3) mapOf("Content-Encoding" to listOf("gzip")) else emptyMap(),
                 if (failure == 4) URI.create("https://other.test/") else request.uri, failure == 5)) }
@@ -420,6 +420,21 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
     }
 
     @Test
+    fun loadFinalityAndEpochOriginalsUseTheirDistinctExactLimits() {
+        for (epoch in listOf(false, true)) {
+            val original = ByteArray(if (epoch) 1_048_576 else 262_144) { 7 }
+            val executor = RecordingExecutor()
+            executor.response = { request -> CompletableFuture.completedFuture(TransportResponse(
+                200, original, "", mapOf("Content-Type" to listOf("application/x-norito")), request.uri, false)) }
+            val read = if (epoch) client(executor).getKagemushaWalletLoadEpochOriginalV1(
+                selection(), BigInteger.TEN, auth(), Runnable {})
+            else client(executor).getKagemushaWalletLoadFinalityOriginalV1(selection(), auth(), Runnable {})
+            assertContentEquals(original, read.join())
+            assertEquals(original.size.toLong(), executor.requests.single().maximumResponseBytes)
+        }
+    }
+
+    @Test
     fun epochReadSignsExactBoundaryAndUsesBoundedOneShotTransport() {
         val executor = RecordingExecutor()
         val data = client(executor).getKagemushaWalletLoadEpochOriginalV1(
@@ -427,7 +442,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
         assertContentEquals(byteArrayOf(0, -1, 7), data)
         val request = executor.requests.single()
         assertEquals(selection().path + "/epochs/10", request.uri.path.removePrefix("/torii"))
-        assertEquals(256L * 1024, request.maximumResponseBytes)
+        assertEquals(1_048_576L, request.maximumResponseBytes)
         assertEquals(RequestReplayPolicy.ONE_SHOT, request.replayPolicy)
         assertEquals("GET", request.method)
         assertTrue(request.body.isEmpty())

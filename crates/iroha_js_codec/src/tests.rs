@@ -541,8 +541,24 @@ fn fixture_value(fixture: &Value, name: &str) -> Value {
         .clone()
 }
 
+/// A distinct Stock wire fixture with the same public checkpoint and epoch fields.
+pub(super) fn stock_checkpoint_fixture(ordinary: &Value) -> Value {
+    use iroha_data_model::isi::game::{CommitGameCheckpointV1, CommitStockCheckpointV1};
+
+    let base: CommitGameCheckpointV1 = json::from_value(ordinary.clone()).unwrap();
+    let mut value =
+        CommitStockCheckpointV1::new(base.session_id, base.checkpoint.into(), base.frontier);
+    value.checkpoint.replay = vec![1, 2, 3];
+    for entry in &mut value.checkpoint.signatures {
+        entry.signature =
+            iroha_crypto::Signature::from_bytes(&[1; iroha_crypto::ML_DSA_65_SIGNATURE_BYTES]);
+    }
+    value.frontier.as_mut().unwrap().signatures = value.checkpoint.signatures.clone();
+    json::to_value(&value).unwrap()
+}
+
 /// Explicit game catalog payloads assembled from the shared native fixture vectors.
-fn game_fixture_payloads() -> [(&'static str, Value); 14] {
+fn game_fixture_payloads() -> [(&'static str, Value); 15] {
     let fixture: Value = json::from_json(include_str!(
         "../../../javascript/iroha_js/test/fixtures/game-v1-codec.json"
     ))
@@ -554,6 +570,12 @@ fn game_fixture_payloads() -> [(&'static str, Value); 14] {
     let proof = fixture_value(&fixture, "ExecutionProofEnvelopeV1");
     let mut frontier = commitment.as_object().unwrap().clone();
     frontier.insert("signatures".to_owned(), checkpoint["signatures"].clone());
+    let commit = object([
+        ("session_id", session.clone()),
+        ("checkpoint", checkpoint),
+        ("frontier", Value::Object(frontier)),
+    ]);
+    let stock_commit = stock_checkpoint_fixture(&commit);
     [
         (
             "OpenGameSessionV1",
@@ -567,14 +589,8 @@ fn game_fixture_payloads() -> [(&'static str, Value); 14] {
             "StartGameSessionV1",
             object([("session_id", session.clone())]),
         ),
-        (
-            "CommitGameCheckpointV1",
-            object([
-                ("session_id", session.clone()),
-                ("checkpoint", checkpoint),
-                ("frontier", Value::Object(frontier)),
-            ]),
-        ),
+        ("CommitGameCheckpointV1", commit),
+        ("CommitStockCheckpointV1", stock_commit),
         (
             "ChallengeGameSessionV1",
             object([
@@ -651,6 +667,7 @@ fn all_browser_game_instruction_families_roundtrip_native_json() {
             JoinGameSessionV1 => iroha_data_model::isi::game::JoinGameSessionV1,
             StartGameSessionV1 => iroha_data_model::isi::game::StartGameSessionV1,
             CommitGameCheckpointV1 => iroha_data_model::isi::game::CommitGameCheckpointV1,
+            CommitStockCheckpointV1 => iroha_data_model::isi::game::CommitStockCheckpointV1,
             ChallengeGameSessionV1 => iroha_data_model::isi::game::ChallengeGameSessionV1,
             CommitGameInputsV1 => iroha_data_model::isi::game::CommitGameInputsV1,
             RevealGameInputsV1 => iroha_data_model::isi::game::RevealGameInputsV1,

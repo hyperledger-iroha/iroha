@@ -23,6 +23,15 @@ the Git target bytes. Only the Swift bridge output gets this treatment.
 The Python SDK's separate portable manifest also authenticates materialized
 Git blobs against the clean index.
 
+The native developer [bundle](../../.github/workflows/devex_native.yml) and
+[renewal](../../.github/workflows/devex_renewal.yml) jobs select the full
+MSVC toolchain name on Windows, including on runners whose default Rust host
+is GNU. Both run the same native link and tool preflight before compilation.
+The C# bridge and package-consumer jobs enable long Git paths through
+checkout and verification. Their portable manifest authenticates the exact
+Git bytes of the materialized Swift link. The native proof census still
+requires the real link.
+
 The [platform workflow](../../.github/workflows/platform_native.yml) checks
 link creation, the tracked link, filesystem and process owners, SDK workflows
 and private keys, instruction execution and delivery. Manual dispatch additionally
@@ -42,10 +51,10 @@ python scripts/windows_native_consumers.py --group core --group services
 
 | Group | Runtime coverage |
 | --- | --- |
-| `core` | Kura recovery, FASTPQ, reputation and provider archives, streaming snapshots, shard journals, Sumeragi artifact reads, geometry publication and retry, pipeline, membership, private settlement and ISO storage |
+| `core` | Kura recovery, FASTPQ, reputation and provider archives, stream-token gateway history and observation, streaming snapshots, shard journals, Sumeragi artifact reads, geometry publication and retry, pipeline, membership, private settlement and ISO storage |
 | `cli` | Transaction, billing and Taikai output, key and token custody, release inputs, deployment, host command availability, Inrou and Soracloud bundle replacement |
 | `network` | TestNetwork release selection, retained programs, port leases, process lifetime and peer shutdown |
-| `services` | Torii webhook, compliance, attachment removal, Taikai publication, ISO and Strict sidecar startup, daemon credentials, signing, receipt inventory and locking, stdin shutdown, full telemetry library with event and developer output |
+| `services` | Torii webhook, compliance, attachment removal, Taikai publication, ISO and Strict sidecar startup, stream-token issuance, admission, cleanup and recovery, daemon gateway, credentials, signing, receipt inventory and locking, stdin shutdown, full telemetry library with event and developer output |
 | `sccp` | Wallet journals, discovery hint corruption and link rejection, keys and private RPC headers |
 | `sdk` | Rust SDK private keys and full workflow suite, including file-backed resume and runner leases, plus JavaScript host private-file tests |
 | `sorafs` | CAR, manifest builder, fetch, moderation, optional QUIC bridge, CLI, Node and pin workflows |
@@ -69,12 +78,36 @@ a private receipt, `0644` adds public read access and `0755` adds public
 read and execute access for an `.exe`. Failure cleanup uses the creator
 handle. The Windows owner checks actual execute access and rejects unsafe
 write grants on the input, its release root and the intervening directories.
+SoraFS stages the archive in its destination directory and uses the exclusive
+creator handle for writing, extraction, smoke testing, hashing and publication.
+If another file appears at the destination first, publication fails and the
+packager removes only its own staging file.
 
 ## December 2026 component checks
 
+On the clean NTFS checkout of `0b866d2215`, the developer bundle and renewal
+preflights each measured 64 GiB of installed RAM and over 640 GiB of free
+storage. Both clear the 13 GiB RAM and 50 GiB disk requirements. These
+measurements supersede the earlier disk shortage on this host. They do not
+establish a complete installed bundle or a successful renewal.
+
 On Windows 11 build 26300 with MSVC Rust 1.99.1 and NTFS fixtures, the
-filesystem library passed 307 tests including the eight cross-parent journal
+filesystem library passed 311 tests including the eight cross-parent journal
 cases, eight strict public-input cases and ten directory mutation cases.
+The admitted-read zeroization test passed separately. The Windows owner can
+now flush a revalidated regular file and order directory creation from the
+leaf through owned ancestors. An ordinary single-link file can be unlinked
+while an admitted reader keeps its bytes. The test checks that the name
+disappears before the reader closes. Private and multiply linked files keep
+their existing disposition rules.
+
+Block-body persistence reproduced Win32 error 206 when a 64-character
+digest completed a 274-character local path. The NTFS owner now extends
+checked local drive names at the native call boundary, including directory
+creation and handle-based rename. It preserves the caller's path and
+rejects unnormalized names before applying the extended prefix. A regression
+exercises long Unicode ancestors, exclusive create, replacement, bounded
+read and reopening the same directory.
 The release library passed all 55 tests, including four real symlink checks.
 The release CLI passed 39 tests and the process bridge passed eight.
 The three CLI child entries and one bridge child entry
@@ -86,16 +119,22 @@ bridge and source-delivery owners passed. The configuration library passed
 all 72 tests. All 30 journal tests passed.
 
 Using a local fixture DLL and provenance emitter, the seven Windows Python
-release suites passed all 121 checks, including both symlink fixtures.
+release suites passed all 122 checks, including both symlink fixtures.
 The entry and descendant checks allow separate waits for the Git
 source census and the child handshake. The descendant must become ready within
 20 seconds of entry. These artifacts were built locally for testing.
+Release preparation rejects a rooted cancellation path without a drive
+before starting the publisher, including on Python 3.12 where
+`os.path.isabs` alone accepts that spelling.
 
 The measurement suite passed 125 checks on Windows and 124 on Linux.
 Each run ignored one fixture generator. The Windows checks include real
 process CPU time, peak resident memory and explicit unavailability of Unix
 metrics. The dependency inventory now matches the seven workspace packages
 in the normal and build graph. The private-swap timing harness is test-only.
+The Norito codec profiler uses the current thread's user and kernel times
+on Windows. Its clock advanced during real codec work. The execution STARK
+CPU clock and proof-byte parity controls also passed.
 
 On the Core i7-11800H, both the default and no-default-feature FHE builds
 passed 291 library tests, nine canonical vectors, seven clearing tests and
@@ -133,24 +172,29 @@ caused error 123 before the scanner could check the parent.
 The CAR library passed all 421 tests, including 38 native directory and
 Taikai checks and the 513 MiB streaming case. The manual workflow requests
 that case explicitly. Fetch and manifest-builder passed 47 and 43 tests.
-The orchestrator library with the optional QUIC proxy passed 286 tests and
-ignored a routing benchmark. The CLI passed 186 tests, the parity target
-passed three and CLI integration passed 85. The seven targets total 1,071
-Windows passes. The four Linux orchestrator targets with the proxy enabled
-passed 539 tests.
+The orchestrator library with the optional QUIC proxy passed 287 tests and
+ignored a routing benchmark. The CLI passed 189 tests and the parity target
+passed three. With the help fixes, all 86 orchestrator CLI integration
+tests and all 11 fetch CLI integration tests passed. Those tests require
+successful help on standard output, rejection of malformed invocations
+and continued exclusion of retired proof-stream options. The four Linux
+orchestrator targets with the proxy enabled passed 539 tests.
 The Windows runs covered 11 model, 17 provenance, nine software signing-key and six
 QUIC file-bridge controls. Signed provenance logs must now decode under
 the reader's budget before publication. The moderation runner rejects a
 network path when it retains and hashes its own executable. These diagnostics
-used byte-checked copies of the MSVC test executables on NTFS.
+used byte-checked copies of the MSVC test executables on NTFS. For the
+moderation suite, set `CARGO_TARGET_DIR` to a private local NTFS directory
+under the user profile. An ancestor writable by other users disqualifies
+the running image. The 189 cases passed on a SHA-256-identical copy in the
+user's temporary directory.
 
-Two complete Windows Node library runs each passed 1,581 tests with no
-failures and three intentional ignores. The MSVC Cargo build and a separate
-`rustc --test` build with 24 verified Cargo dependencies reported the same
-1,584 test names. All 163 Rust source files matched the working tree.
-The writer test invoked the ignored child probe. Both other ignored tests
-passed separately on each executable using checksum-verified Windows Kubo
-0.42.0 for IPNS and signed-head publication, restart and tamper detection.
+The complete Windows Node library passed 1,584 tests with three intentional
+ignores. The writer test invoked the ignored child probe. The other two
+tests passed separately with checksum-verified Windows Kubo 0.42.0
+for IPNS and signed-head publication, restart and tamper detection.
+Earlier attempts during concurrent builds failed the maximum-object IPFS
+add request. The passing run used the same Node image and time limits.
 
 The Windows Node library can reopen a checkpoint while another process
 creates or removes an unrelated directory under the same parent. NTFS
@@ -160,6 +204,13 @@ intermittent `WouldBlock` errors. Each intermediate handle now retains
 its volume and file identity, directory attributes and creation time
 across inspection. Reparse points remain forbidden. The selected root
 and its contents retain the full metadata and access checks.
+
+Concurrent initialization of the two-slot store can also change directory
+timestamps between samples. On Windows the store takes up to four samples
+of the same open directory when metadata inspection returns `WouldBlock`.
+It never retries the path lookup, access decision or mutation. The isolated
+MSVC module passed 79 cases and the concurrent open/create test passed 128
+consecutive runs.
 
 The regression reproduced the original error on all three runs. Both the
 sibling-change and indirect-parent tests passed three times after the fix.
@@ -244,16 +295,40 @@ the planner rejects a lane move that would displace a configured storage
 root, including a directory still awaiting creation below that lane. This
 keeps both the forward operation and rollback bound to the original roots.
 
-The integrated MSVC Core run selected 1,230 tests from 16,600. It passed
-1,229, including all 113 Kura lane geometry tests, 12 tiered geometry tests
-and eight State completion tests. All 96 finalized provider tests, 68
-finalized reputation tests and 15 native archive filesystem tests passed.
+The expanded MSVC Core run selected 1,387 tests from 17,016. It passed
+1,386, including all 117 Kura lane geometry tests, 12 tiered geometry
+tests and eight State completion tests. All 52 stream-token gateway,
+96 finalized provider, 68 finalized reputation and 15 native archive
+filesystem tests passed.
 The archive fixtures use private files so malformed records reach the
 decoder. Both file and parent-directory symlink rejection checks passed.
-The tiered manifest size benchmark remained ignored.
-A fresh MSVC build passed all 113 Kura lane geometry tests after tightening
-the interrupted journal replacement test. The test now requires the original
-I/O error and the exact journal path. A rollback failure cannot satisfy it.
+The tiered manifest benchmark passed separately on the same executable
+with 266,000 initial rows and 20 rounds of 30 changes and three inserts.
+The interrupted journal replacement test requires the original I/O error
+and the exact journal path. A rollback failure cannot satisfy it.
+
+The recovery selection now covers checkpoint prefixes, original-body pruning,
+snapshot publication, signed-history replay and NTFS safety records. An open
+reader keeps its original body after pruning while Kura can retire the empty
+directory. A checkpoint write refused by the filesystem leaves certified
+height unpublished. The reward suite separately exercised 16 process
+termination and recovery pairs. These checks do not simulate power loss.
+The Sumeragi contract check matched 113 Lean models. The driver refinement
+matched 249 rules and 234 reviewed source items.
+
+The expanded Core selection exposed two assumptions left over from embedded
+account keys. The committed gas receiver must reserve I105 conversion
+scratch before parsing borrowed text. It now returns the original Norito
+refusal at zero capacity and one byte below the required budget, and
+accepts the exact budget. All 57 gas-policy tests and 21 account-model
+checks passed, including JSON and binary round trips.
+
+The authority registry already charges one 50-byte ID per operand. Local
+capture allowances and tests now use that same cost for single-key,
+multisig and protocol accounts. These estimates affect scheduling only.
+All 167 focused checks passed, covering the gas receiver, both current
+and prior ownership records, frozen snapshots and their work limits.
+This selection overlaps the Core run.
 
 The integrated Windows CLI library passed 316 of 317 selected cases,
 including Taikai output and deployment authority symlink rejection.
@@ -275,7 +350,9 @@ The three Windows process checks passed, including observation of a real
 child with exit code 259. Each suite excludes its helper from the pass count
 and requires the parent test to exercise it. Direct attempts to run either
 helper without its parent fixture failed as required.
-The integrated Torii library passed all 155 selected tests. The attachment
+The expanded Torii selection passed all 298 tests on `0b866d2215`. This
+includes native signer custody, admission, cleanup, recovery after a callback
+crash and the requirement for operator signatures. The attachment
 tests create private storage using the SoraFS access policy before checking
 exact removal with retained handles and refusal of nonempty directories.
 The ISO replacement test moves the open child out of its parent before
@@ -284,32 +361,79 @@ rejects the replacement. The Makoto reader fixture creates a private seed
 with exclusive creation. Its local test verifies private readback and
 refusal to overwrite. The external Makoto peer test remains separate.
 
-The integrated TestNetwork library passed 79 of 82 selected cases. Three
-ignored helper entries ran through their parents. The selection covers release
-admission, port leases, process lifetime and native peer shutdown.
-The integrated daemon library passed 49 tests including signer symlink
-rejection. Two child probes were ignored. The four portable
+The complete TestNetwork library passed 419 tests. Three helper entries
+remain ignored as standalone tests. The suite covers release admission,
+port leases, process lifetime and native peer shutdown. On Windows the
+merged peer configuration resolves paths against the peer's base file.
+This keeps the synthetic inline origin out of NTFS paths. Each peer has
+its own Torii storage directory unless the test sets one explicitly.
+The expanded daemon run passed 131 tests including signer symlink
+rejection, live-store exclusion, replay and runtime snapshot recovery.
+Two child probes ran through their parents. The four portable
 Inrou device-resolution tests passed using NTFS junctions and the bounded log
 drain test passed. Only the fixture path names change on Windows because
 NTFS reserves the colon for streams. The device attributes retain the Linux
 `major:minor` syntax. These tests do not run a Linux cgroup on Windows.
 
-Across Core, the CLI, Torii, TestNetwork and the daemon, 1,828 of 1,835
-selected tests passed. Seven were intentionally ignored. All five cases
-previously blocked by error 1314 passed under the ordinary test account
-with Windows Developer Mode enabled. The same MSVC test executables ran
-before and after the setting changed. All selected names matched their
-inventories and each NTFS copy retained the original SHA-256 digest.
+On a checkout where other users can modify an ancestor, 51 daemon tests
+failed while creating private credentials or receipt stores. The Windows
+fixtures now create independent stores under the user's temporary
+directory. The production reader still checks the full path and rejects
+unsafe permissions. Unix fixtures continue to use the checkout.
 
-The consumer runner passed all 62 tests on Windows. Linux passed 60 and
-skipped the NTFS junction and long-path tests. The preflight rejects a
+Concurrent release builds exposed timeouts in production issuance,
+software issue and recovery, and gateway serving. Under lower load the
+same daemon test image passed the full selection with the original
+deadlines, including the 60-second token lifetime. The telemetry library
+passed all 146 tests.
+
+The six MSVC selections below passed the runner's required-name checks.
+The component builds include the Core accounting checks. The service
+tests preceded the final long-path rebuild. Counts exclude reruns and
+the overlapping focused checks.
+
+| Component | Passed | Ignored |
+| --- | ---: | ---: |
+| Core | 1,386 | 1 scale benchmark run separately |
+| Torii | 298 | 0 |
+| Daemon | 131 | 2 child probes |
+| Telemetry | 146 | 0 |
+| SoraFS CLI integration | 86 | 0 |
+| Fetch CLI integration | 11 | 0 |
+| Total | 2,058 | 3 |
+
+An earlier run verified that all five cases blocked by error 1314 passed
+under the ordinary test account with Windows Developer Mode enabled.
+The same MSVC test executables ran before and after the setting changed.
+Each NTFS copy retained the original SHA-256 digest.
+
+The expanded consumer runner passed all 74 tests on Windows. It accepts
+the Rust test harness's expected-panic annotation while still requiring a
+passing result for that case. The Linux run under WSL2 passed 70
+and skipped the NTFS junction and long-path tests. The preflight rejects a
 redirected Swift directory and checks the exact Git object ID without
 inheriting an alternate index. The runner rejects a filtered CAR run even
 when all 38 required Windows cases are present. A native Git checkout of
 the 15 longest tracked paths under a deep NTFS directory reproduced
 `Filename too long`. With `core.longpaths=true`, all 15 matched the source bytes.
 
-Ten native release-file checks passed, including competing writers,
+The Windows network selection now exercises the SoraNet ticket-revocation,
+token and replay ledgers. The handshake must open its durable ledger before
+accepting peers. Its NTFS owner retains the directory ancestry, exclusive
+sidecar and selected private journal. Replacement checks the original journal
+and retains both handles after a failed post-rename barrier. Reopening must
+preserve consumed tickets and the clock high-water mark. Time fixtures
+use a representable subsecond tick on Windows.
+
+Windows can run the Soracloud manager with Inrou hosting disabled and no
+local egress state. The manager pins its state directory, refuses residual
+checkpoints and recovers its bounded runtime snapshot through the NTFS
+owner. Linux remains the required host for Inrou execution. Offline
+storage and replay checks must refuse the live Kura store. Their fixtures
+compare every file's observed extent, including the empty lock whose
+byte-range lock prevents a read past EOF on Windows.
+
+Twelve native release-file checks passed, including competing writers,
 directory replacement, NTFS junctions, hard links, public write grants,
 drive-relative paths and cleanup after a failed directory sync or descriptor
 allocation. Command capture waits for final validation of the original and
@@ -317,10 +441,118 @@ the private image before publishing output. Git Bash and Windows Python 3.12.10
 packaged an MSVC executable fixture twice. Both runs captured the expected
 help, advert and bundle output. The archives, manifests and checksums
 matched byte for byte, including binary and header contents and tar metadata.
-The SoraFS candidate packager passed all 32 checks on Windows using native PE
-fixtures, including both symlink cases. All 27 applicable
-Linux controls passed. These tests exercise unsigned staging and replay.
-Shipping binaries and a signed aggregate manifest remain required.
+The SoraFS candidate packager passed all 34 checks on Windows using native PE
+fixtures, including both symlink cases, deletion during the smoke test and a
+write attempt after hashing. All 27 applicable Linux controls passed.
+These tests exercise unsigned staging and replay.
+
+The aggregate verifier checks the packager's exact per-platform signer
+inventory, including the Windows unsupported-transport notice. On Windows
+it reads link counts without following reparse points and uses binary
+descriptors to preserve payload and manifest bytes. All 23 native manifest
+tests passed. The five-target supply chain check requires three packaged
+programs to pass the Windows smoke test and five on each Unix target.
+All 47 combined manifest and supply chain tests passed under WSL.
+
+The locked x64 MSVC rebuild includes the Core accounting and snapshot,
+SoraNet journal, long-path, Kagami and SCCP keeper fixes.
+Its source was base `0b866d2215` plus the uncommitted
+patch with SHA-256
+`1ac9e63c277aa43ebfe3cdbe044cf864e9b49cb13e3ad1b06edba42196b130fc`.
+The commit in the Iroha CLI manifest identifies only the base. The three
+CLI builds used separate Cargo invocations matching the
+[release job](../../.github/workflows/sorafs-cli-release.yml).
+Hash-verified copies of `iroha`, `iroha3d`, `kagami`, `sorafs_cli` and
+`sorafs_fetch` displayed help. The `iroha3d_taira` launcher returned
+its documented exit code 2 because it requires Unix descriptor custody.
+
+The CLI records fixture paths in its validation output. The packager runs
+from the workspace root with relative inputs so those records omit the
+checkout path. Two runs in each of two NTFS checkouts produced identical
+archives, manifests and checksums. Verification covered all five Iroha files and
+21 SoraFS payload files, including the embedded Iroha package. All three
+SoraFS package executables passed the clean extraction smoke test.
+
+| Unsigned MSVC package | Archive SHA-256 |
+| --- | --- |
+| Iroha CLI | `9a95604126008ba0aea25e4930badd67b1c93bc5792a9741686d123db5dccc12` |
+| SoraFS CLI | `b6d38efee52847d3e6f7d5ca5fa3a44c5b290d092c1731737ea474e93cba4922` |
+
+Every packaged executable matched its build output. The local
+`dist/windows-0b866d22-qualification/rebuild/` directory contains the build patch, source
+hashes, executable inventory and a Python verifier. The authenticated
+release still requires independently trusted tools and a signed aggregate
+manifest.
+
+The staged SoraFS CLI packed the 39,464,852-byte Iroha archive into a CAR
+and built its manifest. Fetch refused a local provider without an advert.
+With implicit provider metadata explicitly enabled for this offline check,
+fetch reconstructed the exact archive. Changing one byte in the provider
+caused a chunk digest mismatch and left no destination file. The separate
+SORA CARS website distribution still needs its own package check.
+
+The Windows release readers check reparse points and retain native
+file identity through validation. Version checks covered 13 packages
+and automation checks covered three workflows. The combined Windows
+selection passed 215 cases and skipped one Unix FIFO case. The Linux
+packager passed 33 cases on the native WSL filesystem.
+
+The Windows stage verified all 31 payload checksums. Syft 1.44.0 and
+Grype 0.112.0 with the December 16 database reported no high or critical
+findings after updating the EVM tooling's `ws` pin. The source inventory
+contained 2,409 packages and three medium findings, two in `minimatch`
+and one in `semver`. The five-package platform scan returned no findings.
+The source scan warned about the unbuilt Swift bridge link and an
+unparseable Swift abseil package URL. The Windows stage supplies no
+evidence for other targets.
+
+The Windows relay library passed 454 tests. Private fixtures use protected
+directories and close writers before admission. The replay journal and
+recovery tests exercise retained NTFS originals. The authenticated VPN
+transport still requires Unix peer credentials. A separate native bridge
+run passed 354 KAGEMUSHA wallet tests with two ignores. The Windows checks
+require the sharing violation on attempted replacement of a retained root
+and detect replacement of an observed file with identical content.
+
+Kagami generated four distinct configurations for one loopback network.
+All passed offline admission. On a 69-code-unit temporary root, the
+rebuilt Iroha CLI submitted one signed Log. All four validators reported
+that exact transaction applied at height 2 before and after restarting
+from their original stores. Offline inspection refused the live Kura
+lock on both boots. All eight daemon processes exited cleanly on stdin
+closure. All four stopped stores replayed from genesis to the same tip.
+An earlier idle restart and replay stayed at height 1.
+
+In a fresh run, one validator stopped cleanly at genesis. The remaining
+three committed a signed Log. Inspection confirmed the offline store
+still held only genesis. On rejoining with that store, the fourth
+validator caught up to the same applied transaction. All five processes
+exited cleanly and all four replays agreed. These local checks cover
+graceful absence and restart. Physical power loss, remote service
+operation and authenticated release admission remain separate gates.
+
+The four-peer profile target passed all 21 tests with the rebuilt launcher
+and Kagami. It installs a predealt beacon without restarting the validators
+and checks the stopped stores. The Windows child environment supplies the
+private temporary directory for offline validation and the native Windows
+directory for Winsock. Kagami admits fresh and matching owner-private genesis
+identities and rejects explicit identity replacement. The eight focused
+key and identity checks passed.
+
+The Windows snapshot writer publishes `current` through a retained
+same-directory stage. On NTFS a reader can still read the old pointer after
+replacement. The repeated-publication and checkpoint floor cases pass.
+The snapshot ABI and wire reference still fails in the broader Core suite.
+
+Windows now starts the SCCP keeper with a protected, single-link key.
+All 38 keeper tests passed. Two four-validator runs with the rebuilt daemon
+committed a keepalive at height 3 after the mandatory one-hour interval and
+verified the successor certificate. Neither completed the signed metadata
+prefix through height 4,097. The last observation in the workspace run
+was height 3,424 before a host suspension. A separate run of the same test
+binary reached height 976 before an admission remained queued through its
+confirmation deadline. Full anchor and prior-generation forgery qualification
+remain open.
 
 The native source-delivery helper passed eight tests. The five delivery suites
 using that executable and Windows CPython 3.12.10 passed 89 tests, including
@@ -331,6 +563,30 @@ last-write notification. For a known path list the keeper retains those
 directories before arming the watches. It revalidates the same handles and
 keeps both watches active through hashing. A transient change followed by
 restoration of the original names and timestamps still invalidates the run.
+
+The installed Python SDK passed all 708 selected cases under Windows
+CPython 3.12.10 with the default cp1252 locale. The native wheel exposed
+all nine required ABI-34 symbols. The updated client runs Requests in a
+suspended child assigned to a Windows Job before execution. Its private
+pipes bound the request and response, and expiry discards partial results.
+Tests exercise blocked writes, redirected logging, worker cleanup and
+staking requests. Six standalone transport checks also passed on Linux.
+
+The installed clients read the text liveness response and request both
+text and JSON on the version endpoint. The two Python client suites and
+paid-pin selection passed 667 cases. On four loopback peers, 24 installed
+Python reads and 12 installed portable JavaScript reads passed. In a
+separate extended Python run, 20 wallet cases required POSIX worker
+custody and seven guard cases required Unix launch support. These
+27 cases remain unqualified on Windows.
+
+Concurrent builds exposed startup timeouts on a partially cached Python
+installation. The passing run used a private copy with the standard
+library bytecode cache populated. All 1,322 other runtime files and both
+wheels matched their earlier hashes. The request deadlines and isolated
+worker arguments were unchanged. The native wheel predates the final
+node rebuild. Authenticated installation still requires a reviewed clean
+source and matching new artifacts.
 
 The native Rust SDK library passed all 62 workflow tests on both Windows
 and Linux, including 12 storage tests and 14 engine tests. Two fixture
@@ -361,12 +617,23 @@ All seven JavaScript private-file tests passed in the native `iroha_js_host`
 library and an isolated MSVC build. They cover both drive spellings,
 long Unicode paths, replacement, directory permissions, hard links and
 reparse points. Git Bash with Windows Node
-22.23.4, GNU tar 1.35 and npm 11.6.2 passed 14 publication checks, 30 packed
-export and type checks and a clean installation and import of the 285-file
-portable package. Publication uses fixture native artifacts. A separate
+24.24.0 and npm 11.21.3 passed the 11 pack tests and a clean installation
+and import of the 297-file portable package. A second offline installation
+exposed 653 exports and used portable Ed25519. Publication checks use
+fixture native artifacts. A separate
 Windows npm pack with a fixture checksum manifest produced 286 files.
 An offline Linux install of that archive with scripts disabled matched all
 14 lock locations and all 1,210 files, including modes and the hidden lock.
+
+The default `npm run test:sorafs-native` run passed all 55 tests with a
+local ABI-34 Windows debug binding and its original source checkout.
+Earlier imports timed out reading the checkout during concurrent builds.
+After the standalone source reader warmed the filesystem cache, each
+isolated host verified the source within the original 60-second limit.
+The private-file probe also passed at a 329-character NTFS root, including
+Unicode replacement and hard-link rejection. The installed npm package
+refused that local binding without its checkout verifier. Authenticated
+native package installation remains open.
 
 The [JavaScript source and archive verifier](../../specs/sorafs/javascript_original_archives_v1.md)
 now verifies all 13 registry originals and their 923 members. It checks
@@ -388,12 +655,16 @@ passed all 31 checks under Git Bash with a simulated CLI.
 
 A separate native Windows run used an isolated .NET 10.0.403 SDK and
 22 verified NuGet packages. The Release solution and both samples built
-with warnings treated as errors. The managed selection passed 928 cases
-across 29 classes and 110 additional methods, including the Windows C
-integer width check. All 378 staged inputs retained their original hashes.
-The optional-read integration control passed independently. These checks
-do not exercise a live Torii server or the authenticated five-platform
-native NuGet stage.
+with warnings treated as errors. All 6,091 reported C# cases passed with a
+local ABI-34 bridge and live mode gated. The host check found all 96 required symbols and
+all seven privacy exports. Two byte comparisons had failed on a CRLF
+checkout. The affected output now uses LF explicitly and the canonical
+fixture retains its original Git bytes. With a disposable faucet and
+four validators, the C# sample obtained a fee quote with explicit null
+attachments and signed locally. It submitted no transaction. All eight
+policy and puzzle requests passed. The separate live test stopped at
+the VPN HTTPS requirement. The local network offers no VPN service.
+The authenticated five-platform native NuGet stage remains open.
 
 Native Git checked out all 34,996 entries of `0915a415a8` on NTFS, including
 the Swift link. Python used extended local paths to read files that ordinary
@@ -402,20 +673,28 @@ Windows paths reported missing at 261 characters. Read-only Git scans set
 A regression test puts an untracked sibling next to a deep tracked file
 and requires rejection even when the repository setting is off. Tests also
 exercise a deep merge marker and exclusive creation of a source path list.
-Windows retained all entries through a read of the longest path (326
-characters) and checked its contents against the Git blob. Windows and Linux
-produced identical clean source and lockfile digests. The separate PLONK
+The Windows clean-index reader compares directory identity, mode, link
+count and timestamps. NTFS reported both zero and 49,152 bytes for the
+same unchanged `scripts/formal` directory during a scan. The reader excludes
+only the Windows directory size from this comparison. File and symlink
+sizes remain checked. With this change, `--release-identity-json` completed
+on the clean 35,292-entry NTFS checkout of `0b866d2215`. Its index and
+commit tree matched, and its lock digest matched an independent SHA-256
+read. This identifies the base checkout only.
+
+On `0915a415a8`, Windows retained all entries through a read of the
+longest path (326 characters) and checked its contents against the Git
+blob. Windows and Linux produced identical clean source and lockfile digests. The separate PLONK
 census agreed across all 31,272 paths on both the clean base and a fresh
 NTFS checkout with the Windows repairs. Both the native CLI and the Git
 Bash preflight verified the tracked link. The release check rejected
 uncommitted changes as required.
 
-The reviewed `TRUSTED_RELEASE_SURFACE_SHA256` matched neither that base
-commit nor the working tree. Of the 14,476 current release inputs,
-1,663 paths already differed between the seal update in `8740fd9330` and
-the base commit `0915a415a8`. Those changes need review before the seal
-can be refreshed. The Windows volume had less than 12 GiB
-free at preflight, below the 50 GiB required for the release build.
+The reviewed `TRUSTED_RELEASE_SURFACE_SHA256` matched neither the clean
+base nor the working tree. Of the 14,595 release inputs, 3,168 paths
+already differed between the seal update in `8740fd9330` and the base
+commit `0b866d2215`. Those changes need review before the seal
+can be refreshed. The later native preflights cleared the disk requirement.
 
 Local logs are untracked under `dist/windows-1211/`.
 

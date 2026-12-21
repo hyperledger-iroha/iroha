@@ -126,10 +126,14 @@ const fn public_get(id: &'static str, path: &'static str) -> RouteDescriptor {
     .with_cors_options(true)
 }
 
-const fn test_network_diagnostic_get(id: &'static str, path: &'static str) -> RouteDescriptor {
+const fn test_network_diagnostic(
+    id: &'static str,
+    method: HttpMethod,
+    path: &'static str,
+) -> RouteDescriptor {
     RouteDescriptor::new(
         id,
-        HttpMethod::Get,
+        method,
         path,
         ApiSurface::Diagnostic,
         Listener::Torii,
@@ -282,9 +286,18 @@ pub const BUNDLE_RECEIPT: RouteDescriptor = public_get(
 ///
 /// This descriptor has no generated projection and cannot be mounted by a
 /// shipping/default feature graph.
-pub const TEST_NETWORK_STATE_COMMITMENT: RouteDescriptor = test_network_diagnostic_get(
+pub const TEST_NETWORK_STATE_COMMITMENT: RouteDescriptor = test_network_diagnostic(
     "private_settlement.test_network.state_commitment",
+    HttpMethod::Get,
     "/v1/nexus/private-settlements/test-network/state-commitment",
+);
+
+/// Read a single publication's transparent control digest on the local test validator.
+/// This diagnostic has no shipping, OpenAPI or SDK projection.
+pub const TEST_NETWORK_TRANSPARENT_BALANCE_COMMITMENT: RouteDescriptor = test_network_diagnostic(
+    "private_settlement.test_network.transparent_balance_commitment",
+    HttpMethod::Post,
+    "/v1/nexus/private-settlements/test-network/transparent-balance-commitment",
 );
 
 /// Complete atomic-private-settlement Torii route family.
@@ -306,6 +319,7 @@ pub const ROUTES: &[RouteDescriptor] = &[
     BUNDLE_STATUS,
     BUNDLE_RECEIPT,
     TEST_NETWORK_STATE_COMMITMENT,
+    TEST_NETWORK_TRANSPARENT_BALANCE_COMMITMENT,
 ];
 
 #[cfg(test)]
@@ -317,38 +331,47 @@ mod tests {
     fn route_family_is_valid_and_sdk_projected() {
         let catalog = RouteCatalog::new(ROUTES);
         assert_eq!(catalog.validate(), Ok(()));
+        let instrumented =
+            EnabledFeatures::new(&["app_api", "test-network-private-settlement-route-control"]);
+        let shipping = catalog.project(
+            CatalogProjection::Mounted,
+            EnabledFeatures::new(&["app_api"]),
+        );
+        assert_eq!(shipping.len(), 16);
         assert_eq!(
-            catalog
-                .project(
-                    CatalogProjection::Mounted,
-                    EnabledFeatures::new(&["app_api"]),
-                )
-                .len(),
-            ROUTES.len() - 1
+            catalog.project(CatalogProjection::Sdk, EnabledFeatures::none()),
+            shipping
+        );
+        assert_eq!(
+            catalog.project(CatalogProjection::OpenApi, instrumented),
+            shipping
         );
         assert_eq!(
             catalog
-                .project(CatalogProjection::Sdk, EnabledFeatures::none())
-                .len(),
-            ROUTES.len() - 1
-        );
-        assert_eq!(
-            TEST_NETWORK_STATE_COMMITMENT.projections(),
-            RouteProjections::NONE
-        );
-        assert!(TEST_NETWORK_STATE_COMMITMENT.requires_private_no_store());
-        assert_eq!(
-            catalog
-                .project(
-                    CatalogProjection::Mounted,
-                    EnabledFeatures::new(&[
-                        "app_api",
-                        "test-network-private-settlement-route-control",
-                    ]),
-                )
+                .project(CatalogProjection::Mounted, instrumented)
                 .len(),
             ROUTES.len()
         );
+        for (route, method) in [
+            (TEST_NETWORK_STATE_COMMITMENT, HttpMethod::Get),
+            (
+                TEST_NETWORK_TRANSPARENT_BALANCE_COMMITMENT,
+                HttpMethod::Post,
+            ),
+        ] {
+            assert_eq!(route.method(), method);
+            assert_eq!(route.projections(), RouteProjections::NONE);
+            assert_eq!(route.surface(), ApiSurface::Diagnostic);
+            assert_eq!(route.effect(), RouteEffect::ReadOnly);
+            assert_eq!(
+                route.authentication(),
+                AuthenticationPolicy::IdentityBoundSignature
+            );
+            assert_eq!(route.admission(), AdmissionPolicy::ValidatorRosterMember);
+            assert!(route.requires_private_no_store());
+            assert!(!route.cors_options());
+            assert!(!shipping.contains(&&route));
+        }
     }
 
     #[test]

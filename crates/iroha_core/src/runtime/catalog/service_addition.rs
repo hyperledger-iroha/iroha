@@ -77,12 +77,74 @@ impl ReleaseCatalog {
         Ok(())
     }
 
-    /// Exact auxiliary binding owner of a services profile composed by the Parliament bootstrap.
-    pub(crate) fn parliament_binding_owner(&self, services: DefinitionId) -> Option<DefinitionId> {
-        self.parliament_anonymous_compositions
+    /// Match the auxiliary bindings of a compact trigger witness to the exact
+    /// implementations and interfaces compiled for this services profile.
+    pub(crate) fn supports_lifecycle_bindings(&self, selection: &RootSelectionV1) -> bool {
+        let profile = selection.services_profile;
+        let matches = |family: additions::Addition,
+                       compiled: Option<&AdditionDefinitions>,
+                       required: bool| {
+            let mut seen = 0;
+            for binding in &selection.bindings {
+                let wire = binding.wire_id.as_str();
+                if family.instructions.contains(&wire) {
+                    let Some(expected) = compiled else {
+                        return false;
+                    };
+                    let owner = if crate::runtime::stock_replay::selected(selection) {
+                        self.stock
+                            .replacements
+                            .get(&expected.implementation)
+                            .copied()
+                            .unwrap_or(expected.implementation)
+                    } else {
+                        expected.implementation
+                    };
+                    if binding.implementation != owner
+                        || expected.interfaces.get(wire) != Some(&binding.interface)
+                    {
+                        return false;
+                    }
+                    seen += 1;
+                }
+            }
+            // The data model separately rejects duplicate and split groups.
+            seen == family.instructions.len() || (!required && seen == 0)
+        };
+        let c10 = self
+            .c10_compositions
             .values()
-            .find(|composition| composition.services == services)
-            .map(|composition| composition.addition.implementation)
+            .find(|c| c.services == profile);
+        let parliament = self
+            .parliament_anonymous_compositions
+            .values()
+            .find(|c| c.services == profile);
+        let contract = self
+            .contract_lifecycle_compositions
+            .get(&profile)
+            .filter(|c| {
+                selection.active.binary_search(&c.host).is_ok()
+                    && selection
+                        .installed_storage
+                        .binary_search(&c.registry)
+                        .is_ok()
+            });
+        matches(additions::IVM_C10, c10.map(|c| &c.addition), c10.is_some())
+            && matches(
+                additions::PARLIAMENT_ANONYMOUS,
+                parliament.map(|c| &c.addition),
+                parliament.is_some(),
+            )
+            && matches(
+                additions::RUNTIME_LIFECYCLE,
+                self.runtime_lifecycle_compositions.get(&profile),
+                false,
+            )
+            && matches(
+                additions::CONTRACT_LIFECYCLE,
+                contract.map(|c| &c.addition),
+                false,
+            )
     }
 
     /// Compile every currently supported native service family before publishing migrations.

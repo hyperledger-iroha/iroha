@@ -104,7 +104,10 @@ privacy-release-evidence = ["iroha_core/privacy-release-evidence"]
 # proof and sixteen-node topology out of ordinary integration-test binaries.
 atomic-private-settlement-release = ["iroha/test-network-private-settlement-evidence"]
 # Explicit ignored N=3 smoke over the canonical CPU/ARM SHA3 privacy prover.
-atomic-private-settlement-smoke = ["atomic-private-settlement-release"]
+atomic-private-settlement-smoke = [
+    "atomic-private-settlement-release",
+    "iroha_torii/test-fixtures",
+]
 # Non-shipping exact-seat threshold-share providers for the dedicated modern
 # Parliament four-validator corridor. The test target is absent unless this
 # feature is explicitly requested, and Core rejects optimized compilation.

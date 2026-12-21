@@ -411,12 +411,15 @@ fn original_owner_optional_child_existing_lock_and_regular_retirement_are_closed
             .unwrap(),
         child.identity().unwrap()
     );
-    let held = child.open_regular_optional("body").unwrap().unwrap();
-    let original = crate::FileIdentity::of(&held).unwrap();
+    // An outstanding budget-limited body reader retains its file across pruning.
+    let mut reader = child.open_regular_optional("body").unwrap().unwrap();
+    let original = crate::FileIdentity::of(&reader).unwrap();
     assert_eq!(child.remove_regular("body").unwrap(), Some(original));
-    drop(held);
     assert_eq!(child.remove_regular("body").unwrap(), None);
     child.remove_empty().unwrap();
     assert!(directory.open_child_optional("height").unwrap().is_none());
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
+    assert_eq!(bytes, b"original");
     directory.require_same_lock("lock", &lock).unwrap();
 }

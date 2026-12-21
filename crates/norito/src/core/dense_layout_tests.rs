@@ -241,6 +241,45 @@ fn enum_tags_are_varints_of_the_discriminant() {
 }
 
 #[test]
+fn archived_enum_tags_share_bounds_and_track_only_valid_bytes() {
+    for (layout, bytes, used) in [
+        (DENSE_LAYOUT_CODE, &[0xff, 0xac, 2, 0xee][..], 2),
+        (
+            header_flags::COMPACT_LEN,
+            &[0xff, 0x2c, 1, 0, 0, 0xee][..],
+            4,
+        ),
+    ] {
+        let marker = Archived::<Choice>::start_of(&bytes[1..]);
+        let untyped = Archived::<[u8]>::start_of(&bytes[1..]);
+        with_payload_ctx_flags(bytes, layout, || {
+            assert_eq!(payload_slice(untyped).unwrap(), &bytes[1..]);
+            assert_eq!(payload_ctx_max_access(), Some(0));
+            assert_eq!(read_enum_tag(marker).unwrap(), (300, used));
+            assert_eq!(read_enum_tag(untyped).unwrap(), (300, used));
+            assert_eq!(payload_ctx_max_access(), Some(1 + used));
+            assert_eq!(payload_range(marker, used + 1).unwrap(), &bytes[1..]);
+            assert_eq!(payload_ctx_max_access(), Some(bytes.len()));
+        });
+        with_payload_ctx_flags(&bytes[..used], layout, || {
+            assert!(matches!(read_enum_tag(marker), Err(Error::LengthMismatch)));
+            assert_eq!(payload_ctx_max_access(), Some(0));
+        });
+        assert!(matches!(
+            read_enum_tag(marker),
+            Err(Error::MissingPayloadContext)
+        ));
+    }
+    // A redundant terminator or a tag above u32::MAX consumes no bytes.
+    for bytes in [&[0x80, 0][..], &[0x80, 0x80, 0x80, 0x80, 0x10][..]] {
+        with_payload_ctx_flags(bytes, DENSE_LAYOUT_CODE, || {
+            assert!(read_enum_tag(Archived::<Choice>::start_of(bytes)).is_err());
+            assert_eq!(payload_ctx_max_access(), Some(0));
+        });
+    }
+}
+
+#[test]
 fn dense_frames_declare_minor_one_with_no_flags_and_no_padding() {
     let record = records().swap_remove(1);
     let frame = crate::encode_canonical_with_layout(&record, WireLayout::Dense).unwrap();

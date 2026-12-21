@@ -8,7 +8,7 @@
 # `/v1` API does not use an `x-iroha-api-version` request header.
 
 chain = "fc56984b-2be7-431d-840e-21514d1883f0"
-network_id = "hash:0466DA18C70CA8CBD51B8CC60B1D4A4802FC5D7F928D505806D7CD6CB61D60EF#BA85"
+network_id = "hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774"
 torii_url = "https://taira.sora.org/"
 
 [account]

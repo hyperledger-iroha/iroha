@@ -3,12 +3,16 @@
 //! All indices and branches depend only on public verification inputs. For
 //! related signed-comb geometry, see [Owens et al.](https://par.nsf.gov/servlets/purl/10586515).
 
-use std::{cell::RefCell, sync::LazyLock};
+use std::{
+    cell::RefCell,
+    sync::{LazyLock, Mutex},
+};
 
 use curve25519_dalek::{
     constants::ED25519_BASEPOINT_POINT, edwards::EdwardsPoint, scalar::Scalar, traits::Identity,
 };
 use hex_literal::hex;
+use iroha_allocation::shared::Shared;
 
 const ORDER: [u8; 32] = hex!("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
 const WARMUP: u8 = 8;
@@ -131,12 +135,86 @@ impl Comb {
     }
 }
 
+// The directory owns one extra reference only while the publishing worker
+// retains this exact table. Lookups borrow precomputation, never a verdict.
+type Table = Shared<Comb, ()>;
+const WAYS: usize = 4;
+type Bank = Mutex<[Option<([u8; 32], Table)>; WAYS]>;
+static DIRECTORY: [Bank; KEY_LIMIT] = [const { Mutex::new([const { None }; WAYS]) }; KEY_LIMIT];
+
+fn bank(key: &[u8; 32]) -> &'static Bank {
+    &DIRECTORY[usize::from(key[0]) % DIRECTORY.len()]
+}
+
+fn borrow_hot(bank: &Bank, key: &[u8; 32]) -> Option<Table> {
+    let slots = bank.try_lock().ok()?;
+    slots
+        .iter()
+        .flatten()
+        .find(|(k, _)| k == key)
+        .map(|(_, table)| table.clone())
+}
+
+// Only a successful insertion grants removal rights. Even a second worker
+// that retains the same table after warmup cannot retire the publisher.
+struct HotTable {
+    table: Table,
+    publisher: Option<&'static Bank>,
+}
+
+impl HotTable {
+    fn promote(
+        bank: &'static Bank,
+        key: &[u8; 32],
+        point: &EdwardsPoint,
+        borrowed: Option<Table>,
+    ) -> Option<Self> {
+        let table = match borrowed {
+            Some(table) => table,
+            None => Table::try_new(Comb::try_new(-point)?, ()).ok()?,
+        };
+        let mut hot = Self {
+            table,
+            publisher: None,
+        };
+        if let Ok(mut slots) = bank.try_lock()
+            && !slots.iter().flatten().any(|(k, _)| k == key)
+            && let Some(slot) = slots.iter_mut().find(|slot| slot.is_none())
+        {
+            *slot = Some((*key, hot.table.clone()));
+            hot.publisher = Some(bank);
+        }
+        Some(hot)
+    }
+}
+
+impl Drop for HotTable {
+    fn drop(&mut self) {
+        let Some(bank) = self.publisher else { return };
+        // Only eviction or thread exit waits for the bank. No bank lock
+        // spans another lock, curve work, allocation or final release.
+        let retired = {
+            let mut slots = bank
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots
+                .iter_mut()
+                .find(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|(_, table)| Table::ptr_eq(table, &self.table))
+                })
+                .and_then(Option::take)
+        };
+        drop(retired);
+    }
+}
+
 struct RepeatedKey {
     bytes: [u8; 32],
     // Above WARMUP, count consecutive returns within one cache sweep.
     successes: u8,
     last_used: u64,
-    hot: Option<Comb>,
+    hot: Option<HotTable>,
 }
 
 // Keep warmup counters across interleaved signers. Only successful equations
@@ -183,7 +261,13 @@ pub(super) fn matches(
             .iter_mut()
             .flatten()
             .find(|entry| &entry.bytes == key);
-        let valid = if let Some(comb) = slot.as_ref().and_then(|entry| entry.hot.as_ref()) {
+        let local = slot.as_ref().and_then(|entry| entry.hot.as_ref());
+        let borrowed = if local.is_none() {
+            borrow_hot(bank(key), key)
+        } else {
+            None
+        };
+        let valid = if let Some(comb) = local.map(|hot| &hot.table).or(borrowed.as_ref()) {
             comb.double_scalar(h, s).compress().as_bytes() == r
         } else {
             matches_direct(point, h, s, r)
@@ -198,7 +282,7 @@ pub(super) fn matches(
             if entry.successes < WARMUP {
                 entry.successes += 1;
                 if entry.successes == WARMUP {
-                    entry.hot = Comb::try_new(-point);
+                    entry.hot = HotTable::promote(bank(key), key, point, borrowed);
                 }
             } else if age(entry) <= KEY_LIMIT as u64 {
                 entry.successes = entry.successes.saturating_add(1);
@@ -243,6 +327,110 @@ pub(super) fn matches(
 mod tests {
     use super::*;
     use rand::{Rng, SeedableRng};
+
+    #[test]
+    fn borrowed_table_is_bound_to_the_full_key_and_publisher_lifetime() {
+        static BANK: Bank = Mutex::new([const { None }; WAYS]);
+        let point = ED25519_BASEPOINT_POINT;
+        let key = point.compress().to_bytes();
+        let other = (-point).compress().to_bytes();
+        assert!(std::ptr::eq(bank(&key), bank(&other)));
+
+        let owner = HotTable::promote(&BANK, &key, &point, None).unwrap();
+        assert!(borrow_hot(&BANK, &other).is_none());
+        let borrowed =
+            crate::test_allocations::without_allocations(|| borrow_hot(&BANK, &key).unwrap());
+        assert!(Table::ptr_eq(&owner.table, &borrowed));
+        let local = HotTable::promote(&BANK, &key, &point, Some(borrowed)).unwrap();
+        assert!(local.publisher.is_none());
+        assert!(Table::ptr_eq(&owner.table, &local.table));
+
+        drop(owner);
+        assert!(borrow_hot(&BANK, &key).is_none());
+        let replacement = HotTable::promote(&BANK, &key, &point, None).unwrap();
+        assert!(!Table::ptr_eq(&replacement.table, &local.table));
+        assert_eq!(
+            local.table.double_scalar(&Scalar::ONE, &Scalar::ONE),
+            EdwardsPoint::identity()
+        );
+        drop(local);
+        assert!(Table::ptr_eq(
+            &replacement.table,
+            &borrow_hot(&BANK, &key).unwrap()
+        ));
+        drop(replacement);
+        assert!(borrow_hot(&BANK, &key).is_none());
+    }
+
+    #[test]
+    fn busy_or_full_directory_keeps_local_tables_and_recovers_poisoned_removal() {
+        static BANK: Bank = Mutex::new([const { None }; WAYS]);
+        let point = ED25519_BASEPOINT_POINT;
+        let key = point.compress().to_bytes();
+        let owner = HotTable::promote(&BANK, &key, &point, None).unwrap();
+        let borrowed = borrow_hot(&BANK, &key);
+        {
+            let _busy = BANK.lock().unwrap();
+            assert!(borrow_hot(&BANK, &key).is_none());
+            let local = HotTable::promote(&BANK, &key, &point, borrowed).unwrap();
+            assert!(local.publisher.is_none());
+        }
+        let residents: Vec<_> = (2..=WAYS + 1)
+            .map(|n| {
+                let p = point * Scalar::from(n as u64);
+                HotTable::promote(&BANK, &p.compress().to_bytes(), &p, None).unwrap()
+            })
+            .collect();
+        assert!(
+            residents[..WAYS - 1]
+                .iter()
+                .all(|hot| hot.publisher.is_some())
+        );
+        assert!(residents[WAYS - 1].publisher.is_none());
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _guard = BANK.lock().unwrap();
+                panic!("poison the isolated test bank");
+            })
+            .is_err()
+        );
+        drop(residents);
+        drop(owner);
+        assert!(
+            BANK.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .all(Option::is_none)
+        );
+    }
+
+    #[test]
+    fn denied_table_control_allocation_does_not_change_verification() {
+        REPEATED.with_borrow_mut(|cache| *cache = RepeatedKeys::EMPTY);
+        let point = ED25519_BASEPOINT_POINT * Scalar::from(0x2357_u64);
+        let key = point.compress().to_bytes();
+        let r = (ED25519_BASEPOINT_POINT - point).compress().to_bytes();
+        let check = || matches(&key, &point, &Scalar::ONE, &Scalar::ONE, &r);
+        for _ in 1..WARMUP {
+            assert!(check());
+        }
+        assert!(crate::test_allocations::with_allocation_failure(
+            Table::layout().size(),
+            check
+        ));
+        REPEATED.with_borrow(|cache| {
+            let entry = cache
+                .slots
+                .iter()
+                .flatten()
+                .find(|e| e.bytes == key)
+                .unwrap();
+            assert_eq!(entry.successes, WARMUP);
+            assert!(entry.hot.is_none());
+        });
+        assert!(check());
+        assert!(!matches(&key, &point, &Scalar::ONE, &Scalar::ZERO, &r));
+    }
 
     #[test]
     fn signed_combs_match_dalek_at_scalar_boundaries_and_randomly() {

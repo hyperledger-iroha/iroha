@@ -84,6 +84,19 @@ fn measured<T>(operation: impl FnOnce() -> T) -> (T, usize, usize) {
 }
 
 #[test]
+fn unescaped_pointer_segments_borrow_the_path() {
+    let mut value = norito::json!({ "items": [{ "雪": false }] });
+    let path = "/items/0/雪";
+    let ((), count, bytes) = measured(|| {
+        assert_eq!(value.pointer(path).unwrap().as_bool(), Some(false));
+        *value.pointer_mut(path).unwrap() = json::Value::from(true);
+        assert!(value.pointer("/items/0/missing").is_none());
+    });
+    assert_eq!((count, bytes), (0, 0));
+    assert_eq!(value["items"][0]["雪"].as_bool(), Some(true));
+}
+
+#[test]
 fn built_in_keys_append_without_allocating_scratch() {
     fn check(key: impl json::JsonKeyCodec, expected: &str) {
         let mut output = String::with_capacity(1 + expected.len());
@@ -105,6 +118,23 @@ fn built_in_keys_append_without_allocating_scratch() {
         ("a".to_owned(), "b".to_owned(), u16::MAX),
         r#""a\u001fb\u001f65535""#,
     );
+}
+
+#[test]
+fn coordinate_keys_allocate_only_the_nested_key() {
+    use json::JsonKeyCodec;
+
+    let key = ("a\u{1f}雪\"".repeat(128), u64::MAX, 0_u64);
+    let mut first = String::new();
+    let ((), count, bytes) = measured(|| key.0.encode_json_key(&mut first));
+    let mut expected = String::from("{");
+    json::write_json_string(&format!("{first}\u{1f}{}\u{1f}0", u64::MAX), &mut expected);
+
+    let mut output = String::with_capacity(expected.len());
+    output.push('{');
+    let ((), total, allocated) = measured(|| key.encode_json_key(&mut output));
+    assert_eq!(output, expected);
+    assert_eq!((total, allocated), (count, bytes));
 }
 
 #[test]

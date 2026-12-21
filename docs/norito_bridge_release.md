@@ -65,7 +65,7 @@ that workflow for local release verification.
 - Access to the Hyperledger Iroha release signing keys for tagging Swift artifacts.
 
 Authenticated native builds also require `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY`
-to select `bpng-taira-v7`, `cbsi-release-v1` or `application-release-v1`, together with
+to select `boi-taira-v1`, `cbsi-release-v1` or `application-release-v1`, together with
 `MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX` containing the independently
 selected, nonzero lowercase 32-byte public signer key. The same pair is embedded
 in every slice and bound into its build evidence; retired authority identifiers

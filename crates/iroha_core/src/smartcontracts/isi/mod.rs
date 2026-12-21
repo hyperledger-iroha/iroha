@@ -382,6 +382,7 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::game::JoinGameSessionV1>,
     dispatch_instruction::<iroha_data_model::isi::game::StartGameSessionV1>,
     dispatch_instruction::<iroha_data_model::isi::game::CommitGameCheckpointV1>,
+    dispatch_instruction::<iroha_data_model::isi::game::CommitStockCheckpointV1>,
     dispatch_instruction::<iroha_data_model::isi::game::ChallengeGameSessionV1>,
     dispatch_instruction::<iroha_data_model::isi::game::CommitGameInputsV1>,
     dispatch_instruction::<iroha_data_model::isi::game::RevealGameInputsV1>,
@@ -1062,6 +1063,8 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
         iroha_data_model::isi::governance::SubmitParliamentLifecycleTransitionV1,
     >;
     let restricted_read: InstructionHandler = dispatch_restricted_dataspace_read_successor;
+    let indexed_ledger: InstructionHandler =
+        dispatch_instruction::<iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1>;
     let spartan_ledger: InstructionHandler = kagemusha_wallet::dispatch_spartan_ledger;
     let multisig_registration: InstructionHandler = dispatch_multisig_registration_successor;
     let native_amx_begin: InstructionHandler =
@@ -1107,6 +1110,13 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
         (
             crate::runtime::catalog::additions::MULTISIG_REGISTRATION.module,
             std::collections::BTreeMap::from([(CustomInstruction::WIRE_ID, multisig_registration)]),
+        ),
+        (
+            crate::runtime::catalog::additions::KAGEMUSHA_REDEMPTION.module,
+            std::collections::BTreeMap::from([(
+                iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID,
+                indexed_ledger,
+            )]),
         ),
         (
             crate::runtime::catalog::additions::KAGEMUSHA_SPARTAN.module,
@@ -1585,6 +1595,7 @@ mod registry_dispatch_tests {
         assert_native_registration::<game::JoinGameSessionV1>();
         assert_native_registration::<game::StartGameSessionV1>();
         assert_native_registration::<game::CommitGameCheckpointV1>();
+        assert_native_registration::<game::CommitStockCheckpointV1>();
         assert_native_registration::<game::ChallengeGameSessionV1>();
         assert_native_registration::<game::CommitGameInputsV1>();
         assert_native_registration::<game::RevealGameInputsV1>();
@@ -1649,9 +1660,11 @@ mod registry_dispatch_tests {
                 core::any::type_name::<privacy::SubmitPrivacyIronwoodProofV1>(),
             ])),
         );
+        // Pool activation and rotation, each also in its padded form, and the three atomic
+        // settlement steps.
         assert_reviewed_asset_effect_family(
             "iroha_data_model::isi::private_settlement::",
-            5,
+            7,
             &(BTreeSet::new()),
         );
         assert_reviewed_initial_family(

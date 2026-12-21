@@ -256,6 +256,22 @@ pub(super) fn charge(bytes: usize) -> io::Result<()> {
     }
     charge_bounded(bytes)
 }
+
+/// Charge one operation and one byte per element of a contiguous run.
+pub(super) fn charge_byte_units(units: usize) -> io::Result<()> {
+    let Some(mut state) = ACTIVE.get() else {
+        return Ok(());
+    };
+    if state.refusal.is_some() || units > state.operations || units > state.bytes {
+        // Preserve the accepted prefix, the first refusal and its priority.
+        return (0..units).try_for_each(|_| charge_bounded(1));
+    }
+    state.operations -= units;
+    state.bytes -= units;
+    ACTIVE.set(Some(state));
+    Ok(())
+}
+
 fn charge_bounded(bytes: usize) -> io::Result<()> {
     let Some(mut state) = ACTIVE.get() else {
         return Ok(());

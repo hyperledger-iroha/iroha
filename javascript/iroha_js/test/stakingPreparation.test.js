@@ -114,7 +114,7 @@ test("preparation response cannot change intent, network, XOR, scope, expiry or 
   const p = f.response.plan.value;
   reject({ ...f.response, plan: { kind: "monetary", value: { ...p, amount: "999" } } }, /intent/);
   reject({ ...f.response, plan: { kind: "monetary", value: { ...p, valid_until_height: 211n } } }, /expiry/);
-  reject({ ...f.response, plan: { kind: "monetary", value: { ...p, precondition: { kind: "registration", value: { activation_height: 0n } } } } }, /intent/);
+  reject({ ...f.response, plan: { kind: "monetary", value: { ...p, precondition: { kind: "registration", value: { activation_height: 0n } } } } }, /invalid staking monetary plan/);
   const scoped = { ...p.source_asset, scope: { kind: "dataspace", value: 7n } };
   const badScope = { ...f.response, plan: { kind: "monetary", value: { ...p, source_asset: scoped, destination_asset: { ...p.destination_asset, scope: scoped.scope } } },
     balances: f.response.balances.map((row) => ({ ...row, asset: { ...row.asset, scope: scoped.scope } })) };
@@ -148,6 +148,20 @@ test("staking preparation sends one exact unsigned POST and retains request agai
   });
   const result = await c.preparePublicLanePlan(f.request, f.xor);
   assert.equal(result.plan.value.amount, "1000"); assert.equal(calls, 1);
+});
+
+test("staking preparation refuses contradictory or misrouted responses before using the plan", async () => {
+  const f = fixture("unbond");
+  for (const reply of [
+    response(f.responseBytes, 200, { "x-iroha-reject-code": REFUSED }),
+    response(f.responseBytes, 200, { "x-iroha-reject-code": "" }),
+    { status: 200, url: "https://staking.invalid/other",
+      body: response(f.responseBytes).body, headers: new Headers({ "Content-Type": "application/x-norito" }) },
+  ]) {
+    const c = client(f, async () => reply);
+    await assert.rejects(c.preparePublicLanePlan(f.request, f.xor), /rejection code|endpoint/u);
+    assert.ok((await reply.body.getReader().read()).done);
+  }
 });
 
 test("staking transport rejects wrong media, missing binding, cancellation and unbounded error bodies", async () => {

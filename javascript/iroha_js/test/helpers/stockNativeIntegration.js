@@ -66,6 +66,13 @@ function stockRuntime(binding) {
     accountAddressRender: binding.accountAddressRender,
     canonicalStockSessionV1: binding.canonicalStockSessionV1,
     deriveStockSettlementV1: binding.deriveStockSettlementV1,
+    createStockHistoryV1: binding.createStockHistoryV1,
+    advanceStockHistoryV1: binding.advanceStockHistoryV1,
+    forkStockHistoryV1: binding.forkStockHistoryV1,
+    clearStockHistoryReviewV1: binding.clearStockHistoryReviewV1,
+    reviewStockHistoryV1: binding.reviewStockHistoryV1,
+    receiptStockHistoryV1: binding.receiptStockHistoryV1,
+    splitStockEvidenceV1: binding.splitStockEvidenceV1,
     verifyStockFinalityV1: binding.verifyStockFinalityV1,
     verifyStockReceiptV1: binding.verifyStockReceiptV1,
     verifyStockSettlementV1: binding.verifyStockSettlementV1,
@@ -289,6 +296,22 @@ export async function checkStockWalletIntegration(binding, rawJsonText) {
     assert.equal(browserSignedTransactionHashHex(approved.signedTransaction, networkPrefix), entry.hash_hex);
     assert.equal(Buffer.from(binding.hashSignedTransaction(approved.signedTransaction)).toString("hex"), entry.hash_hex);
   }
+  // Cross the durable position inside a single page. The same valid prefix
+  // presented against a conflicting digest must fail without advancing.
+  const createHistory = previous => native.createNativeStockHistoryV1({
+    networkId, networkPrefix, policyBytes, previous,
+  });
+  const whole = native.splitNativeStockEvidenceV1(Buffer.from(executionHex, "hex"), 256);
+  assert.equal(whole.pages.length, 1);
+  const complete = { pageBytes: whole.pages[0], through: "4" };
+  const divergent = createHistory({ ...initial.position, digestHex: "00".repeat(48) });
+  assert.throws(() => divergent.advance(complete));
+  assert.equal(divergent.height, "0");
+  const restored = createHistory(initial.position);
+  assert.throws(() => restored.advance({ ...complete, through: "3" }));
+  assert.equal(restored.height, "0");
+  assert.equal(restored.advance(complete), "4");
+  const reader = createHistory(initial.position);
   for (const [entry, previous, resultHex, height] of [
     [settlement, initial.position, claim.evidence_hex, "3"],
     [claim, paid.position, executionHex, "4"],
@@ -298,7 +321,39 @@ export async function checkStockWalletIntegration(binding, rawJsonText) {
       approvedEvidenceBytes: Buffer.from(entry.evidence_hex, "hex"), previous,
       evidenceBytes: Buffer.from(resultHex, "hex"), transactionHashHex: entry.hash_hex,
     };
-    assert.equal(native.verifyNativeStockReceiptV1(receipt).position.height, height);
+    const expected = native.verifyNativeStockReceiptV1(receipt);
+    assert.equal(expected.position.height, height);
+    const before = native.splitNativeStockEvidenceV1(receipt.approvedEvidenceBytes, 1);
+    const after = native.splitNativeStockEvidenceV1(receipt.evidenceBytes, 1);
+    const sessionId = entry.session_id;
+    const row = { observationBytes: before.observationBytes, sessionId };
+    const payment = {
+      observationBytes: after.observationBytes, sessionId,
+      transactionHashHex: entry.hash_hex, opening: false,
+    };
+    while (reader.height !== before.height) {
+      const pageBytes = before.pages[Number(reader.height)];
+      reader.advance({ pageBytes, through: before.height });
+      if (reader.height === "1") assert.throws(() => reader.review(row));
+    }
+    assert.deepEqual(reader.review(row).position, previous);
+    const next = { pageBytes: after.pages.at(-1), through: height };
+    const cleared = reader.fork();
+    cleared.clearReview();
+    cleared.advance(next);
+    assert.throws(() => cleared.receipt(payment));
+    assert.equal(reader.height, previous.height);
+    assert.throws(() => reader.advance({ ...next, pageBytes: before.pages.at(-1) }));
+    assert.equal(reader.advance(next), height);
+    assert.throws(() => reader.receipt({ ...payment, observationBytes: before.observationBytes }));
+    assert.throws(() => reader.receipt({
+      ...payment, transactionHashHex: entry === claim ? settlement.hash_hex : claim.hash_hex,
+    }));
+    assert.deepEqual(reader.receipt(payment), expected);
+    assert.throws(() => reader.receipt(payment));
+    if (entry === claim) {
+      assert.deepEqual(restored.review({ observationBytes: whole.observationBytes, sessionId }), expected);
+    }
     assert.throws(() => native.verifyNativeStockReceiptV1({
       ...receipt, transactionHashHex: entry === claim ? settlement.hash_hex : claim.hash_hex,
     }));

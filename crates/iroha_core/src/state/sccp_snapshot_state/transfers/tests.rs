@@ -2,6 +2,7 @@
 use super::*;
 use crate::smartcontracts::isi::sccp::test_support::{authority, sample_route};
 use iroha_data_model::sccp::{
+    deployment::SccpDeploymentV1,
     inbound::{SccpBounceStatusV1, SccpInboundSettledV1, SccpSourceLocatorV1},
     outbound::{SccpStatusHeightV1, SccpVoidKindV1, SccpVoidStatusV1},
     reconciliation::{SccpReconciliationRatioV1, SccpReconciliationStateV1},
@@ -22,6 +23,19 @@ fn route() -> SccpRouteV1 {
     let rev = route.revisions.get_mut(&1).unwrap();
     rev.activation = Activation::InboundOnly;
     rev.ever_activated = true;
+    route
+}
+
+fn route_with_gap() -> SccpRouteV1 {
+    let mut route = route();
+    let mut later = route.revisions[&1];
+    later.revision = 3;
+    let SccpDeploymentV1::Evm(deployment) = &mut later.deployment else {
+        unreachable!()
+    };
+    deployment.address[0] ^= 1;
+    later.destination_word = later.deployment.destination_word();
+    route.revisions.insert(3, later);
     route
 }
 
@@ -53,12 +67,17 @@ fn transfer(bounce: bool, status: Outbound) -> ([u8; 32], SccpOutboundMessageRec
 }
 
 fn burn(nonce: u64, status: Inbound) -> ([u8; 32], SccpInboundRecordV1) {
-    let p = SccpTransferPayloadV1::inbound(NET, nonce, 1, 3, vec![0x44; 20], vec![0xfe]).unwrap();
+    burn_on(1, nonce, status)
+}
+
+fn burn_on(revision: u32, nonce: u64, status: Inbound) -> ([u8; 32], SccpInboundRecordV1) {
+    let p = SccpTransferPayloadV1::inbound(NET, nonce, revision, 3, vec![0x44; 20], vec![0xfe])
+        .unwrap();
     (
         p.message_id(DEFAULT_TEST_NETWORK_ID.as_bytes()).unwrap(),
         SccpInboundRecordV1 {
             network: NET,
-            revision: 1,
+            revision,
             payload: p.encode().unwrap(),
             source_locator: SccpSourceLocatorV1 {
                 source_height: 1,
@@ -379,6 +398,103 @@ fn only_open_claims_can_be_voided_and_terminals_cannot_reopen() {
 }
 
 #[test]
+fn a_pending_frozen_void_requires_the_freeze_in_each_image() {
+    let Outbound::Voided(proof) = HELD else {
+        unreachable!()
+    };
+    let frozen = Outbound::Voided(SccpVoidStatusV1 {
+        kind: SccpVoidKindV1::Frozen,
+        ..proof
+    });
+    for (prior, was_frozen, now, is_frozen, valid) in [
+        (Outbound::Recorded, false, frozen, false, false),
+        (Outbound::Recorded, false, frozen, true, true),
+        (frozen, false, frozen, true, false),
+        (frozen, true, frozen, true, true),
+        (frozen, false, DONE, true, false),
+        (frozen, true, DONE, true, true),
+    ] {
+        let mut world = World::default();
+        let mut block = world.block();
+        let id = put_transfer(&mut block, false, prior);
+        let mut r = route();
+        let revision = r.revisions.get_mut(&1).unwrap();
+        revision.next_outbound_nonce = 1;
+        revision.destination_frozen = was_frozen;
+        block.sccp_routes.insert(NET, r.clone());
+        block.commit();
+
+        let mut block = world.block();
+        if prior != now {
+            block
+                .sccp_outbound_messages
+                .insert(id, transfer(false, now).1);
+        }
+        r.revisions.get_mut(&1).unwrap().destination_frozen = is_frozen;
+        block.sccp_routes.insert(NET, r);
+        block.commit();
+        let tip = if prior.is_recorded() { 3 } else { 4 };
+        assert_eq!(
+            check(&mut world, tip).is_ok(),
+            valid,
+            "{prior:?} ({was_frozen}) → {now:?} ({is_frozen})"
+        );
+    }
+}
+
+#[test]
+fn a_previously_draining_revision_accepts_only_its_own_bounces() {
+    for (activation, burn_revision, valid) in [
+        (Activation::Bidirectional, None, true),
+        (Activation::Paused, None, true),
+        (Activation::InboundOnly, None, false),
+        (Activation::InboundOnly, Some(1), true),
+        (Activation::InboundOnly, Some(3), false),
+        (Activation::Bidirectional, Some(3), true),
+    ] {
+        let mut world = World::default();
+        let mut r = route_with_gap();
+        for revision in r.revisions.values_mut() {
+            revision.registered_at_height = 1;
+        }
+        r.revisions.get_mut(&1).unwrap().activation = activation;
+        let mut block = world.block();
+        block.sccp_routes.insert(NET, r.clone());
+        block.commit();
+
+        // The final activation alone cannot show whether an ordinary send
+        // or a cross-revision bounce happened before the drain in this block.
+        let mut block = world.block();
+        let target = put_transfer(&mut block, burn_revision.is_some(), Outbound::Recorded);
+        let revision = r.revisions.get_mut(&1).unwrap();
+        revision.activation = Activation::InboundOnly;
+        revision.next_outbound_nonce = 1;
+        block.sccp_routes.insert(NET, r);
+        if let Some(source) = burn_revision {
+            let (id, row) = burn_on(
+                source,
+                1,
+                Inbound::Bounced(SccpBounceStatusV1 {
+                    bounce_message_id: target,
+                    payout: 3,
+                }),
+            );
+            block.sccp_inbound_messages.insert(id, row);
+        }
+        block.commit();
+        assert_eq!(
+            check(&mut world, 2).is_ok(),
+            valid,
+            "{activation:?}, burn on {burn_revision:?}"
+        );
+        if valid {
+            world.block().commit();
+            check(&mut world, 3).expect("retained transfers survive the drain");
+        }
+    }
+}
+
+#[test]
 fn each_bounce_consumes_one_new_escrow_transfer() {
     for case in [
         "valid",
@@ -478,6 +594,90 @@ fn empty_deployments_still_bind_the_registration_block() {
             valid,
             "{registered} {retained} {removed} {height}"
         );
+    }
+}
+
+#[test]
+fn registration_order_survives_gaps_and_removal_of_a_staged_revision() {
+    for (first, third) in [(2, 2), (2, 5), (5, 2)] {
+        for removed in [false, true] {
+            let mut world = World::default();
+            let mut r = route_with_gap();
+            r.revisions.get_mut(&1).unwrap().registered_at_height = first;
+            let staged = r.revisions.get_mut(&3).unwrap();
+            staged.activation = Activation::Staged;
+            staged.ever_activated = false;
+            staged.registered_at_height = third;
+            let mut block = world.block();
+            block.sccp_routes.insert(NET, r.clone());
+            block.commit();
+            let mut block = world.block();
+            if removed {
+                r.revisions.remove(&3);
+                block.sccp_routes.insert(NET, r);
+            }
+            block.commit();
+            assert_eq!(
+                check(&mut world, 6).is_ok(),
+                first <= third,
+                "{first} → {third}, removed={removed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_removed_deployment_cannot_leave_a_reservation_before_genesis() {
+    let mut world = World::default();
+    check(&mut world, 0).expect("empty pre-genesis state");
+    let mut r = route();
+    let word = r.revisions.remove(&1).unwrap().destination_word;
+    let mut block = world.block();
+    block.sccp_routes.insert(NET, r);
+    block.sccp_destination_words.insert(word, (NET, 1));
+    block.commit();
+    assert!(check(&mut world, 0).is_err());
+    check(&mut world, 1).expect("registered and removed in the first block");
+    world.block().commit();
+    assert!(
+        check(&mut world, 1).is_err(),
+        "reservation already in parent"
+    );
+    check(&mut world, 2).expect("permanent reservation after removal");
+}
+
+#[test]
+fn a_burn_cannot_hold_a_refund_reason_even_before_a_retry() {
+    let paid = Inbound::Released(SccpInboundSettledV1 {
+        height: 3,
+        payout: 3,
+    });
+    for (prior, now, valid) in [
+        (Reason::Held, Inbound::pending(Reason::Disabled), true),
+        (Reason::Held, paid, true),
+        (
+            Reason::Held,
+            Inbound::pending(Reason::RefundDeferred),
+            false,
+        ),
+        (
+            Reason::RefundDeferred,
+            Inbound::pending(Reason::Held),
+            false,
+        ),
+        (Reason::RefundDeferred, paid, false),
+    ] {
+        let mut world = World::default();
+        let mut block = world.block();
+        block.sccp_routes.insert(NET, route());
+        let (id, mut row) = burn(1, Inbound::pending(prior));
+        block.sccp_inbound_messages.insert(id, row.clone());
+        block.commit();
+        let mut block = world.block();
+        row.status = now;
+        block.sccp_inbound_messages.insert(id, row);
+        block.commit();
+        assert_eq!(check(&mut world, 3).is_ok(), valid, "{prior:?} → {now:?}");
     }
 }
 

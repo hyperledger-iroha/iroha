@@ -21,12 +21,26 @@ fn changed() -> io::Error {
     io::Error::other("test port lease original custody changed")
 }
 
+/// A lease's custody is its native object, length, private mode, owner, group, link count
+/// and modification time, without the change time. Exclusion lives in the object its name
+/// binds. All of one user's test processes share one lease directory, and on macOS a process
+/// launched by another application that opens a lock rewrites its `com.apple.provenance`
+/// attribute, which advances only the change time. The held lock and its reserved port are
+/// unaffected, so that probe must not end the holder's custody.
+type LeaseCustody = (u8, (u64, [u8; 16]), u64, [u64; 4], [i64; 2]);
+
+fn custody(file: &File) -> io::Result<LeaseCustody> {
+    let (host, identity, length, metadata, modified, _changed) =
+        FileSnapshot::private_journal(file)?.local_parts();
+    Ok((host, identity, length, metadata, modified))
+}
+
 /// One original lock and all private ancestors retained until the lease is dropped or exits.
 #[derive(Debug)]
 pub(crate) struct PortLease {
     port: u16,
     file: File,
-    snapshot: FileSnapshot,
+    snapshot: LeaseCustody,
     directory: Arc<PrivateDirectory>,
 }
 impl PortLease {
@@ -37,13 +51,13 @@ impl PortLease {
     }
 
     pub(crate) fn revalidate(&self) -> io::Result<()> {
-        if FileSnapshot::private_journal(&self.file)? != self.snapshot {
+        if custody(&self.file)? != self.snapshot {
             return Err(changed());
         }
         self.directory.read_scope(|reader| {
             reader.require_same_file(format!("port-{}.lock", self.port), &self.file, changed)
         })?;
-        if FileSnapshot::private_journal(&self.file)? != self.snapshot {
+        if custody(&self.file)? != self.snapshot {
             return Err(changed());
         }
         Ok(())
@@ -115,7 +129,7 @@ impl PortLeasePool {
         }
         self.directory.revalidate()?;
         let file = self.directory.open_lock(format!("port-{port}.lock"))?;
-        let snapshot = FileSnapshot::private_journal(&file)?;
+        let snapshot = custody(&file)?;
         let lease = PortLease {
             port,
             file,
@@ -297,6 +311,48 @@ mod tests {
             block.iter().map(PortLease::port).collect::<Vec<_>>(),
             vec![base, base + 1, base + 2]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn change_time_alone_keeps_custody_but_mode_and_content_changes_end_it() {
+        use std::{io::Write as _, os::unix::fs::MetadataExt as _};
+        let _socket_probes = SOCKET_PROBES.lock().unwrap();
+        let fixture = Fixture::new();
+        let pool = fixture.pool();
+        let lease = free_block(&pool, 1).pop().unwrap();
+        let port = lease.port();
+        let path = pool.directory.path().join(format!("port-{port}.lock"));
+        let changed_at = |path: &Path| {
+            let metadata = fs::metadata(path).unwrap();
+            (metadata.ctime(), metadata.ctime_nsec())
+        };
+        let before = changed_at(&path);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Rewriting the same mode advances only the change time, as another application's
+        // provenance rewrite does when its process probes the shared lock on macOS.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_ne!(
+            changed_at(&path),
+            before,
+            "the probe must advance the change time"
+        );
+        lease.revalidate().unwrap();
+        assert!(
+            pool.try_port(port).unwrap().is_none(),
+            "the held lock still reserves its port"
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(lease.revalidate().is_err(), "a mode change ends custody");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        lease.revalidate().unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        assert!(lease.revalidate().is_err(), "a content change ends custody");
     }
 
     #[test]

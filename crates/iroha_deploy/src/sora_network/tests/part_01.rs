@@ -120,70 +120,47 @@ fn parameter_overrides_preserve_original_staking_and_fee_authority() {
 }
 
 #[test]
-fn parent_admission_is_explicit_and_exclusive_to_global_localnets() {
+fn parent_admission_is_enabled_for_taira_and_disposable_global_roots() {
     let seed = b"localnet-private-root-admission";
     let (genesis_public_key, _) = generate_genesis_key_pair(Some(seed), GENESIS_SEED).unwrap();
-    let chain_id = "disposable-parent-localnet";
-    let original = generate_raw_genesis(
-        &genesis_public_key,
-        SumeragiConsensusMode::Permissioned,
-        chain_id,
-        localnet_staking_policy(&genesis_public_key, None, false).unwrap(),
-    )
-    .unwrap();
     let policy_id = PrivateDataspaceAdmissionPolicy::parameter_id();
-    assert!(
-        !original
-            .effective_parameters()
-            .unwrap()
-            .custom()
-            .contains_key(&policy_id)
-    );
-    let enabled = append_localnet_private_root_admission_policy(original.clone(), chain_id)
-        .unwrap()
-        .effective_parameters()
-        .unwrap();
-    assert_eq!(
-        PrivateDataspaceAdmissionPolicy::from_custom_parameter(
-            enabled.custom().get(&policy_id).unwrap()
+    for chain_id in ["disposable-parent-localnet", PUBLIC_TAIRA_CHAIN_ID] {
+        let _guard =
+            known_chain_discriminant_for_chain_id(chain_id).map(ChainDiscriminantGuard::enter);
+        let original = generate_raw_genesis(
+            &genesis_public_key,
+            SumeragiConsensusMode::Npos,
+            chain_id,
+            localnet_staking_policy(
+                &genesis_public_key,
+                Some(SoraProfile::Nexus),
+                chain_id == PUBLIC_TAIRA_CHAIN_ID,
+            )
+            .unwrap(),
         )
-        .unwrap(),
-        PrivateDataspaceAdmissionPolicy {
-            max_registered_roots: 64,
-            max_roots_per_owner: 8,
-        }
-    );
-    let public =
-        append_localnet_private_root_admission_policy(original.clone(), PUBLIC_TAIRA_CHAIN_ID)
-            .unwrap();
-    assert!(
-        !public
-            .effective_parameters()
-            .unwrap()
-            .custom()
-            .contains_key(&policy_id)
-    );
-
-    let mut context = original.sumeragi_context_parameters();
-    context.root_scope = SumeragiRootScope::Dataspace {
-        parent_network_id: iroha_data_model::NetworkId::from_genesis_hash(
-            HashOf::from_untyped_unchecked(Hash::new(b"parent admission fixture")),
-        ),
-        dataspace_id: DataSpaceId::new(u64::MAX),
-    };
-    let private = original
-        .into_builder()
-        .with_sumeragi_context_parameters(context)
-        .build_raw()
         .unwrap();
-    let private = append_localnet_private_root_admission_policy(private, chain_id).unwrap();
-    assert!(
-        !private
-            .effective_parameters()
+        assert!(
+            !original
+                .effective_parameters()
+                .unwrap()
+                .custom()
+                .contains_key(&policy_id)
+        );
+        let enabled = append_private_root_admission_policy(original)
             .unwrap()
-            .custom()
-            .contains_key(&policy_id)
-    );
+            .effective_parameters()
+            .unwrap();
+        assert_eq!(
+            PrivateDataspaceAdmissionPolicy::from_custom_parameter(
+                enabled.custom().get(&policy_id).unwrap()
+            )
+            .unwrap(),
+            PrivateDataspaceAdmissionPolicy {
+                max_registered_roots: 64,
+                max_roots_per_owner: 8,
+            }
+        );
+    }
 }
 
 #[test]
@@ -254,7 +231,7 @@ fn localnet_signed_topology_establishes_exact_bls_generation_zero() {
 const EXPECTED_TAIRA_PARTICIPANTS: [(u32, &str, u64, bool); 5] = [
     (3, "dpn", 9_884_542_487_407_331_249, true),
     (4, "is2", 9_700_280_040_122_529_948, true),
-    (5, "bpng", 8_648_377_547_929_788_715, false),
+    (5, "public", 3_023_328_293_465_740_382, false),
     (6, "cbsi", 6_983_892_400_042_691_068, true),
     (7, "is", 6_647_857_470_246_403_404, true),
 ];
@@ -412,7 +389,7 @@ fn assert_taira_nexus_catalog_tables(nexus: &toml::Table) {
             route(6, "cbsi", "account", "*@cbsi"),
             route(7, "is", "account", "*@is"),
         ],
-        "BPNG routes by target dataspace and no nested-scope routes remain"
+        "The public test lane routes by target data space and no nested-scope routes remain"
     );
 }
 
@@ -485,8 +462,15 @@ fn canonical_taira_seated_genesis_stays_within_bootstrap_network_inputs() {
     );
     let manifest = RawGenesisTransaction::from_path(temp.path().join("genesis.json"))
         .expect("parse bound Taira genesis");
+    let parameters = manifest.effective_parameters().unwrap();
+    assert!(
+        parameters
+            .custom()
+            .contains_key(&PrivateDataspaceAdmissionPolicy::parameter_id()),
+        "generated Taira genesis must retain the private data space admission policy"
+    );
     // Root domain and parameters; bootstrap authority, service and fee custody; topology; NPoS
-    // bootstrap with universal validators; public BPNG validator registrations; SCCP init;
+    // bootstrap with universal validators; public test validator registrations; SCCP init;
     // alias setup. Seating appends citizens without repeating the existing SCCP initializer.
     assert_eq!(manifest.transactions().len(), 7);
     let generated_inputs = manifest
@@ -540,6 +524,16 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
         let parsed =
             parse_localnet_peer_config(std::str::from_utf8(&source).unwrap(), Some(&path)).unwrap();
         managed_puzzle::assert_public_profile(&parsed.network.soranet_handshake.pow);
+        assert!(parsed.torii.zk_prover_enabled);
+        assert!(parsed.torii.zk_attachments_enabled);
+        assert_eq!(
+            parsed.torii.attachments_sanitizer_mode,
+            actual::AttachmentSanitizerMode::Subprocess
+        );
+        assert_eq!(
+            parsed.torii.zk_prover_keys_dir,
+            parsed.torii.data_dir.join("zk_prover/keys")
+        );
     }
     let peers = build_peers(
         TAIRA_TESTNET_PEERS,
@@ -826,9 +820,9 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
             .map(|registration| registration.lane_id.as_u32())
             .collect::<BTreeSet<_>>(),
         BTreeSet::from([0, 5]),
-        "only universal and public BPNG lanes gain public staking pools; restricted lanes are manifest-governed"
+        "only universal and public test lanes gain public staking pools; restricted lanes are manifest-governed"
     );
-    let bpng_registration_transactions = manifest
+    let test_lane_registration_transactions = manifest
         .transactions()
         .iter()
         .filter(|transaction| {
@@ -840,9 +834,9 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
             })
         })
         .collect::<Vec<_>>();
-    assert_eq!(bpng_registration_transactions.len(), 1);
+    assert_eq!(test_lane_registration_transactions.len(), 1);
     assert!(
-        bpng_registration_transactions[0]
+        test_lane_registration_transactions[0]
             .instructions()
             .iter()
             .all(|instruction| {
@@ -855,7 +849,7 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
                         .downcast_ref::<ActivatePublicLaneValidator>()
                         .is_some_and(|activation| activation.lane_id == LaneId::new(5))
             }),
-        "the public BPNG lane registrations form their own genesis transaction"
+        "the public test lane registrations form their own genesis transaction"
     );
 
     // Generation already executes this exact body through native State/Kura and
@@ -1389,6 +1383,7 @@ fn generated_configs_parse_with_current_schema() {
         let source = TomlSource::from_file(&path).expect("read generated config");
         let config = actual::Root::from_toml_source(source).expect("generated config must parse");
         assert_eq!(config.genesis.expected_hash, decoded.hash());
+        assert!(!config.torii.zk_prover_enabled);
         assert!(config.sumeragi.local.is_empty());
         assert!(matches!(config.sumeragi.role, actual::NodeRole::Validator));
         assert!(table["sumeragi"].get("mint_finality_seed_fd").is_none());

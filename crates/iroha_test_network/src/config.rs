@@ -2024,9 +2024,9 @@ mod tests {
             }
             let layers = vec![base];
             assert_eq!(crate::config_requires_sora_profile(&layers), sora_enabled);
-            let (_peer_directory, _peer, merged) =
+            let (_peer_directory, peer, merged) =
                 crate::sora_profile_runtime_config_fixture(&layers);
-            let actual = crate::parse_actual_config_for_genesis_result(merged, &layers)
+            let actual = crate::parse_actual_config_for_genesis_result(&peer, merged, &layers)
                 .expect("test network storage config must parse");
             assert!(!actual.torii.sorafs_storage.enabled);
             assert_eq!(
@@ -2068,8 +2068,8 @@ mod tests {
                 )
                 .write(["kura", "max_disk_usage_bytes"], 4_096_i64),
         ];
-        let (_peer_directory, _peer, merged) = crate::sora_profile_runtime_config_fixture(&layers);
-        let actual = crate::parse_actual_config_for_genesis_result(merged, &layers)
+        let (_peer_directory, peer, merged) = crate::sora_profile_runtime_config_fixture(&layers);
+        let actual = crate::parse_actual_config_for_genesis_result(&peer, merged, &layers)
             .expect("caller storage overrides must parse");
         assert_eq!(
             actual

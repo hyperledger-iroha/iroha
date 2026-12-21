@@ -637,11 +637,30 @@ pub(super) fn native_carrier_fee(
 ) -> Result<Quantity> {
     let selected = authenticate_signed_genesis_v1(&root.genesis_wire, &root.pins)?;
     let mut policies = Vec::new();
+    let relay = amx::relay(root.index);
+    let controller =
+        iroha_data_model::account::AccountController::single(relay.public_key().clone());
+    ensure!(
+        carrier.authority() == &amx::account(&relay),
+        "unexpected rotation fee payer"
+    );
+    let mut registered = false;
     for signed in selected.block().external_transactions() {
         let Executable::Instructions(instructions) = signed.instructions() else {
             return Err(eyre!("non-instruction genesis"));
         };
         for instruction in instructions {
+            if let Some(iroha_data_model::isi::RegisterBox::Account(registration)) = instruction
+                .as_any()
+                .downcast_ref::<iroha_data_model::isi::RegisterBox>()
+                && &registration.object.id == carrier.authority()
+            {
+                ensure!(
+                    !registered && registration.object.controller() == Some(&controller),
+                    "rotation relay requires its unique matching controller in signed genesis"
+                );
+                registered = true;
+            }
             let Some(set) = instruction.as_any().downcast_ref::<SetParameter>() else {
                 continue;
             };
@@ -658,6 +677,12 @@ pub(super) fn native_carrier_fee(
             }
         }
     }
+    // Instruction-only metering is exact here only if Prepare has no
+    // additional first-use controller record to write.
+    ensure!(
+        registered,
+        "rotation relay registration absent from signed genesis"
+    );
     ensure!(
         policies.len() == 1,
         "one original immutable private fee policy required"

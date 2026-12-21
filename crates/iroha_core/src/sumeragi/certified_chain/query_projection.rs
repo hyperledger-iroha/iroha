@@ -13,6 +13,36 @@ use iroha_data_model::{
     sumeragi_finality::{ExecutionResultCommitment, ScheduleOutcome},
 };
 
+/// A boundary uses the one source selected by the certified predecessor.
+/// Keep both PQ seed roles together even after retiring the signed header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Inline projection keeps the original fixed-size pulse without another allocation."
+)]
+#[allow(
+    variant_size_differences,
+    reason = "Fixed-size copy of the signed header pulse"
+)]
+pub(super) enum ParentBeacon {
+    None,
+    Threshold(FinalizedGlobalThresholdBeaconPulseV1),
+    Pq([[u8; 32]; 2]),
+}
+
+impl ParentBeacon {
+    pub(super) fn from_checked(
+        result: &ExecutionResultCommitment,
+        header: Option<&BlockHeader>,
+    ) -> Self {
+        if result.schedule.current.authorization.beacon == BeaconEpochBindingV1::PqV1 {
+            pq_beacon::control_seeds(result, header).map_or(Self::None, Self::Pq)
+        } else {
+            result.beacon.map_or(Self::None, Self::Threshold)
+        }
+    }
+}
+
 /// The exact already checked predecessor fields needed by the shared successor relation.
 /// Keeping this value does not retain its transaction/output graph or authenticate a new cut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +52,7 @@ pub(super) struct ParentProjection {
     pub(super) core_hash: Hash32,
     pub(super) result: Hash32,
     pub(super) root_scope: SumeragiRootScope,
-    pub(super) beacon: Option<FinalizedGlobalThresholdBeaconPulseV1>,
+    pub(super) beacon: ParentBeacon,
 }
 
 #[cfg(test)]
@@ -43,6 +73,90 @@ mod tests {
         )
         .unwrap();
         read_frame(block, 2, SumeragiRootScope::Global).unwrap()
+    }
+
+    #[test]
+    fn native_pq_boundary_uses_both_signed_seeds_after_header_retirement() {
+        use iroha_data_model::{
+            block::decode_framed_signed_block,
+            sumeragi_finality::{
+                SumeragiFinalityProof, pq_beacon::fixture, test_fixtures::NativeFinalityFixture,
+            },
+        };
+
+        let carrier = |proof: &SumeragiFinalityProof| {
+            crate::block::reserve_block_for_tests()
+                .initialize(decode_framed_signed_block(&proof.block_wire).unwrap())
+        };
+        let mut chain = NativeFinalityFixture::start_pq_beacon("certified-pq-boundary");
+        let mut native = CertifiedPrefix::new(
+            &chain.chain_id().parse().unwrap(),
+            chain.network_id(),
+            carrier(chain.genesis_proof()),
+        )
+        .unwrap();
+        let round = chain.pq_beacon_round();
+        let proposal = norito::encode_canonical(&fixture::proposal(&round)).unwrap();
+        let mut reader = chain.verifier();
+        let block = chain.block_with_submitted_work(chain.next_header());
+        let freeze = chain.certify_beacon_freeze(block, &round.freeze_marker(&proposal).unwrap());
+        native.push(carrier(&freeze)).unwrap();
+        let frozen = round
+            .freeze(&reader.verify(&freeze).unwrap(), &proposal)
+            .unwrap();
+        let opening = fixture::opening(&round, *frozen.parent(), &[0, 2]);
+        let draw = frozen
+            .verify_opening(&norito::encode_canonical(&opening).unwrap())
+            .unwrap();
+        let pulse = chain.certify_pq_draw(&draw.control());
+        native.push(carrier(&pulse)).unwrap();
+        let original = native.prefix.tip.clone();
+        let mut missing = original.header().unwrap().clone();
+        missing.control_witness = iroha_sumeragi::types::ControlWitness::empty();
+        assert!(matches!(
+            validate_frame_result(
+                FrameRef::Receipt(&original.block().clone().into()),
+                original.height(),
+                Some(&missing),
+                original.certified_result(),
+                &mut EpochValidationScope::new(),
+            ),
+            Err(ExecutionAttemptError::Rejected(ChainReadError::Malformed {
+                height: 3,
+                ..
+            }))
+        ));
+
+        let parent = ParentProjection::from_original(&original);
+        let seeds = [draw.leader_seed(), draw.election_seed()];
+        assert_eq!(parent.beacon, ParentBeacon::Pq(seeds));
+        let certificate = original.block().commit_certificate().unwrap().clone();
+        let (projected, header) =
+            CheckedFrameProjection::from_original_certificate(original, certificate).unwrap();
+        drop(header);
+        assert_eq!(projected.borrowed(None).parent, parent);
+        let [boundary, successor] = chain.certify_pq_boundary(&draw, Some(4));
+        let current = read_frame(carrier(&boundary), 4, SumeragiRootScope::Global).unwrap();
+        let check = |beacon| {
+            verify_projected_boundary_source(
+                &CheckedFrameRef::from_original(&current),
+                &ParentProjection {
+                    beacon,
+                    ..projected.parent()
+                },
+                native.prefix.authority.projection(),
+            )
+        };
+        check(parent.beacon).unwrap();
+        assert!(check(ParentBeacon::None).is_err());
+        for role in [0, 1] {
+            let mut changed = seeds;
+            changed[role][0] ^= 1;
+            assert!(check(ParentBeacon::Pq(changed)).is_err());
+        }
+        native.push(carrier(&boundary)).unwrap();
+        native.push(carrier(&successor)).unwrap();
+        assert_eq!(native.prefix.tip.height(), 5);
     }
 
     #[test]
@@ -200,7 +314,7 @@ impl ParentProjection {
             core_hash: original.core_hash,
             result: original.result,
             root_scope: original.root_scope,
-            beacon: original.commitment().beacon,
+            beacon: ParentBeacon::from_checked(original.commitment(), original.header()),
         }
     }
 }
@@ -305,7 +419,7 @@ pub(super) struct CheckedFrameProjection {
     root_scope: SumeragiRootScope,
     active_result: bool,
     schedule: ScheduleOutcome,
-    beacon: Option<FinalizedGlobalThresholdBeaconPulseV1>,
+    beacon: ParentBeacon,
     certificate: CommitCertificate,
 }
 
@@ -330,14 +444,14 @@ impl CheckedFrameProjection {
             ));
         }
         let certificate = certificate.clone();
-        Self::from_original_certificate(original, certificate)
+        Self::from_original_certificate(original, certificate).map(|(frame, _)| frame)
     }
 
     /// Move a State-authenticated original into the same closed query projection.
     /// Its ordinary decoded certificate gains exact request-pool custody before
     /// the full body retires. Keep the original header, avoiding a second decode.
     pub(super) fn from_current_original(
-        mut original: CommittedBlock,
+        original: CommittedBlock,
         budget: &AllocationBudget,
     ) -> Result<(Self, Option<PrefixHeader>), ExecutionAttemptError<ChainReadError>> {
         use iroha_data_model::block::CertificateAdmissionError;
@@ -367,19 +481,19 @@ impl CheckedFrameProjection {
                     }
                 })
             })?;
-        let header = original.header.take();
-        Ok((
-            Self::from_original_certificate(original, certificate)?,
-            header,
-        ))
+        Self::from_original_certificate(original, certificate)
     }
 
     fn from_original_certificate(
         original: CommittedBlock,
         certificate: CommitCertificate,
-    ) -> Result<Self, ExecutionAttemptError<ChainReadError>> {
+    ) -> Result<(Self, Option<PrefixHeader>), ExecutionAttemptError<ChainReadError>> {
         let source_header = original.block.header();
         let iroha_hash = original.block_hash();
+        // Both readers must project the exact control before moving the header.
+        // The current-cut reader retains the original header, the interval reader
+        // reconstructs it from the same charged certificate.
+        let beacon = ParentBeacon::from_checked(original.commitment(), original.header());
         let CommittedBlock {
             height: _,
             block,
@@ -394,14 +508,14 @@ impl CheckedFrameProjection {
             height: _,
             execution,
             schedule,
-            beacon,
+            beacon: _,
             native_lanes,
         } = commitment;
         // The common successor/signature predicates need none of these full-body fields.
         // Their source-bound C1-C5 relations already ran before this private conversion.
         drop((block, execution, native_lanes));
         schedule_custody::check_outcome(&schedule)?;
-        Ok(Self {
+        let frame = Self {
             source_header,
             iroha_hash,
             header: header
@@ -414,19 +528,13 @@ impl CheckedFrameProjection {
             schedule,
             beacon,
             certificate,
-        })
+        };
+        Ok((frame, header))
     }
 
     pub(super) fn borrowed<'a>(&'a self, header: Option<&'a PrefixHeader>) -> CheckedFrameRef<'a> {
         CheckedFrameRef {
-            parent: ParentProjection {
-                height: self.source_header.height().get(),
-                iroha_hash: self.iroha_hash,
-                core_hash: self.core_hash,
-                result: self.result,
-                root_scope: self.root_scope,
-                beacon: self.beacon,
-            },
+            parent: self.parent(),
             previous_iroha_hash: self.source_header.prev_block_hash(),
             header,
             active_result: self.active_result,

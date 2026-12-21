@@ -2,14 +2,14 @@
 //! compared with a local construction. It is never decoded into a signing plan.
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::VerifiedStockReadV1;
+use super::{StockTrustProfileV1, VerifiedStockReadV1};
 use crate::{WalletInfo, WalletStore};
 use eyre::{Result, ensure, eyre};
 use iroha_crypto::{Algorithm, Hash, PublicKey};
 use iroha_data_model::{
     account::AccountId,
     asset::AssetDefinitionId,
-    game::{GameOutcomeV1, GameSessionRecordV1, game_winner_amounts_v1},
+    game::{GameOutcomeV1, ReplayGameSessionV1, game_winner_amounts_v1},
     isi::game::ClaimGamePayoutV1,
     transaction::{
         FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction, TransactionBuilder,
@@ -39,6 +39,8 @@ pub enum StockActionV1 {
 pub struct StockOrderV1 {
     /// The exact wallet and network selected locally.
     pub wallet: WalletInfo,
+    /// Explicit local choice. Never infer a testnet exception from a policy or peer.
+    pub trust_profile: StockTrustProfileV1,
     /// Expected Stock session.
     pub session_id: Hash,
     /// Revision authorized for this review.
@@ -61,7 +63,7 @@ pub struct StockReviewV1<'a> {
     /// Original account selection, action, amount, fee and lifetime.
     pub order: &'a StockOrderV1,
     /// Original entrants, stake, asset, custody, liability and complete history.
-    pub session: &'a GameSessionRecordV1,
+    pub session: &'a ReplayGameSessionV1,
     /// Height authenticated by both the Global decision and the witness quorum.
     pub height: u64,
     /// Exact terminal result for either operation.
@@ -72,8 +74,19 @@ pub struct StockReviewV1<'a> {
     pub payload_hash: Hash,
 }
 
+// Keep the signing window aligned with the desktop and the requester.
+// A witness authenticates a historical row, not its freshness for a new fee.
+fn require_fresh_tip(block_ms: u64, now_ms: u128) -> Result<()> {
+    let block_ms = u128::from(block_ms);
+    ensure!(
+        now_ms.saturating_sub(block_ms) <= 60_000 && block_ms.saturating_sub(now_ms) <= 5_000,
+        "stale or future Stock decision"
+    );
+    Ok(())
+}
+
 impl StockOrderV1 {
-    fn require_current(&self) -> Result<()> {
+    fn require_current(&self) -> Result<u128> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
         let end = self
             .creation_time_ms
@@ -84,7 +97,14 @@ impl StockOrderV1 {
                 && (u128::from(self.creation_time_ms)..u128::from(end)).contains(&now),
             "expired or invalid Stock lifetime"
         );
-        Ok(())
+        Ok(now)
+    }
+
+    fn require_fresh(&self, read: &VerifiedStockReadV1<'_>) -> Result<()> {
+        require_fresh_tip(
+            read.block.header().creation_time_ms,
+            self.require_current()?,
+        )
     }
 
     fn require_scope(&self, read: &VerifiedStockReadV1<'_>) -> Result<()> {
@@ -92,6 +112,30 @@ impl StockOrderV1 {
         read.block
             .verify_global_scope(network.network_id, &network.chain_id)
             .map_err(|_| eyre!("Stock decision belongs to another wallet network"))?;
+        // Check the local choice before consent and on both sides of signing.
+        // The verifier already pinned the exact Taira genesis, chain and handoff.
+        ensure!(
+            read.trust_profile == self.trust_profile,
+            "Stock trust profile differs from the wallet selection"
+        );
+        ensure!(
+            self.trust_profile != StockTrustProfileV1::TairaTestnet
+                || network.chain_discriminant == 369,
+            "Taira Stock policy requires the Taira network prefix"
+        );
+        if self.trust_profile == StockTrustProfileV1::TairaTestnet {
+            ensure!(
+                self.xor_asset
+                    == crate::operations::XOR_ASSET_DEFINITION.parse::<AssetDefinitionId>()?,
+                "Taira Stock policy requires canonical XOR"
+            );
+        }
+        // A receipt must follow the reviewed row. The final attested
+        // height remains readable for recovery, including after a restart.
+        ensure!(
+            read.block.height() < read.last_witness_height,
+            "Stock policy cannot verify a later execution receipt"
+        );
         let row = read.session;
         ensure!(
             row.session_id == self.session_id
@@ -100,7 +144,7 @@ impl StockOrderV1 {
                 && !self.max_fee.is_zero(),
             "Stock selection, revision or fee mismatch"
         );
-        self.require_current()
+        self.require_fresh(read)
     }
 
     fn require_refresh(
@@ -111,6 +155,7 @@ impl StockOrderV1 {
         self.require_scope(current)?;
         ensure!(
             previous.session == current.session
+                && previous.last_witness_height == current.last_witness_height
                 && (current.block.height() > previous.block.height()
                     || (current.block.height() == previous.block.height()
                         && current.block.core_hash() == previous.block.core_hash()
@@ -237,7 +282,7 @@ impl WalletStore {
             "Stock payload differs from local replay or terms"
         );
         let payload_hash = builder.payload_hash();
-        order.require_current()?;
+        order.require_fresh(&original)?;
         let consent = confirm(&StockReviewV1 {
             order,
             session: original.session,
@@ -263,7 +308,7 @@ impl WalletStore {
                     && config.key_pair.public_key().to_string() == order.wallet.public_key,
                 "Stock custody changed during approval"
             );
-            order.require_current()?;
+            order.require_fresh(&current)?;
             builder
                 .try_sign(config.key_pair.private_key())
                 .map_err(|_| eyre!("Stock signing failed"))?
@@ -271,12 +316,13 @@ impl WalletStore {
         signed
             .verify_signature()
             .map_err(|_| eyre!("invalid Stock signature"))?;
-        order.require_refresh(&current, &read()?)?;
+        let latest = read()?;
+        order.require_refresh(&current, &latest)?;
         ensure!(
             self.show(name)? == order.wallet,
             "Stock wallet changed during signing"
         );
-        order.require_current()?;
+        order.require_fresh(&latest)?;
         Ok(signed)
     }
 }

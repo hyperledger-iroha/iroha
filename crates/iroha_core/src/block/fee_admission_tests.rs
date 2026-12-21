@@ -817,7 +817,7 @@ fn prepared_execute_trigger_retains_nested_gas_on_success_and_rejection() {
             )));
         }
         let expected_nested_gas =
-            crate::gas::meter_instructions(&nested_instructions, &crate::gas::DEFAULT_ZK_GAS)
+            crate::gas::meter_instructions(&nested_instructions, &state.view().zk().gas)
                 .expect("gas quote must complete for this fixture");
         let trigger = Trigger::new(
             trigger_id.clone(),
@@ -843,21 +843,9 @@ fn prepared_execute_trigger_retains_nested_gas_on_success_and_rejection() {
         let execute_instruction = InstructionBox::from(ExecuteTrigger::new(trigger_id));
         let expected_base_gas = crate::gas::meter_instructions(
             core::slice::from_ref(&execute_instruction),
-            &crate::gas::DEFAULT_ZK_GAS,
+            &state.view().zk().gas,
         )
         .expect("gas quote must complete for this fixture");
-        // The authority's first signed input also records its account controller, a
-        // separate block gas component (`specs/account_id_commitment.md` section 7.1).
-        assert!(
-            state
-                .view()
-                .world()
-                .account_controller(&authority)
-                .is_none()
-        );
-        let expected_record_gas = crate::gas::account_controller_record_gas(
-            &iroha_data_model::account::AccountController::single(keypair.public_key().clone()),
-        );
         let (max_clock_drift, tx_limits) = {
             let state_view = state.world.view();
             let params = state_view.parameters();
@@ -891,6 +879,8 @@ fn prepared_execute_trigger_retains_nested_gas_on_success_and_rejection() {
         let (mut state_block, state_block_recorder) =
             crate::block::ValidBlock::start_component_execution(&block.clone().into(), state)
                 .expect("original writer-first component execution");
+        let (controller, record_gas) =
+            first_authority_record(&state_block.world, &authority, &keypair);
         let valid = block
             .validate_and_record_transactions(&mut state_block, state_block_recorder)
             .unpack(|_| {});
@@ -922,8 +912,13 @@ fn prepared_execute_trigger_retains_nested_gas_on_success_and_rejection() {
             state_block.gas_used_in_block,
             expected_base_gas
                 .saturating_add(expected_nested_gas)
-                .saturating_add(expected_record_gas),
+                .saturating_add(record_gas),
             "authored and nested trigger work must be block-accounted exactly once"
+        );
+        assert_eq!(
+            state_block.world.account_controller(&authority),
+            (!reject_nested_action).then_some(&controller),
+            "a rejected trigger cannot publish its first controller record"
         );
         let marker_value = state_block
             .world

@@ -417,16 +417,16 @@ fn every_original_native_reader_participates_in_the_final_identity_check() {
 #[test]
 fn exact_work_limit_charges_masked_rows_and_absent_undo_before_filtering() {
     let world = fixture();
-    assert_eq!(check(&world, 2451), Err(GroupedOwnershipError::WorkLimit));
-    assert_eq!(check(&world, 2452), Ok(()));
+    assert_eq!(check(&world, 3283), Err(GroupedOwnershipError::WorkLimit));
+    assert_eq!(check(&world, 3284), Ok(()));
     {
         let mut block = world.account_rekey_records.block();
         block.insert(alias("wallet"), record());
         block.remove(alias("absent"));
         block.commit();
     }
-    assert_eq!(check(&world, 2847), Err(GroupedOwnershipError::WorkLimit));
-    assert_eq!(check(&world, 2848), Ok(()));
+    assert_eq!(check(&world, 3679), Err(GroupedOwnershipError::WorkLimit));
+    assert_eq!(check(&world, 3680), Ok(()));
 }
 
 #[test]
@@ -459,7 +459,15 @@ fn history_searches_are_funded_before_inspection_even_on_invalid_records() {
         contains_account(
             record.previous_account_ids.iter(),
             &ALICE_ID,
-            &mut RekeyWork(69)
+            &mut RekeyWork(100)
+        ),
+        Err(GroupedOwnershipError::WorkLimit)
+    );
+    assert_eq!(
+        contains_account(
+            record.previous_account_ids.iter(),
+            &ALICE_ID,
+            &mut RekeyWork(101)
         ),
         Ok(true)
     );
@@ -467,7 +475,7 @@ fn history_searches_are_funded_before_inspection_even_on_invalid_records() {
         contains_account(
             record.previous_account_ids.iter(),
             &BOB_ID,
-            &mut RekeyWork(69)
+            &mut RekeyWork(101)
         ),
         Ok(false)
     );

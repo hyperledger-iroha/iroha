@@ -507,23 +507,19 @@ mod tests {
 
     #[test]
     fn extracts_cli_paths_and_removes_owned_sections() {
+        let queue = std::path::absolute("/var/lib/iroha/connect").unwrap();
+        let witness = std::path::absolute("/run/iroha/witness.json").unwrap();
+        let source = std::path::absolute("/etc/iroha/client.toml").unwrap();
         let mut table = toml::toml! {
             chain = "test"
             [connect]
-            queue_root = "/var/lib/iroha/connect"
+            queue_root = (queue.to_str().unwrap())
             [soracloud]
-            http_witness_file = "/run/iroha/witness.json"
+            http_witness_file = (witness.to_str().unwrap())
         };
-        let config = FilesystemConfig::take_from(&mut table, Path::new("/etc/iroha/client.toml"))
-            .expect("valid CLI paths");
-        assert_eq!(
-            config.connect_queue_root,
-            PathBuf::from("/var/lib/iroha/connect")
-        );
-        assert_eq!(
-            config.soracloud_http_witness_file,
-            Some(PathBuf::from("/run/iroha/witness.json"))
-        );
+        let config = FilesystemConfig::take_from(&mut table, &source).expect("valid CLI paths");
+        assert_eq!(config.connect_queue_root, queue);
+        assert_eq!(config.soracloud_http_witness_file, Some(witness));
         assert!(!table.contains_key("connect"));
         assert!(!table.contains_key("soracloud"));
         assert!(table.contains_key("chain"));
@@ -575,16 +571,13 @@ mod tests {
             [soracloud]
             http_witness_file = "auth/witness.norito"
         };
-        let config =
-            FilesystemConfig::take_from(&mut table, Path::new("/etc/iroha/profiles/operator.toml"))
-                .expect("relative CLI paths");
-        assert_eq!(
-            config.connect_queue_root,
-            PathBuf::from("/etc/iroha/profiles/state/connect")
-        );
+        let profiles = std::path::absolute("/etc/iroha/profiles").unwrap();
+        let config = FilesystemConfig::take_from(&mut table, &profiles.join("operator.toml"))
+            .expect("relative CLI paths");
+        assert_eq!(config.connect_queue_root, profiles.join("state/connect"));
         assert_eq!(
             config.soracloud_http_witness_file,
-            Some(PathBuf::from("/etc/iroha/profiles/auth/witness.norito"))
+            Some(profiles.join("auth/witness.norito"))
         );
     }
 }

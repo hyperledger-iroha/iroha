@@ -76,6 +76,12 @@ fn examples() -> Vec<(&'static str, Value)> {
         .expect("commitments")[0]
         .clone();
     let proof = game("ExecutionProofEnvelopeV1");
+    let commit = object([
+        ("session_id", session.clone()),
+        ("checkpoint", checkpoint),
+        ("frontier", frontier),
+    ]);
+    let stock_commit = crate::tests::stock_checkpoint_fixture(&commit);
     vec![
         ("OpenGameSessionV1", game("OpenGameSessionV1")),
         ("JoinGameSessionV1", game("JoinGameSessionV1")),
@@ -83,14 +89,8 @@ fn examples() -> Vec<(&'static str, Value)> {
             "StartGameSessionV1",
             object([("session_id", session.clone())]),
         ),
-        (
-            "CommitGameCheckpointV1",
-            object([
-                ("session_id", session.clone()),
-                ("checkpoint", checkpoint),
-                ("frontier", frontier),
-            ]),
-        ),
+        ("CommitGameCheckpointV1", commit),
+        ("CommitStockCheckpointV1", stock_commit),
         (
             "ChallengeGameSessionV1",
             object([
@@ -190,9 +190,9 @@ fn rejects_envelope(input: &Value) {
 }
 
 #[test]
-fn all_fourteen_game_instructions_roundtrip_native_frames_and_archives() {
+fn all_fifteen_game_instructions_roundtrip_native_frames_and_archives() {
     let examples = examples();
-    assert_eq!(examples.len(), 14);
+    assert_eq!(examples.len(), 15);
     for (name, payload) in examples {
         assert_roundtrip(&object([(name, payload)]));
     }
@@ -392,6 +392,9 @@ fn typed_game_value(name: &str, value: Value) -> InstructionBox {
         "CommitGameCheckpointV1" => json::from_value::<CommitGameCheckpointV1>(value)
             .unwrap()
             .into(),
+        "CommitStockCheckpointV1" => json::from_value::<CommitStockCheckpointV1>(value)
+            .unwrap()
+            .into(),
         "ChallengeGameSessionV1" => json::from_value::<ChallengeGameSessionV1>(value)
             .unwrap()
             .into(),
@@ -535,25 +538,39 @@ fn stock_instruction_wire_admits_only_consistent_ml_dsa_65_geometry() {
         .into_iter()
         .find(|(name, _)| *name == "CommitGameCheckpointV1")
         .unwrap();
-    let mut certificate: CommitGameCheckpointV1 = json::from_value(value).unwrap();
+    rejects("CommitStockCheckpointV1", value.clone());
+    let mut ordinary: CommitGameCheckpointV1 = json::from_value(value).unwrap();
+    let mut certificate = CommitStockCheckpointV1::new(
+        ordinary.session_id,
+        ordinary.checkpoint.clone().into(),
+        ordinary.frontier.take(),
+    );
     certificate.checkpoint.replay = vec![1, 2, 3];
-    assert!(checkpoint(&certificate).is_err());
+    rejects(
+        "CommitGameCheckpointV1",
+        json::to_value(&certificate).unwrap(),
+    );
+    assert!(stock_checkpoint(&certificate).is_err());
     certificate.checkpoint.signatures[0].signature = detached.clone();
-    assert!(checkpoint(&certificate).is_err());
+    assert!(stock_checkpoint(&certificate).is_err());
     for slot in &mut certificate.checkpoint.signatures {
         slot.signature = detached.clone();
     }
-    assert!(checkpoint(&certificate).is_err());
+    assert!(stock_checkpoint(&certificate).is_err());
     certificate.frontier = None;
+    ordinary.checkpoint.signatures = certificate.checkpoint.signatures.clone();
+    assert!(checkpoint(&ordinary).is_err());
     assert_roundtrip(&object([(
-        "CommitGameCheckpointV1",
+        "CommitStockCheckpointV1",
         json::to_value(&certificate).unwrap(),
     )]));
+    certificate.checkpoint.replay.clear();
+    assert!(stock_checkpoint(&certificate).is_err());
     certificate
         .checkpoint
         .replay
         .resize(GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1 + 1, 0);
-    assert!(checkpoint(&certificate).is_err());
+    assert!(stock_checkpoint(&certificate).is_err());
     for len in [
         ML_DSA_65_SIGNATURE_BYTES - 1,
         ML_DSA_65_SIGNATURE_BYTES + 1,

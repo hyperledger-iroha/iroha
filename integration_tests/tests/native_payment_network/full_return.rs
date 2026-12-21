@@ -185,9 +185,7 @@ fn run_return(amount: u32, label: &'static str) -> Result<()> {
         let original_gateway =
             network.validators()[0].client_for(&payer, key(0x76).private_key().clone());
         ensure!(
-            rt.block_on(original_gateway.client().status().get())?
-                .blocks
-                == 1,
+            status_poll::read_client(&rt, &original_gateway)?.blocks == 1,
             "the original must follow signed genesis without preparatory traffic"
         );
         let request = NativePaymentRequest::new(
@@ -471,7 +469,7 @@ fn run_return(amount: u32, label: &'static str) -> Result<()> {
         check_balances(&network, &payer, &recipient, amount)?;
         for peer in network.validators() {
             ensure!(
-                rt.block_on(peer.client().client().status().get())?.blocks == 3,
+                status_poll::read_client(&rt, &peer.client())?.blocks == 3,
                 "return recovery must require neither successor traffic nor another paid effect"
             );
         }

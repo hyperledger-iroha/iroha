@@ -143,6 +143,11 @@ admits and cleans any enabled prior runtime before replacing its state. Old inve
 not gain a compatibility path: prepare the current first-release inventory and
 use a fresh attempt for the current execution plan.
 
+During validator materialization the CLI verifies the generated HTTP operator
+against Kagami's ML-DSA sidecar and its exact public binding in the generated
+config. The explicit deployment operator replaces only that binding. Faucet
+and onboarding identities remain unchanged.
+
 The inventory also requires a canonical Ed25519 `operator_public_key`, and the
 retained native input list requires `--validator-operator-key PATH` before
 `--validator-unit`. This path identifies the same dedicated owner-private

@@ -94,10 +94,14 @@ fn active_global_beacon_session_projection_rejects_noncanonical_storage() {
 }
 
 fn complete_dkg_fixture(seats: u16) -> AdaptiveBeaconFixture {
+    complete_dkg_fixture_with_keys(super::fixtures::adaptive_fixture_signing_keys(seats))
+}
+
+fn complete_dkg_fixture_with_keys(keys: Vec<KeyPair>) -> AdaptiveBeaconFixture {
     let mut session = adaptive_dkg_session_fixture();
+    let seats = u16::try_from(keys.len()).unwrap();
     session.committee_size = seats;
     session.threshold = (seats - 1) / 3 + 1;
-    let keys = super::fixtures::adaptive_fixture_signing_keys(seats);
     session.roster_hash = global_threshold_beacon_roster_hash_v1(
         &keys
             .iter()
@@ -233,6 +237,106 @@ fn adaptive_dkg_rejects_out_of_phase_and_replayed_attempt_edges() {
             GlobalThresholdBeaconError::InvalidDkgEncryptedShare
         ))
     ));
+}
+
+#[test]
+fn dkg_mldsa_identity_signatures_bind_every_row_and_survive_restart() {
+    let fixture = complete_dkg_fixture_with_keys(
+        super::fixtures::adaptive_fixture_signing_keys_for(4, Algorithm::MlDsa),
+    );
+    let transcript = &fixture.session.record().adaptive_dkg;
+    let state = replay_dkg_until_finalizable(transcript, 16);
+    let snapshot = state.public_snapshot().unwrap();
+    let encoded = norito::to_bytes(&snapshot).unwrap();
+    let binary: GlobalThresholdBeaconDkgSnapshotV1 = norito::decode_from_bytes(&encoded).unwrap();
+    binary.validate().unwrap();
+    let crypto = AdaptiveGlobalThresholdBeaconDkgCryptoV1;
+    let mut restored =
+        GlobalThresholdBeaconDkgStateV1::from_snapshot(&binary, &crypto, state.allocation_budget())
+            .unwrap();
+    assert_eq!(
+        restored
+            .finalize(transcript.finalized_at_height, &crypto)
+            .unwrap()
+            .adaptive_dkg,
+        *transcript
+    );
+
+    for kind in 0..4 {
+        let mut changed = binary.clone();
+        let row = match kind {
+            0 => &mut changed.recipient_keys[0].signature,
+            1 => &mut changed.dealer_commitments[0].signature,
+            2 => &mut changed.encrypted_shares[0].signature,
+            _ => &mut changed.share_acceptances[0].signature,
+        };
+        assert_eq!(
+            row.payload().len(),
+            Algorithm::MlDsa.signature_payload_len()
+        );
+        let mut bytes = row.payload().to_vec();
+        bytes[0] ^= 1;
+        *row = iroha_crypto::Signature::from_bytes(&bytes);
+        assert!(
+            changed.validate().is_err(),
+            "modified identity signature {kind}"
+        );
+        let mut wrong_width = binary.clone();
+        let row = match kind {
+            0 => &mut wrong_width.recipient_keys[0].signature,
+            1 => &mut wrong_width.dealer_commitments[0].signature,
+            2 => &mut wrong_width.encrypted_shares[0].signature,
+            _ => &mut wrong_width.share_acceptances[0].signature,
+        };
+        *row = iroha_crypto::Signature::from_bytes(&[0; 96]);
+        assert!(
+            validation::DkgSnapshotRef::from(&wrong_width)
+                .validate_bounds()
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn dkg_refuses_mixed_identity_suites_before_the_roster_is_complete() {
+    let fixture = complete_dkg_fixture(4);
+    let transcript = &fixture.session.record().adaptive_dkg;
+    let session = transcript.session;
+    let mut state = GlobalThresholdBeaconDkgStateV1::new(
+        session,
+        &AdaptiveGlobalThresholdBeaconDkgCryptoV1,
+        &super::fixtures::fixture_budget(),
+    )
+    .unwrap();
+    state
+        .record_recipient_key(session.start_height, &transcript.recipient_keys[0])
+        .unwrap();
+    let pq = KeyPair::try_from_seed(vec![8; 32], Algorithm::MlDsa).unwrap();
+    let mut foreign = transcript.recipient_keys[1].clone();
+    foreign.validator = PeerId::new(pq.public_key().clone());
+    foreign.signature = iroha_crypto::Signature::try_new(
+        pq.private_key(),
+        &global_threshold_beacon_dkg_recipient_key_preimage_v1(&session, &foreign),
+    )
+    .unwrap();
+    verify_global_threshold_beacon_dkg_recipient_key_v1(&session, &foreign).unwrap();
+    let before = state.allocation_budget().reserved_bytes();
+    assert!(
+        matches!(
+            state.record_recipient_key(session.start_height, &foreign),
+            Err(GlobalThresholdBeaconSessionError::Invalid(
+                GlobalThresholdBeaconError::InvalidDkgRecipientKey
+            ))
+        ),
+        "partial DKG must reject a foreign identity suite"
+    );
+    assert_eq!(state.allocation_budget().reserved_bytes(), before);
+    let mut mixed = state.public_snapshot().unwrap().record().clone();
+    mixed.recipient_keys.push(foreign);
+    assert!(mixed.validate().is_err());
+    state
+        .record_recipient_key(session.start_height, &transcript.recipient_keys[1])
+        .unwrap();
 }
 
 #[test]

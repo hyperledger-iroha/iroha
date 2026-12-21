@@ -21,6 +21,19 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use url::Url;
+pub(super) fn write_private_signing_fixture(path: &std::path::Path, bytes: &[u8]) {
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        let mut file =
+            iroha_fs::RetainedFile::create_new_private(path).expect("owner-private test key");
+        file.file_mut().write_all(bytes).expect("write test key");
+        file.seal().expect("seal test key");
+    }
+    #[cfg(not(windows))]
+    crate::commands::sorafs::toolkit::bootstrap::write_new(path, bytes)
+        .expect("private test key file");
+}
 fn fixture_key_pair(seed: u8) -> KeyPair {
     KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
         .expect("fixture seed must derive a valid keypair")
@@ -1725,6 +1738,74 @@ fn taira_inrou_workspace_cli_requires_explicit_assets_and_output() {
     .expect_err("Taira Inrou workspace must require an explicit initrd");
     assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
 }
+#[cfg(unix)]
+#[test]
+fn taira_inrou_workspace_runs_offline_in_empty_cwd() {
+    const CHILD: &str = "IROHA_TEST_INROU_WORKSPACE_ROOT";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        assert!(fs::read_dir(".").unwrap().next().is_none());
+        let args: [std::ffi::OsString; 12] = [
+            "iroha".into(),
+            "taira".into(),
+            "inrou-workspace".into(),
+            "--kernel".into(),
+            root.join("kernel").into_os_string(),
+            "--rootfs".into(),
+            root.join("rootfs").into_os_string(),
+            "--initrd".into(),
+            root.join("initrd").into_os_string(),
+            "--output-dir".into(),
+            root.join("workspace").into_os_string(),
+            "--json".into(),
+        ];
+        for option in ["--config", "--operator-private-key-file", "--metadata"] {
+            let mut invalid = args.to_vec();
+            invalid.splice(1..1, [option.into(), "must-not-read".into()]);
+            let error = run(&invalid).expect_err("reject unrelated runtime inputs");
+            assert!(matches!(error.current_context(), MainError::CliArgs(_)));
+        }
+        assert!(!root.join("workspace").exists());
+        assert_eq!(
+            run(&args).expect("create offline workspace without client.toml"),
+            std::process::ExitCode::SUCCESS
+        );
+        return;
+    }
+
+    // Isolate the working directory and environment from concurrent CLI tests.
+    let temporary = tempfile::tempdir().expect("workspace fixture");
+    let root = temporary.path().canonicalize().unwrap();
+    let empty = root.join("empty");
+    fs::create_dir(&empty).unwrap();
+    for asset in ["kernel", "rootfs", "initrd"] {
+        fs::write(root.join(asset), format!("x86_64-{asset}")).unwrap();
+    }
+    let test = concat!(
+        module_path!(),
+        "::taira_inrou_workspace_runs_offline_in_empty_cwd"
+    );
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
+        .current_dir(&empty)
+        .env_clear()
+        .env(CHILD, &root)
+        .output()
+        .expect("run isolated workspace command");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("\"taira_inrou_workspace\""),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(fs::read_dir(empty).unwrap().next().is_none());
+    let output = root.join("workspace");
+    assert!(output.join("bundle.tgz").is_file());
+    assert_eq!(
+        fs::read(output.join("inrou/x86_64/vmlinux")).unwrap(),
+        b"x86_64-kernel"
+    );
+}
 #[test]
 fn taira_inrou_stage_cli_requires_mode_and_parses_explicit_upgrade() {
     let args = Args::try_parse_from([
@@ -2919,10 +3000,11 @@ fn cli_loader_owns_filesystem_sections_before_sdk_validation() {
         include_str!("../../../defaults/client.toml")
     );
     fs::write(file.path(), source).expect("write composite CLI configuration");
-    let (config, filesystem) = load_cli_client_config(LoadPath::Explicit(file.path().into()))
+    let path = file.into_temp_path();
+    let (config, filesystem) = load_cli_client_config(LoadPath::Explicit(path.to_path_buf()))
         .expect("CLI-owned sections are removed before SDK validation");
     assert_eq!(config.torii_api_url.as_str(), "http://127.0.0.1:8080/");
-    let source_dir = file.path().parent().expect("configuration directory");
+    let source_dir = path.parent().expect("configuration directory");
     assert_eq!(
         filesystem.connect_queue_root,
         source_dir.join("queue-state")
@@ -3481,4 +3563,17 @@ fn version_is_supplied_by_the_executable() {
         .expect_err("version display exits through clap");
     assert_eq!(error.kind(), ErrorKind::DisplayVersion);
     assert_eq!(error.render().to_string(), "iroha executable-version\n");
+}
+
+#[test]
+fn zeroed_stream_buffer_preserves_fixed_chunk_geometry() {
+    let buffer = zeroed_stream_buffer().expect("bounded stream buffer");
+    assert_eq!(buffer.len(), 64 * 1024);
+    assert!(buffer.iter().all(|byte| *byte == 0));
+}
+
+#[test]
+fn zeroed_stream_buffer_retains_typed_capacity_refusal() {
+    let error = try_zeroed_buffer(usize::MAX).expect_err("unrepresentable byte capacity");
+    assert!(error.is::<std::collections::TryReserveError>());
 }

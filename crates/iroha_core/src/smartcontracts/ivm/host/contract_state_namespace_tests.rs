@@ -754,6 +754,20 @@ fn a_contract_spelling_an_activation_receipt_never_reaches_it() {
 }
 
 #[test]
+fn parliament_citizen_restrictions_reject_artifacts_and_generic_writes() {
+    for suffix in ["", "/slashed_until_ms/00", "/suspended_until_ms/00"] {
+        let path: StatePath = format!("sc/native/parliament_citizen_v1{suffix}")
+            .parse()
+            .unwrap();
+        assert!(validate_reserve_durable_state_path(&path).is_err());
+        assert!(CoreHost::ensure_contract_state_write_allowed(&path).is_err());
+        assert!(CoreHost::ensure_contract_state_read_allowed(&path).is_err());
+    }
+    let other: StatePath = "sc/native/parliament_citizen_v1x/key".parse().unwrap();
+    assert!(validate_reserve_durable_state_path(&other).is_ok());
+}
+
+#[test]
 fn native_payment_return_allowance_rejects_durable_artifacts_and_generic_calls() {
     for text in [
         "sc/native/payment_return_v1",

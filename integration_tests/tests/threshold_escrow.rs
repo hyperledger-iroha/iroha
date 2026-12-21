@@ -380,6 +380,12 @@ fn signed_contract_state_request(
             iroha::client::canonical_request_account_header_value(context.account())?,
         )
         .header(
+            "x-iroha-public-key",
+            iroha::client::canonical_request_public_key_header_value(
+                context.key_pair().public_key(),
+            )?,
+        )
+        .header(
             "x-iroha-signature",
             iroha::client::canonical_request_signature_header_value(&signature)?,
         )
@@ -576,10 +582,9 @@ fn threshold_state_paths() -> [&'static str; 9] {
         "is_refunded",
     ]
 }
-#[tokio::test]
-async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
+fn threshold_escrow_network() -> NetworkBuilder {
     let register_permission: Permission = CanManageSmartContractCode.into();
-    let builder = NetworkBuilder::new()
+    NetworkBuilder::new()
         .with_min_peers(4)
         .with_block_cadence(Duration::from_secs(4))
         .with_genesis_instruction(Grant::account_permission(
@@ -589,9 +594,12 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         .with_genesis_instruction(Grant::account_permission(
             super::contracts::contract_alias_management_permission("threshold_escrow"),
             ALICE_ID.clone(),
-        ));
+        ))
+}
+#[tokio::test]
+async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
     let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
+        threshold_escrow_network(),
         stringify!(threshold_escrow_releases_when_fully_funded),
     )
     .await?
@@ -599,6 +607,10 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
+    // Keep the transaction and state checks out of the frame that validates genesis.
+    Box::pin(check_releases_when_fully_funded(&network)).await
+}
+async fn check_releases_when_fully_funded(network: &sandbox::SerializedNetwork) -> Result<()> {
     let client = network.client();
     let http = integration_tests::http::client();
     let asset_definition_id = sample_asset_definition_id();
@@ -871,20 +883,8 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
 }
 #[tokio::test]
 async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
-    let register_permission: Permission = CanManageSmartContractCode.into();
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_block_cadence(Duration::from_secs(4))
-        .with_genesis_instruction(Grant::account_permission(
-            register_permission,
-            ALICE_ID.clone(),
-        ))
-        .with_genesis_instruction(Grant::account_permission(
-            super::contracts::contract_alias_management_permission("threshold_escrow"),
-            ALICE_ID.clone(),
-        ));
     let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
+        threshold_escrow_network(),
         stringify!(threshold_escrow_refunds_when_unresolved),
     )
     .await?
@@ -892,6 +892,10 @@ async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
+    // Keep the transaction and state checks out of the frame that validates genesis.
+    Box::pin(check_refunds_when_unresolved(&network)).await
+}
+async fn check_refunds_when_unresolved(network: &sandbox::SerializedNetwork) -> Result<()> {
     let client = network.client();
     let http = integration_tests::http::client();
     let asset_definition_id = sample_asset_definition_id();

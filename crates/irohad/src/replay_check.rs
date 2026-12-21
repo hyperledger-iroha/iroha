@@ -4,13 +4,17 @@
 //!
 //! The store is opened as `--check-storage` opens it (emergency-Fast Kura: the store-root lock,
 //! the durable commit marker and read-only journals) and is never written. Signed genesis is
-//! authenticated against the configured trust anchor first. The whole store is then copied, file
+//! authenticated against the configured trust anchor first. Taira uses its separately staged
+//! original genesis and archived prefix and permits only a current snapshot with a certified
+//! successor. The whole store is then copied, file
 //! by file, into a temporary directory, and the lock on the original is released. On the copy the
 //! State is built as a Strict startup builds it: restored from the newest authenticated snapshot
 //! (the snapshot directory is only read), or empty to re-execute signed genesis, and never below
 //! the configured upgrade checkpoint. Every later block is re-executed and its execution result
 //! compared with the stored certificate ([`iroha_core::sumeragi::node::replay_check`]). The
 //! tiered-state backend stays detached and runtime-provider credentials are never opened.
+//! For signed NPoS PqV1 epochs the PQ launcher also reads bounded public ceremony
+//! frames from its stopped validator's home. It never opens beacon custody or publishes.
 //! Ordinary configuration parsing still reads its configured node key files; replay uses only
 //! their public identities. Progress goes to standard error; standard output ends with the
 //! one-line JSON report. A matched nonempty replay also observes the unchanged native SoraFS
@@ -28,6 +32,9 @@ use iroha_core::{
 use norito::derive::{JsonDeserialize, JsonSerialize};
 use std::num::NonZeroUsize;
 
+pub(crate) mod stock_row;
+mod taira_compatibility;
+pub use taira_compatibility::TairaReplayCompatibilityV1;
 mod suffix_inventory;
 pub use suffix_inventory::KagemushaSuffixRowInventoryV1;
 mod sorafs_authority_inspect;
@@ -159,6 +166,10 @@ pub struct ReplayCheckReportV1 {
     /// Optional native inventory observation from the same final State, only after a matched
     /// nonempty replay. This grants no qualification, governance approval or activation authority.
     pub sorafs_authority_inventory: Option<ReplaySorafsAuthorityInventoryV1>,
+    /// Offline prepared identity and restored policy, only on a successful
+    /// Taira CLI replay. Absence is never an affirmative compatibility result.
+    #[norito(default, skip_serializing_if = "Option::is_none")]
+    pub taira_replay_compatibility: Option<TairaReplayCompatibilityV1>,
 }
 
 impl ReplayCheckReportV1 {
@@ -188,6 +199,7 @@ impl ReplayCheckReportV1 {
             missing_height,
             kagemusha_suffix_rows: None,
             sorafs_authority_inventory: None,
+            taira_replay_compatibility: None,
         }
     }
 
@@ -230,6 +242,7 @@ impl ReplayCheckReportV1 {
             missing_height,
             kagemusha_suffix_rows: None,
             sorafs_authority_inventory: None,
+            taira_replay_compatibility: None,
         }
     }
 
@@ -343,6 +356,76 @@ fn check_replay_with_owner(
     config: &Config,
     on_matched: impl FnOnce(MatchedReplay<'_>, &Arc<State>) -> ReportResult<(), MainError>,
 ) -> ReportResult<ReplayCheckReportV1, MainError> {
+    check_replay_observed(config, false, |_, _| {}, on_matched)
+}
+
+// Do not initialize the live publisher. Its commissioning path creates
+// directories and opens local custody, neither of which belongs in a check.
+fn attach_public_beacon_frames(state: &State) -> std::io::Result<()> {
+    let root = iroha_fs::OwnerDirectory::open(std::env::current_dir()?)?
+        .open_private_child("pq-finality")?;
+    state.attach_pq_beacon_replay(
+        root.open_child("beacon-inbox")?,
+        root.open_child("beacon-committed")?,
+    )
+}
+
+/// Resolve only the commissioned predecessor archive accepted by strict
+/// startup. A Taira lookup failure must never fall back to current genesis.
+pub(super) fn commissioned_history(
+    config: &Config,
+) -> ReportResult<Option<iroha_core::kura::TairaArchiveV1>, MainError> {
+    let network = NetworkId::from_genesis_hash(config.genesis.expected_hash);
+    if network.as_bytes() != &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1 {
+        return Ok(None);
+    }
+    if config.genesis.file.is_some()
+        || config.kura.init_mode != InitMode::Strict
+        || !snapshot_mode_allows_restore(config.snapshot.mode)
+    {
+        return Err(failure(
+            "Taira requires strict snapshot restore without a replacement genesis",
+        ));
+    }
+    let checkpoint = config
+        .snapshot
+        .upgrade_checkpoint
+        .checkpoint()
+        .map_err(failure)?
+        .ok_or_else(|| failure("Taira requires its original foundation checkpoint"))?;
+    let trust = ResolvedGenesisTrustAnchor::resolve(
+        &config.genesis.public_key,
+        config.genesis.expected_hash,
+        None,
+    )
+    .change_context(MainError::CheckReplay)?;
+    startup_preparation::authenticate_taira_startup(
+        config,
+        &trust,
+        UpgradeCheckpointV1::from_config(&checkpoint),
+    )
+    .map(Some)
+    .change_context(MainError::CheckReplay)
+}
+
+// A point-in-time observer may detach bounded evidence on the temporary
+// State. No evidence is released until the entire ordinary replay succeeds.
+fn check_replay_observed(
+    config: &Config,
+    pq_launcher: bool,
+    observe: impl FnMut(&State, u64),
+    on_matched: impl FnOnce(MatchedReplay<'_>, &Arc<State>) -> ReportResult<(), MainError>,
+) -> ReportResult<ReplayCheckReportV1, MainError> {
+    check_replay_diagnostic(config, pq_launcher, None, observe, on_matched)
+}
+
+fn check_replay_diagnostic(
+    config: &Config,
+    pq_launcher: bool,
+    diagnostic: Option<iroha_core::release_identity::CompiledBuildMetadata>,
+    mut observe: impl FnMut(&State, u64),
+    on_matched: impl FnOnce(MatchedReplay<'_>, &Arc<State>) -> ReportResult<(), MainError>,
+) -> ReportResult<ReplayCheckReportV1, MainError> {
     let store_root = config.kura.store_dir.resolve_relative_path();
     match std::fs::symlink_metadata(&store_root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -366,23 +449,36 @@ fn check_replay_with_owner(
     }
     // One pool for the copy, the snapshot restore and the replay State, as at startup.
     let budget = AllocationBudget::new(config.pipeline.ivm_execution_max_bytes);
-    let Some(stored_genesis) = source
-        .get_block(NonZeroUsize::MIN, &budget)
-        .map_err(|error| failure(format!("cannot read signed genesis: {error}")))?
-    else {
-        return Ok(ReplayCheckReportV1::unstarted(tip_height, Some(1)));
-    };
-    let genesis: &SignedBlock = stored_genesis.as_ref();
-    ResolvedGenesisTrustAnchor::resolve(
-        &config.genesis.public_key,
-        config.genesis.expected_hash,
-        None,
-    )
-    .and_then(|anchor| anchor.verify(genesis))
-    .change_context(MainError::CheckReplay)?;
-    require_authenticated_genesis_crypto_implementations(genesis, &config.genesis.public_key)
+    let history = commissioned_history(config)?;
+    let (stored_genesis, consensus_mode, context) = if let Some(archive) = &history {
+        let metadata = archive
+            .origin()
+            .handshake()
+            .map_err(|error| failure(error.to_string()))?;
+        (
+            None,
+            iroha_data_model::block::consensus::ConsensusMode::Npos,
+            metadata.sumeragi_context,
+        )
+    } else {
+        let Some(genesis) = source
+            .get_block(NonZeroUsize::MIN, &budget)
+            .map_err(|error| failure(format!("cannot read signed genesis: {error}")))?
+        else {
+            return Ok(ReplayCheckReportV1::unstarted(tip_height, Some(1)));
+        };
+        ResolvedGenesisTrustAnchor::resolve(
+            &config.genesis.public_key,
+            config.genesis.expected_hash,
+            None,
+        )
+        .and_then(|anchor| anchor.verify(&genesis))
         .change_context(MainError::CheckReplay)?;
-    let (consensus_mode, context) = signed_genesis_context_metadata(genesis).map_err(failure)?;
+        require_authenticated_genesis_crypto_implementations(&genesis, &config.genesis.public_key)
+            .change_context(MainError::CheckReplay)?;
+        let (mode, context) = signed_genesis_context_metadata(&genesis).map_err(failure)?;
+        (Some(genesis), mode, context)
+    };
     startup_root_topology::validate(&config.nexus, consensus_mode, context.root_scope)
         .map_err(failure)?;
     let network_id = NetworkId::from_genesis_hash(config.genesis.expected_hash);
@@ -395,11 +491,12 @@ fn check_replay_with_owner(
     );
     let started = Instant::now();
     let mut reported = 0;
-    let copy = replay_check::copy_store(
+    let copy = replay_check::copy_store_with_history(
         &source,
         &config.kura,
         &config.nexus.lane_config,
         &config.nexus.configured_lane_catalog,
+        history,
         &mut |bytes| {
             if bytes >= reported + COPY_PROGRESS_BYTES {
                 reported = bytes;
@@ -412,7 +509,7 @@ fn check_replay_with_owner(
         },
     )
     .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
-    // Everything below reads only the copy: release the original store's lock.
+    // Further Kura reads use the copy. Release the original store's lock.
     drop(source);
     eprintln!(
         "check-replay: copied the store into {} ({} s)",
@@ -422,14 +519,20 @@ fn check_replay_with_owner(
     let copied = copy
         .exact_durable_blocks_count()
         .map_err(|error| failure(format!("cannot read the copy's durable height: {error}")))?;
-    let checkpoint = config
+    if stored_genesis.is_none() {
+        if copy.taira_origin().is_none() || copied != tip {
+            return Err(failure(
+                "Taira copy lost its original authority or durable tip",
+            ));
+        }
+    } else if let Some(checkpoint) = config
         .snapshot
         .upgrade_checkpoint
         .checkpoint()
         .map_err(failure)?
-        .map(|checkpoint| UpgradeCheckpointV1::from_config(&checkpoint));
-    if let Some(checkpoint) = &checkpoint {
-        copy.set_upgrade_checkpoint(checkpoint).map_err(failure)?;
+    {
+        copy.set_upgrade_checkpoint(&UpgradeCheckpointV1::from_config(&checkpoint))
+            .map_err(failure)?;
     }
     let (mut state, from_snapshot) = match restore_snapshot(
         config,
@@ -458,19 +561,44 @@ fn check_replay_with_owner(
                 );
             }
             (
-                empty_state(config, &copy, &budget, genesis, network_id)?,
+                empty_state(
+                    config,
+                    &copy,
+                    &budget,
+                    stored_genesis
+                        .as_deref()
+                        .ok_or_else(|| failure("Taira replay requires a current snapshot"))?,
+                    network_id,
+                )?,
                 false,
             )
         }
     };
     configure_state(&mut state, config, from_snapshot, &lane_manifests)?;
     let state: Arc<State> = Arc::from(state);
+    if pq_launcher
+        && consensus_mode == iroha_data_model::block::consensus::ConsensusMode::Npos
+        && context.root_scope == iroha_data_model::block::consensus::SumeragiRootScope::Global
+        && network_id.as_bytes() != &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1
+    {
+        let genesis = stored_genesis
+            .as_deref()
+            .ok_or_else(|| failure("missing signed genesis"))?;
+        let (epoch, _) = iroha_data_model::sumeragi_finality::authenticated_genesis(genesis)
+            .map_err(|error| failure(error.to_string()))?
+            .into_parts();
+        if epoch.authorization.beacon
+            == iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1
+        {
+            attach_public_beacon_frames(&state).change_context(MainError::CheckReplay)?;
+        }
+    }
     match state.committed_height() {
         0 => eprintln!("check-replay: re-executing signed genesis"),
         height => eprintln!("check-replay: starting from the snapshot at height {height}"),
     }
     let started = Instant::now();
-    let core_report = replay_check::check_replay(
+    let (core_report, prepared) = replay_check::check_replay_with_identity(
         ReplayCheckInputs {
             state: Arc::clone(&state),
             source_lanes: copy.store_root().join("lanes"),
@@ -478,6 +606,7 @@ fn check_replay_with_owner(
             consensus_mode,
         },
         &mut |height, stored| {
+            observe(&state, height);
             if height.is_multiple_of(PROGRESS_INTERVAL) || height == stored {
                 eprintln!(
                     "check-replay: replayed {height}/{stored} blocks ({} s)",
@@ -497,12 +626,22 @@ fn check_replay_with_owner(
     }
     if report.is_ok() && report.replayed_to == tip_height {
         report.kagemusha_suffix_rows = Some(suffix_inventory::capture(&state, tip_height)?);
+        if let Some(build) = diagnostic {
+            report.taira_replay_compatibility = Some(taira_compatibility::capture(
+                config,
+                build,
+                &state,
+                &core_report,
+                tip_height,
+                prepared,
+            )?);
+        }
         on_matched(
             MatchedReplay {
                 state: &state,
                 report: &core_report,
                 tip_height,
-                genesis_hash: genesis.hash(),
+                genesis_hash: config.genesis.expected_hash,
             },
             &state,
         )?;
@@ -826,8 +965,20 @@ mod sponsor_stage_tests {
 ///
 /// [`MainError::CheckReplay`] when the check could not run, or after printing a report whose
 /// replay diverged or lacks history.
-pub fn run_check_replay(config: &Config) -> ReportResult<(), MainError> {
-    let report = check_replay(config)?;
+pub fn run_check_replay(
+    config: &Config,
+    pq_launcher: bool,
+    build: iroha_core::release_identity::CompiledBuildMetadata,
+) -> ReportResult<(), MainError> {
+    let report = if NetworkId::from_genesis_hash(config.genesis.expected_hash).as_bytes()
+        == &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1
+    {
+        check_replay_diagnostic(config, pq_launcher, Some(build), |_, _| {}, |_, _| Ok(()))?
+    } else if pq_launcher {
+        check_replay_observed(config, true, |_, _| {}, |_, _| Ok(()))?
+    } else {
+        check_replay(config)?
+    };
     let json = norito::json::to_json(&report).map_err(|error| failure(error.to_string()))?;
     println!("{json}");
     if report.is_ok() {

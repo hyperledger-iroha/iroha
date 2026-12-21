@@ -10,11 +10,28 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+class AndroidDryRunTest(unittest.TestCase):
+    def test_default_python_matches_isolated_publication_validator(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary).resolve()
+            env = {name: value for name, value in os.environ.items()
+                   if not name.startswith(("ANDROID_PUBLISH_", "MOBILE_SDK_", "IROHA_SDK_MAVEN_"))}
+            env["MOBILE_SDK_ANDROID_ARTIFACT_DIR"] = str(output)
+            result = subprocess.run(
+                ["bash", str(ROOT / "scripts/publish_android_sdk.sh"), "--dry-run",
+                 "--version", "v1.2.3"], capture_output=True, text=True, env=env,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("-PirohaSdkVersion=1.2.3", result.stdout)
+            self.assertNotIn("ToRemoteSdkRepository", result.stdout)
+            self.assertEqual(list(output.iterdir()), [])
 
 
 class PublicationContractTests(unittest.TestCase):
@@ -112,7 +129,10 @@ for module in ['core-jvm','client-android','kagemusha-wallet-android']:
         for name in list(env):
             if name.startswith(("ANDROID_PUBLISH_", "IROHA_SDK_MAVEN_")):
                 del env[name]
-        env.update(MOBILE_SDK_ANDROID_ARTIFACT_DIR=str(self.artifacts), MOBILE_SDK_PYTHON_BINARY=str(Path(sys.executable).resolve()))
+        python = shutil.which("python3.12")
+        self.assertIsNotNone(python, "Android publication requires Python 3.12")
+        env.update(MOBILE_SDK_ANDROID_ARTIFACT_DIR=str(self.artifacts),
+                   MOBILE_SDK_PYTHON_BINARY=str(Path(python).resolve()))
         env.update(updates)
         return subprocess.run(["/bin/bash", str(self.repo / "scripts/publish_android_sdk.sh"), "--version", "1.2.3", *args], env=env, capture_output=True, text=True)
 

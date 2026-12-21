@@ -121,7 +121,7 @@ impl<K: Eq + Hash, V> DecodeCollection<(K, V)> for HashMap<K, V> {
     }
 }
 
-pub(super) fn sequence<T, C>(bytes: &[u8]) -> Result<(C, usize), Error>
+fn sequence<T, C>(bytes: &[u8]) -> Result<(C, usize), Error>
 where
     T: for<'de> DeserializePayload<'de> + SerializePayload,
     C: DecodeCollection<T>,
@@ -133,7 +133,7 @@ where
     Ok((output, used))
 }
 
-pub(super) fn map<K, V, C>(bytes: &[u8]) -> Result<(C, usize), Error>
+fn map<K, V, C>(bytes: &[u8]) -> Result<(C, usize), Error>
 where
     K: for<'de> DeserializePayload<'de> + SerializePayload,
     V: for<'de> DeserializePayload<'de> + SerializePayload,
@@ -148,9 +148,113 @@ where
     Ok((output, used))
 }
 
+// Keep slice and archive bounds together. Each collection uses its own
+// storage policy above, and the archive owns the final consumption check.
+macro_rules! impl_collection_readers {
+    ($name:ident<$($ty:ident),+>, $reader:path, $message:literal $(, $($bounds:tt)+)?) => {
+        impl<'a, $($ty),+> DecodeFromSlice<'a> for $name<$($ty),+>
+        where
+            $($ty: for<'de> DeserializePayload<'de> + SerializePayload,)+
+            $($($bounds)+)?
+        {
+            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
+                $reader(bytes)
+            }
+        }
+
+        impl<'a, $($ty),+> DeserializePayload<'a> for $name<$($ty),+>
+        where
+            $($ty: for<'de> DeserializePayload<'de> + SerializePayload,)+
+            $($($bounds)+)?
+        {
+            deserialize_via_slice!($message);
+        }
+    };
+}
+
+impl_collection_readers!(Vec<T>, decode_vec_from_slice_serial, "Vec decode");
+impl_collection_readers!(VecDeque<T>, sequence, "norito: VecDeque decode failed");
+impl_collection_readers!(LinkedList<T>, sequence, "norito: LinkedList decode failed");
+impl_collection_readers!(BTreeSet<T>, sequence, "BTreeSet decode", T: Ord);
+impl_collection_readers!(HashSet<T>, sequence, "HashSet decode", T: Eq + Hash + Ord);
+impl_collection_readers!(BTreeMap<K, V>, map, "BTreeMap decode", K: Ord);
+impl_collection_readers!(HashMap<K, V>, map, "HashMap decode", K: Eq + Hash + Ord);
+
+// Archived heaps can borrow their elements. Their slice reader needs owned
+// elements for canonical validation, so the two implementations stay separate.
+impl<'a, T> DecodeFromSlice<'a> for BinaryHeap<T>
+where
+    T: for<'de> DeserializePayload<'de> + SerializePayload + Ord,
+{
+    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
+        sequence(bytes)
+    }
+}
+
+impl<'a, T> DeserializePayload<'a> for BinaryHeap<T>
+where
+    T: DeserializePayload<'a> + Ord,
+{
+    fn deserialize(archived: &'a Archived<BinaryHeap<T>>) -> Self {
+        Self::try_deserialize(archived).expect("BinaryHeap decode")
+    }
+    fn try_deserialize(archived: &'a Archived<BinaryHeap<T>>) -> Result<Self, Error> {
+        let payload = payload_slice(archived)?;
+        let header = SequenceHeader::read(payload)?;
+        let mut out = Self::reserve_output(header.count)?;
+        if byte_sequence::is_dense_byte_sequence::<T>() {
+            byte_sequence::visit_raw_bytes(&header, |value| {
+                out.push(value);
+                Ok(())
+            })?;
+            return Ok(out);
+        }
+        let mut offset = header.offset;
+        for _ in 0..header.count {
+            let (field, end) = take_charged_field(payload, offset)?;
+            let _depth = DecodeDepthGuard::enter()?;
+            // Each element is borrowed in place under its own exact context.
+            out.push(decode_borrowed_child::<T>(field)?);
+            offset = end;
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_map_keys_have_the_same_cost_and_error_in_both_readers() {
+        fn check<M>(bytes: &[u8])
+        where
+            M: for<'a> DecodeFromSlice<'a> + for<'a> DeserializePayload<'a>,
+        {
+            let limits = DecodeLimits::new(2, 1, 2, 4096, 4);
+            let (slice, cost) = with_decode_limits_measured(limits, || M::decode_from_slice(bytes));
+            assert!(matches!(slice, Err(Error::LengthMismatch)));
+            assert_eq!(cost.total_elements(), 2);
+
+            let (archived, archived_cost) = with_decode_limits_measured(limits, || {
+                with_payload_ctx(bytes, || M::try_deserialize(Archived::start_of(bytes)))
+            });
+            assert!(matches!(archived, Err(Error::LengthMismatch)));
+            assert_eq!(archived_cost, cost);
+        }
+
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            let mut bytes = Vec::new();
+            write_seq_len(&mut bytes, 2).unwrap();
+            let mut writer = Encoder::for_buffer(&mut bytes);
+            for field in [7_u8, 1, 7, 2] {
+                write_len_prefixed(&mut writer, &field).unwrap();
+            }
+            check::<BTreeMap<u8, u8>>(&bytes);
+            check::<HashMap<u8, u8>>(&bytes);
+        }
+    }
 
     #[test]
     fn collection_extent_precedes_storage_and_storage_precedes_cumulative_count() {

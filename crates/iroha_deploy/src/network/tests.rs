@@ -258,9 +258,7 @@ fn network_client_torii_url_defaults_to_the_node_init_api_address() {
 }
 
 #[test]
-fn ml_dsa_validator_network_refuses_npos_before_creating_output() {
-    let parent = tempfile::tempdir().unwrap();
-    let out_dir = output_path(&parent);
+fn ml_dsa_validator_network_restages_npos_with_independent_ledger_keys() {
     let validators = (0..4)
         .map(|index| {
             let key = KeyPair::try_random_with_algorithm(Algorithm::MlDsa).unwrap();
@@ -275,20 +273,20 @@ fn ml_dsa_validator_network_refuses_npos_before_creating_output() {
             .unwrap()
         })
         .collect();
-    let error = generate_network(
-        &NetworkOptions {
-            validators,
-            chain_id: None,
-            chain_discriminant: None,
-            consensus_mode: SumeragiConsensusMode::Npos,
-            torii_url: None,
-            out_dir: out_dir.clone(),
-        },
-        &mut BufWriter::new(Vec::new()),
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("threshold beacon"));
-    assert!(!out_dir.exists());
+    let (_parent, out_dir, stdout) = create(SumeragiConsensusMode::Npos, validators);
+    assert!(stdout.contains("validator_algorithm: ml-dsa"));
+    assert!(stdout.contains("epoch_randomness: threshold BLS beacon"));
+    let config = published_node_config(&out_dir);
+    let client = iroha::config::Config::load(iroha::config::LoadPath::Explicit(
+        out_dir.join(CLIENT_CONFIG_FILE),
+    ))
+    .expect("operator client");
+    let genesis = &config.genesis.public_key;
+    let operator = client.key_pair.public_key();
+    assert_eq!(genesis.try_algorithm().unwrap(), Algorithm::MlDsa);
+    assert_eq!(operator.try_algorithm().unwrap(), Algorithm::MlDsa);
+    assert_ne!(genesis, operator);
+    restage(&out_dir, &config).expect("authenticate the signed NPoS policy");
 }
 
 #[test]

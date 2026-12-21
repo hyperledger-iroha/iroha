@@ -551,7 +551,7 @@ fn private_batch(
             network,
             runtime,
             at,
-            FinalityObservationV1::LiveTransport,
+            FinalityObservationV1::LiveTransport(None),
             None,
             |index, peer, pid, client| {
                 let mut history = histories[index]
@@ -743,7 +743,7 @@ fn transparent(
     let business = wait_for_matched_business_receipt(network, &settlement, &carrier, started)?;
     ensure!(receipt.block_header.height() == carrier.height());
     ensure!(
-        verify_signed_rs16_finality(network, runtime, carrier.height().get())?.observations
+        verify_signed_rs16_finality(network, runtime, carrier.height().get(), None)?.observations
             == u64::try_from(shape.process_count())?
     );
     let elapsed = started.elapsed();

@@ -2,7 +2,10 @@
 
 use iroha_crypto::Algorithm;
 use iroha_primitives::production_identity::is_production_identity_v1;
-use norito::codec::{Decode, Encode};
+use norito::{
+    codec::{Decode, Encode},
+    core::DecodeFromSlice,
+};
 use std::{fmt, str::FromStr};
 /// Maximum public signer/deployment identity length, checked before native allocation.
 pub const SIGNER_MAX_ID_BYTES_V1: usize = 128;
@@ -249,6 +252,12 @@ impl norito::SerializePayload for MusubiAccountFrameV1 {
 
     fn encoded_len_exact(&self) -> Option<usize> {
         self.0.as_ref().encoded_len_exact()
+    }
+}
+
+impl<'de> DecodeFromSlice<'de> for MusubiAccountFrameV1 {
+    fn decode_from_slice(bytes: &'de [u8]) -> Result<(Self, usize), norito::Error> {
+        Vec::<u8>::decode_from_slice(bytes).map(|(data, used)| (data.into(), used))
     }
 }
 
@@ -965,6 +974,8 @@ mod production_identity_tests;
 #[cfg(test)]
 mod musubi_purpose_tests {
     use super::*;
+    use norito::core::{WireLayout, WireLayoutGuard};
+
     #[test]
     fn account_frames_use_the_exact_norito_byte_payload() {
         use norito::{DeserializePayload as _, SerializePayload as _};
@@ -973,6 +984,16 @@ mod musubi_purpose_tests {
             let frame = MusubiAccountFrameV1::from(raw.clone());
             assert_eq!(&*frame, raw.as_slice());
             assert_eq!(frame.encode(), raw.encode());
+            for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+                let _guard = WireLayoutGuard::enter(layout);
+                let (mut bytes, _) = norito::codec::encode_with_header_flags(&raw);
+                let length = bytes.len();
+                assert!(MusubiAccountFrameV1::decode_from_slice(&bytes[..length - 1]).is_err());
+                bytes.push(0xff);
+                let (decoded, used) = MusubiAccountFrameV1::decode_from_slice(&bytes).unwrap();
+                assert_eq!(used, length);
+                assert_eq!(decoded, frame);
+            }
             assert_eq!(frame.encoded_len_hint(), raw.encoded_len_hint());
             assert_eq!(frame.encoded_len_exact(), raw.encoded_len_exact());
             let bytes = norito::core::to_bytes(&raw).unwrap();
@@ -1013,6 +1034,22 @@ mod musubi_purpose_tests {
         assert!(binding.validates_role(role));
         assert!(!binding.validates_role(SignerRoleV1::ProofOutcome));
         let bytes = norito::encode_canonical(&binding).unwrap();
+        assert_eq!(
+            hex::encode(&bytes),
+            concat!(
+                "4e5254300000f3e897f0546ef4968ae5aee5c2d9b3a3008801000000000000226084a9d0bf759602",
+                "0b000000200101010101010101010101010101010101010101010101010101010101010101200202",
+                "02020202020202020202020202020202020202020202020202020202020228200000000000000003",
+                "03030303030303030303030303030303030303030303030303030303030303302800000000000000",
+                "08080808080808080808080808080808080808080808080808080808080808080808080808080808",
+                "28200000000000000007070707070707070707070707070707070707070707070707070707070707",
+                "07302800000000000000090909090909090909090909090909090909090909090909090909090909",
+                "09090909090909090909200404040404040404040404040404040404040404040404040404040404",
+                "04040408020000000000000042014001050105010501050105010501050105010501050105010501",
+                "05010501050105010501050105010501050105010501050105010501050105010501050105010520",
+                "0606060606060606060606060606060606060606060606060606060606060606",
+            )
+        );
         assert_eq!(
             norito::decode_canonical::<SignerPurposeBindingV1>(&bytes).unwrap(),
             binding
@@ -1098,11 +1135,25 @@ mod musubi_purpose_tests {
             predecessor_digest: None,
             policy_digest: [6; 32],
         };
-        assert_eq!(binding.encode(), expected.encode());
-        for flags in (0..=norito::core::supported_header_flags())
-            .filter(|flags| norito::core::validate_header_flags(*flags).is_ok())
-        {
-            let _flags = norito::core::DecodeFlagsGuard::enter(flags);
+        let pinned = hex::decode(concat!(
+            "0b000000200101010101010101010101010101010101010101010101010101010101010101200202",
+            "02020202020202020202020202020202020202020202020202020202020228200000000000000003",
+            "03030303030303030303030303030303030303030303030303030303030303302800000000000000",
+            "08080808080808080808080808080808080808080808080808080808080808080808080808080808",
+            "28200000000000000007070707070707070707070707070707070707070707070707070707070707",
+            "07302800000000000000090909090909090909090909090909090909090909090909090909090909",
+            "09090909090909090909200404040404040404040404040404040404040404040404040404040404",
+            "04040408010000000000000001002006060606060606060606060606060606060606060606060606",
+            "06060606060606",
+        ))
+        .unwrap();
+        assert_eq!(binding.encode(), pinned);
+        assert_eq!(
+            SignerPurposeBindingV1::decode(&mut &pinned[..]).unwrap(),
+            binding
+        );
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _guard = WireLayoutGuard::enter(layout);
             let encoded = norito::codec::encode_with_header_flags(&binding);
             assert_eq!(encoded, norito::codec::encode_with_header_flags(&expected));
             let (bytes, actual) = encoded;

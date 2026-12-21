@@ -2405,6 +2405,7 @@ function validateInstructionTransactionPayload(
   expectedNetworkId,
   networkPrefix,
   inspection,
+  allowStandaloneCall = false,
 ) {
   normalizeNetworkPrefix(networkPrefix, FIELD_NETWORK_PREFIX);
   return validateTransactionPayloadEnvelope(
@@ -2416,6 +2417,18 @@ function validateInstructionTransactionPayload(
     (executable, _authorityId, authority) => {
       if (executable.length < 4) {
         fail(MALFORMED_PAYLOAD, (TEXT_TRANSACTION_PAYLOAD + "executable is truncated"));
+      }
+      // Only inspect already signed Torii calls. Keep instruction and batch
+      // builders, signable validation and finalizers on their existing inputs.
+      if (allowStandaloneCall && executable.readUInt32LE(0) === 1) {
+        const call = new Reader(executable, CONTEXT_TRANSACTION_PAYLOAD_EXECUTABLE);
+        call.readU32("variant");
+        validateContractInvocationArchive(
+          call.readField("contractCall"),
+          `${CONTEXT_TRANSACTION_PAYLOAD_EXECUTABLE}.contractCall`,
+        );
+        call.assertEof();
+        return { containsContractCall: true };
       }
       if (executable.readUInt32LE(0) === 4) {
         if (authority?.inspection) fail(UNSUPPORTED_EXECUTABLE, "inspected game transactions require direct instructions");
@@ -2687,7 +2700,8 @@ export function _inspectStockWalletPayloadV1(signable, assetDefinitionId, maxAmo
     if (destination.algorithm !== "ml-dsa") {
       fail(UNSUPPORTED_ALGORITHM, "Stock payout owner must use ML-DSA-65");
     }
-  } else if (!["SettleGameSessionV1", "OpenGameSessionV1", "JoinGameSessionV1", "StartGameSessionV1", "CommitGameCheckpointV1"].includes(operation)) {
+  } else if (!["SettleGameSessionV1", "OpenGameSessionV1", "JoinGameSessionV1", "StartGameSessionV1", "CommitStockCheckpointV1",
+    "AdvanceGameDeadlineV1", "ExpireGameSessionV1", "ChallengeGameSessionV1", "CommitGameInputsV1", "RevealGameInputsV1"].includes(operation)) {
     fail(UNSUPPORTED_INSTRUCTION, "Unsupported Stock wallet operation");
   }
   const instruction = decodeGameInstructionArchiveV1(archive, destination);
@@ -3029,6 +3043,23 @@ export function buildBrowserExecutableBatchPayload(input) {
  */
 export function browserTransactionPayloadHashHex(payloadBytes, networkPrefix, options = {}) {
   return withBrowserWireOptions(options, false, () => transactionPayloadHashHexWithLayout(payloadBytes, networkPrefix));
+}
+
+/**
+ * Compute the external entrypoint ID directly from an unsigned transaction
+ * payload. Callers must separately validate the payload and prove execution.
+ * This is never the digest to present for a controller signature.
+ * @param {ArrayBufferView | ArrayBuffer | Buffer} payloadBytes
+ * @param {number} networkPrefix
+ * @param {{layout?: "current" | "dense"}} [options]
+ * @returns {string}
+ */
+export function browserTransactionIntentHashHex(payloadBytes, networkPrefix, options = {}) {
+  return withBrowserWireOptions(options, false, () => {
+    const payload = bytes(payloadBytes, "payloadBytes", { maxBytes: MAX_EXECUTION_PAYLOAD_BYTES });
+    assertTransactionPayloadByteBound(payload, networkPrefix);
+    return transactionHashFromPayload(payload).toString(HEX_ENCODING);
+  });
 }
 
 function transactionPayloadHashHexWithLayout(payloadBytes, networkPrefix) {
@@ -3431,7 +3462,7 @@ function signedTransactionHashHexWithLayout(signedTransaction, networkPrefix, fo
       fail(MALFORMED_SIGNED_TRANSACTION, `dense signedTransaction must be a supported transfer (${error.message})`);
     }
     try {
-      authority = validateInstructionTransactionPayload(payload, null, null, networkPrefix);
+      authority = validateInstructionTransactionPayload(payload, null, null, networkPrefix, undefined, true);
     } catch (instructionError) {
       const boundsError = [transferError, instructionError].find(
         (error) =>
@@ -3443,7 +3474,7 @@ function signedTransactionHashHexWithLayout(signedTransaction, networkPrefix, fo
       }
       fail(
         MALFORMED_SIGNED_TRANSACTION,
-        `signedTransaction payload is neither a supported transfer nor a supported deployment transaction (${transferError.message}; ${instructionError.message})`,
+        `signedTransaction payload is not a supported transfer, instruction, contract call or batch (${transferError.message}; ${instructionError.message})`,
       );
     }
   }

@@ -1,8 +1,9 @@
 //! Independent exact source work, physical admission and unchanged lifecycle tests.
 
 use super::*;
+use crate::state::authority_registry::borrowed_controller_work::unassigned_curve_account;
 use crate::test_allocations::allocations_during;
-use iroha_data_model::account::{AccountIdBytes, MultisigMember, MultisigPolicy};
+use iroha_data_model::account::{MultisigMember, MultisigPolicy};
 use iroha_data_model::smart_contract::ContractEmergencyHoldV1;
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
@@ -128,14 +129,13 @@ fn fixed_account_and_lifecycle_geometry_are_complete_without_new_validity() {
     let protocol = test_support::other_address().subject_id();
     // An unassigned curve still has a valid ID shape. Comparison must not
     // invoke controller admission or try to reconstruct a key.
-    let mut bytes = ALICE_ID.id_bytes().to_array();
-    bytes[1] = 0xff;
-    let unassigned = AccountId::from_id_bytes(AccountIdBytes::parse(&bytes).unwrap());
+    let unassigned = unassigned_curve_account();
     let exact = 2 * ACCOUNT_WORK;
     for (left, right) in [
         (ALICE_ID.clone(), BOB_ID.clone()),
         (ALICE_ID.clone(), owner.clone()),
         (owner.clone(), owner.clone()),
+        (test_support::address().subject_id(), owner.clone()),
         (protocol.clone(), protocol),
         (unassigned, ALICE_ID.clone()),
     ] {

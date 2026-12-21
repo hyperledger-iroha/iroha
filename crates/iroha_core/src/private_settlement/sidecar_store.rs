@@ -461,6 +461,22 @@ impl fmt::Debug for PrivateSettlementRestrictedSidecarV1 {
 }
 
 impl PrivateSettlementRestrictedSidecarV1 {
+    /// Validate the original test sidecar at its fixture retention height.
+    #[cfg(any(test, feature = "iroha-core-tests"))]
+    pub(crate) fn from_test_parts(
+        parts: crate::privacy_engines::atomic_private_settlement::test_fixtures::ApsSidecarPartsV1,
+    ) -> Self {
+        let sidecar = PrivateSettlementRestrictedSidecarV1 {
+            manifest: parts.manifest,
+            policy: parts.policy,
+            authority: parts.authority,
+            payload: parts.payload,
+            stored_at_height: 11,
+        };
+        sidecar.validate().expect("complete fixture");
+        sidecar
+    }
+
     /// Validate every public, policy, committee, proof-sidecar, and height binding.
     ///
     /// # Errors
@@ -5624,15 +5640,7 @@ pub(crate) mod tests {
 
     /// The restricted sidecar fixture of one core-privacy fixture leg, stored at height 11.
     fn restricted_fixture_from(material: ApsSidecarMaterialFixtureV1) -> SidecarFixtureV1 {
-        let parts = material.sidecar;
-        let sidecar = PrivateSettlementRestrictedSidecarV1 {
-            manifest: parts.manifest,
-            policy: parts.policy,
-            authority: parts.authority,
-            payload: parts.payload,
-            stored_at_height: 11,
-        };
-        sidecar.validate().expect("complete fixture");
+        let sidecar = PrivateSettlementRestrictedSidecarV1::from_test_parts(material.sidecar);
         SidecarFixtureV1 {
             sidecar,
             validator: material.validator,

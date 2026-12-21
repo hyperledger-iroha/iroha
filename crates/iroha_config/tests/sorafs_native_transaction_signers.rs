@@ -639,6 +639,12 @@ fn native_credentials_refuse_windows_relative_unc_device_and_traversal_paths() {
     }
 }
 
+const REPAIR_CREDENTIAL: &str = if cfg!(windows) {
+    "C:/private/runtime/repair-source"
+} else {
+    "/private/runtime/repair-source"
+};
+
 #[test]
 fn native_repair_source_and_all_signers_use_configured_account_context() {
     use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
@@ -653,7 +659,7 @@ fn native_repair_source_and_all_signers_use_configured_account_context() {
         let source = format!("chain_discriminant = {discriminant}\n")
             + &complete_source(&fixtures)
             + &format!(
-                "\n[sorafs.repair.source]\nauthority = {:?}\ncredential = \"/private/runtime/repair-source\"\ntimeout_ms = 60000\n[sorafs.repair.source.origins]\n\"{}\" = \"https://provider.example\"\n",
+                "\n[sorafs.repair.source]\nauthority = {:?}\ncredential = \"{REPAIR_CREDENTIAL}\"\ntimeout_ms = 60000\n[sorafs.repair.source.origins]\n\"{}\" = \"https://provider.example\"\n",
                 fixtures[1].authority,
                 hex::encode([0x64; 32]),
             );
@@ -703,7 +709,7 @@ fn native_repair_source_rejects_foreign_and_noncanonical_account_literals() {
         let source = "chain_discriminant = 369\n".to_owned()
             + &complete_source(&fixtures)
             + &format!(
-                "\n[sorafs.repair.source]\nauthority = {authority:?}\ncredential = \"/private/runtime/repair-source\"\ntimeout_ms = 60000\n[sorafs.repair.source.origins]\n\"{}\" = \"https://provider.example\"\n",
+                "\n[sorafs.repair.source]\nauthority = {authority:?}\ncredential = \"{REPAIR_CREDENTIAL}\"\ntimeout_ms = 60000\n[sorafs.repair.source.origins]\n\"{}\" = \"https://provider.example\"\n",
                 hex::encode([0x64; 32]),
             );
         let error =

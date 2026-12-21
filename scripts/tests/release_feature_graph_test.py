@@ -1252,12 +1252,18 @@ def test_published_docker_variants_and_feature_overrides_are_derived() -> None:
         "Dockerfile.cross",
     }
     profiling = [
-        invocation for invocation in invocations if invocation.features == ("profiling",)
+        invocation for invocation in invocations if "profiling" in (invocation.features or ())
     ]
     assert {invocation.dockerfile for invocation in profiling} == {
         "Dockerfile",
         "Dockerfile.cross",
     }
+    for invocation in profiling:
+        assert invocation.features == (
+            ("external-software-signer-bin", "profiling")
+            if invocation.dockerfile == "Dockerfile" else ("profiling",)
+        )
+        assert not invocation.cargo_flags, "profiling uses the pinned stable toolchain"
     _targets, derived_profiles = live_shipping_analysis(checker)
     profiles = set(derived_profiles)
     assert checker.ShippingProfile("iroha_core", ("profiling",)) in profiles
@@ -2320,6 +2326,8 @@ def test_release_publishers_depend_on_feature_graph_guard() -> None:
     "preBuild = lib.optionalString needsCuda ''",
     "test ! -L \"crates/ivm/cuda/''${input}\"",
     'for input in aes.ptx',
+    'if [ ! -e "crates/ivm/cuda/',
+    'case "$cuda_inputs" in 0|13)',
 ))
 def test_nix_shipping_cannot_omit_target_backend_or_trust_input(marker: str) -> None:
     checker = load_checker()
@@ -2356,7 +2364,9 @@ def test_every_linux_docker_producer_resolves_mandatory_backend(dockerfile: str,
     assert rows and all("safe" not in row.features for row in rows)
     assert checker.docker_shipping_targets(REPO, catalog, Path(dockerfile), features=("profiling",))
     source = (REPO / dockerfile).read_text()
-    for marker in ('for input in aes.ptx', 'test ! -L "crates/ivm/cuda/${input}"'):
+    for marker in ('for input in aes.ptx', 'test ! -L "crates/ivm/cuda/${input}"',
+                   'if [ ! -e "crates/ivm/cuda/${input}" ] && [ ! -L "crates/ivm/cuda/${input}" ]; then continue; fi;',
+                   'case "$cuda_inputs" in 0|13) ;; *) echo "Incomplete IVM CUDA bundle" >&2; exit 1 ;; esac;'):
         (tmp_path / dockerfile).write_text(source.replace(marker, ""))
         with pytest.raises(RuntimeError, match="fixed CUDA inventory"):
             checker.docker_shipping_targets(tmp_path, catalog, Path(dockerfile))

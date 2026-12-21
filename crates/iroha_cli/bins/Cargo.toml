@@ -29,6 +29,11 @@ dev-tools = ["cli"]
 cli_integration_harness = ["iroha_cli_lib/cli_integration_harness"]
 
 [[bin]]
+name = "iroha-stock"
+path = "src/bin/iroha-stock.rs"
+required-features = ["cli"]
+
+[[bin]]
 name = "iroha"
 path = "src/bin/iroha.rs"
 required-features = ["cli"]

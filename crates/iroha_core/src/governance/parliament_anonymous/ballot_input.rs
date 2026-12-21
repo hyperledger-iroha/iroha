@@ -45,10 +45,9 @@
 //! its outcome. The proposer's selection and block validation count with the same budget,
 //! so a block its proposer built always fits.
 //!
-//! TODO(design §3.6 "Capacity rule", `iroha_data_model::parameter::parliament_ballot`): the
-//! reserved ballot slots and wire bytes are not yet subtracted from the block's ordinary
-//! input-count and wire limits. Publication and restore check outstanding capacity
-//! commitments in [`super::ballot_capacity`].
+//! The global proposer offers the reserved ballot prefix before ordinary work. Each
+//! selected ballot occupies one Network slot and the complete entrypoint wire reservation.
+//! Received blocks remain subject to the actual proof budget regardless of their order.
 
 use std::cell::OnceCell;
 
@@ -298,6 +297,24 @@ pub(crate) struct BallotBlockBudgetV1 {
 }
 
 impl BallotBlockBudgetV1 {
+    /// The guaranteed offer of the honest proposer. No shorter-than-maximum proof
+    /// may consume an additional slot ahead of unrelated work. Block validation
+    /// independently accounts for the actual bytes of every included input.
+    pub(crate) fn for_proposal(mut self) -> Self {
+        self.reservations =
+            iroha_data_model::governance::anonymous_ballot::reserved_ballot_slots_v1(
+                self.reservations,
+                self.bytes,
+            );
+        self
+    }
+
+    /// Maximum number of current offers, capped using the worst-case per-call input.
+    pub(crate) fn proposal_slots(self) -> usize {
+        usize::try_from(self.for_proposal().reservations)
+            .expect("at most eight ballot reservations")
+    }
+
     /// The budget of a block whose parent commits `parameters`: their `gov.parliament_ballot`
     /// value, or the default while none is committed.
     ///

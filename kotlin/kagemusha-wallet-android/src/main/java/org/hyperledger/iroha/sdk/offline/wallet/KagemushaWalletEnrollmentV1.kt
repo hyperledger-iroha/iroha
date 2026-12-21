@@ -66,7 +66,7 @@ sealed class KagemushaWalletEnrollmentAbandonmentV1 {
 
 /**
  * Bounded sensitive session originals; only the installed Native owner authenticates them.
- * Pass an empty [dpopProof] for BPNG's retail JWT; CBSI requires its original DPoP. The signed
+ * Pass an empty [dpopProof] for a BOI retail JWT. CBSI requires its original DPoP. The signed
  * Native product selection enforces that distinction. Android supplies no attestation root: its
  * KeyMint chain carries its own root, pinned by SPKI in the enrollment policy.
  */

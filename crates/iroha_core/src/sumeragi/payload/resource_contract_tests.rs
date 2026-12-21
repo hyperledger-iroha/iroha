@@ -33,6 +33,65 @@ use iroha_data_model::{
 use iroha_model_base::{peer::PeerId, topology::DataSpaceId};
 use std::sync::Arc;
 
+#[test]
+fn only_packed_ballots_get_the_reserved_prefix_beyond_the_advisory_hint() {
+    use crate::governance::parliament_anonymous::ballot_input::tests::{
+        AYE_0, AYE_1, AYE_2, CastingFixtureV1, envelope,
+    };
+    use iroha_data_model::{
+        governance::anonymous_ballot::ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1 as WIRE,
+        transaction::TransactionEntrypoint,
+    };
+    use std::{borrow::Cow, sync::Arc};
+    let fixture = CastingFixtureV1::open();
+    let state = fixture.state();
+    let now = Duration::from_millis(fixture.closing_ms() - 5_000);
+    let (_guard, clock) = TimeSource::new_mock(now);
+    let queue = Arc::new(Queue::test(Default::default(), &clock));
+    let choose = |bytes| {
+        select_with_input_limit(
+            &state.view(),
+            &queue,
+            bytes,
+            1,
+            &MergeProposal::default(),
+            now,
+        )
+        .expect("global selection")
+    };
+    assert_eq!(choose(usize::MAX).slots, 1);
+    for index in [AYE_0, AYE_1, AYE_2] {
+        let tx = AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(
+            TransactionEntrypoint::AnonymousBallot(envelope(index)),
+        ));
+        queue.push(tx, state.view()).expect("verified carrier");
+    }
+    for count in 0..=2 {
+        let selected = choose(count * WIRE);
+        assert_eq!(selected.transactions.len(), count);
+        assert_eq!(selected.slots, 1 + count, "only one optional input");
+    }
+    let generous = choose(3 * WIRE);
+    assert_eq!(
+        generous.transactions.len(),
+        2,
+        "parent work budget still binds"
+    );
+    assert_eq!(generous.slots, 3);
+    let full = select_with_input_limit(
+        &state.view(),
+        &queue,
+        usize::MAX,
+        0,
+        &MergeProposal::default(),
+        now,
+    )
+    .unwrap();
+    assert_eq!((full.slots, full.inspected, full.candidates), (0, 0, 0));
+    assert!(full.transactions.is_empty());
+    assert_eq!(queue.active_len(), 3);
+}
+
 /// Transaction bytes the fixture chain's global proposer can select: the smallest
 /// committed transaction cap (`MAX_TX_BYTES_FLOOR_V1`).
 const INCLUDABLE: u32 = 1024 * 1024;
@@ -858,10 +917,7 @@ fn transfer_window_stops_on_demand_and_keeps_original_leases_and_wire() {
         .begin_pending_payload_selection(state, state.state_view_generation())
         .unwrap();
     let mut fresh = select_one(INCLUDABLE as usize, 10_101).unwrap();
-    assert_eq!(
-        (fresh.inspected, fresh.candidates),
-        (1, SELECTION_FENCE_CHUNK)
-    );
+    assert_eq!((fresh.inspected, fresh.candidates), (1, 1));
     assert_eq!(fresh.transactions.len(), 1);
     assert!(QueuedTransaction::ptr_eq(&fresh.transactions[0], &all[0]));
     queue.assert_payload_mutation_fence_released_for_test();
@@ -914,7 +970,7 @@ fn transfer_window_stops_on_demand_and_keeps_original_leases_and_wire() {
     let due = select_one(INCLUDABLE as usize, 10_100).unwrap();
     assert_eq!(
         (due.inspected, due.candidates),
-        (SELECTION_FENCE_CHUNK + 1, all.len())
+        (SELECTION_FENCE_CHUNK + 1, SELECTION_FENCE_CHUNK + 1)
     );
     assert!(QueuedTransaction::ptr_eq(
         &due.transactions[0],
@@ -938,17 +994,50 @@ fn transfer_window_stops_on_demand_and_keeps_original_leases_and_wire() {
 }
 
 #[test]
+fn transfer_window_only_materializes_the_requested_prefix_then_refills_on_demand() {
+    use crate::queue::{QueuedTransaction, SELECTION_FENCE_CHUNK};
+    let (chain, queue, _) = transfer_window();
+    let view = chain.state().view();
+    let all = queue.bounded_pending_inputs(&view, MAX_QUEUE_SCAN).unwrap();
+    assert_eq!(all.len(), SELECTION_FENCE_CHUNK + 3);
+    for slots in [
+        1,
+        SELECTION_FENCE_CHUNK - 1,
+        SELECTION_FENCE_CHUNK,
+        SELECTION_FENCE_CHUNK + 1,
+        all.len(),
+        all.len() + 1,
+    ] {
+        let mut window = queue
+            .pending_input_window(&view, MAX_QUEUE_SCAN, slots)
+            .unwrap();
+        let mut resolved = slots.min(all.len());
+        assert_eq!(window.candidates(), resolved);
+        for (index, original) in all.iter().enumerate() {
+            if index == resolved {
+                resolved = (resolved + SELECTION_FENCE_CHUNK).min(all.len());
+            }
+            let next = window.next_candidate().unwrap().unwrap();
+            assert!(QueuedTransaction::ptr_eq(&next, original));
+            assert_eq!(window.candidates(), resolved);
+        }
+        assert!(window.next_candidate().unwrap().is_none());
+        queue.assert_payload_mutation_fence_released_for_test();
+    }
+}
+
+#[test]
 fn transfer_window_refill_rejects_readmission_and_queue_quarantine() {
     use crate::queue::SELECTION_FENCE_CHUNK;
     let (chain, queue, log) = transfer_window();
     let view = chain.state().view();
     let all = queue.bounded_pending_inputs(&view, MAX_QUEUE_SCAN).unwrap();
-    let at_boundary = || {
+    let at_boundary = |slots| {
         let mut window = queue
-            .pending_input_window(&view, MAX_QUEUE_SCAN, 1)
+            .pending_input_window(&view, MAX_QUEUE_SCAN, slots)
             .unwrap();
-        assert_eq!(window.candidates(), SELECTION_FENCE_CHUNK);
-        for original in &all[..SELECTION_FENCE_CHUNK] {
+        assert_eq!(window.candidates(), slots);
+        for original in &all[..slots] {
             let candidate = window.next_candidate().unwrap().unwrap();
             assert_eq!(
                 candidate.hash_as_entrypoint(),
@@ -958,17 +1047,21 @@ fn transfer_window_refill_rejects_readmission_and_queue_quarantine() {
         queue.assert_payload_mutation_fence_released_for_test();
         window
     };
-    let mut stale = at_boundary();
-    let mut quarantined = at_boundary();
+    let mut stale = at_boundary(SELECTION_FENCE_CHUNK);
+    let mut partial = at_boundary(1);
+    let mut quarantined = at_boundary(SELECTION_FENCE_CHUNK);
+    let mut partial_quarantined = at_boundary(1);
     queue.clear_all();
     let readmitted = all[SELECTION_FENCE_CHUNK].as_accepted().clone();
     queue.push(readmitted, chain.state().view()).unwrap();
     queue.push(log, chain.state().view()).unwrap();
     assert!(stale.next_candidate().unwrap().is_none());
+    assert!(partial.next_candidate().unwrap().is_none());
     assert_eq!(queue.queued_len(), 2);
     queue.clear_all();
     queue.enter_emergency_fast_startup().unwrap();
     assert!(quarantined.next_candidate().is_err());
+    assert!(partial_quarantined.next_candidate().is_err());
     queue.assert_payload_mutation_fence_released_for_test();
 }
 
@@ -1075,6 +1168,22 @@ fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
     let prefix = queue
         .bounded_pending_inputs(&chain.state().view(), NonZeroUsize::new(cap + 1).unwrap())
         .unwrap();
+    // A full merge must leave the cursor on the last resident. The retry below
+    // must still include that resident alongside the oldest eligible entries.
+    let full = select_with_input_limit(
+        &chain.state().view(),
+        &queue,
+        budget,
+        usize::MAX,
+        &MergeProposal {
+            transactions: cap,
+            ..MergeProposal::default()
+        },
+        iroha_primitives::time::TimeSource::new_system().now(),
+    )
+    .unwrap();
+    assert_eq!((full.slots, full.candidates, full.inspected), (0, 0, 0));
+    assert!(full.transactions.is_empty());
     let retry = select_with_input_limit(
         &chain.state().view(),
         &queue,
@@ -1112,7 +1221,9 @@ fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
             assert!(crate::queue::QueuedTransaction::ptr_eq(selected, original));
         }
         assert_eq!(fresh.slots, expected_fresh);
-        assert_eq!(fresh.candidates, cap + 2);
+        // An exhausted advisory limit also skips the FIFO entirely.
+        let expected_candidates = if expected_fresh == 0 { 0 } else { cap + 2 };
+        assert_eq!(fresh.candidates, expected_candidates);
         assert_eq!(fresh.inspected, expected_fresh);
         assert_eq!(fresh.byte_skips, 0);
         assert_eq!(fresh.bytes == 0, expected_fresh == 0);

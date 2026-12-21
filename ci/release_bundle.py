@@ -1,0 +1,229 @@
+"""Inspect authenticated Iroha 3 bundles. Requires Python 3.11+ and zstd.
+
+The release coordinator inventories every target. The separate smoke entrypoint
+requires a matching machine. Both run bundled programs on native targets, so
+verify the release manifest and artifact digests before checking downloads.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+from pathlib import Path
+
+# Windows uses native Python. The POSIX runner loads the checked contract
+# before reading this file and requires Unix-only descriptor operations.
+if sys.platform == "win32":
+    if not sys.flags.isolated or not sys.flags.no_site:
+        raise SystemExit("Windows bundle checks require python -I -S")
+    sys.path.append(str(Path(__file__).resolve().parents[1]))
+    try:
+        from scripts import release_artifact_contract as contract
+    finally:
+        sys.path.pop()
+else:
+    import release_artifact_contract as contract
+
+TARGETS = {
+    "x86_64-unknown-linux-gnu": ("linux", "x86_64"),
+    "aarch64-unknown-linux-gnu": ("linux", "aarch64"),
+    "x86_64-apple-darwin": ("mac", "x86_64"),
+    "aarch64-apple-darwin": ("mac", "aarch64"),
+    "x86_64-pc-windows-msvc": ("win", "x86_64"),
+}
+CONFIGS = ["config/client.toml", "config/config.toml"]
+PROGRAMS = ("iroha3d", "iroha", "kagami", "sorafs_governance_dag", "attachment_sanitizer")
+PROBES = {"iroha3d": "--version", "iroha": "--help", "kagami": "--help"}
+SIGNER = "bin/sorafs_external_software_signer"
+BROKER = "libexec/iroha-runtime-provider-broker-v1"
+
+
+def native_host() -> tuple[str, str]:
+    system = {"Linux": "linux", "Darwin": "mac", "Windows": "win"}.get(platform.system(), "")
+    machine = platform.machine().lower()
+    return system, {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
+
+
+def matches_target(path: Path, target: str) -> bool:
+    """Check executable format and CPU without invoking a foreign loader."""
+    system, arch = TARGETS[target]
+    with path.open("rb") as stream:
+        header = stream.read(64)
+        if len(header) != 64:
+            return False
+        if system == "linux":
+            return contract.linux_gnu_elf_matches_target(header, target)
+        if system == "mac":
+            cpu = {"x86_64": 0x01000007, "aarch64": 0x0100000C}[arch]
+            return (
+                header[:4] == b"\xcf\xfa\xed\xfe"  # little-endian MH_MAGIC_64
+                and int.from_bytes(header[4:8], "little") == cpu
+                and int.from_bytes(header[12:16], "little") == 2  # MH_EXECUTE
+            )
+        if header[:2] != b"MZ":
+            return False
+        stream.seek(int.from_bytes(header[60:64], "little"))
+        pe = stream.read(26)
+        flags = int.from_bytes(pe[22:24], "little")
+        return (
+            pe[:6] == b"PE\0\0\x64\x86"  # IMAGE_FILE_MACHINE_AMD64
+            and flags & 0x2002 == 2  # executable image, no DLL
+            and pe[24:26] == b"\x0b\x02"  # PE32+
+        )
+
+
+def unpack(bundle: Path, directory: Path, zstd: str) -> dict[str, int]:
+    """Only materialize unique ordinary files under the canonical bundle root."""
+    prefix = bundle.name.removesuffix(".tar.zst")
+    modes = {}
+    with subprocess.Popen(
+        [zstd, "--long=31", "-dc", "--", str(bundle)], stdout=subprocess.PIPE
+    ) as decoder:
+        assert decoder.stdout is not None
+        with tarfile.open(fileobj=decoder.stdout, mode="r|") as archive:
+            for member in archive:
+                root, _, name = contract.canonical_relative_path(member.name).partition("/")
+                if root != prefix or not (member.isdir() or member.isfile()):
+                    raise ValueError(f"unexpected archive entry {member.name!r}")
+                path = directory / name
+                if member.isdir():
+                    if name:
+                        path.mkdir()
+                    continue
+                with archive.extractfile(member) as source, path.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                modes[name] = member.mode
+        # Consume tar padding so zstd can finish verifying the compressed stream.
+        while decoder.stdout.read(65536):
+            pass
+        if decoder.wait():
+            raise ValueError(f"failed to decompress {bundle}")
+    return modes
+
+
+def describe(path: Path, relative: str) -> dict:
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return {"path": relative, "size": path.stat().st_size, "sha256": digest}
+
+
+def inspect(bundle: Path, directory: Path, *, zstd: str, version: str | None, smoke: bool) -> dict:
+    modes = unpack(bundle, directory, zstd)
+    with (directory / "PROFILE.toml").open("rb") as stream:
+        meta = tomllib.load(stream)
+    if meta.get("profile") != "iroha3" or meta.get("config") != "nexus":
+        raise ValueError("expected iroha3 profile and nexus configuration")
+    if version and meta.get("version") != version:
+        raise ValueError(f"expected version {version}, found {meta.get('version')}")
+    target = meta.get("target")
+    if not isinstance(target, str) or target not in TARGETS:
+        raise ValueError(f"unsupported release target {target!r}")
+    system, arch = TARGETS[target]
+    stem = f"iroha3-{meta['version']}-{system}-{arch}"
+    if (meta.get("os"), meta.get("arch")) != (system, arch) or bundle.name != stem + ".tar.zst":
+        raise ValueError(f"profile and archive name must match {target}")
+    if meta.get("external_software_signer") != ("absent" if system == "win" else "packaged"):
+        raise ValueError(f"incorrect external software signer setting for {target}")
+    metadata = {
+        key: meta[key]
+        for key in (
+            "profile", "config", "version", "commit", "built_at", "os", "arch", "target", "features"
+        )
+    }
+    native = (system, arch) == native_host()
+    if smoke and not native:
+        raise ValueError(f"native smoke requires a matching host for {target}")
+    if sorted(name for name in modes if name.startswith("config/")) != CONFIGS:
+        raise ValueError(f"expected only {', '.join(CONFIGS)} in config/")
+    suffix = ".exe" if system == "win" else ""
+    binaries = [f"bin/{program}{suffix}" for program in PROGRAMS]
+    if system != "win":
+        binaries.extend((SIGNER, BROKER))
+    actual = {name for name in modes if name.startswith(("bin/", "libexec/"))}
+    if actual != set(binaries):
+        raise ValueError(f"unexpected binary inventory: {sorted(actual ^ set(binaries))}")
+    executables = {}
+    for name in binaries:
+        path = directory / name
+        if modes[name] != 0o755 or not matches_target(path, target):
+            raise ValueError(f"{name} is not an executable for {target}")
+        executables[name] = {"name": path.name, **describe(path, name)}
+    if system != "win" and executables[SIGNER]["sha256"] != executables[BROKER]["sha256"]:
+        raise ValueError("runtime provider broker differs from external software signer")
+
+    # Validate the whole bundle before executing even a native command.
+    if native:
+        for info in executables.values():
+            path = directory / info["path"]
+            if option := PROBES.get(path.stem):
+                path.chmod(0o755)
+                process = subprocess.run(
+                    [str(path), option], text=True, capture_output=True, check=True, timeout=15
+                )
+                info["command"] = f"{path.name} {option}"
+                output = process.stdout.strip() or process.stderr.strip()
+                info["command_output"] = output.splitlines()[:3]
+
+    return {
+        "bundle": str(bundle),
+        "bundle_size": bundle.stat().st_size,
+        "bundle_sha256": describe(bundle, bundle.name)["sha256"],
+        "profile_dir": stem,
+        **metadata,
+        "native_probes": "passed" if native else "not_run_foreign_target",
+        "executables": list(executables.values()),
+        "config_files": [describe(directory / name, name) for name in CONFIGS],
+        "required_config_files": CONFIGS,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    inventory = commands.add_parser("inventory", prog="ci/release_bundle_inventory.sh")
+    inventory.add_argument("-o", "--output", type=Path, required=True)
+    inventory.add_argument("--expect-version", help="require this version in every PROFILE.toml")
+    smoke = commands.add_parser("smoke", prog="ci/release_bundle_smoke.sh")
+    for command in (inventory, smoke):
+        command.add_argument("--zstd", type=Path, help="absolute decoder path (default zstd on PATH)")
+        command.add_argument("bundles", type=Path, nargs="+", metavar="bundle.tar.zst")
+    args = parser.parse_args()
+    if args.zstd is not None and not args.zstd.is_absolute():
+        parser.error("--zstd must be an absolute executable path")
+    entries = []
+    try:
+        for bundle in args.bundles:
+            with tempfile.TemporaryDirectory(prefix="iroha-release-bundle-") as temp:
+                entry = inspect(
+                    bundle.resolve(strict=True),
+                    Path(temp),
+                    zstd=str(args.zstd or "zstd"),
+                    version=getattr(args, "expect_version", None),
+                    smoke=args.command == "smoke",
+                )
+            entries.append(entry)
+            print(f"[release-bundle] {bundle.name} native probes {entry['native_probes']}", file=sys.stderr)
+        if args.command == "inventory":
+            now = datetime.datetime.now(datetime.timezone.utc)
+            payload = {"generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "entries": entries}
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            with args.output.open("x", encoding="utf-8") as output:
+                output.write(json.dumps(payload, indent=2) + "\n")
+    except (
+        KeyError, OSError, ValueError, tarfile.TarError, subprocess.SubprocessError,
+        contract.ReleaseArtifactError,
+    ) as exc:
+        parser.exit(1, f"[release-bundle] {bundle}: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

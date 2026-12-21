@@ -364,7 +364,7 @@ impl State {
                         )
                     },
                 )
-                .map(|()| accepted);
+                .map(|()| accepted.admitted());
             let admitted = match admitted {
                 Ok(accepted) => Ok(accepted),
                 Err(ExecutionAttemptError::Rejected(completed)) => Err(completed),

@@ -1013,27 +1013,28 @@ fn foreign_privacy_retirement_survives_error_and_unwind_after_both_replacements(
             let (waiter_pool, registration) = privacy_refund_registration(&foreign_pool, &observer);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut retired = QueuePrivacyRetirements::default();
-                let _lifecycle = state.lock_lane_lifecycle_work_admission();
-                if publish {
-                    queue
-                        .sync_nexus_routing_with_state(&state, &mut retired)
-                        .unwrap();
-                } else {
-                    drop(
+                state.with_lane_admission_view(|view| {
+                    if publish {
                         queue
-                            .admission_privacy_registry_for(
-                                &manifests,
-                                &state.ivm_execution_budget(),
-                                &mut retired,
-                            )
-                            .unwrap(),
-                    );
-                }
-                assert_eq!(observer.wakes.load(Ordering::SeqCst), 0);
-                assert!(foreign_pool.reserved_bytes() > 0);
-                assert!(state.try_lock_lane_lifecycle_work_admission().is_err());
-                assert!(!unwind, "intentional post-replacement unwind");
-                Err::<(), _>("intentional post-replacement error")
+                            .sync_nexus_routing_with_view(view, &mut retired)
+                            .unwrap();
+                    } else {
+                        drop(
+                            queue
+                                .admission_privacy_registry_for(
+                                    &manifests,
+                                    &state.ivm_execution_budget(),
+                                    &mut retired,
+                                )
+                                .unwrap(),
+                        );
+                    }
+                    assert_eq!(observer.wakes.load(Ordering::SeqCst), 0);
+                    assert!(foreign_pool.reserved_bytes() > 0);
+                    assert!(state.try_lock_lane_lifecycle_work_admission().is_err());
+                    assert!(!unwind, "intentional post-replacement unwind");
+                    Err::<(), _>("intentional post-replacement error")
+                })
             }));
             if unwind {
                 assert!(result.is_err());

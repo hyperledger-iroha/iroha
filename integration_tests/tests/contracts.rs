@@ -284,6 +284,164 @@ pub(super) fn contract_probe_call_intent(
     })
 }
 
+// A detached transaction may carry a different key in its body. Authenticate
+// the exact POST with the HTTP account's key on both call and view routes.
+fn signed_contract_post(
+    http: &reqwest::Client,
+    client: &iroha::client::Client,
+    path: &str,
+    request: &norito::json::Value,
+    nonce_prefix: &str,
+) -> Result<reqwest::RequestBuilder> {
+    use iroha::client::{
+        canonical_network_request_signature_message, canonical_request_account_header_value,
+        canonical_request_public_key_header_value, canonical_request_signature_header_value,
+        canonical_request_timestamp_header_value,
+    };
+    use iroha_torii::{
+        HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NONCE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    let body = norito::json::to_vec(request)?;
+    let url = client.endpoint().join(path)?;
+    let timestamp_ms: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?;
+    let nonce = format!(
+        "{nonce_prefix}-{timestamp_ms}-{}",
+        NONCE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+    );
+    let message = canonical_network_request_signature_message(
+        client.network_id(),
+        &iroha::http::Method::POST,
+        &url,
+        &body,
+        timestamp_ms,
+        &nonce,
+    )?;
+    let signer = client.key_pair();
+    let signature = iroha_crypto::Signature::try_new(signer.private_key(), &message)?;
+    Ok(http
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header(
+            HEADER_ACCOUNT,
+            canonical_request_account_header_value(client.account())?,
+        )
+        .header(
+            HEADER_PUBLIC_KEY,
+            canonical_request_public_key_header_value(signer.public_key())?,
+        )
+        .header(
+            HEADER_SIGNATURE,
+            canonical_request_signature_header_value(&signature)?,
+        )
+        .header(
+            HEADER_TIMESTAMP_MS,
+            canonical_request_timestamp_header_value(timestamp_ms)?,
+        )
+        .header(HEADER_NONCE, nonce)
+        .body(body))
+}
+
+fn contract_http_fixture() -> Result<iroha::config::Config> {
+    use iroha_test_samples::{BOB_ID, BOB_KEYPAIR};
+
+    Ok(iroha::config::Config {
+        chain: "contract-http-auth".into(),
+        network_id: iroha_data_model::NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+            Hash::new(b"contract-http-auth"),
+        )),
+        key_pair: BOB_KEYPAIR.clone(),
+        account: BOB_ID.clone(),
+        account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
+        http_transport_policy: iroha::config::HttpTransportPolicy::Ordinary,
+        torii_api_url: "http://127.0.0.1/".parse()?,
+        torii_request_timeout: Duration::from_secs(10),
+        basic_auth: None,
+        api_token: None,
+        transaction_add_nonce: false,
+        transaction_ttl: Duration::from_secs(5),
+        transaction_status_timeout: Duration::from_secs(10),
+        sorafs_alias_cache: iroha::config::AliasCache::default().into_policy(),
+        sorafs_anonymity_policy: Default::default(),
+        sorafs_rollout_phase: Default::default(),
+    })
+}
+
+#[test]
+fn contract_posts_bind_one_http_signer_independently_of_transaction_fields() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use iroha_test_samples::{ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
+    use iroha_torii::{
+        HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS,
+        HEADER_WITNESS, Method, canonical_network_request_signature_message,
+        canonical_public_key_header_value,
+    };
+
+    let client = iroha::client::Client::builder(contract_http_fixture()?).build()?;
+    let http = reqwest::Client::new();
+    for path in [
+        "v1/contracts/call",
+        "v1/contracts/view",
+        "v1/contracts/view/batch",
+    ] {
+        let payload = norito::json!({
+            "public_key_hex": (hex::encode(ALICE_KEYPAIR.public_key().to_bytes().1)),
+        });
+        let request =
+            signed_contract_post(&http, &client, path, &payload, "contract-test")?.build()?;
+        let headers = request.headers();
+        for name in [
+            HEADER_ACCOUNT,
+            HEADER_PUBLIC_KEY,
+            HEADER_SIGNATURE,
+            HEADER_TIMESTAMP_MS,
+            HEADER_NONCE,
+        ] {
+            assert_eq!(headers.get_all(name).iter().count(), 1, "{name}");
+        }
+        assert!(!headers.contains_key(HEADER_WITNESS));
+        assert_eq!(
+            headers[HEADER_ACCOUNT].to_str()?,
+            BOB_ID.to_canonical_hex()?
+        );
+        assert_eq!(
+            headers[HEADER_PUBLIC_KEY].to_str()?,
+            canonical_public_key_header_value(BOB_KEYPAIR.public_key())?
+        );
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().path(), format!("/{path}"));
+        let body = norito::json::to_vec(&payload)?;
+        assert_eq!(
+            request.body().and_then(reqwest::Body::as_bytes),
+            Some(body.as_slice())
+        );
+        let message = canonical_network_request_signature_message(
+            client.network_id(),
+            &Method::POST,
+            &request.url().path().parse()?,
+            &body,
+            headers[HEADER_TIMESTAMP_MS].to_str()?.parse()?,
+            headers[HEADER_NONCE].to_str()?,
+        )?;
+        let signature = iroha_crypto::Signature::from_bytes(
+            &STANDARD.decode(headers[HEADER_SIGNATURE].as_bytes())?,
+        );
+        signature.verify(BOB_KEYPAIR.public_key(), &message)?;
+        assert!(
+            signature
+                .verify(ALICE_KEYPAIR.public_key(), &message)
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
 // Exercise the real detached endpoint once, after the SDK validates the exact
 // unsigned draft. The request-account signature and transaction signature have
 // separate owners; only their public fields cross HTTP.
@@ -1158,55 +1316,8 @@ async fn post_signed_contract_request(
     path: &str,
     request: norito::json::Value,
 ) -> Result<(StatusCode, norito::json::Value)> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NONCE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let bound_client = client.client();
-    // Retain raw status/error access for semantic-negative assertions, while
-    // authenticating the same exact network, target and body as the SDK.
-    let body = norito::json::to_vec(&request)?;
-    let url = bound_client.endpoint().join(path)?;
-    let timestamp_ms: u64 = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_millis()
-        .try_into()?;
-    let nonce = format!(
-        "contract-probe-{timestamp_ms}-{}",
-        NONCE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
-    );
-    let message = iroha::client::canonical_network_request_signature_message(
-        bound_client.network_id(),
-        &iroha::http::Method::POST,
-        &url,
-        &body,
-        timestamp_ms,
-        &nonce,
-    )?;
-    let signature =
-        iroha_crypto::Signature::try_new(bound_client.key_pair().private_key(), &message)?;
-    let response = http
-        .post(url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .header(
-            iroha_torii::HEADER_ACCOUNT,
-            iroha::client::canonical_request_account_header_value(bound_client.account())?,
-        )
-        .header(
-            iroha_torii::HEADER_SIGNATURE,
-            iroha::client::canonical_request_signature_header_value(&signature)?,
-        )
-        .header(
-            iroha_torii::HEADER_PUBLIC_KEY,
-            iroha::client::canonical_request_public_key_header_value(
-                bound_client.key_pair().public_key(),
-            )?,
-        )
-        .header(
-            iroha_torii::HEADER_TIMESTAMP_MS,
-            iroha::client::canonical_request_timestamp_header_value(timestamp_ms)?,
-        )
-        .header(iroha_torii::HEADER_NONCE, nonce)
-        .body(body)
+    // Retain raw status/error access for semantic-negative assertions.
+    let response = signed_contract_post(http, client.client(), path, &request, "typed-query-view")?
         .send()
         .await?;
     let status = response.status();
@@ -1676,111 +1787,126 @@ fn dynamic_counter_intent_binds_address_without_alias_metadata() {
         }
     }
 }
-fn pipeline_status_kind(payload: &norito::json::Value) -> Option<&str> {
-    let status = payload
-        .get("content")
-        .and_then(|content| content.get("status"))
-        .or_else(|| payload.get("status"))?;
-    match status {
-        norito::json::Value::String(kind) => Some(kind.as_str()),
-        norito::json::Value::Object(map) => map.get("kind").and_then(norito::json::Value::as_str),
-        _ => None,
-    }
-}
-fn pipeline_status_block_height(payload: &norito::json::Value) -> Option<u64> {
-    payload
-        .get("content")
-        .and_then(|content| content.get("status"))
-        .or_else(|| payload.get("status"))?
-        .get("block_height")
-        .and_then(norito::json::Value::as_u64)
-}
+// Every caller reads the selected peer's State. A global fanout, cache or
+// another transaction's height cannot establish that peer's application.
 pub(super) async fn wait_for_tx_applied(
-    http: &reqwest::Client,
-    torii_url: &reqwest::Url,
-    tx_hash_hex: &str,
+    client: &iroha::client::Client,
+    hash: HashOf<SignedTransaction>,
     timeout: Duration,
     stage: &str,
 ) -> Result<u64> {
-    let mut status_url = torii_url.join("v1/pipeline/transactions/status")?;
-    status_url
-        .query_pairs_mut()
-        .append_pair("hash", tx_hash_hex);
-    let deadline = Instant::now() + timeout;
-    let mut last_kind = String::from("unavailable");
-    let mut last_payload = String::new();
-    let mut last_error = String::new();
-    loop {
-        match http
-            .get(status_url.clone())
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
-            Ok(response)
-                if response.status() == reqwest::StatusCode::OK
-                    || response.status() == reqwest::StatusCode::ACCEPTED =>
-            {
-                let status = response.status();
-                let bytes = response.bytes().await?;
-                if bytes.is_empty() {
-                    last_kind = format!("http {status} with empty body");
-                } else {
-                    let payload: norito::json::Value = norito::json::from_slice(&bytes)?;
-                    if let Some(kind) = pipeline_status_kind(&payload) {
-                        last_kind = kind.to_string();
-                        last_payload = format!("{payload:?}");
-                        match kind {
-                            "Applied" => {
-                                if let Some(block_height) = pipeline_status_block_height(&payload) {
-                                    return Ok(block_height);
-                                }
-                                "Applied without block_height".clone_into(&mut last_kind);
-                            }
-                            "Rejected" => {
-                                return Err(eyre!(
-                                    "{stage}: tx `{tx_hash_hex}` rejected; payload={payload:?}"
-                                ));
-                            }
-                            "Expired" => {
-                                return Err(eyre!("{stage}: tx `{tx_hash_hex}` expired"));
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        last_kind = "missing status kind".to_string();
-                        last_payload = format!("{payload:?}");
-                    }
-                }
-            }
-            Ok(response)
-                if response.status() == reqwest::StatusCode::NO_CONTENT
-                    || response.status() == reqwest::StatusCode::NOT_FOUND =>
-            {
-                last_kind = format!("http {}", response.status());
-            }
-            Ok(response) => {
-                last_error = format!(
-                    "http {} {}",
-                    response.status(),
-                    std::str::from_utf8(response.bytes().await?.as_ref()).unwrap_or("")
-                );
-            }
-            Err(err) => {
-                last_error = format!("{err}");
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(eyre!(
-                "{stage}: timed out waiting for tx `{tx_hash_hex}` to reach Applied; last_kind={last_kind}, last_payload={last_payload}, last_error={last_error}"
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    use eyre::WrapErr as _;
+
+    client
+        .wait_until_transaction_applied_local(
+            hash,
+            iroha::client::TransactionWaitOptions {
+                timeout,
+                poll_interval: Duration::from_millis(250),
+            },
+        )
+        .await
+        .wrap_err_with(|| format!("{stage}: observing local application of {hash}"))?
+        .block_height
+        .filter(|height| *height > 0)
+        .ok_or_else(|| eyre!("{stage}: locally applied transaction {hash} has no valid height"))
 }
+
+#[tokio::test]
+async fn contract_application_follows_only_the_original_peer_and_hash() -> Result<()> {
+    use iroha::http::{HttpTransport, Method, Response, TransportFuture, TransportRequest};
+    use iroha_torii_shared::{
+        ErrorDetails, ErrorEnvelope, PIPELINE_TRANSACTION_STATUS_NOT_FOUND_CODE,
+        PipelineTransactionStatusNotFoundV1,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug)]
+    struct Observer {
+        hash: HashOf<SignedTransaction>,
+        reads: Mutex<std::collections::VecDeque<(u16, Vec<u8>)>>,
+    }
+
+    impl HttpTransport for Observer {
+        fn send_blocking(&self, _: TransportRequest) -> Result<Response<Vec<u8>>> {
+            panic!("contract observation must use the asynchronous transport")
+        }
+
+        fn send(&self, request: TransportRequest) -> TransportFuture<'_> {
+            Box::pin(async move {
+                assert_eq!(request.method, Method::GET);
+                assert_eq!(request.url.path(), "/v1/pipeline/transactions/status");
+                assert!(request.body.is_empty());
+                assert!(request.timeout.is_some());
+                let query = request.url.query_pairs().collect::<Vec<_>>();
+                assert_eq!(query.len(), 2);
+                let hash = self.hash.to_string();
+                assert!(query.iter().any(|(k, v)| k == "hash" && v == &hash));
+                assert!(query.iter().any(|(k, v)| k == "scope" && v == "local"));
+                let (code, body) = self
+                    .reads
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected read");
+                Ok(Response::builder()
+                    .status(code)
+                    .header("content-type", "application/json")
+                    .body(body)?)
+            })
+        }
+    }
+
+    let hash = HashOf::from_untyped_unchecked(Hash::new(b"contract observer"));
+    let absence = ErrorEnvelope::new(
+        PIPELINE_TRANSACTION_STATUS_NOT_FOUND_CODE,
+        "Missing status.",
+    )
+    .with_details(ErrorDetails {
+        pipeline_transaction_status_not_found: Some(PipelineTransactionStatusNotFoundV1::new(
+            &hash, "local",
+        )),
+        ..ErrorDetails::default()
+    });
+    let status = |kind: &str, source: &str, height: u64| {
+        norito::json::to_vec(&norito::json!({
+            "hash": (hash.to_string()),
+            "scope": "local",
+            "resolved_from": source,
+            "status": {"kind": kind, "block_height": height}
+        }))
+    };
+    let observer = Arc::new(Observer {
+        hash,
+        reads: Mutex::new(
+            [
+                (200, status("Queued", "cache", 1)?),
+                (404, norito::json::to_vec(&absence)?),
+                (200, status("Applied", "cache", 7)?),
+                (200, status("Applied", "state", 8)?),
+                (200, status("Applied", "state", 0)?),
+            ]
+            .into(),
+        ),
+    });
+    let client = iroha::client::Client::builder(contract_http_fixture()?)
+        .http_transport(observer.clone())
+        .build()?;
+    let budget = Duration::from_secs(10);
+    assert_eq!(
+        wait_for_tx_applied(&client, hash, budget, "hajimari").await?,
+        8
+    );
+    let missing = wait_for_tx_applied(&client, hash, budget, "verify")
+        .await
+        .expect_err("height zero cannot establish application");
+    assert!(missing.to_string().contains("no valid height"));
+    assert!(observer.reads.lock().unwrap().is_empty());
+    Ok(())
+}
+
 async fn deploy_contract_artifact(
     client: &iroha::blocking::Client,
-    http: &reqwest::Client,
     artifact: &[u8],
     alias_name: &str,
     stage: &str,
@@ -1798,9 +1924,8 @@ async fn deploy_contract_artifact(
     })
     .await?;
     let deployment_block_height = wait_for_tx_applied(
-        http,
-        client.client().endpoint(),
-        &hex::encode(deployment_tx_hash.as_ref()),
+        client.client(),
+        deployment_tx_hash,
         Duration::from_secs(60),
         stage,
     )
@@ -2708,19 +2833,35 @@ async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> 
         iroha_test_samples::BOB_KEYPAIR.private_key().clone(),
     );
     let http = integration_tests::http::client();
+    // The unsigned contract draft is quoted against a recorded controller.
+    // Deployment records Alice's. Commit Bob's witness first without touching
+    // the counter, then wait for the later deployment on all four peers.
+    read_on_dedicated_thread({
+        let bob = bob_client.clone();
+        move || {
+            bob.submit(
+                iroha::data_model::isi::Log::new(
+                    iroha::data_model::Level::INFO,
+                    "dynamic counter helper caller".to_owned(),
+                ),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+        }
+    })
+    .await?;
     let artifact = dynamic_access_counter_artifact();
     let (contract_address, _, deploy_height) = deploy_contract_artifact(
         &alice_client,
-        &http,
         &artifact,
         "dynamic_access_counter",
         "deploy dynamic-access counter",
     )
     .await?;
     network.ensure_blocks(deploy_height).await?;
-    // Kura can store a block before the second peer publishes the applied State.
-    wait_for_contract_applied_height(&network.peers()[1], deploy_height, network.sync_timeout())
-        .await?;
+    // Kura can store a block before a peer publishes the applied State.
+    for peer in network.peers() {
+        wait_for_contract_applied_height(peer, deploy_height, network.sync_timeout()).await?;
+    }
     // Prepare at separate peers, then send both independently signed transactions
     // together so network round trips for the quotes cannot split the writes.
     let (alice, bob) = tokio::try_join!(
@@ -2748,20 +2889,16 @@ async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> 
         admitted, hashes,
         "batch changed signed transaction identities"
     );
-    let alice_tx_hash = hex::encode(hashes[0].as_ref());
-    let bob_tx_hash = hex::encode(hashes[1].as_ref());
     let (alice_block_height, bob_block_height) = tokio::try_join!(
         wait_for_tx_applied(
-            &http,
-            alice_client.client().endpoint(),
-            &alice_tx_hash,
+            alice_client.client(),
+            hashes[0],
             Duration::from_secs(60),
             "direct dynamic bump",
         ),
         wait_for_tx_applied(
-            &http,
-            bob_client.client().endpoint(),
-            &bob_tx_hash,
+            bob_client.client(),
+            hashes[1],
             Duration::from_secs(60),
             "helper-hidden dynamic bump",
         ),
@@ -2773,6 +2910,7 @@ async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> 
     network.ensure_blocks(alice_block_height).await?;
     let mut peer_values = Vec::with_capacity(network.peers().len());
     for peer in network.peers() {
+        // Read each counter once after that peer has applied the shared block.
         wait_for_contract_applied_height(peer, alice_block_height, network.sync_timeout()).await?;
         let peer_client = peer.client();
         peer_values.push(
@@ -2891,7 +3029,6 @@ async fn typed_core_query_pagination_is_deterministic_on_four_peers() -> Result<
     let http = integration_tests::http::client();
     let (contract_address, deployment_tx_hash, deploy_height) = deploy_contract_artifact(
         &deploy_client,
-        &http,
         &typed_core_query_pager_artifact(),
         "typed_core_query_pager",
         "deploy typed core-query pager",
@@ -3471,9 +3608,8 @@ async fn contract_v1_four_peer_native_finality_restart_impl(
     .await?;
     // Observe state application, then authenticate its original native certificate.
     let deployment_height = wait_for_tx_applied(
-        &http,
-        client.client().endpoint(),
-        &hex::encode(deployment_tx_hash.as_ref()),
+        client.client(),
+        deployment_tx_hash,
         network.da_commit_quorum_timeout(),
         "contract V1 deployment",
     )
@@ -3544,9 +3680,8 @@ async fn contract_v1_four_peer_native_finality_restart_impl(
             )?,
         );
         verification_height = wait_for_tx_applied(
-            &http,
-            client.client().endpoint(),
-            tx_hash,
+            client.client(),
+            tx_hash.parse()?,
             network.da_commit_quorum_timeout(),
             entrypoint,
         )

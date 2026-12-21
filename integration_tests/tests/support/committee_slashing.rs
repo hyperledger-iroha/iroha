@@ -242,10 +242,16 @@ fn paid_burn<'a>(
     Ok(&receipt.fee_amount)
 }
 
-/// Sum the XOR actually burned as transaction fees after `start` in an authenticated chain.
+/// Each progress height after `start` carries one paid Log from the fixture's account.
 fn burned_fees(chain: &[CertifiedBlock], start: u64, xor: &AssetDefinitionId) -> Result<Quantity> {
     let mut burned = Quantity::zero();
+    let mut previous = start;
     for block in chain.iter().filter(|block| block.height() > start) {
+        ensure!(
+            previous.checked_add(1) == Some(block.height()),
+            "missing or unordered progress block"
+        );
+        previous = block.height();
         ensure!(
             block.block().network_entrypoint_count() > 0,
             "slash interval omitted paid work"
@@ -264,6 +270,7 @@ fn burned_fees(chain: &[CertifiedBlock], start: u64, xor: &AssetDefinitionId) ->
             )?)?;
         }
     }
+    ensure!(previous > start, "no paid progress after height {start}");
     Ok(burned)
 }
 
@@ -288,6 +295,16 @@ pub fn assert_slashed(
     before.authenticate(chain)?;
     after.authenticate(chain)?;
     let burned = burned_fees(chain, before.height, xor)?;
+    assert_slash_transfer(before, after, xor, slashed, &burned)
+}
+
+fn assert_slash_transfer(
+    before: &Custody,
+    after: &Custody,
+    xor: &AssetDefinitionId,
+    slashed: &Quantity,
+    burned: &Quantity,
+) -> Result<()> {
     ensure!(
         before.escrow.asset == after.escrow.asset
             && before.escrow.asset.definition() == xor
@@ -295,7 +312,7 @@ pub fn assert_slashed(
             && before.escrow.stake_reserved.checked_sub(slashed)? == after.escrow.stake_reserved
             && before.escrow.rewards_reserved == after.escrow.rewards_reserved
             && before.sink_balance.checked_add(slashed)? == after.sink_balance
-            && before.supply.checked_sub(&burned)? == after.supply,
+            && before.supply.checked_sub(burned)? == after.supply,
         "consensus slash did not move exactly the signed fraction from stake escrow to the signed sink"
     );
     Ok(())
@@ -692,6 +709,77 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn slash_accounting_refuses_certified_progress_without_paid_receipts() -> Result<()> {
+        use iroha_core::{
+            state::World,
+            sumeragi::{
+                certified_chain::CertifiedChain,
+                test_chain::{CertifiedTestChain, TestChainConfig},
+            },
+        };
+
+        // This chain signs a zero-priced fee policy. Its real clock transactions
+        // finalize successfully but provide no burn to explain a supply change.
+        let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 50_000))
+            .map_err(|error| eyre!("fee control startup failed: {error:?}"))?;
+        chain.commit_at(50_001, Vec::new());
+        let view = chain.state().view();
+        let history = CertifiedChain::new(&view)?;
+        let blocks = [history.certified(1)?, history.certified(2)?];
+        let (_, output) = blocks[1]
+            .block()
+            .network_output_at(0)
+            .expect("clock output");
+        assert!(output.result.0.is_ok());
+        assert!(output.result.nexus_fee_receipt().is_none());
+        let xor = TAIRA_XOR.parse()?;
+        assert!(burned_fees(&blocks, 2, &xor).is_err());
+        assert!(burned_fees(&blocks, 0, &xor).is_err());
+        let error = burned_fees(&blocks, 1, &xor).expect_err("unpriced progress must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("paid progress omitted fee settlement")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn one_slash_moves_only_principal_and_only_fees_reduce_supply() -> Result<()> {
+        let xor: AssetDefinitionId = TAIRA_XOR.parse()?;
+        let observed = |escrow: u64, reserved: u64, sink: u64, supply: u64| Custody {
+            height: 5,
+            block_hash: Hash::new(b"custody observation"),
+            escrow: PublicLanePreparationBalanceV1 {
+                asset: AssetId::new(xor.clone(), CARPENTER_ID.clone()),
+                balance: escrow.into(),
+                stake_reserved: reserved.into(),
+                rewards_reserved: Quantity::zero(),
+            },
+            sink_balance: sink.into(),
+            supply: supply.into(),
+        };
+        let before = Custody {
+            height: 3,
+            ..observed(4_200, 4_000, 10, 9_000)
+        };
+        let check =
+            |after| assert_slash_transfer(&before, &after, &xor, &100_u64.into(), &2_u64.into());
+        check(observed(4_100, 3_900, 110, 8_998))?;
+        for wrong in [
+            observed(4_200, 3_900, 110, 8_998),
+            observed(4_100, 4_000, 110, 8_998),
+            observed(4_100, 3_900, 10, 8_998),
+            observed(4_100, 3_900, 110, 9_000),
+            observed(4_100, 3_900, 110, 8_898),
+            observed(4_000, 3_800, 210, 8_998),
+        ] {
+            assert!(check(wrong).is_err());
+        }
         Ok(())
     }
 }

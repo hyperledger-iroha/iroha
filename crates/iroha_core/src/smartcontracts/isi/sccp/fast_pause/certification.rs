@@ -169,6 +169,35 @@ fn no_result<E: std::fmt::Debug>(
         .map_err(StateBlockStartError::Storage)
 }
 
+/// Repeat the observation at each positioned check. A governed size change
+/// can make the existing draw unusable. That is a failed round, while a
+/// missing original eligibility observation must still refuse the pass.
+fn observe_panel<'a, E: std::fmt::Debug>(
+    state: &'a StateBlock<'_>,
+) -> Result<Option<(&'a PausePanelBody, u32)>, StateBlockStartError<E>> {
+    let Some(panel) = store::pause_panel::get(&state.world).as_ref() else {
+        return Ok(None);
+    };
+    if store::parameters::get(&state.world)
+        .as_ref()
+        .is_some_and(|params| !panel_fits(panel, params.fast_pause_panel_seats as usize))
+    {
+        return Ok(None);
+    }
+    let time = state._curr_block.creation_time_ms;
+    let eligible = parliament_iface::pause_eligibility(
+        &state.world,
+        panel,
+        time,
+        &state.gov.citizenship_bond_amount,
+    )
+    .and_then(|observation| observation.for_original(&state.world, panel, time))
+    .map_err(|_| {
+        StateBlockStartError::GovernanceDueUnavailable(super::super::keepalive::DueWorkUnavailable)
+    })?;
+    Ok(Some((panel, eligible)))
+}
+
 /// Called only for one cost-one position issued by the shared rank-three cursor.
 pub(in crate::smartcontracts::isi::sccp) fn certify<E: std::fmt::Debug>(
     state: &mut StateBlock<'_>,
@@ -182,17 +211,10 @@ pub(in crate::smartcontracts::isi::sccp) fn certify<E: std::fmt::Debug>(
         return Ok(None);
     };
     let time = state._curr_block.creation_time_ms;
-    let Some(panel) = store::pause_panel::get(&state.world).as_ref() else {
+    let Some((panel, eligible)) = observe_panel(state)? else {
         no_result(state, network, role, round.panel_id, NoResult::PanelChanged)?;
         return Ok(None);
     };
-    let eligible = parliament_iface::pause_eligibility(&state.world, panel, time)
-        .and_then(|observation| observation.for_original(&state.world, panel, time))
-        .map_err(|_| {
-            StateBlockStartError::GovernanceDueUnavailable(
-                super::super::keepalive::DueWorkUnavailable,
-            )
-        })?;
     let (selected, count) =
         match recheck(&state.world, panel, &round, network, role, time, eligible) {
             Ok(result) => result,
@@ -298,16 +320,9 @@ pub(in crate::smartcontracts::isi::sccp) fn enact<E: std::fmt::Debug>(
         ));
     }
     let time = state._curr_block.creation_time_ms;
-    let Some(panel) = store::pause_panel::get(&state.world).as_ref() else {
+    let Some((panel, eligible)) = observe_panel(state)? else {
         return no_result(state, network, role, cert.panel_id, NoResult::PanelChanged);
     };
-    let eligible = parliament_iface::pause_eligibility(&state.world, panel, time)
-        .and_then(|observation| observation.for_original(&state.world, panel, time))
-        .map_err(|_| {
-            StateBlockStartError::GovernanceDueUnavailable(
-                super::super::keepalive::DueWorkUnavailable,
-            )
-        })?;
     if let Err(reason) = recheck(
         &state.world,
         panel,
@@ -326,8 +341,7 @@ pub(in crate::smartcontracts::isi::sccp) fn enact<E: std::fmt::Debug>(
 }
 
 /// Publish the effect only after the caller has completed every same-pass authority check.
-/// Keeping the effect transaction separate lets component fixtures exercise the real checks and
-/// writes without constructing the unavailable Parliament-owned eligibility capability.
+/// The effect transaction consumes the decision after the second eligibility observation.
 fn apply_enactment<E: std::fmt::Debug>(
     state: &mut StateBlock<'_>,
     cert: SccpFastPauseCertificateV1,

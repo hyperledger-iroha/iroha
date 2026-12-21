@@ -402,10 +402,16 @@ pub(super) async fn wait_for_peer_registry(
     }
 }
 
+// A deadline in one snapshot request can expire before the mesh observation
+// deadline. Retry only reads here and still require every peer in one pass.
 fn status_readiness_retry_delay(error: &eyre::Report, owner_running: bool) -> Option<Duration> {
     match error.downcast_ref::<iroha::Error>() {
         Some(iroha::Error::StatusUnavailable {
-            reason: Some(iroha::StatusFailureReason::StateBusy),
+            reason:
+                Some(
+                    iroha::StatusFailureReason::StateBusy
+                    | iroha::StatusFailureReason::DeadlineElapsed,
+                ),
             retry_after,
         }) => Some(Duration::from_millis(200).max(retry_after.unwrap_or_default())),
         Some(iroha::Error::Transport {
@@ -417,8 +423,75 @@ fn status_readiness_retry_delay(error: &eyre::Report, owner_running: bool) -> Op
     }
 }
 
+fn status_readiness_wake_at(now: Instant, deadline: Instant, delay: Duration) -> Instant {
+    now.checked_add(delay).unwrap_or(deadline).min(deadline)
+}
+
 #[test]
-fn status_readiness_retry_requires_exact_busy_or_live_owner_connection_refusal() {
+fn status_readiness_retry_never_extends_the_original_deadline() {
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(1);
+    let delay = Duration::from_millis(200);
+    assert_eq!(status_readiness_wake_at(now, deadline, delay), now + delay);
+    for (start, wait) in [
+        (now + Duration::from_millis(900), delay),
+        (deadline, delay),
+        (now, Duration::MAX),
+    ] {
+        assert_eq!(status_readiness_wake_at(start, deadline, wait), deadline);
+    }
+}
+
+#[test]
+fn status_readiness_retry_accepts_only_transient_typed_status_codes() {
+    use iroha::StatusFailureReason as Reason;
+
+    let unavailable = |reason, retry_after| {
+        eyre::Report::from(iroha::Error::StatusUnavailable {
+            reason: Some(reason),
+            retry_after,
+        })
+    };
+    let floor = Duration::from_millis(200);
+    let longer = Duration::from_secs(1);
+    for running in [false, true] {
+        for reason in [Reason::StateBusy, Reason::DeadlineElapsed] {
+            for (hint, expected) in [
+                (None, floor),
+                (Some(Duration::ZERO), floor),
+                (Some(longer), longer),
+            ] {
+                assert_eq!(
+                    status_readiness_retry_delay(&unavailable(reason, hint), running),
+                    Some(expected),
+                    "{reason:?}, hint={hint:?}, owner_running={running}"
+                );
+            }
+        }
+        for reason in [
+            Reason::Disabled,
+            Reason::MailboxUnavailable,
+            Reason::ActorClosed,
+            Reason::StateUnavailable,
+            Reason::CheckpointChanged,
+            Reason::MissingBlock,
+            Reason::JournalMismatch,
+            Reason::CounterOverflow,
+            Reason::CounterMismatch,
+            Reason::MetricsStale,
+            Reason::ProfileRestricted,
+        ] {
+            assert_eq!(
+                status_readiness_retry_delay(&unavailable(reason, Some(longer)), running),
+                None,
+                "{reason:?}, owner_running={running}"
+            );
+        }
+    }
+}
+
+#[test]
+fn status_readiness_retry_rejects_untyped_errors_and_requires_live_owner_for_refusal() {
     let refused = |operation, kind| {
         eyre::Report::from(iroha::Error::Transport {
             operation,
@@ -448,16 +521,6 @@ fn status_readiness_retry_requires_exact_busy_or_live_owner_connection_refusal()
             None
         );
     }
-    let busy = eyre::Report::from(iroha::Error::StatusUnavailable {
-        reason: Some(iroha::StatusFailureReason::StateBusy),
-        retry_after: Some(Duration::from_secs(1)),
-    });
-    for running in [false, true] {
-        assert_eq!(
-            status_readiness_retry_delay(&busy, running),
-            Some(Duration::from_secs(1))
-        );
-    }
     for error in [
         eyre::Report::from(iroha::Error::StatusUnavailable {
             reason: None,
@@ -470,6 +533,7 @@ fn status_readiness_retry_requires_exact_busy_or_live_owner_connection_refusal()
             body: b"status_state_busy".to_vec(),
         }),
         eyre!("diagnostic.status connection refused status_state_busy"),
+        eyre!("diagnostic.status returned HTTP 503 (status_deadline_elapsed)"),
     ] {
         assert_eq!(status_readiness_retry_delay(&error, true), None);
     }
@@ -546,11 +610,11 @@ pub(super) async fn assert_peers_status(
             return Ok(());
         }
         previous_mismatches = mismatches;
-        sleep(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(retry_delay),
-        )
+        tokio::time::sleep_until(status_readiness_wake_at(
+            Instant::now(),
+            deadline,
+            retry_delay,
+        ))
         .await;
     }
 }

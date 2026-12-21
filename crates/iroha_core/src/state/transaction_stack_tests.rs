@@ -67,6 +67,12 @@ fn world_transaction_apply_discard_and_unwind_on_bounded_stack() {
             assert_eq!(*block.soradns_last_publish_ms.get(), Some(13));
             assert_eq!(block.dataspace_catalog, changed_catalog);
             assert_eq!(block.external_event_buf, vec![event]);
+            // A fresh destination after an apply sees exactly the committed
+            // parent and starts with no private events or map changes.
+            let next = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+            assert_eq!(next.tx_sequences.get(&ALICE_ID), Some(&9));
+            assert!(next.external_event_buf.is_empty());
+            assert_eq!(*next.soradns_last_publish_ms.get(), Some(13));
         })
         .expect("spawn with the ordinary stack budget")
         .join()

@@ -3889,7 +3889,7 @@ export function buildRemoveSmartContractBytesTransaction(input, options = {}) {
  * for the same transaction supplies no receipt and returns `submission: null`.
  * @param {ToriiClient} client
  * @param {ArrayBufferView | ArrayBuffer | Buffer} signedTransaction
- * @param {{ waitForCommit?: boolean, pollIntervalMs?: number, timeoutMs?: number, networkId?: import("./networkId.js").NetworkId, privateKey?: ArrayBufferView | ArrayBuffer | Buffer }} [options]
+ * @param {{ waitForCommit?: boolean, pollIntervalMs?: number, timeoutMs?: number | null, signal?: AbortSignal, networkId?: import("./networkId.js").NetworkId, privateKey?: ArrayBufferView | ArrayBuffer | Buffer }} [options]
  * @returns {Promise<{hash: string, submission: any, status?: any}>}
  */
 export async function submitSignedTransaction(
@@ -3910,31 +3910,36 @@ export async function submitSignedTransaction(
     }
   }
   // Validate and retain the wait policy before signing or sending any bytes.
-  const { waitForCommit = false, pollIntervalMs, timeoutMs } = options;
+  const { waitForCommit = false, pollIntervalMs, timeoutMs = 30_000, signal } = options;
   if (typeof waitForCommit !== "boolean") {
     throw new TypeError("submitSignedTransaction options.waitForCommit must be boolean");
   }
+  const cancellation = followAbortSignal(signal);
   const pollOptions = ToriiClient._normalizeTransactionStatusPollOptions(
-    { intervalMs: pollIntervalMs ?? 500, timeoutMs: timeoutMs ?? 30_000 },
+    { intervalMs: pollIntervalMs ?? 500, timeoutMs, signal: cancellation },
     "submitSignedTransaction options",
   );
+  cancellation?.throwIfAborted();
   let txBuffer = Buffer.from(toBuffer(signedTransaction));
   const wait = waitForCommit ? ToriiClient._captureTransactionWaiter(client) : null;
   const submit = client.submitTransaction;
+  cancellation?.throwIfAborted();
   if (typeof submit !== "function") throw new TypeError("submitTransaction is required");
   if (Object.prototype.hasOwnProperty.call(options, "privateKey")) {
-    txBuffer = resignSignedTransaction.call(
-      this,
-      options.networkId,
-      txBuffer,
-      options.privateKey,
-    );
+    const { networkId, privateKey } = options;
+    cancellation?.throwIfAborted();
+    txBuffer = resignSignedTransaction.call(this, networkId, txBuffer, privateKey);
   }
   const hashHex = hashSignedTransaction.call(this, txBuffer);
+  cancellation?.throwIfAborted();
   let submission = null;
   try {
-    submission = await Reflect.apply(submit, client, [txBuffer]);
+    // Let the delegate observe cancellation without sharing the guard's listener.
+    const args = [txBuffer];
+    if (cancellation) args.push({ signal: followAbortSignal(cancellation) });
+    submission = await awaitWithSignal(Reflect.apply(submit, client, args), cancellation);
   } catch (error) {
+    cancellation?.throwIfAborted();
     if (!waitForCommit || !isIdempotentSubmissionRejection(error, hashHex)) throw error;
   }
 

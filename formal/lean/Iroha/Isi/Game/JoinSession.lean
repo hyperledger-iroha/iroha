@@ -89,7 +89,7 @@ theorem joinSession_stock {ctx : Ctx A} {who : AccountId} {a : JoinArgs}
     (h : (joinSession ctx who a).run w = .ok ((), w'))
     (hs : w.fam.sessions a.id = some s) (hp : s.profile = ctx.crypto.stockProfile)
     (hn : s.stake ≠ 0) :
-    ctx.entryAsset = some a.asset ∧ s.manifest.payout = .equalWinnersOrRefund ∧
+    ctx.policy.asset = some a.asset ∧ s.manifest.payout = .equalWinnersOrRefund ∧
       s.liability = s.stake * s.players.length ∧ ctx.crypto.admitted (joined ctx s who a) = true := by
   obtain ⟨t, ht, _, _, ha, _, _, _, _, _, hpaid⟩ := joinSession_authority h
   rw [hs] at ht
@@ -98,13 +98,28 @@ theorem joinSession_stock {ctx : Ctx A} {who : AccountId} {a : JoinArgs}
   · simp only [stockEntry, Bool.and_eq_true, beq_iff_eq, and_assoc] at he
     obtain ⟨_, hm, _, hasset, _, _, _, _, hpool, hadmit, _⟩ := he
     have hprofile := hm.symm.trans hp
-    have terms : s.manifest.payout = .equalWinnersOrRefund ∧ ctx.entryAsset = some s.asset := by
+    have terms : s.manifest.payout = .equalWinnersOrRefund ∧ ctx.policy.asset = some s.asset := by
       simpa [stockAssetOk, hprofile, hn] using hasset
     exact ⟨ha.symm ▸ terms.2, terms.1, hpool, hadmit⟩
   · exact False.elim (hne hp)
 
+/-- An open lobby cannot bypass a restriction imposed after opening it. -/
+theorem joinSession_stock_admission {ctx : Ctx A} {who : AccountId} {a : JoinArgs}
+    {w w' : World (State A)} {s : Session}
+    (h : (joinSession ctx who a).run w = .ok ((), w'))
+    (hs : w.fam.sessions a.id = some s) (hp : s.profile = ctx.crypto.stockProfile) :
+    ctx.policy.stock = .admitting := by
+  obtain ⟨t, _, ht, hg, _⟩ := joinSession_ok.1 h
+  have he := Option.some.inj (ht.symm.trans hs)
+  subst t
+  simp only [joinGuards, List.cons_append, passed_cons] at hg
+  have hf := hg.2.2.2.1
+  simp only [joinFunding, if_pos hp, stockEntry, Bool.and_eq_true, beq_iff_eq] at hf
+  exact hf.2
+
 isi "iroha.instruction.v1::game::JoinGameSessionV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for JoinGameSessionV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn stock_admission_open",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_asset",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_admission",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_invitation",
@@ -114,7 +129,7 @@ isi "iroha.instruction.v1::game::JoinGameSessionV1" where
   model := joinSession
   characterization := [joinSession_ok]
   effects := [joinSession_within]
-  authority := [joinSession_authority, joinSession_stock]
+  authority := [joinSession_authority, joinSession_stock, joinSession_stock_admission]
   conservation := [joinSession_conserves]
   invariant := [joinSession_bounded]
 

@@ -331,7 +331,7 @@ pub fn genesis_identity(
 /// qualify deployed decoders or authorize a network activation.
 #[cfg(test)]
 pub(crate) fn assert_compiled_wire_and_abi() {
-    const WIRE: &str = "439e0a6d3fdb4903439046be0c04cc49a20851bfed34ec1e227ba1aa2eb4b975";
+    const WIRE: &str = "21b0c1b5921fdf7fa5aaca01690538e7ada01885ef2f539623407688ee5e747d";
     const ABI: &str = "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5";
 
     let wire = hex::encode(wire_schema_hash());
@@ -772,7 +772,9 @@ mod tests {
     /// The canonical result payload remains covered inside opaque consensus witnesses.
     #[test]
     fn wire_schema_hash_covers_canonical_execution_result_fields() {
-        use iroha_data_model::sumeragi_finality::ExecutionResultCommitment;
+        use iroha_data_model::{
+            sumeragi::epoch::BeaconEpochBindingV1, sumeragi_finality::ExecutionResultCommitment,
+        };
         use iroha_schema::{IntoSchema, Metadata};
 
         let [block, consensus, execution] = covered_wire_roots();
@@ -781,6 +783,21 @@ mod tests {
         let original = hash_with_certified_result_framing(&[&block, &consensus, &execution], abi);
         assert_ne!(
             hash_with_certified_result_framing(&[&block, &consensus], abi),
+            original
+        );
+        // The result's projected roster must still reach the signed epoch authorization.
+        let Some(Metadata::Enum(mut binding)) = execution.get::<BeaconEpochBindingV1>().cloned()
+        else {
+            panic!("execution result epoch beacon binding");
+        };
+        let pq = binding.variants.pop().expect("PqV1 beacon binding");
+        assert_eq!(pq.tag, "pq_v1");
+        assert_eq!(pq.discriminant, 2);
+        let mut without_pq = execution.clone();
+        without_pq.insert::<BeaconEpochBindingV1>(Metadata::Enum(binding));
+        assert!(wire_root_defects(&without_pq).is_empty());
+        assert_ne!(
+            hash_with_certified_result_framing(&[&block, &consensus, &without_pq], abi),
             original
         );
         let Some(Metadata::Struct(mut result)) =

@@ -214,7 +214,7 @@ impl Journal {
         require(bytes.len() <= maximum, "journal file exceeds bound")?;
         // Recheck bytes as well as metadata: timestamp collisions are not byte custody.
         let mut offset = 0;
-        let mut buffer = [0_u8; 65536];
+        let mut buffer = crate::zeroed_stream_buffer()?;
         for chunk in bytes.chunks(buffer.len()) {
             iroha_fs::read_exact_at(original.file(), &mut buffer[..chunk.len()], offset)?;
             require(

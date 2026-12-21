@@ -639,7 +639,7 @@ fn public_bundle_derives_canary_from_topology_intent_without_key_file() {
     let mut args = fixture.write(directory.path());
     let mut inventory = sample_inventory_fixture();
     let public = fixture.derive().unwrap();
-    inventory.canary_onboarding_request = public.canary_onboarding_request;
+    inventory.canary_onboarding_request = public.canary_onboarding_request.clone();
     let mut intent = inputs::ResetTopologyIntentV1::from(&inventory);
     let draft = directory.path().join("intent.json");
     inputs::write_new_private(&draft, &json_line(&intent).unwrap()).unwrap();
@@ -659,16 +659,45 @@ fn public_bundle_derives_canary_from_topology_intent_without_key_file() {
     let mut value = json::to_value(&intent).unwrap();
     fs::write(&draft, json_line(&value).unwrap()).unwrap();
     prepare(&args, &mut Vec::new()).unwrap();
-    assert_eq!(
-        load(&args.output_dir).unwrap().canary_public_key,
-        *fixture.canary.public_key()
-    );
+    let loaded = load(&args.output_dir).unwrap();
+    assert_eq!(loaded.canary_public_key, *fixture.canary.public_key());
+    assert_eq!(loaded, public);
     value.as_object_mut().unwrap().insert(
         "beacon_bootstrap".into(),
         json::to_value(&inventory.beacon_bootstrap).unwrap(),
     );
     fs::write(draft, json_line(&value).unwrap()).unwrap();
     assert!(prepare(&args, &mut Vec::new()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn public_bundle_rejects_a_topology_key_for_another_canary_before_publication() {
+    let _chain_guard = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
+    let directory = private_custody_test_dir("public-draft-key-mismatch-");
+    let fixture = Fixture::seated();
+    let mut args = fixture.write(directory.path());
+    let mut inventory = sample_inventory_fixture();
+    // Keep the sample inventory's canonical key but use the other fixture's account.
+    assert_ne!(
+        inventory.canary_public_key,
+        fixture.canary.public_key().to_string()
+    );
+    inventory.canary_onboarding_request = fixture.derive().unwrap().canary_onboarding_request;
+    let draft = directory.path().join("intent.json");
+    let intent = inputs::ResetTopologyIntentV1::from(&inventory);
+    inputs::write_new_private(&draft, &json_line(&intent).unwrap()).unwrap();
+    fs::remove_file(args.canary_public_key.take().unwrap()).unwrap();
+    args.intent = Some(draft);
+
+    let mut output = Vec::new();
+    let error = prepare(&args, &mut output).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "draft canary public key does not bind the canary account"
+    );
+    assert!(output.is_empty());
+    assert!(!args.output_dir.exists());
 }
 
 #[cfg(unix)]

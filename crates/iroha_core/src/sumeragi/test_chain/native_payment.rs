@@ -114,7 +114,11 @@ pub fn fee_asset() -> AssetDefinitionId {
     .unwrap()
 }
 
-fn signed_payment(
+/// Sign the fixture's one-unit atomic settlement with the configured fee intent.
+///
+/// # Panics
+/// The reference must be a valid settlement name and metadata must fit the fixture.
+pub fn signed_payment(
     chain: &CertifiedTestChain,
     signer: &iroha_crypto::KeyPair,
     reference: &str,
@@ -177,13 +181,22 @@ pub fn payment_chain(
     kind: PaymentKind,
     principal: u32,
 ) -> (CertifiedTestChain, iroha_crypto::KeyPair) {
-    let config = payment_config(kind, principal);
+    let config = payment_config(World::new(), kind, principal, 10);
     let signer = config.genesis_key.clone();
     (CertifiedTestChain::start(config).unwrap(), signer)
 }
 
-fn payment_config(kind: PaymentKind, principal: u32) -> TestChainConfig {
-    let mut config = TestChainConfig::new(World::new(), 10_000);
+/// Author the same paid originals on the World whose keyed cut will be restored.
+///
+/// # Panics
+/// The fixed fixture fee policy or asset definitions cannot be encoded.
+pub fn payment_config(
+    world: World,
+    kind: PaymentKind,
+    principal: u32,
+    fee_units: u32,
+) -> TestChainConfig {
+    let mut config = TestChainConfig::new(world, 10_000);
     if kind == PaymentKind::Applied {
         let payer = AccountId::new(config.genesis_key.public_key().clone());
         let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
@@ -217,7 +230,7 @@ fn payment_config(kind: PaymentKind, principal: u32) -> TestChainConfig {
                 None,
             ))
             .into(),
-            Mint::asset_quantity(10_u32, AssetId::of(fee_asset(), payer)).into(),
+            Mint::asset_quantity(fee_units, AssetId::of(fee_asset(), payer)).into(),
         ]);
     }
     config
@@ -242,7 +255,7 @@ const PAYMENT_REFERENCE: &str = "funded_handoff";
 // The component fixture starts at a keyed genesis. Only the four-validator
 // governance harness can establish a transition from another live profile.
 fn queued_payment_config() -> TestChainConfig {
-    let mut config = payment_config(PaymentKind::Applied, 2);
+    let mut config = payment_config(World::new(), PaymentKind::Applied, 2, 10);
     crate::runtime::keyed_state::install_for_test(&mut config.world);
     config
 }

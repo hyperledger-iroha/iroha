@@ -1,21 +1,20 @@
 # Sumeragi post-quantum finality
 
-This is the design record for making Sumeragi finality, committee handoffs and signed payload
-availability post-quantum. It is **not in effect**: no consensus path signs or verifies ML-DSA,
-and every consensus signature is BLS12-381 (§1). Section 13 lists the units already in place.
-The proposed design choices D1–D4 (§2) describe a **hybrid** certificate. The existing
-BLS12-381 half stays byte-identical, and an ML-DSA-65 half is added over the same signing
-preimages. A receiver accepts only when both halves verify.
+This design explores paired BLS12-381 and ML-DSA-65 signatures for finality, committee
+handoffs and signed payload availability. Both halves must verify over the same signing
+preimages. The node does not select the paired suite. Section 13 lists the isolated
+components and the remaining integration work.
 
 The protocol contract is [`sumeragi.md`](sumeragi.md). The open goal is
 [S10](sumeragi_goals.md), and the roadmap outcome is N5 in [`roadmap.md`](../roadmap.md).
 
 ## 1. Current truth
 
-Production consensus uses the BLS12-381 min-pk suite of [`sumeragi.md`](sumeragi.md) §1 item 6.
-The node adapter (`crates/iroha_core/src/sumeragi/crypto.rs`) and the portable reader
-(`ProofCrypto` in `crates/iroha_data_model/src/sumeragi_finality.rs`) refuse every other
-algorithm. The following are classical:
+The native node (`crates/iroha_core/src/sumeragi/crypto.rs`) and the portable reader
+(`ProofCrypto` in `crates/iroha_data_model/src/sumeragi_finality.rs`) support uniform
+BLS-normal or ML-DSA-65 committees. The latter use ordered detached signatures.
+The proposed paired suite requires separate BLS and ML-DSA keys for each seat.
+The table below describes the exposure of a BLS-only deployment.
 
 | Surface | Where | What a BLS12-381 forger can do |
 | --- | --- | --- |
@@ -31,7 +30,7 @@ speed-up; 256-bit outputs stay. Genesis is pinned by hash (`SignedGenesisPinsV1`
 signature.
 
 Every certificate is public and retained. An adversary who can forge BLS12-381 in the future
-can therefore build an alternative history from any past committee whose keys it knows. Moving
+can therefore build an alternative history from a BLS-only committee whose keys it knows. Moving
 the trust root to a post-quantum anchor (§6) is part of the fix, not an option.
 
 ## 2. Proposed design choices
@@ -40,9 +39,9 @@ These assumptions guide implementation and cost estimates. They await owner conf
 
 | Id | Topic | Proposal |
 | --- | --- | --- |
-| D1 | Parameter set | **ML-DSA-65** (FIPS 204, security category 3): public key 1,952 bytes, signature 3,309 bytes. It is the SDK account default and `iroha_crypto::Algorithm::MlDsa`, and it already has a fast verifier. The raw signature estimate fits the current 17 MiB P2P frame cap (§11). ML-DSA-87 would need the frame overhead re-derived for 31 members. ML-DSA-44 has no `iroha_crypto` algorithm. |
+| D1 | Parameter set | **ML-DSA-65** (FIPS 204, security category 3): public key 1,952 bytes, signature 3,309 bytes. It is the SDK account default and `iroha_crypto::Algorithm::MlDsa`, and it already has a fast verifier. The raw signature estimate fits the default 32 MiB P2P frame budget (§11). ML-DSA-44 has no `iroha_crypto` algorithm. |
 | D2 | Construction | **Hybrid.** Every consensus signature and certificate carries the unchanged BLS12-381 half and an ML-DSA-65 half over the same preimage, and both must verify. A certificate's ML-DSA half is exactly `q` individual signatures in ascending signer order. No aggregation service, threshold scheme or validator-run side service. |
-| D3 | Activation | **A governed consensus-suite change at an epoch boundary after the first release.** The proposal assumes that first-release networks start with the BLS suite. The change requires a node release that implements both suites, registered validator ML-DSA keys, and a post-quantum anchor (§5, §6). |
+| D3 | Activation | **A governed consensus-suite change at an epoch boundary after the first release.** This proposal covers networks starting with the BLS suite. The change requires a node release that implements both suites, registered validator ML-DSA keys, and a post-quantum anchor (§5, §6). |
 | D4 | SCCP | **Destinations stay classical.** Destination contracts keep verifying the BLS half of global CommitQCs ([`sccp.md`](sccp.md) §3.8). Once a generation's context names the hybrid suite, SCCP forgery evidence requires a certificate that is hybrid-valid. |
 
 ## 3. Security goals
@@ -102,7 +101,7 @@ itself, while the BLS half signs `SHA-256(P)`.
   `crates/iroha_sumeragi/src/crypto.rs`): restart re-creates Commits and timeouts from recorded
   preimages, and the bytes must be identical.
 - The hedged ML-DSA path in `soranet_pq` refuses all-zero coins, so the deterministic variant is
-  a separate, explicitly named entry point: `soranet_pq::sign_mldsa_deterministic`. Consensus
+  a separate, explicitly named entry point: `soranet_pq::sign_mldsa_deterministic`. The paired candidate
   signs and verifies through `iroha_crypto::mldsa_consensus::{sign, verify}`, which apply the
   allowlist, the context and the ML-DSA-65 parameter set (unit R2). The tests compare the
   deterministic signatures of all three parameter sets with the independent RustCrypto `ml-dsa`
@@ -154,7 +153,7 @@ Under the hybrid suite, `qc_digest` and `tc_digest` end with `be32(len) ‖ pq_s
 BLS-suite preimage (`PqSignatures::put_digest_suffix` in `crates/iroha_sumeragi/src/pq.rs`). The
 `high_pqc` digest inside `tc_digest` is the hybrid digest of that PrepareQC, its list included.
 The BLS-suite preimage parses left to right: fixed fields, the length-framed bitmap or entries,
-the fixed-length `agg_sig` and the tagged optional digest. The suffix is a count of fixed-length
+`be32(len(agg_sig)) ‖ agg_sig` and the tagged optional digest. The suffix is a count of fixed-length
 signatures. So the injectivity argument of `sumeragi.md` Appendix E (E9) still holds, and
 BLS-suite digests are unchanged.
 
@@ -227,8 +226,8 @@ Starting hybrid at genesis would make genesis the anchor. That is the alternativ
   boundary crossing into the hybrid suite starts the successor epoch's record under the hybrid
   identity.
 - **Bound.** The encoded envelope and checksum must fit `MAX_RECORD_BYTES` (1 MiB).
-  At 31 validators, seven certificate lists and two retained successes require
-  493,041 raw ML-DSA-65 signature bytes before framing and identity metadata (§11).
+  At 31 validators, seven certificate lists and three retained successes require
+  496,350 raw ML-DSA-65 signature bytes before framing and identity metadata (§11).
 - **Custody.** The ML-DSA secret key's custody sits beside the BLS key's: a node-local `[sumeragi]`
   key path, which is a permitted node-local setting.
 
@@ -341,15 +340,27 @@ certificate, independent of `q`. There is no in-repository BLS timing.
 | Failed view (930 timeouts carrying locks, TC to 30 peers): egress per node | 1.60 MB | 2.18 MB | 3.05 MB |
 | Idle `Status` keepalive (each carries the CommitQC, every 5 s to 30 peers): egress per node per 5 s | 1.52 MB | 2.08 MB (3.3 Mbit/s) | 2.92 MB |
 | ML-DSA roster keys per epoch context | 40,672 B | 60,512 B | 80,352 B |
-| Safety record, raw ML-DSA signature bytes (7 lists and 2 retained signatures) | 360,580 B | 493,041 B | 689,423 B |
+| Safety record, raw ML-DSA signature bytes (7 lists and 3 retained signatures) | 363,000 B | 496,350 B | 694,050 B |
 | Proposal frame growth (TC, its high PrepareQC, parent CommitQC, 2 signatures) | 157,300 B | 215,085 B | 300,755 B |
 | Block store: one CommitQC per block at 1 block/s | 4.4 GB/day | 6.0 GB/day | 8.4 GB/day |
 
 The parent CommitQC, proposal justification TC and its high PrepareQC, recorded timeout's
 high PrepareQC, lock, high TC and its high PrepareQC occupy seven list positions in
 [`SafetyRecord`](../crates/iroha_sumeragi/src/safety.rs). Norito encodes repeated
-certificates at each position. At `q = 21`, the proposal and Prepare successes bring
-the signature count to `7 × 21 + 2 = 149`.
+certificates at each position. At `q = 21`, the proposal, latest Prepare and preserved first Prepare
+bring the signature count to `7 × 21 + 3 = 150`.
+
+For a change of committee, the raw ML-DSA-65 increment of a proposal
+carrying all three lists is `3309 × (2 × q_current + q_parent + 2)` bytes.
+The TC and its high use the current quorum. The parent CommitQC uses
+the parent quorum. With 31 members followed by four the result is 95,961
+bytes. With four in both committees it is 36,399 bytes. The maximum
+remains 215,085 bytes before metadata and framing. The Lean models
+[`HybridAccounting`](../formal/lean/Sumeragi/HybridAccounting.lean) and
+[`HybridGroups`](../formal/lean/Sumeragi/HybridGroups.lean) check these
+counts and the BLS timeout message grouping under the stated list and
+committee assumptions. Actual wire sizing and the compiled paired adapter
+still require verification.
 
 The stage-0 height count is: 30 proposals × 23 signatures, 40 votes, and 60 certificate sends
 × 21 signatures.
@@ -359,26 +370,20 @@ verification per height. At n = 7 they are 16,545 bytes, 364 KB and 0.27 ms. A l
 following epoch handoffs at n = 31 receives about 130 KB per handoff: the roster keys plus one
 CommitQC.
 
-**P2P cap.** Today `max_block_bytes + 2·FRAME_OVERHEAD = 16,777,216 + 528,448 = 17,305,664` bytes,
-which is within the 17 MiB (17,825,792-byte) plaintext cap.
-- Adding the ML-DSA-65 proposal growth to `FRAME_OVERHEAD` gives 17,735,834 bytes. That fits,
-  with 89,958 bytes to spare.
-- ML-DSA-87 gives 17,907,174 bytes and **exceeds** the cap by 81,382 bytes. It fits only if the
-  generic 1,024-member key allowance (196,608 bytes per overhead) is replaced by the 31-member
-  one, or the cap or block size changes.
+**P2P cap.** For a 16 MiB payload, `max_block_bytes + 2·FRAME_OVERHEAD` is
+`16,777,216 + 2 × 5,970,122 = 28,717,460` bytes. Charging 215,085 extra bytes
+to each allowance gives 29,147,630 bytes, leaving 4,406,802 bytes under the
+default 32 MiB plaintext cap. This is a projection. The candidate still needs
+measurements of complete encoded frames and their envelopes.
 
 **Other existing limits:**
 - The 2 MiB control-frame cap holds a `Status` with four ML-DSA-65 certificates (278 KB).
 - The 31-validator restart qualification must measure the complete suite-bound record
   with all seven lists and both retained signature pairs against `MAX_RECORD_BYTES`.
 
-**Bounds that must grow** (units R3b, R4 and R7):
-- `MAX_COMMIT_QC_BYTES` (4 KiB) and `MAX_COMMIT_CERTIFICATE_BYTES_V1` (256 KiB) in
-  `sumeragi_finality/compact.rs`;
-- the per-context allowance of `MAX_COMMIT_CHECKPOINT_BYTES`, which cannot hold 31 ML-DSA keys;
-- the durable `MAX_QC_METADATA_BYTES`;
-- `MAX_AVAILABILITY_FRAME_BYTES` (one more signature);
-- the SDK checkpoint and certificate bounds.
+**Bounds to check before adoption** (units R3b, R4 and R7) include compact
+certificate and checkpoint encodings, durable QC metadata, the availability
+frame with its second manifest signature, and the SDK limits.
 
 **Verdict.** A concatenated certificate is affordable at this protocol's bound. The real costs are
 about 6.6 MB of consensus metadata per committed height at n = 31, idle keepalive traffic until
@@ -419,6 +424,81 @@ about 6.6 MB of consensus metadata per committed height at n = 31, idle keepaliv
 | R8 | Bandwidth: `Status` carries the CommitQC by reference, and timeouts stop repeating high PrepareQCs | A liveness seed that fails before and passes after, plus a mutation. |
 | R9 | Delete BLS-only certificate verification below the anchors | Floors and checkpoints at or above every anchor. |
 | R10 | Qualification | Frame, CPU, restart and view-change measurements at 4 and 31 validators. |
+
+### Isolated R3b verification
+
+`pq::HybridVerifier` takes one externally authenticated instance, height, epoch,
+committee, suite and ordered ML-DSA roster. The native test adapter checks admission of
+every BLS key and the fixed ML-DSA-65 key encoding, including seats absent from a
+certificate. A detached ML-DSA committee cannot occupy the BLS side of a pair. R5 still has to authenticate the binding, rotation and selection in the
+epoch context. A peer cannot supply these authority inputs.
+
+The candidate checks paired Prepare and Commit votes, exact-quorum QCs and their
+digests, and timeout votes with any carried high PrepareQC. Formation requires exactly
+`q` verified inputs, sorts the list by seat and, for a TC, copies the list belonging
+to the selected high QC. Before returning either pair, formation verifies the
+backend's new BLS aggregate against the scheduled keys and the assembled
+certificate. For a TC this also rechecks the carried high QC's aggregate.
+The checked ML-DSA signatures are reordered by seat without any new ML-DSA
+operation. MQ7 removes the QC list check from the paired verdict. MQ8 and MQ9
+omit the respective QC and TC aggregate output checks.
+
+The standalone TC verifier takes the certificate, the ordered timeout list and
+an optional high-QC list. It obtains group messages directly from successful BLS
+multi-aggregate verification and maps them to entries using the authenticated
+committee keys. The verifier accepts no message map from a peer. At most 21
+distinct preimages are retained for one check. The carried list must be present
+exactly when a high QC is present. After checking both lists the verifier replaces
+the canonical tagged high digest with the paired digest and appends the timeout
+list. A mismatched terminal field in the internally encoded frame is an error.
+
+The paired proposal check derives the current leader from the authenticated
+height configuration and demotions supplied by the committed prefix. Its
+separate inputs are the trusted tip and genesis height, a historical hybrid
+verifier for every non-genesis parent, and borrowed ML-DSA signatures and
+lists. It checks exact parent CommitQC and view-change evidence and uses
+`TAG_ATT ‖ opt(paired_tc_digest) ‖ opt(paired_parent_digest)` for both leader
+signatures. An unchanged authority generation cannot switch its ML-DSA
+mapping. A proposed hybrid child of a classical parent still needs a separate
+authenticated transition rule under R6.
+
+The original manifest author can differ from the reproposing leader. The
+candidate calls the existing original-pool verifier, which checks the full
+BLS table including every row. It additionally requires the original
+author's ML-DSA signature on the same canonical manifest statement. This
+returns only a block hash. Actual payload custody remains separate. The
+echo check binds both signatures to the outstanding nonce, reported
+height, epoch and exact seat. The recovery reducer still owns freshness
+and the thresholds for anchoring.
+
+### Isolated first signatures
+
+`pq::HybridSigner` binds one local BLS signer and one ML-DSA signer to the
+same seat in a `HybridVerifier`. The native fixture's `MlDsaSigner` borrows a dedicated
+ML-DSA-65 key. It uses the existing deterministic consensus context, refuses
+non-consensus inputs and excludes RS16 row statements. The BLS table
+continues to cover every row. Account signing remains hedged.
+
+The first Prepare uses the Core request and original execution admission.
+A fresh proposal reuses the reader's checks of the leader, signed manifest,
+parent and timeout attachments. It requires the exact paired digest on the
+Core request, original funded payload, matching commitment and original
+publication admission. The leader signature is separate from the borrowed
+attachments. Only the newly returned pair can be used on a draft. Neither
+entry point accepts a certified exception on the strength of a classical
+record. Each rechecks both signatures against the enrolled seat and same
+preimage. On a local refusal it returns neither signature. The original
+caller keeps its reservation and must recheck admission on retry.
+
+Only the simulator and tests compile the paired first-signature producer.
+The production reducer keeps its closed set of signing sites. Adoption requires
+an explicit extension of the compiled signing model and its proof before the
+producer can enter the reducer. The caller must still authenticate the
+suite and roster. Wire integration, certified reproposals, the remaining
+signing paths, durable paired successes, slashing evidence, the reducer and
+compiled-verifier correspondence remain open. The standalone Lean list
+origin theorem assumes the authority and per-signature premise. It does
+not establish those integrations.
 
 ## 14. Rejected alternatives
 

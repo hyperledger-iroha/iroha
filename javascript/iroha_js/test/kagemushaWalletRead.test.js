@@ -13,11 +13,11 @@ const publicKey = Buffer.from("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325a
 const load = { schemeId: "11".repeat(32), walletId: "22".repeat(32), requestId: "33".repeat(32) };
 const ledger = { schemeId: load.schemeId, walletId: load.walletId, entrypointHash: "ab".repeat(32) };
 const cases = [
-  ["LoadIssuance", load, `loads/${load.requestId}`, 65_536],
+  ["LoadIssuance", load, `loads/${load.requestId}`, 512],
   ["LoadFinality", load, `loads/${load.requestId}/finality`, 262_144],
-  ["LoadEpoch", { ...load, boundary: "2" }, `loads/${load.requestId}/epochs/2`, 262_144],
-  ["LedgerFinality", ledger, `ledger/${ledger.entrypointHash}/finality`, 1_327_104],
-  ["LedgerEpoch", { ...ledger, boundary: "18446744073709551615" }, `ledger/${ledger.entrypointHash}/epochs/18446744073709551615`, 262_144],
+  ["LoadEpoch", { ...load, boundary: "2" }, `loads/${load.requestId}/epochs/2`, 1_048_576],
+  ["LedgerFinality", ledger, `ledger/${ledger.entrypointHash}/finality`, 2_113_536],
+  ["LedgerEpoch", { ...ledger, boundary: "18446744073709551615" }, `ledger/${ledger.entrypointHash}/epochs/18446744073709551615`, 1_048_576],
 ];
 const original = Uint8Array.of(1, 4, 7, 9); // Transport only; deliberately not a verified proof.
 function auth() { return { canonicalAuth: { accountId: AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105(753), privateKey: key } }; }
@@ -26,6 +26,15 @@ function client(fetchImpl, opts = {}) {
     defaultHeaders: { Authorization: "must-not-leak", "X-Iroha-Witness": "must-not-leak" }, ...opts });
 }
 function response(bytes = original, headers = {}) { return new Response(bytes, { headers: { "Content-Type": "application/x-norito", ...headers } }); }
+
+test("wallet selectors apply the Torii response bound for each original", () => {
+  const kinds = ["load", "loadFinality", "loadEpoch", "ledgerFinality", "ledgerEpoch"];
+  for (const [index, [, input, suffix, bound]] of cases.entries()) {
+    const { path, maxBytes } = kagemushaWalletReadSelection(kinds[index], input);
+    assert.equal(path, `/v1/kagemusha/${input.schemeId}/wallets/${input.walletId}/${suffix}`);
+    assert.equal(maxBytes, bound);
+  }
+});
 
 test("current wallet originals use five exact authenticated, non-replayed private routes", async () => {
   for (const [name, selection, suffix] of cases) {
@@ -84,7 +93,7 @@ test("originals reject wrong media, compression, empty, truncated, oversize and 
     () => response(new Uint8Array()),
     () => response(original, { "Content-Length": "5" }),
     () => response(original, { "Content-Length": "04" }),
-    () => response(new Uint8Array(65_537)),
+    () => response(new Uint8Array(513)),
     () => { const r = response(); Object.defineProperty(r, "url", { value: "https://evil.invalid" }); return r; },
     () => { const r = response(); Object.defineProperty(r, "redirected", { value: true }); return r; },
   ];

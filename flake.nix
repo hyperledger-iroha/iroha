@@ -150,9 +150,13 @@
 
           # Inventory only: Rust owns source approval and signed bundle admission.
           preBuild = lib.optionalString needsCuda ''
+            cuda_inputs=0;
             for input in aes.ptx bitonic_sort.ptx bn254.ptx poseidon.ptx sha256.ptx sha256_leaves.ptx sha256_pairs_reduce.ptx sha3.ptx signature.ptx vector.ptx provenance.v1 provenance.v1.pub provenance.v1.sig; do
-              test -f "crates/ivm/cuda/''${input}" && test ! -L "crates/ivm/cuda/''${input}" || exit 1
-            done
+              if [ ! -e "crates/ivm/cuda/''${input}" ] && [ ! -L "crates/ivm/cuda/''${input}" ]; then continue; fi;
+              test -f "crates/ivm/cuda/''${input}" && test ! -L "crates/ivm/cuda/''${input}" || exit 1;
+              cuda_inputs=$((cuda_inputs + 1));
+            done;
+            case "$cuda_inputs" in 0|13) ;; *) echo "Incomplete IVM CUDA bundle" >&2; exit 1 ;; esac;
           '';
           CARGO_BUILD_TARGET = targetTriple;
 

@@ -56,6 +56,15 @@ impl<'a> ComparedProposal<'a> {
         Ok(Some(Self { reusable }))
     }
 
+    /// Whether a canonical stored wire encoded for this exact comparison may
+    /// be moved from quota measurement to the writer. Check both before
+    /// encoding and at handoff, under the same immutable borrow. This conveys
+    /// no authority over arbitrary bytes, certificates or durable storage.
+    #[must_use]
+    pub fn covers_stored_wire(&self, block: &SignedBlock) -> bool {
+        self.payload_for(block).is_some()
+    }
+
     pub(crate) fn payload_for(&self, block: &SignedBlock) -> Option<&[u8]> {
         let p = self.reusable.as_ref()?;
         (std::ptr::eq(p.block, block)
@@ -81,12 +90,14 @@ mod tests {
         let expected = block.encode_wire().unwrap();
         let compared = ComparedProposal::compare(&block, &wire).unwrap().unwrap();
         assert!(compared.payload_for(&block).is_some());
+        assert!(compared.covers_stored_wire(&block));
         let stored = block.canonical_wire_with_proposal(Some(&compared)).unwrap();
         assert_eq!(stored.as_framed(), expected);
         let decoded = decode_framed_signed_block(stored.as_framed()).unwrap();
         assert_eq!(decoded, block);
         assert_eq!(decoded.encode_wire().unwrap(), expected);
         assert!(compared.payload_for(&decoded).is_none());
+        assert!(!compared.covers_stored_wire(&decoded));
         assert!(compared.payload_for(&original).is_none());
         assert_eq!(
             original
@@ -155,6 +166,7 @@ mod tests {
         {
             let _flags = core::DecodeFlagsGuard::enter(core::default_encode_flags());
             assert!(compared.payload_for(&block).is_none());
+            assert!(!compared.covers_stored_wire(&block));
             let nested = ComparedProposal::compare(&block, &wire).unwrap().unwrap();
             drop(_flags);
             assert!(nested.payload_for(&block).is_none());
@@ -169,6 +181,7 @@ mod tests {
         };
         let attempt = core::with_bounded_encode_work(limits, || {
             assert!(compared.payload_for(&block).is_none());
+            assert!(!compared.covers_stored_wire(&block));
             block.canonical_wire_with_proposal(Some(&compared))
         });
         assert!(matches!(
@@ -179,6 +192,7 @@ mod tests {
         ));
         set_instruction_registry(registry::default());
         assert!(compared.payload_for(&block).is_none());
+        assert!(!compared.covers_stored_wire(&block));
         assert_eq!(
             block
                 .canonical_wire_with_proposal(Some(&compared))

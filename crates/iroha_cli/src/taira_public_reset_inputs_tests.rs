@@ -294,6 +294,9 @@ fn authorization_cannot_extend_the_bounded_plan() {
     let (key, trusted) = owner();
     let issued_at = 1_000_000;
     inventory.timeouts.install_secs = 600;
+    // The maximum install timeout leaves less room for diagnostics with every binary included.
+    inventory.timeouts.canary_secs = 1;
+    inventory.timeouts.restart_secs = 1;
     let envelope = sign_inventory(
         &inventory,
         &canonical_inventory_bytes(&inventory).unwrap(),
@@ -304,14 +307,14 @@ fn authorization_cannot_extend_the_bounded_plan() {
     .expect("the maximum install timeout fits within the complete execution budget");
     assert_eq!(
         envelope.claims.execution_expires_at_unix_ms - issued_at,
-        36_060_000,
+        43_181_000,
     );
 
     // One physical host requires exactly 42,000 action seconds, plus the
     // fifteen-minute admission window and five-minute safety margin.
     inventory.timeouts = TimeoutsV1 {
-        stop_secs: 2,
-        install_secs: 600,
+        stop_secs: 5,
+        install_secs: 418,
         reset_secs: 1,
         preseed_secs: 3_599,
         start_secs: 1,
@@ -573,7 +576,7 @@ fn aggregate_timeout_budget_rejects_assembly_and_authorization_before_input_or_c
         native_edge_capability: absent.join("native-edge-capability.json"),
         known_hosts: absent.join("known-hosts"),
     };
-    let expected = "bounded execution plan requires 83400 seconds (actions: 82200 seconds, admission: 900 seconds, safety: 300 seconds), exceeding the 43200-second limit by 40200 seconds";
+    let expected = "bounded execution plan requires 95400 seconds (actions: 94200 seconds, admission: 900 seconds, safety: 300 seconds), exceeding the 43200-second limit by 52200 seconds";
     assert_eq!(
         derive_inventory(&mut inventory, &local())
             .expect_err("budget must fail before opening the absent source manifest")
@@ -644,7 +647,7 @@ fn aggregate_timeout_policy_accepts_deployment_defaults_and_preserves_individual
         .expect("deployment defaults pass structural admission");
     assert_eq!(
         execution_lifetime_ms(&inventory).expect("bounded deployment lease"),
-        17_400_000,
+        19_200_000,
     );
     let (key, trusted) = owner();
     let bytes = canonical_inventory_bytes(&inventory).expect("inventory");
@@ -653,7 +656,7 @@ fn aggregate_timeout_policy_accepts_deployment_defaults_and_preserves_individual
         .expect("admitted defaults are signable under the same budget");
     assert_eq!(
         envelope.claims.execution_expires_at_unix_ms - issued_at,
-        17_400_000,
+        19_200_000,
     );
 
     inventory.timeouts.stop_secs = 0;

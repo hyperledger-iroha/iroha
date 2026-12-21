@@ -1,6 +1,9 @@
 //! Independent full geometry and refusal boundaries over real native originals.
 use super::test_support as reference;
 use super::*;
+use crate::state::authority_registry::borrowed_controller_work::{
+    unassigned_curve_account, unknown_account_commitment,
+};
 use crate::test_allocations::allocations_during;
 use iroha_crypto::Hash;
 use iroha_data_model::{
@@ -24,7 +27,7 @@ fn check(world: &World, work: u64) -> Result<(), GroupedOwnershipError> {
 }
 #[test]
 fn independent_reference_and_original_fixture_have_exact_full_boundaries() {
-    for (context, expected) in [(false, 428), (true, 1206)] {
+    for (context, expected) in [(false, 556), (true, 1334)] {
         let mut world = reference::world(context, None);
         // The original fixture's no-pending mode does not constrain feature policy.
         let mut value = reference::definition(0, &ALICE_ID, context, None);
@@ -50,10 +53,10 @@ fn independent_reference_and_original_fixture_have_exact_full_boundaries() {
         *reference::definition(0, &ALICE_ID, false, Some(41)).confidential_policy(),
     );
     let world = World::with([Domain::new(domain).build(&ALICE_ID)], [], [value]);
-    assert_eq!(ASSET_DEFINITION_WORK_PER_ROW, 2 * (831 + 204 + 575 + 318));
-    assert_eq!(reference::world_work(&world), 3856);
-    assert_eq!(check(&world, 3855), Err(GroupedOwnershipError::WorkLimit));
-    assert_eq!(check(&world, 3856), Ok(()));
+    assert_eq!(ASSET_DEFINITION_WORK_PER_ROW, 2 * (831 + 268 + 575 + 318));
+    assert_eq!(reference::world_work(&world), 3984);
+    assert_eq!(check(&world, 3983), Err(GroupedOwnershipError::WorkLimit));
+    assert_eq!(check(&world, 3984), Ok(()));
 }
 #[test]
 fn every_original_physical_mask_lookup_and_member_tail_is_prepaid() {
@@ -150,7 +153,7 @@ fn every_original_physical_mask_lookup_and_member_tail_is_prepaid() {
     }
 }
 #[test]
-fn asset_id_domain_controller_policy_and_count_geometry_preserve_typed_refusal() {
+fn asset_id_domain_commitment_policy_and_count_geometry_preserve_typed_refusal() {
     #[derive(Debug, PartialEq, Eq)]
     struct Refused;
     let mut called = 0;
@@ -185,7 +188,7 @@ fn asset_id_domain_controller_policy_and_count_geometry_preserve_typed_refusal()
         )
         .unwrap(),
     );
-    let exact = 2 * (12 + 2 + 2 * (3 + 32));
+    let exact = 2 * 50;
     assert_eq!(
         equal(&owner, &owner, &mut AssetDefinitionWork::bounded(exact - 1)),
         Err(GroupedOwnershipError::WorkLimit)
@@ -237,9 +240,22 @@ fn asset_id_domain_controller_policy_and_count_geometry_preserve_typed_refusal()
 }
 #[test]
 fn malformed_typed_identity_and_unused_policy_fields_add_no_validity_rule() {
-    let mut key = ALICE_KEYPAIR.public_key().clone();
-    key.zeroize_for_confidential_discard();
-    let owner = AccountId::new(key);
+    let mut owner = ALICE_ID.clone();
+    owner.zeroize_for_confidential_discard();
+    assert_unused_policy_fields_are_ignored(owner);
+}
+
+#[test]
+fn unassigned_curve_and_unused_policy_fields_add_no_validity_rule() {
+    assert_unused_policy_fields_are_ignored(unassigned_curve_account());
+}
+
+#[test]
+fn unknown_commitment_and_unused_policy_fields_add_no_validity_rule() {
+    assert_unused_policy_fields_are_ignored(unknown_account_commitment());
+}
+
+fn assert_unused_policy_fields_are_ignored(owner: AccountId) {
     let mut value = reference::definition(1, &owner, false, None); // embedded id differs from stored key
     let mut policy = AssetConfidentialPolicy::transparent();
     policy.vk_set_hash = Some(Hash::new(b"unused"));
@@ -253,9 +269,9 @@ fn malformed_typed_identity_and_unused_policy_fields_add_no_validity_rule() {
         .insert((owner, reference::id(0)), ());
     assert!(world.accounts.view().iter().next().is_none());
     assert!(world.zk_assets.view().iter().next().is_none());
-    assert_eq!(reference::world_work(&world), 172);
-    assert_eq!(check(&world, 171), Err(GroupedOwnershipError::WorkLimit));
-    assert_eq!(check(&world, 172), Ok(()));
+    assert_eq!(reference::world_work(&world), 556);
+    assert_eq!(check(&world, 555), Err(GroupedOwnershipError::WorkLimit));
+    assert_eq!(check(&world, 556), Ok(()));
 }
 #[test]
 fn phased_predecessor_reference_and_owner_failures_keep_original_precedence() {

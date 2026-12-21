@@ -47,6 +47,7 @@ async fn validator_committee_status_serves_exact_finality_and_closed_queries() {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(axum::http::header::ACCEPT, accept.parse().unwrap());
         let available = app.query_fanout_inflight.available_permits();
+        let bytes_before = app.query_fanout_inflight.available_bytes();
         let response = handler_validator_committee_status(
             State(app.clone()),
             crate::NoritoQuery(CommitteeStatusQuery { target_epoch: None }),
@@ -56,9 +57,10 @@ async fn validator_committee_status_serves_exact_finality_and_closed_queries() {
         .await
         .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
-        assert!(
-            app.query_fanout_inflight.available_permits() < available,
-            "the response retains its admitted memory through body delivery"
+        assert_eq!(
+            bytes_before - app.query_fanout_inflight.available_bytes(),
+            u64::try_from(app.finality_working_set_bytes).unwrap(),
+            "the response retains the complete configured finality reservation"
         );
         let body = http_body_util::BodyExt::collect(response.into_body())
             .await
@@ -153,7 +155,7 @@ async fn validator_committee_status_reads_recent_finality_without_genesis_length
         axum::extract::ConnectInfo("127.0.0.1:12345".parse().unwrap()),
     )
     .await
-    .expect("recent original execution must fit the unchanged default query reservation");
+    .expect("recent original execution must fit the default finality reservation");
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     let body = http_body_util::BodyExt::collect(response.into_body())
         .await

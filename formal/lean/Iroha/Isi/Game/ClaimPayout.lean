@@ -166,7 +166,15 @@ theorem claim_once {ctx : Ctx A} {who : AccountId} {a : ClaimArgs} {s : Session}
 /-- A new entry asset cannot change the disposition of an existing claim. -/
 theorem claim_entry_asset (ctx : Ctx A) (asset : Option AssetDefId) (who : AccountId)
     (a : ClaimArgs) (w : World (State A)) :
-    (claim { ctx with entryAsset := asset } who a).run w = (claim ctx who a).run w := by
+    (claim { ctx with policy := { ctx.policy with asset := asset } } who a).run w =
+      (claim ctx who a).run w := by
+  with_unfolding_all rfl
+
+/-- Restricting new Stock entries preserves the exact claim result. -/
+theorem claim_through_restriction (ctx : Ctx A) (who : AccountId) (a : ClaimArgs)
+    (w : World (State A)) :
+    (claim { ctx with policy := ⟨ctx.policy.asset, .restricted⟩ } who a).run w =
+      (claim { ctx with policy := ⟨ctx.policy.asset, .admitting⟩ } who a).run w := by
   with_unfolding_all rfl
 
 isi "iroha.instruction.v1::game::ClaimGamePayoutV1" where
@@ -175,7 +183,7 @@ isi "iroha.instruction.v1::game::ClaimGamePayoutV1" where
   model := claim
   characterization := [claim_ok]
   effects := [claim_within]
-  authority := [claim_authority, claim_entry_asset]
+  authority := [claim_authority, claim_entry_asset, claim_through_restriction]
   conservation := [claim_conserves, claim_accounting]
   invariant := [claim_once]
 

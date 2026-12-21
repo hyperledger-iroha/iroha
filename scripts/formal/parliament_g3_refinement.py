@@ -396,7 +396,7 @@ rule("prepared", """#[allow(clippy::too_many_lines)] fn apply_prepared(self) {
     block_axt_authorization_transitioned.append(&mut world.axt_authorization_transitioned);
     for (entrypoint_hash, mut outcomes) in pending_batch_transfer_outcomes {$($batch:tt)*}
     if implicit_account_creations_in_tx > 0 {$($accounts:tt)*}
-    block_pending_public_lane_slash_observability.append(&mut pending_public_lane_slash_observability);
+    block_pending_public_lane_slash_observability.append(pending_public_lane_slash_observability);
     *committed_fragments += 1;
     prev_committed_topology.apply(); committed_topology.apply(); block_hashes.apply();
     pending_fastpq_quantity_candidate.observe(&world);

@@ -278,26 +278,30 @@ async fn replacement_case(rejections: &[bool]) {
     let (ledger, account, digest) = retry_fixture(rejections, None);
     let ledger = Arc::new(ledger);
     let directory = tempfile::tempdir().unwrap();
-    let storage =
-        Arc::new(FileWorkflowStorage::open_or_create(directory.path().join("relay")).unwrap());
-    let engine = WorkflowEngine::new(
-        storage,
-        account.clone(),
-        ledger.clone(),
-        Arc::new(Clock::default()),
-    );
-    let handle = engine
-        .workflow(WorkflowPlanV1 {
-            kind: WorkflowKindV1::AmxRelay,
-            instance: "exact_source".into(),
-            driver: super::super::driver_identity(),
-            request_context_digest: [8; 32],
-            steps: vec![
-                StepDescriptorV1::transaction("relay", [8; 32])
-                    .with_max_transaction_identities(super::super::MAX_CARRIER_IDENTITIES),
-            ],
-        })
-        .unwrap();
+    let plan = WorkflowPlanV1 {
+        kind: WorkflowKindV1::AmxRelay,
+        instance: "exact_source".into(),
+        driver: super::super::driver_identity(),
+        request_context_digest: [8; 32],
+        steps: vec![
+            StepDescriptorV1::transaction("relay", [8; 32])
+                .with_max_transaction_identities(super::super::MAX_CARRIER_IDENTITIES),
+        ],
+    };
+    // Reopen the durable workflow journal on each acquisition. No in-memory
+    // workflow handle or local clock state can carry an earlier verdict.
+    let reopen = || {
+        let storage =
+            Arc::new(FileWorkflowStorage::open_or_create(directory.path().join("relay")).unwrap());
+        WorkflowEngine::new(
+            storage,
+            account.clone(),
+            ledger.clone(),
+            Arc::new(Clock::default()),
+        )
+        .workflow(plan.clone())
+        .unwrap()
+    };
     let options = WorkflowRunOptions {
         observation_timeout: Duration::from_millis(2),
         poll_interval: Duration::from_millis(1),
@@ -312,7 +316,7 @@ async fn replacement_case(rejections: &[bool]) {
             )),
             ordinal: u8::try_from(index).expect("fixture index fits u8") + 1,
         };
-        let result = handle.run(&driver, &options).await;
+        let result = reopen().run(&driver, &options).await;
         if *rejected {
             let error = result.unwrap_err();
             assert!(
@@ -327,6 +331,27 @@ async fn replacement_case(rejections: &[bool]) {
             assert_eq!(result.unwrap().partial_completion.confirmed_steps, vec![0]);
         }
         assert_eq!(account.signs.load(Ordering::Relaxed), index + 1);
+        assert_eq!(account.sent.load(Ordering::Relaxed), index + 1);
+    }
+    if rejections.last() == Some(&false) {
+        // A lost local success acknowledgement must not spend a new carrier.
+        ledger.begin_test_observation(digest, None).unwrap();
+        let driver = ReauthenticatedDriver {
+            payload: Mutex::new(None),
+            ordinal: 0,
+        };
+        let progress = reopen().run(&driver, &options).await.unwrap();
+        assert_eq!(progress.partial_completion.confirmed_steps, vec![0]);
+        let attempts = &progress.steps[0].identities;
+        assert_eq!(attempts.len(), rejections.len());
+        let last = attempts.last().unwrap().identity.as_ref().unwrap();
+        assert_eq!(last, account.identities.last().unwrap());
+        assert!(matches!(
+            ledger.committed_outcome(last).await,
+            CommittedOutcome::Applied { .. }
+        ));
+        assert_eq!(account.signs.load(Ordering::Relaxed), rejections.len());
+        assert_eq!(account.sent.load(Ordering::Relaxed), rejections.len());
     }
     assert!(
         account.signs.load(Ordering::Relaxed) <= usize::from(super::super::MAX_CARRIER_IDENTITIES)
@@ -336,6 +361,11 @@ async fn replacement_case(rejections: &[bool]) {
 #[tokio::test]
 async fn relay_authenticated_rejection_allows_funded_fresh_source_retry() {
     replacement_case(&[true, false]).await;
+}
+
+#[tokio::test]
+async fn relay_last_funded_carrier_survives_restart_and_lost_completion_acknowledgement() {
+    replacement_case(&[true, true, false]).await;
 }
 
 #[tokio::test]

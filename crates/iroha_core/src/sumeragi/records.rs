@@ -27,7 +27,7 @@
 
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -125,7 +125,14 @@ impl Faults for NoFaults {
 /// The injected or I/O failure.
 pub fn sync_dir(faults: &dyn Faults, dir: &Path) -> io::Result<()> {
     faults.before(FsStep::SyncDir, dir)?;
-    File::open(dir)?.sync_all()
+    #[cfg(windows)]
+    {
+        iroha_fs::OwnerDirectory::open(dir)?.sync()
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(dir)?.sync_all()
+    }
 }
 
 /// Create `dir` and its missing ancestors; every directory created is made durable in its
@@ -157,6 +164,25 @@ pub fn create_dir_durable(faults: &dyn Faults, dir: &Path) -> io::Result<()> {
 /// # Errors
 /// The injected or I/O failure at the step that failed.
 pub fn write_atomic(faults: &dyn Faults, dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    if cfg!(windows) {
+        use iroha_fs::{AtomicWriteStep, OwnerDirectory, PublishMode};
+
+        // CREATE_NEW and the no-delete-sharing original pin keep the staged
+        // bytes on the retained volume through the native handle rename.
+        let owner = OwnerDirectory::open(dir)?;
+        return owner.write_atomic_observed(name, bytes, PublishMode::Replace, 1, |step, path| {
+            let step = match step {
+                AtomicWriteStep::CreateTemp => FsStep::CreateTemp,
+                AtomicWriteStep::WriteHead => FsStep::WriteTemp,
+                AtomicWriteStep::WriteTail => FsStep::WriteTempRest,
+                AtomicWriteStep::SyncFile => FsStep::SyncFile,
+                AtomicWriteStep::Publish => FsStep::Rename,
+                AtomicWriteStep::Published => return owner.revalidate(),
+                AtomicWriteStep::SyncDirectory => FsStep::SyncDir,
+            };
+            faults.before(step, path)
+        });
+    }
     let temp = dir.join(format!("{name}.{TEMP_SUFFIX}"));
     let target = dir.join(name);
     faults.before(FsStep::CreateTemp, &temp)?;
@@ -449,7 +475,14 @@ impl FileRecordStore {
 impl RecordStore for FileRecordStore {
     fn load(&self, instance: &Hash32, key: &PublicKey) -> io::Result<RecordState> {
         match fs::read(self.record_path(instance, key)) {
-            Ok(bytes) => Ok(RecordState::Present(bytes)),
+            Ok(bytes) => {
+                // The writer syncs the file before rename, but a crash or failed
+                // final directory sync may leave its replacement merely visible.
+                // Only a confirmed entry may seed retransmission after restart.
+                #[cfg(not(all(test, sumeragi_core_mutation = "HC1010")))]
+                sync_dir(&*self.faults, &self.instance_dir(instance))?;
+                Ok(RecordState::Present(bytes))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(RecordState::Absent),
             Err(error) => Err(error),
         }
@@ -1105,6 +1138,82 @@ mod tests {
         assert!(!dir.join("record").exists());
     }
 
+    #[test]
+    fn restart_retries_directory_sync_before_returning_visible_record() {
+        struct RefusePublication;
+        impl Faults for RefusePublication {
+            fn before(&self, step: FsStep, path: &Path) -> io::Result<()> {
+                if matches!(step, FsStep::SyncDir)
+                    && path.file_name() == Some(std::ffi::OsStr::new(&hex::encode(I.0)))
+                {
+                    return Err(eio());
+                }
+                Ok(())
+            }
+        }
+        let node = Node::new();
+        let k = key(4);
+        let original = node.open();
+        original.write(&I, &k, &record(I, &k, 1)).unwrap();
+        let replacement = record(I, &k, 2);
+        let refuse = || node.open_faulty(Arc::new(RefusePublication));
+        assert!(refuse().write(&I, &k, &replacement).is_err());
+        assert_eq!(fs::read(original.record_path(&I, &k)).unwrap(), replacement);
+        assert!(
+            refuse().load(&I, &k).is_err(),
+            "restart must confirm the visible safety record directory"
+        );
+        assert_eq!(
+            node.open().load(&I, &k).unwrap(),
+            RecordState::Present(replacement)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_atomic_record_refuses_redirected_staging_and_retries_every_step() {
+        struct Redirect {
+            target: PathBuf,
+            steps: Mutex<Vec<FsStep>>,
+        }
+        impl Faults for Redirect {
+            fn before(&self, step: FsStep, path: &Path) -> io::Result<()> {
+                let mut steps = self.steps.lock();
+                if steps.is_empty() && step == FsStep::CreateTemp {
+                    std::os::windows::fs::symlink_file(&self.target, path).unwrap();
+                }
+                steps.push(step);
+                Ok(())
+            }
+        }
+        let node = Node::new();
+        let dir = node.dir.path();
+        let target = dir.join("unrelated");
+        fs::write(&target, b"original").unwrap();
+        let faults = Redirect {
+            target,
+            steps: Mutex::default(),
+        };
+        let error = write_atomic(&faults, dir, "record", b"replacement").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(*faults.steps.lock(), [FsStep::CreateTemp]);
+        assert!(!dir.join("record").exists());
+        write_atomic(&faults, dir, "record", b"replacement").unwrap();
+        assert_eq!(
+            &faults.steps.lock()[1..],
+            &[
+                FsStep::CreateTemp,
+                FsStep::WriteTemp,
+                FsStep::WriteTempRest,
+                FsStep::SyncFile,
+                FsStep::Rename,
+                FsStep::SyncDir,
+            ]
+        );
+        assert_eq!(fs::read(dir.join("record")).unwrap(), b"replacement");
+        assert_eq!(fs::read(faults.target).unwrap(), b"original");
+    }
+
     /// `ENOSPC` and `EIO` at any step of a record write fail the write without leaving a
     /// partial record; the retry (the persistence worker's) succeeds.
     #[test]
@@ -1577,12 +1686,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unchanged[0].1, RecordState::Present(before.clone()));
+        assert_eq!(
+            unchanged.get(1),
+            Some(&(b.clone(), RecordState::Present(record(I, &b, 7)), true))
+        );
         let quarantined = quarantine_record_store(&node.records(), &node.log(), &[])
             .unwrap()
             .expect("the store exists");
         assert_eq!(quarantined, node.dir.path().join("records.quarantined-1"));
         assert!(!node.records().exists());
         assert!(node.log().is_file(), "the installation log stays");
+        // Even the omitted generated key has lost its record. Reconciliation
+        // demotes it and keeps its R2 slot without consulting quarantined bytes.
+        let recovered = install(
+            &node.open(),
+            &crypto,
+            &I,
+            iroha_sumeragi::testing::TEST_EPOCH.id,
+            &[(b.clone(), false)],
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            recovered,
+            vec![
+                (b.clone(), RecordState::Absent, false),
+                (a.clone(), RecordState::Absent, true)
+            ]
+        );
         assert_every_key_anchors(&node, &a, &b);
         // The quarantined store is never read or changed.
         let aside = quarantined

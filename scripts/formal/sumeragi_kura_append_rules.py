@@ -14,6 +14,7 @@ WRITE = f"{NODE}/block_store/publication.rs"
 EXECUTION = f"{NODE}/block_store/execution.rs"
 WITNESSED = f"{NODE}/executor/witnessed_block.rs"
 SEAL = "crates/iroha_core/src/state/output_seal.rs"
+LIFECYCLE_SUPPORT = "crates/iroha_core/src/runtime/lifecycle_support.rs"
 VALID = "crates/iroha_core/src/block.rs"
 RESULT = "crates/iroha_data_model/src/sumeragi_finality/certified_result.rs"
 BLOCK = "crates/iroha_data_model/src/block/mod.rs"
@@ -68,10 +69,13 @@ WIRING = {
     "kuraCheckStorageBudget": (KURA, "Kura", "fn check_storage_budget("),
     "kuraBlockRequiredBytes": (KURA, "Kura", "fn block_required_bytes("),
     "kuraProposalComparison": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub fn compare(block: &'a SignedBlock,"),
+    "kuraComparedWire": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub fn covers_stored_wire("),
     "kuraPublicationField": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub(crate) fn payload_for("),
     "kuraCanonicalStoredWire": (BLOCK, "SignedBlock", "pub fn canonical_wire_with_proposal("),
     "kuraSetIndex": (KURA, "Kura", "fn set_transaction_entrypoint_index_entry("),
     "kuraStartupIndex": (KURA, "Kura", "fn insert_transaction_entrypoint_heights("),
+    "kuraInsertHeight": ("crates/iroha_core/src/kura/canonical_cache_and_outbox.rs", "EntrypointHeights", "fn insert<K: Ord>("),
+    "kuraRemoveHeight": ("crates/iroha_core/src/kura/canonical_cache_and_outbox.rs", "EntrypointHeights", "fn remove<K: Ord>("),
     "kuraBuildIndex": (KURA, "Kura", "fn index_transaction_entrypoints("),
     **{key: RULES[key] for key in (
         "kuraWitnessedOutputSeal",
@@ -110,15 +114,23 @@ WIRING = {
     "kuraSealBinding": (SEAL, "impl <'block> MeasuredOutputAttachment<'block>", "fn verify_binding("),
     "kuraProposalNew": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn new(block: &'block mut SignedBlock)"),
     "kuraProposalChecked": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn checked(&self)"),
+    "kuraProposalDigestSchedule": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn prepare_ordered_digest_during<T>("),
+    "kuraProposalDigest": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn ordered_transaction_digest("),
+    "kuraDigestAtRoot": (PROPOSAL_OWNER, "OrderedDigest", "fn at_root("),
+    "kuraDigestCurrent": (PROPOSAL_OWNER, "OrderedDigest", "fn current("),
+    "kuraTransferDigest": ("crates/iroha_data_model/src/nexus/axt.rs", None, "pub(crate) fn try_axt_transfer_digest("),
     "kuraProposalInstall": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn install("),
     "kuraProposalCommitRows": (BLOCK, "SignedBlock", "fn install_checked_outputs("),
     "kuraOutputTree": (PROPOSAL_OWNER, None, "pub(super) fn output_tree("),
     "kuraIndexedTree": ("crates/iroha_crypto/src/merkle.rs", "impl <T> MerkleTree<T>", "pub fn try_from_indexed_leaves("),
     "kuraMintSeal": (SEAL, "StateBlock<'_>", "fn attach_execution_outputs<'block, E>("),
+    "kuraRecountDuringInventory": (SEAL, None, "pub(super) fn recount_during_inventory<T, E>("),
     "kuraRetainedRowBytes": (SEAL, None, "pub(super) fn retained_row_bytes("),
     "kuraSealAfterAttach": (SEAL, "StateBlock<'_>", "pub(crate) fn execute_and_seal_ordinary_outputs_with_amx<E>("),
     "kuraFrozenCapacity": ("crates/iroha_core/src/state/output_capacity.rs", "StateBlock<'_>", "fn frozen_output_capacity("),
     "kuraCaptureCapacity": ("crates/iroha_core/src/state/output_capacity.rs", "StateBlock<'_>", "pub(super) fn capture_execution_output_capacity("),
+    "kuraC10OutputsRequired": (LIFECYCLE_SUPPORT, None, "pub(crate) fn c10_outputs_required("),
+    "kuraC10ForSelection": (LIFECYCLE_SUPPORT, None, "fn c10_for_selection("),
     "kuraMerkleView": ("crates/iroha_crypto/src/merkle.rs", "impl <T> MerkleTree<T>", "fn serialized_view("),
     "kuraProjection": (PROJECTION, "impl <'a> Proposal<'a>", "pub(super) fn new(block: &'a SignedBlock)"),
     "kuraProjectionLength": (PROJECTION, "impl <'a> Proposal<'a>", "pub(super) fn checked_payload_len("),
@@ -138,7 +150,7 @@ WIRING = {
     "kuraCheckBlock": (RESULT, "CertifiedResultV1", "pub fn check_block("),
 }
 
-ATTRIBUTES = {key: "#[must_use]" for key in ("kuraStagingGet", "kuraConstruct", "kuraResultDigest")}
+ATTRIBUTES = {key: "#[must_use]" for key in ("kuraStagingGet", "kuraConstruct", "kuraResultDigest", "kuraComparedWire")}
 
 ATTRIBUTES.update({
     "kuraProposalInstall": "#[allow(clippy::too_many_arguments)]",
@@ -146,6 +158,10 @@ ATTRIBUTES.update({
 })
 
 BINDING_TOKENS = {
+    "kuraStateModule": ("crates/iroha_core/src/lib.rs", "#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod state;"),
+    "kuraOutputCapacityModule": ("crates/iroha_core/src/state.rs", "mod output_capacity;"),
+    "kuraRuntimeModule": ("crates/iroha_core/src/lib.rs", "#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod runtime;"),
+    "kuraLifecycleSupportModule": ("crates/iroha_core/src/runtime.rs", "pub(crate) mod lifecycle_support;"),
     "kuraProposalOwnerModule": (BLOCK, '#[cfg(any(test, feature = "transparent_api"))] mod output_proposal;'),
     "kuraComparisonModule": ("crates/iroha_data_model/src/sumeragi_finality/checked_wire.rs", "mod publication;"),
     "kuraWitnessedBlockModule": (f"{NODE}/executor.rs", "pub(super) mod witnessed_block;"),

@@ -1,4 +1,22 @@
 //! Public bounded discovery of application-independent deterministic game sessions.
+
+// Dispatch before any lookup, including the scan cursor and the two independently
+// acquired views in the proof handler. The staged table is never a read source.
+macro_rules! with_game_sessions {
+    ($world:expr, |$sessions:ident, $table:ident| $body:block) => {{
+        let world = $world;
+        if iroha_core::runtime::stock_replay::selected(world.runtime_selection()) {
+            let $sessions = world.replay_game_sessions();
+            let $table = "world.replay_game_sessions";
+            $body
+        } else {
+            let $sessions = world.game_sessions();
+            let $table = "world.game_sessions";
+            $body
+        }
+    }};
+}
+
 pub(crate) mod proof;
 
 use crate::{Error, SharedAppState};
@@ -80,7 +98,7 @@ fn execution_transport_ready(app: &SharedAppState) -> bool {
         false
     }
 }
-/// Compiled application profiles and generic lifecycle limits bound to this network.
+/// Selected application profiles and generic lifecycle limits bound to this network.
 pub fn capabilities(app: &SharedAppState) -> Response {
     let transport_ready = execution_transport_ready(app);
     // Public sizing hints only. Never project sessions, subscription limits,
@@ -94,7 +112,11 @@ pub fn capabilities(app: &SharedAppState) -> Response {
         "policy": {"frame_max_bytes":frame,"session_buffer_max_bytes":buffer}
     });
     let view = app.state.view();
-    let profiles = iroha_core_privacy::execution_proofs::compiled_execution_profiles_v1();
+    let mut profiles = iroha_core_privacy::execution_proofs::compiled_execution_profiles_v1();
+    if !iroha_core::runtime::stock_replay::selected(view.world().runtime_selection()) {
+        let stock = iroha_data_model::game::stock_replay_profile_id_v1();
+        profiles.retain(|profile| profile.profile_id != stock);
+    }
     crate::utils::JsonBody(norito::json!({
         "version":1,"current_height":(view.height().to_string()),"network_id":(view.network_id()),
         "fee_asset_id":(view.nexus().fees.fee_asset_id),
@@ -115,10 +137,20 @@ pub fn get(app: &SharedAppState, id: &str) -> Result<Response, Error> {
         .parse()
         .map_err(|_| crate::routing::conversion_error("invalid session hash".into()))?;
     let view = app.state.view();
-    let Some(session) = view.world().game_sessions().get(&id) else {
-        return Ok(StatusCode::NOT_FOUND.into_response());
-    };
-    Ok(crate::utils::JsonBody(session.clone()).into_response())
+    let bytes = with_game_sessions!(view.world(), |sessions, _table| {
+        let Some(session) = sessions.get(&id) else {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        };
+        norito::json::to_vec(session).map_err(|source| Error::SerializationFailure {
+            context: "game_session",
+            source: Box::new(source),
+        })?
+    });
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        bytes,
+    )
+        .into_response())
 }
 /// One compact receipt supplies the height and canonical proof-envelope commitment.
 pub fn verification(app: &SharedAppState, id: &str) -> Result<Response, Error> {
@@ -144,53 +176,53 @@ pub fn list(app: &SharedAppState, params: GameListParams) -> Result<Response, Er
     let mut rows = Vec::new();
     let mut next = None;
     let mut more = false;
-    for (scanned, (id, session)) in view
-        .world()
-        .game_sessions()
-        .range((
-            cursor.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
-            std::ops::Bound::Unbounded,
-        ))
-        .take(129)
-        .enumerate()
-    {
-        if scanned == 128 || rows.len() == 32 {
-            more = true;
-            break;
-        }
-        next = Some(*id);
-        if params
-            .application_id
-            .is_some_and(|id| id != session.manifest.application_id)
-            || params.profile_id.is_some_and(|id| id != session.profile_id)
+    with_game_sessions!(view.world(), |sessions, _table| {
+        for (scanned, (id, session)) in sessions
+            .range((
+                cursor.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
+                std::ops::Bound::Unbounded,
+            ))
+            .take(129)
+            .enumerate()
         {
-            continue;
+            if scanned == 128 || rows.len() == 32 {
+                more = true;
+                break;
+            }
+            next = Some(*id);
+            if params
+                .application_id
+                .is_some_and(|id| id != session.manifest.application_id)
+                || params.profile_id.is_some_and(|id| id != session.profile_id)
+            {
+                continue;
+            }
+            if !matches!(
+                session.manifest.access,
+                iroha_data_model::game::GameAccessV1::Public
+            ) {
+                continue;
+            }
+            rows.push(norito::json!({
+                "session_id": id,
+                "manifest": (session.manifest),
+                "stake": (session.stake),
+                "payout_scale": (session.payout_scale),
+                "liability": (session.liability),
+                "payout_claims": (session.payout_claims),
+                "item_stakes": (session.item_stakes),
+                "resources": (session.resources),
+                "verification_id": (session.verification_id),
+                "terminal_at_height": (session.terminal_at_height.map(|height| height.to_string())),
+                "asset_definition": (session.asset_definition),
+                "participants": (session.participants),
+                "phase": (session.phase),
+                "revision": (session.revision),
+                "deadline_height": (session.deadline_height),
+                "result": (session.result),
+            }));
         }
-        if !matches!(
-            session.manifest.access,
-            iroha_data_model::game::GameAccessV1::Public
-        ) {
-            continue;
-        }
-        rows.push(norito::json!({
-            "session_id": id,
-            "manifest": (session.manifest),
-            "stake": (session.stake),
-            "payout_scale": (session.payout_scale),
-            "liability": (session.liability),
-            "payout_claims": (session.payout_claims),
-            "item_stakes": (session.item_stakes),
-            "resources": (session.resources),
-            "verification_id": (session.verification_id),
-            "terminal_at_height": (session.terminal_at_height.map(|height| height.to_string())),
-            "asset_definition": (session.asset_definition),
-            "participants": (session.participants),
-            "phase": (session.phase),
-            "revision": (session.revision),
-            "deadline_height": (session.deadline_height),
-            "result": (session.result),
-        }));
-    }
+    });
     Ok(crate::utils::JsonBody(norito::json!({"version":1,"network_id":(view.network_id()),"items":rows,"next_cursor":(if more {next} else {None})})).into_response())
 }
 

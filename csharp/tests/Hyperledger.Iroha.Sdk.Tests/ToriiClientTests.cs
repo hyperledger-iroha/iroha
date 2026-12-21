@@ -1817,7 +1817,7 @@ public sealed partial class ToriiClientTests
                   "items": [
                     {
                       "id": "{{ExplorerDirectoryAccountId}}",
-                      "i105_address": "{{ExplorerDirectoryAccountId}}",
+                      "controller": { "status": "too_large" },
                       "network_prefix": 753,
                       "metadata": { "tier": "gold" },
                       "owned_domains": 1,
@@ -1842,7 +1842,7 @@ public sealed partial class ToriiClientTests
         Assert.True(page.HasMore);
         Assert.Single(page.Items);
         Assert.Equal(ExplorerDirectoryAccountId, page.Items[0].Id);
-        Assert.Equal(ExplorerDirectoryAccountId, page.Items[0].I105Address);
+        Assert.Same(ToriiAccountControllerRead.TooLarge, page.Items[0].Controller);
         Assert.Equal("gold", page.Items[0].Metadata!["tier"]!.GetValue<string>());
         Assert.Equal("/v1/explorer/accounts/query", handler.LastRequest!.RequestUri!.PathAndQuery);
     }
@@ -1855,7 +1855,7 @@ public sealed partial class ToriiClientTests
             Content = new StringContent($$"""
                 {
                   "id": "{{ExplorerDirectoryAccountId}}",
-                  "i105_address": "{{ExplorerDirectoryAccountId}}",
+                  "controller": { "status": "recorded", "record": { "Single": "ed0120AB" } },
                   "network_prefix": 753,
                   "metadata": { "tier": "gold" },
                   "owned_domains": 1,
@@ -1869,7 +1869,8 @@ public sealed partial class ToriiClientTests
         var account = await client.GetExplorerAccountAsync("member@universal", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.Equal(ExplorerDirectoryAccountId, account.Id);
-        Assert.Equal(ExplorerDirectoryAccountId, account.I105Address);
+        Assert.Equal(ToriiAccountControllerRead.RecordedStatus, account.Controller.Status);
+        Assert.Equal("ed0120AB", account.Controller.Record!.Value.GetProperty("Single").GetString());
         Assert.Equal((uint)2, account.OwnedAssets);
         Assert.Equal("gold", account.Metadata!["tier"]!.GetValue<string>());
         Assert.Equal("/v1/explorer/accounts/member%40universal", handler.LastRequest!.RequestUri!.AbsolutePath);
@@ -1977,16 +1978,16 @@ public sealed partial class ToriiClientTests
             yield return new object?[]
             {
                 "account-detail",
-                "i105_address",
-                ExplorerDirectoryResponseJson("account-detail", "i105_address", invalidAccountId),
+                "id",
+                ExplorerDirectoryResponseJson("account-detail", "id", invalidAccountId),
                 "canonical I105",
             };
         }
         yield return new object?[]
         {
             "account-detail",
-            "i105_address",
-            ExplorerDirectoryResponseJson("account-detail", "i105_address", "i105:sorauロ 1Nholder"),
+            "id",
+            ExplorerDirectoryResponseJson("account-detail", "id", "i105:sorauロ 1Nholder"),
             "whitespace",
         };
         yield return new object?[]
@@ -2070,7 +2071,7 @@ public sealed partial class ToriiClientTests
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
         {
             yield return new object[] { "accounts-page", "items[0].id", ExplorerDirectoryResponseJson("accounts-page", "items[0].id", invalidAccountId), "canonical I105" };
-            yield return new object[] { "account-detail", "i105_address", ExplorerDirectoryResponseJson("account-detail", "i105_address", invalidAccountId), "canonical I105" };
+            yield return new object[] { "account-detail", "id", ExplorerDirectoryResponseJson("account-detail", "id", invalidAccountId), "canonical I105" };
         }
         yield return new object[] { "account-detail", "network_prefix", ExplorerDirectoryResponseJson("account-detail", "network_prefix", "753"), "unsigned integer" };
         yield return new object[] { "account-detail", "owned_assets", ExplorerDirectoryResponseJson("account-detail", "owned_assets", "2"), "unsigned integer" };
@@ -2099,14 +2100,37 @@ public sealed partial class ToriiClientTests
     }
 
     [Fact]
-    public void RawExplorerAccountWriteRejectsMalformedI105Address()
+    public void ExplorerAccountUsesOneCanonicalIdAndRequiresController()
+    {
+        var payload = ExplorerDirectoryAccountJsonObject();
+        var account = Assert.IsType<ToriiExplorerAccount>(payload.Deserialize<ToriiExplorerAccount>());
+        Assert.Same(ToriiAccountControllerRead.Absent, account.Controller);
+        Assert.True(JsonNode.DeepEquals(payload, JsonSerializer.SerializeToNode(account)));
+
+        payload["i105_address"] = ExplorerDirectoryAccountId;
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+        payload.Remove("id");
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+
+        payload = ExplorerDirectoryAccountJsonObject();
+        payload.Remove("controller");
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+        payload["controller"] = null;
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+        payload["controller"] = new JsonObject { ["status"] = "recorded" };
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+        Assert.Throws<JsonException>(() => JsonSerializer.Serialize(account with { Controller = null! }));
+    }
+
+    [Fact]
+    public void RawExplorerAccountWriteRejectsMalformedId()
     {
         var response = ValidExplorerAccount();
-        SetPrivateField(response, "i105Address", "i105:sorauロ 1Nholder");
+        SetPrivateField(response, "id", "i105:sorauロ 1Nholder");
 
         var error = Assert.Throws<JsonException>(() => JsonSerializer.Serialize(response));
 
-        Assert.Contains("i105_address", error.Message);
+        Assert.Contains("explorer account.id", error.Message);
         Assert.Contains("whitespace", error.Message);
     }
 
@@ -2122,6 +2146,7 @@ public sealed partial class ToriiClientTests
                     {
                       "id": "rose#wonderland.paynet",
                       "owning_domain": "wonderland.paynet",
+                      "owning_dataspace": null,
                       "mintable": "Infinitely",
                       "logo": "https://cdn.example/rose.svg",
                       "metadata": { "category": "flora" },
@@ -2147,6 +2172,7 @@ public sealed partial class ToriiClientTests
 
         Assert.Single(page.Items);
         Assert.Equal(ExplorerAssetDefinitionOwnerAccountId, page.Items[0].OwnedBy);
+        Assert.Null(page.Items[0].OwningDataspace);
         Assert.Equal("975", page.Items[0].CirculatingQuantity);
         Assert.Equal("flora", page.Items[0].Metadata!["category"]!.GetValue<string>());
         Assert.Equal(
@@ -2163,6 +2189,7 @@ public sealed partial class ToriiClientTests
                 {
                   "id": "rose#wonderland.paynet",
                   "owning_domain": null,
+                  "owning_dataspace": "18446744073709551615",
                   "mintable": "Infinitely",
                   "logo": null,
                   "metadata": { "category": "flora" },
@@ -2180,6 +2207,8 @@ public sealed partial class ToriiClientTests
 
         Assert.Equal("Infinitely", definition.Mintable);
         Assert.Null(definition.OwningDomain);
+        Assert.Equal(ulong.MaxValue, definition.OwningDataspace);
+        Assert.Equal("18446744073709551615", JsonSerializer.SerializeToNode(definition)!["owning_dataspace"]!.GetValue<string>());
         Assert.Equal(ExplorerAssetDefinitionOwnerAccountId, definition.OwnedBy);
         Assert.Equal("975", definition.CirculatingQuantity);
         Assert.Equal("/v1/explorer/asset-definitions/rose%23wonderland.paynet", handler.LastRequest!.RequestUri!.AbsolutePath);
@@ -2965,6 +2994,12 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "asset-definitions-page", "items", ExplorerInventoryDuplicatePropertyJson("asset-definitions-page", "items"), "must not appear more than once" };
         yield return new object[] { "asset-definitions-page", "items[0].assets", ExplorerInventoryResponseJson("asset-definitions-page", "items[0].assets", "12"), "unsigned integer" };
         yield return new object[] { "asset-definitions-page", "owning_domain", ExplorerInventoryWithoutItemPropertyJson("asset-definitions-page", "owning_domain"), "must be present" };
+        yield return new object[] { "asset-definitions-page", "owning_dataspace", ExplorerInventoryWithoutItemPropertyJson("asset-definitions-page", "owning_dataspace"), "must be present" };
+        yield return new object[] { "asset-definition-detail", "owning_dataspace", ExplorerInventoryResponseJson("asset-definition-detail", "owning_dataspace", 42), "must be a string" };
+        foreach (var invalidId in new[] { "01", "+1", "1.0", "18446744073709551616" })
+        {
+            yield return new object[] { "asset-definition-detail", "owning_dataspace", ExplorerInventoryResponseJson("asset-definition-detail", "owning_dataspace", invalidId), "canonical unsigned" };
+        }
         yield return new object[] { "asset-definition-detail", "total_quantity", ExplorerInventoryDuplicateItemPropertyJson("asset-definition-detail", "total_quantity"), "must not appear more than once" };
         yield return new object[] { "assets-page", "items[0].value", ExplorerInventoryResponseJson("assets-page", "items[0].value", 25), "string" };
         yield return new object[] { "asset-detail", "account_id", ExplorerInventoryResponseJson("asset-detail", "account_id", 1), "string" };
@@ -3030,14 +3065,14 @@ public sealed partial class ToriiClientTests
         var account = new ToriiExplorerAccount
         {
             Id = ExplorerDirectoryAccountId,
-            I105Address = ExplorerDirectoryAccountId,
+            Controller = ToriiAccountControllerRead.TooLarge,
             NetworkPrefix = 753,
             Metadata = new JsonObject(),
             OwnedDomains = 1,
             OwnedAssets = 2,
             OwnedNfts = 3,
         };
-        var replacementAccount = account with { Id = CanonicalAccountId, I105Address = CanonicalAccountId };
+        var replacementAccount = account with { Id = CanonicalAccountId };
         var accountItems = new List<ToriiExplorerAccount> { account };
         var accountsPage = new Page<ToriiExplorerAccount>([..accountItems], null);
 
@@ -3045,6 +3080,7 @@ public sealed partial class ToriiClientTests
         var roundTripAccounts = Assert.IsType<Page<ToriiExplorerAccount>>(
             ReadExplorerPage<ToriiExplorerAccount>(JsonSerializer.Serialize(new { items = accountsPage.Items, next_cursor = accountsPage.NextCursor })));
         Assert.Equal(ExplorerDirectoryAccountId, Assert.Single(roundTripAccounts.Items).Id);
+        Assert.Same(ToriiAccountControllerRead.TooLarge, Assert.Single(roundTripAccounts.Items).Controller);
 
         var domain = new ToriiExplorerDomain
         {
@@ -3259,7 +3295,7 @@ public sealed partial class ToriiClientTests
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
         {
             yield return new object[] { "account-detail", "id", invalidAccountId };
-            yield return new object[] { "account-detail", "i105_address", invalidAccountId };
+            yield return new object[] { "accounts-page", "id", invalidAccountId };
             yield return new object[] { "domain-detail", "owned_by", invalidAccountId };
             yield return new object[] { "asset-definition-detail", "owned_by", invalidAccountId };
             yield return new object[] { "asset-detail", "account_id", invalidAccountId };
@@ -5200,7 +5236,7 @@ public sealed partial class ToriiClientTests
     public static IEnumerable<object?[]> InvalidDirectExplorerDirectoryInventoryMetadata()
     {
         yield return new object?[] { "account", "Id", "i105:sorauロ 1Nholder" };
-        yield return new object?[] { "account", "I105Address", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001" };
+        yield return new object?[] { "account", "Id", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001" };
         yield return new object?[] { "domain", "Id", "wonderland paynet" };
         yield return new object?[] { "domain", "Logo", "" };
         yield return new object?[] { "domain", "OwnedBy", "i105:sorauロ 1Nowner" };
@@ -8058,7 +8094,7 @@ public sealed partial class ToriiClientTests
     public async Task RegisterSoraFsPinManifestAsyncPostsOnlySignedNoritoAndReturnsAdmission()
     {
         var transaction = ValidSignedTransactionEnvelope();
-        var transactionHashHex = new string('a', 64);
+        var transactionHashHex = transaction.TransactionHashHex;
         var manifestDigestHex = new string('b', 64);
         using var handler = new RecordingHandler(request =>
         {
@@ -8086,6 +8122,62 @@ public sealed partial class ToriiClientTests
         Assert.Equal("submitted", admission.Status);
         Assert.Equal(transactionHashHex, admission.TxHashHex);
         Assert.Equal(manifestDigestHex, admission.ManifestDigestHex);
+    }
+
+    [Theory]
+    [InlineData("identity")]
+    [InlineData("header")]
+    [InlineData("rejection")]
+    [InlineData("redirect")]
+    [InlineData("media")]
+    [InlineData("oversize")]
+    public async Task RegisterSoraFsPinManifestAsyncRejectsUnboundAdmission(string variation)
+    {
+        var transaction = ValidSignedTransactionEnvelope();
+        var other = new string('1', 64);
+        var calls = 0;
+        using var handler = new RecordingHandler(_ =>
+        {
+            calls++;
+            var body = new JsonObject
+            {
+                ["status"] = "submitted",
+                ["tx_hash_hex"] = variation == "identity" ? other : transaction.TransactionHashHex,
+                ["manifest_digest_hex"] = new string('b', 64),
+            }.ToJsonString();
+            var response = JsonResponse(body, HttpStatusCode.Accepted);
+            switch (variation)
+            {
+                case "header":
+                    response.Headers.Add("x-iroha-entrypoint-hash", other);
+                    break;
+                case "rejection":
+                    response.Headers.Add(ToriiApiException.RejectCodeHeaderName, "route_unavailable");
+                    break;
+                case "redirect":
+                    response.RequestMessage = new HttpRequestMessage(HttpMethod.Post, "https://torii.example/other");
+                    break;
+                case "media":
+                    response.Content.Headers.ContentType = new("text/plain");
+                    break;
+                case "oversize":
+                    response.Content.Headers.ContentLength = 1_048_577;
+                    break;
+            }
+            return response;
+        });
+        using var client = new ToriiClient(
+            new Uri("https://torii.example"), new HttpClient(handler), options: null,
+            TransactionSubmissionTransportAssurance.OneShotWithoutRedirectsOrRetries);
+        var exception = variation switch
+        {
+            "identity" or "media" => typeof(JsonException),
+            "oversize" => typeof(InvalidDataException),
+            _ => typeof(HttpRequestException),
+        };
+        await Assert.ThrowsAsync(exception, () =>
+            client.RegisterSoraFsPinManifestAsync(transaction, TestContext.Current.CancellationToken));
+        Assert.Equal(1, calls);
     }
 
     [Theory]
@@ -10937,6 +11029,142 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         Assert.True(status.IsTerminal);
     }
 
+    private const string StatusMissCode = "pipeline_transaction_status_not_found";
+
+    private static string StatusMiss(string hash, string scope) => $$"""
+        {
+          "code": "{{StatusMissCode}}",
+          "message": "No status available.",
+          "details": {"{{StatusMissCode}}": {"hash": "{{hash}}", "scope": "{{scope}}"} }
+        }
+        """;
+
+    [Theory]
+    [InlineData("local", null)]
+    [InlineData("global", StatusMissCode)]
+    public async Task GetPipelineTransactionStatusAsyncAcceptsOnlyScopedAbsence(string scope, string? header)
+    {
+        var hash = new string('1', 64);
+        using var handler = new RecordingHandler(_ =>
+        {
+            var response = JsonResponse(StatusMiss(hash, scope).PadRight(4096), HttpStatusCode.NotFound);
+            response.Content.Headers.ContentType!.Parameters.Add(new("profile", "\"a,b\""));
+            if (header is not null)
+            {
+                response.Headers.Add(ToriiApiException.RejectCodeHeaderName, header);
+            }
+            return response;
+        });
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        Assert.Null(await client.GetPipelineTransactionStatusAsync(hash, scope, TestContext.Current.CancellationToken));
+    }
+
+    [Theory]
+    [InlineData("route")]
+    [InlineData("hash")]
+    [InlineData("scope")]
+    [InlineData("code")]
+    [InlineData("extra")]
+    [InlineData("duplicate")]
+    [InlineData("media")]
+    [InlineData("blank-header")]
+    [InlineData("conflicting-header")]
+    [InlineData("repeated-header")]
+    public async Task GetPipelineTransactionStatusAsyncPropagatesUnrelatedNotFound(string variation)
+    {
+        var hash = new string('1', 64);
+        using var handler = new RecordingHandler(_ =>
+        {
+            var json = StatusMiss(hash, "global");
+            var body = variation switch
+            {
+                "route" => """{"code":"route_unavailable","message":"No route"}""",
+                "hash" => StatusMiss(new string('3', 64), "global"),
+                "scope" => StatusMiss(hash, "local"),
+                "code" => json.Replace(StatusMissCode, "other_code", StringComparison.Ordinal),
+                "extra" => json.Insert(1, "\"extra\":true,"),
+                "duplicate" => json.Insert(1, "\"message\":\"duplicate\","),
+                _ => json,
+            };
+            var response = JsonResponse(body, HttpStatusCode.NotFound);
+            if (variation == "media")
+            {
+                response.Content.Headers.ContentType = new("text/plain");
+            }
+            if (variation.EndsWith("-header", StringComparison.Ordinal))
+            {
+                string[] codes = variation switch
+                {
+                    "blank-header" => [""],
+                    "repeated-header" => [StatusMissCode, StatusMissCode],
+                    _ => ["route_unavailable"],
+                };
+                response.Headers.TryAddWithoutValidation(ToriiApiException.RejectCodeHeaderName, codes);
+            }
+            return response;
+        });
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var error = await Assert.ThrowsAsync<ToriiApiException>(() =>
+            client.GetPipelineTransactionStatusAsync(hash, cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(HttpStatusCode.NotFound, error.StatusCode);
+        if (variation == "route")
+        {
+            Assert.Equal("route_unavailable", error.Code);
+        }
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.OK, "oversize")]
+    [InlineData(HttpStatusCode.NotFound, "oversize")]
+    [InlineData(HttpStatusCode.OK, "length")]
+    [InlineData(HttpStatusCode.NotFound, "length")]
+    [InlineData(HttpStatusCode.OK, "redirect")]
+    [InlineData(HttpStatusCode.NotFound, "redirect")]
+    [InlineData(HttpStatusCode.OK, "rejection")]
+    [InlineData(HttpStatusCode.OK, "bom")]
+    public async Task GetPipelineTransactionStatusAsyncRejectsInvalidTransport(
+        HttpStatusCode statusCode, string variation)
+    {
+        var hash = new string('1', 64);
+        using var handler = new RecordingHandler(_ =>
+        {
+            var body = statusCode == HttpStatusCode.NotFound ? StatusMiss(hash, "global") : $$"""
+                {
+                  "hash": "{{hash}}", "status": {"kind": "Applied", "block_height": 9},
+                  "scope": "global", "resolved_from": "state"
+                }
+                """;
+            var response = JsonResponse(variation switch
+            {
+                "oversize" => body.PadRight(statusCode == HttpStatusCode.NotFound ? 4097 : 65537),
+                "bom" => "\uFEFF" + body,
+                _ => body,
+            }, statusCode);
+            if (variation == "length")
+            {
+                response.Content.Headers.ContentLength = body.Length + 1;
+            }
+            if (variation == "redirect")
+            {
+                response.RequestMessage = new HttpRequestMessage(HttpMethod.Get, "https://torii.example/other");
+            }
+            if (variation == "rejection")
+            {
+                response.Headers.Add(ToriiApiException.RejectCodeHeaderName, "route_unavailable");
+            }
+            return response;
+        });
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var exception = variation switch
+        {
+            "redirect" => typeof(HttpRequestException),
+            "rejection" or "bom" => typeof(JsonException),
+            _ => typeof(InvalidDataException),
+        };
+        await Assert.ThrowsAsync(exception, () =>
+            client.GetPipelineTransactionStatusAsync(hash, cancellationToken: TestContext.Current.CancellationToken));
+    }
+
     [Fact]
     public async Task GetPipelineTransactionStatusAsyncAcceptsExactLocalScope()
     {
@@ -11029,6 +11257,8 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             HttpContent content = mediaType is null
                 ? new ByteArrayContent("{}"u8.ToArray())
                 : new StringContent("{}", Encoding.UTF8, mediaType);
+            // Reject invalid media before attempting to read or size the body.
+            content.Headers.ContentLength = long.MaxValue;
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
         });
         using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
@@ -17403,10 +17633,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return (operation, field) switch
         {
             ("account-detail", "id") => SerializeWithPrivateField(ValidExplorerAccount(), "id", accountId),
-            ("account-detail", "i105_address") => SerializeWithPrivateField(
-                ValidExplorerAccount(),
-                "i105Address",
-                accountId),
+            ("accounts-page", "id") => SerializeAccountPage(),
             ("domain-detail", "owned_by") => SerializeWithPrivateField(ValidExplorerDomain(), "ownedBy", accountId),
             ("asset-definition-detail", "owned_by") => SerializeWithPrivateField(
                 ValidExplorerAssetDefinition(),
@@ -17421,6 +17648,13 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 operation,
                 "Unknown explorer account write operation."),
         };
+
+        string SerializeAccountPage()
+        {
+            var account = ValidExplorerAccount();
+            SetPrivateField(account, "id", accountId);
+            return JsonSerializer.Serialize(new { items = new[] { account }, next_cursor = (string?)null });
+        }
     }
 
     private static string SerializeWithPrivateField(object response, string fieldName, object? value)
@@ -19096,10 +19330,6 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             {
                 Id = RequiredStringValue(value),
             },
-            ("account", "I105Address") => ValidExplorerAccount() with
-            {
-                I105Address = RequiredStringValue(value),
-            },
             ("domain", "Id") => ValidExplorerDomain() with
             {
                 Id = RequiredStringValue(value),
@@ -19209,7 +19439,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new ToriiExplorerAccount
         {
             Id = ExplorerDirectoryAccountId,
-            I105Address = ExplorerDirectoryAccountId,
+            Controller = ToriiAccountControllerRead.Absent,
             NetworkPrefix = 753,
             Metadata = new JsonObject(),
             OwnedDomains = 1,
@@ -22741,10 +22971,6 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             case "id":
                 target["id"] = JsonValueForExplorer(value);
                 break;
-            case "items[0].i105_address":
-            case "i105_address":
-                target["i105_address"] = JsonValueForExplorer(value);
-                break;
             case "items[0].logo":
             case "logo":
                 target["logo"] = JsonValueForExplorer(value);
@@ -22836,7 +23062,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new JsonObject
         {
             ["id"] = ExplorerDirectoryAccountId,
-            ["i105_address"] = ExplorerDirectoryAccountId,
+            ["controller"] = new JsonObject { ["status"] = "absent" },
             ["network_prefix"] = 753,
             ["metadata"] = new JsonObject
             {
@@ -22911,6 +23137,9 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             case "items[0].owning_domain":
             case "owning_domain":
                 target["owning_domain"] = JsonValueForExplorer(value);
+                break;
+            case "owning_dataspace":
+                target["owning_dataspace"] = JsonValueForExplorer(value);
                 break;
             case "items[0].logo":
             case "logo":
@@ -23086,6 +23315,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             ["id"] = "rose#wonderland.paynet",
             ["owning_domain"] = "wonderland.paynet",
+            ["owning_dataspace"] = null,
             ["mintable"] = "Infinitely",
             ["logo"] = "https://cdn.example/rose.svg",
             ["metadata"] = new JsonObject

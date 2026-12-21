@@ -19,6 +19,53 @@ use std::{borrow::Cow, string::String, vec::Vec};
 mod custody;
 pub use custody::JsonRetentionError;
 use custody::{JsonText, SharedJsonText};
+
+/// Size the diagnostic before copying a potentially long input into it.
+#[cold]
+fn invalid_number(field: &'static str, text: core::fmt::Arguments<'_>) -> json::Error {
+    use core::fmt::Write as _;
+
+    let mut len = 0;
+    json::visit_json_display_text(&text, |part| {
+        len += part.len();
+        Ok(())
+    })
+    .expect("measuring a numeric diagnostic cannot fail");
+    let mut message = String::with_capacity(len);
+    message
+        .write_fmt(text)
+        .expect("writing to a string cannot fail");
+    json::Error::InvalidField {
+        field: field.into(),
+        message,
+    }
+}
+
+/// Require the decoded string to match the number's canonical decimal spelling.
+pub(crate) fn parse_canonical_number<T>(source: &str, field: &'static str) -> Result<T, json::Error>
+where
+    T: FromStr + core::fmt::Display,
+    T::Err: core::fmt::Display,
+{
+    let value = source.parse::<T>().map_err(|error| {
+        invalid_number(field, format_args!("invalid {field} `{source}`: {error}"))
+    })?;
+    // Compare each display fragment in place, including the sign and decimal
+    // point. A matching prefix alone would accept redundant fractional zeroes.
+    let mut remaining = Some(source);
+    let rendered = json::visit_json_display_text(&value, |part| {
+        remaining = remaining.and_then(|text| text.strip_prefix(part));
+        Ok(())
+    });
+    if rendered.is_err() || remaining != Some("") {
+        return Err(invalid_number(
+            field,
+            format_args!("noncanonical {field} `{source}`"),
+        ));
+    }
+    Ok(value)
+}
+
 /// Maximum UTF-8 byte length of one [`Json`] document.
 ///
 /// This fixed V1 protocol bound matches the ledger's default metadata-value ceiling and applies

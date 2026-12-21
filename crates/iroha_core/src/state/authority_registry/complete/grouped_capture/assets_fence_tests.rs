@@ -22,7 +22,7 @@ fn limits() -> LeafLimits {
 }
 #[test]
 fn asset_encoding_refusal_keeps_all_native_and_state_fences() {
-    for changed in 0..11 {
+    for changed in 0..13 {
         let state = state();
         let generation = state.state_view_generation();
         let checked = CheckedAssets::capture(&state.world, 16_777_216).unwrap();
@@ -67,6 +67,12 @@ fn asset_encoding_refusal_keeps_all_native_and_state_fences() {
                     .commit();
             }
             9 => {
+                state.world.asset_definition_direct_homes.block().commit();
+            }
+            10 => {
+                state.world.axt_asset_incarnations.block().commit();
+            }
+            11 => {
                 let mut publication = state.state_view_publication();
                 let guard = publication.begin();
                 assert!(
@@ -77,7 +83,7 @@ fn asset_encoding_refusal_keeps_all_native_and_state_fences() {
                 drop(guard);
                 continue;
             }
-            10 => {
+            12 => {
                 let mut publication = state.state_view_publication();
                 drop(publication.begin());
             }

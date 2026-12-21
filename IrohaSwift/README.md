@@ -238,8 +238,8 @@ selecting credential zero. `loadRuntime` qualifies the complete proof-source gra
 using those retained originals. Enrollment begin, authorize and E5 retention carry the same
 account key. Missing artifacts remain unavailable without losing enrollment custody.
 
-E1 refusals use the closed `u16` codes 1–12 of the design's §2.4 table, relayed by BPNG
-Core unchanged and never replaced by free text. `KagemushaWalletEnrollmentRefusalV1`
+E1 refusals use the closed `u16` codes 1–12 of the design's §2.4 table. The service
+relays the issuer's code unchanged without substituting free text. `KagemushaWalletEnrollmentRefusalV1`
 names each code, and its `holderClass` (`phone`, `app`, `attempt` or `account`) says what
 the holder can do; the app owns the wording. `init(relayedCode:)` admits a code only when
 Native's closed table (`connect_norito_kagemusha_wallet_enrollment_refusal_v1`) and this
@@ -715,7 +715,7 @@ let feePayment = FeePaymentIntent.authority(chargeLimits: [], gasLimit: nil)
 let toriiAuth = try ToriiClientAuthentication.bearerToken(
     walletToken,
     accountId: accountId,
-    dataspaceId: "mibank.paynet"
+    dataspaceId: "banka.paynet"
 )
 let torii = ToriiClient(
     baseURL: toriiURL,
@@ -1812,8 +1812,9 @@ of the idempotency key prevents dispatch.
 
 Status polling treats HTTP `404` as pending only when Torii returns
 `pipeline_transaction_status_not_found` and the requested hash and global scope in
-`details.pipeline_transaction_status_not_found`. Other `404` responses throw and
-cannot trigger a detached transfer replay.
+`details.pipeline_transaction_status_not_found`. If present, `x-iroha-reject-code`
+must contain that same code exactly once. Other `404` responses throw and cannot
+trigger a detached transfer replay.
 Pipeline submissions include an `Idempotency-Key` header derived from the transaction
 hash. This deduplication hint does not authorize replay after an ambiguous outcome;
 reconcile the exact hash first. Override `sdk.pipelineSubmitOptions.idempotencyKeyFactory`
@@ -2624,7 +2625,8 @@ keeps every other event as a `.data` or `.other` notice, so new event kinds neve
 fail a stream. Statuses are typed from their variant names
 (`PipelineTransactionState`, `ToriiPipelineBlockEvent.Status`); a rejected
 transaction carries a `ToriiTransactionRejectionCode` and a fixed public
-`rejectionReason`. Event filters use the same builder over `ToriiEventFields`,
+`rejectionReason`. The codes `ivm_fault` and `anonymous_ballot` decode as
+`.ivmFault` and `.anonymousBallot`. Event filters use the same builder over `ToriiEventFields`,
 restricted to what subscriptions can match: `==` and `in` combined with `&&` and
 `||`, `!` only over a status equality, and `txBlockHeight.isNull`. Other built
 filters are rejected locally with `invalid_filter`; `streamEvents(filterText:)`
@@ -3282,9 +3284,11 @@ authorizations, signed all-edge beacon DKG records, committee transitions,
 typed registration, bond, withdrawal and slash plans, bounded reward claims with
 one mandatory exact funded XOR payment, and peer rebinding. Its Rust-authored fixture is
 `fixtures/validator_staking/norito_v1.tsv`; the consumer tests also reject
-truncated records, malformed peer bindings, invalid withdrawal hash widths or markers,
-retired reward-plan layouts, invalid fee custody and
-noncanonical quantity decimals. This structural codec
+truncated records, malformed peer bindings, empty or all-zero signatures,
+invalid withdrawal hash widths or markers,
+retired reward-plan layouts, malformed beneficiary account IDs, invalid fee custody
+and noncanonical quantity decimals. Monetary plans require a positive activation
+height and a slash amount no greater than the declared exposure. This structural codec
 does not verify signatures, custody, or committee activation.
 
 The enrollment handle's explicit `abandon` action permanently closes an unused enrollment

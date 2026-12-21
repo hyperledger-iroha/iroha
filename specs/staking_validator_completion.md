@@ -28,11 +28,11 @@ restoration and escrow conservation before adoption.
 | Custody and lifecycle | All focused staking, reserve, snapshot and restoration controls pass | Focused Core staking custody, rollback, reward, penalty and lane-evidence controls pass on current source; the shared beacon custody API and typed restoration errors still await their own runtime checks, followed by unchanged-candidate network qualification |
 | Canonical XOR | Genesis-pinned network XOR funds bonds, rewards and withdrawals; no synthetic staking definition or implicit production minting | Immutable network XOR pin, global scale-nine genesis/operator validation and early staking/reward custody checks implemented; production implicit minting removed; current-candidate component and integration validation pending |
 | Authority and election | Separate key generations and scheduling epochs; freeze E+2 membership at E and prepare through E+1 | Generation/authorization, authenticated native epoch graph and pristine E+2 boundary capture are integrated; current Core, runtime and network qualification remains open |
-| Atomic transition | All target seats ready; current exact quorum certifies activation or retention and cancellation; restart preserves both sessions | Native prepare/activate/retain source capture, BLS-authenticated control, atomic application barrier and current/predecessor restore join are integrated; snapshot chain/network identity is checked before typed restore, but positive-height startup and real restart/transition qualification remain open |
+| Atomic transition | All target seats ready; current exact quorum certifies activation or retention and cancellation; restart preserves both sessions | Native prepare/activate/retain source capture, BLS-authenticated control, atomic application barrier and current/predecessor restore join are integrated; snapshot chain/network identity is checked before typed restore, and the disposable networks exercise activation, retention and restart. Release qualification remains open |
 | Monetary fees | Exact signed effects, bounded claims with retained dust, and principal distinct from assessed fees | Monetary plans and native effect checks are present. Required explicit fee-reward claim bindings and additive shared custody are implemented; canonical reward-currency admission, current-policy integration, multisig/proved execution and paid network coverage remain under validation |
 | Production progress | One funded original execution reaches durable Apply; native lane runner is the sole production owner | Native execution/context retention, deterministic history and Kura's fail-stop gate are integrated. Complete original-pool funding through World/DA/proof graphs, publication, replay and retained-generation reclamation remains open |
 | Operator/client delivery | Canonical signing, provisioning, status, SDK and fixture workflows | Candidate and credential commands and native evidence readers are present. Same-source native artifacts, regenerated fixtures, complete SDK consumers and operator network qualification remain open |
-| Unchanged network qualification | Real 4→7→4 network, faults, replay, restart, penalties and withdrawal; funded rewards on an aged network; maintained formal/DA/workspace/SDK gates | The five-process double-sign slash and the complete paid 4→7→4 scenario (exits, a slash while unbonding, withdrawal of the slashed remainder after replacement and liability expiry, all-seat restarts, consumed-plan rejection, no claimable reward) pass on real peers on one frozen working-tree candidate with `local-release` daemons, as do the five-, eight- and eleven-candidate retention cases (one withholding an incumbent's custody) and missing target custody. The committed release candidate still needs these runs. Funded rewards cannot be qualified by a disposable run (reward gate below) |
+| Unchanged network qualification | Real 4→7→4 network, faults, replay, restart, penalties and withdrawal, funded rewards on an aged network and maintained formal, DA, workspace and SDK gates | All six disposable scenarios pass with the harness, daemon, ceremony executable and broker built from a clean checkout of `68c202cbe3`. The broader release checks and the separate aged-network gate below remain open. |
 
 Rewards automatically accrue from authenticated funded XOR conversion using
 historical validator and nominator exposure. Committee preparation
@@ -42,7 +42,7 @@ Missing target readiness cannot change the frozen roster in place. Missing the
 current quorum does not authorize weakened voting rules.
 
 The Iroha payout fixture uses geometric bin prices, directional placement and
-separate fee custody. It compiles to 59,613 bytes for the baseline ABI V1 profile.
+separate fee custody.
 The SoraSwap production pool shares the accounting rules and includes its
 launchpad entrypoints and instance permissions. The two artifacts have
 different public interfaces.
@@ -58,17 +58,20 @@ The current IVM run passed seven of eight local cases; the map recorder's exact
 diagnostic allocation was underfunded before execution and its repaired fixture
 awaits a fresh run. Full compiler and VM candidate qualification remain open.
 
-The payout wrapper's default block budget is 4,000,000 gas. Loading the
-59,613-byte pool in a nested frame costs 3,815,232 gas at 64 gas per byte.
-The signed wrapper test passes under that budget. The independent native
-preview measures 3,929,781 gas including execution, leaving 70,219 gas.
-Both checks preserve the three ordered transfers that convert 10 SBD into
-9.960034988 XOR and fund the reward reserve. Four-peer network qualification
-remains open.
+The signed wrapper test exercises the default 4,000,000 gas block budget.
+The separate unapplied diagnostic
+`measure_complete_native_production_wrapper_gas_without_publishing_preview`
+uses an 8,000,000 gas preview limit. Its 54,612-byte pool fixture costs
+3,495,168 gas to load at 64 gas per byte. The measured total including execution
+is 3,608,349 gas. Regenerate the measurement whenever the compiled pool or
+wrapper changes. Both checks preserve the three ordered transfers that convert
+10 SBD into 9.960034988 XOR and fund the reward reserve. Four-peer network
+qualification remains open.
 The strict workspace source inventory refuses an unsafe nested checkout path;
 component measurements do not establish candidate or network qualification.
-TODO: qualify the actual enacted payout under the default policy on the
-disposable network, including all original byte and execution charges.
+TODO: qualify the enacted payout under the default policy on an aged network,
+including all original byte and execution charges. The real-network reward gate
+below describes the required earning history.
 
 Canonical XOR means the asset authenticated for the particular network, not a
 second token named XOR. Taira's public identity and an operator-provisioned SORA Nexus
@@ -334,7 +337,14 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   an earlier ordered penalty. The planner sums bonded and pending principal
   separately in bounded arithmetic at the original liability height. The
   debit retains the exact charge for the combined exposure through movement
-  binding. The evidence table funds current and undo nodes
+  binding. Whole liable lots debit inline in their original order. A split
+  admits the debit before editing the lot. Bonded and pending observation
+  amounts keep their original digit charges through block publication or
+  discard. The transaction preflights both its list and any block growth
+  before transferring funds. Apply merges the original rows in order
+  without allocating. Withdrawal checks both release clocks and the signed commitment
+  before copying the stake position. The canonical transfer binding borrows
+  its verified fields. The evidence table funds current and undo nodes
   from the original execution pool. Its values share the immutable proof and
   copy only lifecycle fields. Refusal while pruning, admitting a report or
   marking it applied survives child rollback. Snapshot recovery streams both
@@ -346,15 +356,26 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   Penalty and proposal capture first reclaim obsolete reads so that their
   own allocations can make progress when the preparation pool is full.
   Staking and asset storage, semantic proof decoding,
-  nested history, share contents and remaining slash arithmetic still need
-  original-pool coverage.
+  nested history, share contents, quotient and row results and the
+  post-publication status updates still need original-pool coverage.
 - Authority fee admission and debit apply the same reserve floor to each exact
   asset and scope. Bonded and pending stake, unpaid rewards and retained fee
   proceeds cannot supply available capacity for Nexus fees or pipeline gas.
 - The disposable scenarios in
   `integration_tests/tests/sumeragi_npos_committee_transition.rs` define pools of
   five, eight and eleven candidates, missing incumbent keys, missing target
-  custody, and real-XOR 4→7→4 transitions. They use the native finality journal
+  custody, and real-XOR 4→7→4 transitions. Run all six with
+  `python3 scripts/validator_staking_network.py` from the chosen checkout.
+  The runner builds the daemon, ceremony, broker and harness with the locked
+  dependencies and requires an exact passing result for every named case.
+  It checks executable identity before and after execution. For a dedicated
+  candidate checkout, add `--require-commit` with the full lowercase Git SHA.
+  This checks the clean revision at build and suite boundaries, checks Cargo
+  target paths and reports the four binary digests on success. The macOS test
+  harness tolerates a change to lock-file change time alone when another
+  application opens a lease. It still verifies the original file, private
+  permissions, owner, link count, length and modification time.
+  The scenarios use the native finality journal
   and restart all peers while provisioning pending credentials. Setup without
   an actual network fails the qualification. Every genesis signs one staking
   policy with a slash sink distinct from the stake escrow and a one-tenth slash
@@ -396,12 +417,17 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   roster and beacon against the frozen target and actual DKG transcript.
   SCCP checks both generation records against the certified handoff, each
   ordered seat's staking registration and the liability clock replayed from
-  genesis. AMX binds the pending dispatch to both ledger identity hashes
+  genesis. Each SCCP capability, pause and historical certificate read
+  retries only a typed busy refusal on its original route and deadline.
+  AMX binds the pending dispatch to both ledger identity hashes
   and checks the route's signed fee asset and maximum before funding.
   A missing dispatch may become ready. An invalid journal ends the read.
   AMX checks the ordered handoffs on both banks and the rejected replay
-  through final proof verification within the original deadlines. Final
-  idle observations include all eight Global processes and both banks.
+  through final proof verification within the original deadlines. The final
+  Global prefix must contain the same three imported handoffs. At heights
+  65, 129 and 193 it must authenticate each original signed payment as the
+  sole customer input, its successful result and its receipt under the
+  exact successor authority. Final idle observations include all eight Global processes and both banks.
   AMX debit-approval and fee-audit reads present the relay's and auditor's
   respective signing keys alongside the canonical account signatures. The
   listener credential remains separate. Authentication failures are terminal.
@@ -515,10 +541,10 @@ node's own certificates (certificates are per node, `specs/sumeragi.md` §12.7):
 | --- | --- | --- |
 | Dynamic validator election | The native E+2 selector/producer, retained epoch graph, BLS-authenticated control paths and immediate next-epoch application barrier are integrated. TODO: qualify complete preparation and certified retention with the exact authenticated BLS committee on actual networks. Registration alone must never add voting authority. | Core/data model, Sumeragi and deployment |
 | Prepared beacon transition | The signed encrypted all-edge DKG model and reducer bind the frozen exact roster and fail closed before finalization if an edge or acceptance is absent. The deterministic Core fixture still constructs secrets centrally; daemon per-seat custody, authenticated exchange, genesis orchestration, current/pending session restart and atomic activation need qualification. Parliament creates no pulse demand: its sortition waits governance-locally for the consensus-native epoch-end pulse ([ballot design](parliament_private_ballot_design.md) section 9). Do not bypass finalized pulse or certificate checks. | Beacon, Parliament, Sumeragi and daemon |
-| Staking under the enacted validation-fee policy | `RetailMonthlyAllowance` is the canonical policy: calendar maintenance, included retail payments and overage, with an institutional per-payment fee and separate immutable reward custody. Native assessment checks qualifying payments of the enacted fee asset. TODO: complete and qualify staking integration, distinct fee-asset accounting, bounded claims, multisig/proved overlays and signed payer bounds through original execution. Staking principal cannot satisfy a fee obligation. | Core/native execution and fees |
+| Staking under the enacted validation-fee policy | `RetailMonthlyAllowance` covers calendar maintenance, included payments, overage and institutional per-payment fees. A certified-chain test covers a signed nomination with a separate institutional payment, both fee limits and rollback. TODO: qualify payer bounds and distinct fee-asset custody on peers after enactment, including retail allowances, bounded claims and multisig/proved overlays. Staking principal cannot satisfy a fee obligation. | Core/native execution and fees |
 | Production liveness | Complete the original Validate-to-Apply owner, admitted resources, durable publication and autonomous lane runner together. TODO: qualify silent authors, saturation, final-transaction progress and retirement/restart cuts, with named deterministic regressions and mutation controls. | Core/Sumeragi, Queue, Kura and formal owners |
 | Reward allocation | Funded canonical-XOR conversion preserves validator service-count gross rewards and automatically divides them using historical eligible stake and commission cohorts. TODO: qualify monthly funding, multiple nominator claims and restart together on an authentically aged real network; the reward gate below rules out a fresh disposable network. | Core finalized service, fee conversion and staking custody |
-| Network qualification | Admission, prepared 4→7→4 rotation, Parliament sortition consuming the boundary pulse after rotation, all-seat restart, replay rejection, the real-peer double-sign slash and withdrawal of the slashed remainder, with no claimable reward, pass on one frozen working-tree candidate, together with the missing-target-signer, withheld-incumbent and five- and eleven-candidate retention scenarios. TODO: all of them on the committed release candidate, the maintained fault/DA/formal gates and complete workspace checks. Funded rewards are the separate aged-network gate. | Integration, release and subsystem owners |
+| Network qualification | The paid rotation covers nomination and self-bond exits, a slash during unbonding, withdrawal of the remainder, Parliament sortition, all-seat restarts, replay rejection and refusal of an unfunded claim. The retention cases cover five, eight and eleven candidates, withheld incumbent and target custody, readiness renewal and replay. TODO: qualify faults, DA, formal and workspace gates on the same candidate as the six peer scenarios. | Integration, release and subsystem owners |
 
 The current fee owners are `iroha_data_model::validation_fee`,
 `iroha_core::retail_fee` and the common numeric-asset mutation path. The native
@@ -530,9 +556,14 @@ contract-generated monetary staking and resolves multisig approvals against the
 execution overlay. Retained multisig rows must reproduce the exact approved body
 hash and physical account/hash key in execution, queue admission, migration and
 restoration. Cancellation and expiry preserve unfinished local decoder reads
-before recording terminal state or pruning; these connected regressions remain
-under validation. Complete fee/custody conservation requires connected tests
-under the current policy, not a restored retired charging mode.
+before recording terminal state or pruning. The certified-chain regression in
+`validation_fee/runtime_staking_fee_tests.rs` combines an XOR nomination with
+an institutional payment in the enacted policy's distinct currency. It checks
+the signed Nexus cap, the signed retail assessment and the available balance
+of each asset. Paid business rejections must roll back both transfers while
+preserving the inclusion burn. A bond alone incurs no retail payment fee.
+The policy and contracts use component fixtures. Network qualification still
+requires actual enactment.
 
 ### Real-network reward gate
 
@@ -580,6 +611,38 @@ TODO: qualify a positive funded conversion and
 signed validator and nominator claims on an authentically aged network; this is
 the one staking gate a disposable run cannot close.
 
+For an existing native fee evidence window, run
+`validation_fee_rewards_evidence_verify` (Core feature `dev-tools`) with
+`--require-staking-claims` in addition to the proof, independent checkpoint
+anchor, both SHA-256 pins and network ID. This requires a conversion after
+the opening checkpoint and funded claims for a validator and two distinct
+original nominators of that validator from the same conversion. A recovered
+payee does not create another beneficiary. The window verifier follows the
+native archive from each validator's newest exposure page to page zero.
+An unfinished allocation requires one page in the next certified block.
+The last page may precede a new conversion in that block. When a window
+starts mid-allocation, its outstanding pages and visible unpaid entitlements
+remain reserved. A full claim drains the original beneficiary's balance
+across account recovery. Only newly accrued credits can fund a later claim.
+The window binds attempts, service records and claims to their exact custody
+paths and checks claim times against the certified block, including the opening
+checkpoint. With the four pool and wrapper artifact flags, both code hashes
+must match the policy effective at the qualifying conversion and at the close.
+
+Use `--require-staking-replay` to include the staking accounting check and to
+require a direct, single-instruction signed transaction for each qualifying
+payment. The verifier matches the network, lane, recipient, beneficiary and
+revision, lifecycle, asset and exact scale-nine amount to certified execution.
+A later block must reject a different signed transaction carrying one of those
+same still-valid plans for consumed credit or a stale monetary plan. Expired
+plans, unrelated rejections and reuse of the same transaction do not qualify.
+Global receipt numbers are distinct from per-beneficiary claim counters.
+The production-pool regression exports the window from replayed State after
+receipt compaction and checks four payments and a rejected retry. Its policy
+and fee inputs remain fixtures. Verify the network's actual enactment, elapsed
+earning period and peer restart history independently. This check alone
+establishes neither that history nor a nonzero Nexus fee on each claim.
+
 The canonical reward plan requires one positive `fee_claim` with exact lifecycle,
 beneficiary identity and revision, global XOR source and destination, amount
 and the original beneficiary's next claim sequence. Network scope and expiry
@@ -597,10 +660,12 @@ agreement of their combined SBD total with `pending_sbd_total`. Current
 execution, restoration, client and fixture qualification must establish this
 behavior together.
 
-The beacon producer also retains an explicit allocation TODO: its lower
-transcript/reducer must use original-pool admission for nested allocations before
-production resource qualification. Component threshold-signature checks do not
-close this ownership requirement.
+The beacon producer shares the validated session and its original allocation
+ledger. Readiness and local signing borrow the exact one-based seat from the
+authenticated epoch. Ingress checks the full sender key at that seat on each
+attempt before admitting a partial. The round keeps no second roster.
+TODO: complete original-pool admission for transient transcript verification
+and cryptographic scratch before production resource qualification.
 
 ### Native epoch boundary contract
 
@@ -758,8 +823,9 @@ TODO: restore partial input/producers and interrupted partial final outputs;
 fund nested decoded native proof graphs; authenticate a rollback-resistant phase
 head independently; and complete genuine 31-seat preparation and restore under
 unchanged physical caps. The later restore source controls await compilation and runtime.
-All-seat process restart and real-network preparation remain unqualified; source
-integration and component controls do not establish those outcomes.
+The four- and seven-seat disposable runs cover preparation and all-seat
+process restart. Independent operator custody and full-size restoration
+still require qualification.
 The public reducer requires all `n` distinct
 commitments and all `n²` distinct signed acceptances before the finalized
 acceptance cutoff. It derives the transcript from those exact commitments; a

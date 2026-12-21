@@ -139,6 +139,8 @@ fn runtime_reconciliation_keeps_read_only_key_config_bytes_mode_and_inode() -> e
             rehearse_taira_activation: None,
             rehearse_taira_sponsor_stage: None,
             rehearse_taira_keyed_state: false,
+            recover_stock_row: None,
+            stock_row_output: None,
             repair_execution_time_ms: None,
             runtime_addition_review_request: None,
             runtime_addition_review_output: None,

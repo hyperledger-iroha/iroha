@@ -15,7 +15,8 @@ use iroha_data_model::{
     },
     nexus::FeeDebitSource,
     query::asset::FindAssetDefinitionById,
-    sumeragi_finality::authenticate_signed_genesis_v1,
+    sumeragi::epoch::ValidatorEpochContextV1,
+    sumeragi_finality::{VerifiedSumeragiBlock, authenticate_signed_genesis_v1},
     transaction::{Executable, FeeChargeKind, TransactionEntrypoint},
 };
 use std::collections::BTreeMap;
@@ -146,6 +147,29 @@ fn consume_phase(expected: &mut &[amx::CarrierReceipt], actual: amx::CarrierRece
     Ok(())
 }
 
+// The banks imported these exact Global results. Each first successor must extend
+// the same boundary under its complete ordered authority, including the beacon.
+fn consume_global_handoff(
+    expected: &mut &[evidence::BoundaryId],
+    actual: evidence::BoundaryId,
+    successor: u64,
+    authorized: &ValidatorEpochContextV1,
+    active: &ValidatorEpochContextV1,
+) -> Result<()> {
+    let height = match expected.len() {
+        3 => SELECTION + 1,
+        2 => TARGET_FIRST,
+        1 => ROTATION_HISTORY_BOUND,
+        _ => return Err(eyre!("unexpected Global handoff count")),
+    };
+    ensure!(
+        successor == height && expected.first() == Some(&actual) && authorized == active,
+        "paid Global successor differs from the original bank handoff or its complete authority"
+    );
+    *expected = &expected[1..];
+    Ok(())
+}
+
 fn verify_principal(bank: usize, supply: &Quantity, balances: &Balances) -> Result<()> {
     let moved = amx::LEG_AMOUNTS[bank];
     let expected = [(bank, amx::PRINCIPAL - moved), (1 - bank, moved)].map(|(owner, amount)| {
@@ -169,6 +193,8 @@ pub(super) fn audit(
     runtime: &tokio::runtime::Runtime,
     receipts: &amx::ExchangeReceipt,
     handoffs: &evidence::BankHandoffs,
+    boundaries: &[evidence::BoundaryId; 3],
+    workload: &rotation_payments::CustomerWorkload,
 ) -> Result<()> {
     let maximum = if root.index == 0 {
         ROTATION_HISTORY_BOUND
@@ -181,6 +207,11 @@ pub(super) fn audit(
     );
     let (initial_supply, mut bank_balances) = genesis_funding(root)?;
     let bank = root.index.checked_sub(1);
+    let mut global_handoffs = if bank.is_none() {
+        boundaries.as_slice()
+    } else {
+        &[]
+    };
     let mut prepare = bank.map_or(&[][..], |bank| receipts.preparations[bank].as_slice());
     let mut settle = bank.map_or(&[][..], |bank| receipts.deliveries[bank].as_slice());
     let mut handoff = bank.map_or(&[][..], |bank| handoffs[bank].as_slice());
@@ -199,7 +230,7 @@ pub(super) fn audit(
         let mut verifier = root.verifier()?;
         let mut burned = Quantity::zero();
         let mut charged_carriers = 0_u64;
-        let mut tip = None;
+        let mut tip: Option<VerifiedSumeragiBlock> = None;
         for next in verifier.authenticated_height().unwrap_or(0) + 1..=height {
             let proof = if next == height {
                 cut.attestation.body.finality_proof.clone()
@@ -207,6 +238,21 @@ pub(super) fn audit(
                 amx::finality_proof(root.client(&amx::genesis_key(root.index)).client(), next, root.scope).await?
             };
             let block = verifier.verify(&proof)?;
+            if bank.is_none() && [SELECTION + 1, TARGET_FIRST, ROTATION_HISTORY_BOUND].contains(&next) {
+                let parent = tip.as_ref().ok_or_else(|| eyre!("Global successor lacks its boundary"))?;
+                let boundary = parent.commitment().schedule.boundary.as_ref()
+                    .ok_or_else(|| eyre!("Global paid successor follows no epoch boundary"))?;
+                let certificate = parent.block().commit_certificate()
+                    .ok_or_else(|| eyre!("missing Global boundary certificate"))?;
+                workload.verify_original_payment(&block)?;
+                consume_global_handoff(
+                    &mut global_handoffs,
+                    evidence::BoundaryId::new(certificate.consensus_header(), certificate.result_preimage()),
+                    block.height(),
+                    &boundary.next,
+                    &block.commitment().schedule.current,
+                )?;
+            }
             if next > 1 {
                 for (index, input) in block.block().network_entrypoints().enumerate() {
                     let TransactionEntrypoint::External(signed) = input else {
@@ -270,6 +316,7 @@ pub(super) fn audit(
             tip = Some(block);
         }
         ensure!(charged_carriers > 0 && !burned.is_zero());
+        ensure!(global_handoffs.is_empty(), "the final Global history lacks a paid boundary successor");
         ensure!(prepare.is_empty() && settle.is_empty() && handoff.is_empty(), "the final rotation history lacks a recovered AMX execution");
         let tip = tip.ok_or_else(|| eyre!("rotation has no authenticated final cut"))?;
         let world = cut.world_snapshot.authenticate(&tip)?;
@@ -332,6 +379,47 @@ pub(super) fn audit(
         }
         Ok(())
     })
+}
+
+#[test]
+fn final_global_cut_requires_all_three_original_handoffs_and_exact_successor_authority()
+-> Result<()> {
+    use iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
+
+    init_instruction_registry();
+    let fixture = NativeFinalityFixture::start("rotation-global-handoff-order");
+    let genesis = fixture
+        .verifier()
+        .verify_retained_decision(fixture.genesis_proof())?;
+    let authorized = &genesis.commitment().schedule.current;
+    let mut changed = authorized.clone();
+    changed.authorization.authority_generation += 1;
+    let original = [1, 2, 3].map(|id| evidence::BoundaryId::new(&[id], &[id]));
+    let mut remaining = original.as_slice();
+    for (index, height) in [SELECTION + 1, TARGET_FIRST, ROTATION_HISTORY_BOUND]
+        .into_iter()
+        .enumerate()
+    {
+        let id = original[index];
+        let wrong_result = evidence::BoundaryId::new(&[u8::try_from(index + 1)?], b"other");
+        for (actual, at, active) in [
+            (wrong_result, height, authorized),
+            (original[(index + 1) % 3], height, authorized),
+            (id, height + 1, authorized),
+            (id, height, &changed),
+        ] {
+            assert!(
+                consume_global_handoff(&mut remaining, actual, at, authorized, active).is_err()
+            );
+            assert_eq!(remaining, &original[index..]);
+        }
+        consume_global_handoff(&mut remaining, id, height, authorized, authorized)?;
+        assert!(
+            consume_global_handoff(&mut remaining, id, height, authorized, authorized).is_err()
+        );
+        assert_eq!(remaining.is_empty(), height == ROTATION_HISTORY_BOUND);
+    }
+    Ok(())
 }
 
 #[test]

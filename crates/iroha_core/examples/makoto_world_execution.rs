@@ -4,6 +4,8 @@
 //! covers signed instruction handlers and the direct fee burn, before block scheduling.
 //!
 //! Run `cargo run -p iroha_core --features dev-tools,iroha-core-tests --example makoto_world_execution -- OUTPUT_DIR`.
+#[path = "makoto_world_support/decision.rs"]
+mod decision;
 mod makoto_world_support;
 use iroha_core::{
     gas::{DEFAULT_ZK_GAS, meter_instruction},
@@ -21,7 +23,6 @@ use iroha_data_model::{
         builder::BlockBuilder,
         consensus::{RootFeePolicy, SumeragiGenesisContextParameters},
     },
-    isi::error::InstructionExecutionError,
     parameter::{
         CustomParameter, Parameter, Parameters,
         system::{
@@ -287,17 +288,8 @@ fn main() -> Result<()> {
             .try_for_each(|i| i.clone().execute(owner, &mut batch));
         let outcome = match &result {
             Ok(()) => 1,
-            Err(InstructionExecutionError::InvariantViolation(reason))
-                if &**reason == "insufficient fee custody balance" =>
-            {
-                130
-            }
-            Err(InstructionExecutionError::InvariantViolation(reason))
-                if &**reason == "asset mint amount must be non-zero" =>
-            {
-                131
-            }
-            other => return Err(format!("unexpected {name} instruction result {other:?}").into()),
+            Err(error) => decision::instruction_failure(error)
+                .ok_or_else(|| format!("unexpected {name} instruction result {error:?}"))?,
         };
         if result.is_ok() {
             batch.apply()

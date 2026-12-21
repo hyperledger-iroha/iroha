@@ -9,7 +9,7 @@ impl Client {
     /// The server requires current `CanReadAllLedgerData`: the complete World hash snapshot
     /// discloses unrelated row identities and low-entropy values. Selected-dataspace grants
     /// are insufficient. Persist authenticated original context before proving; this route
-    /// does not archive older cuts. A verified capacity refusal can trigger
+    /// does not archive older cuts. A verified capacity or context refusal can trigger
     /// up to two shared admission retries under the original deadline. Each
     /// request signs the same height and selector bytes with a fresh nonce.
     /// # Errors
@@ -71,6 +71,11 @@ impl Client {
             let response = reader.dispatch_request(request.build()?).await?;
             // The activation-evidence loop accepts generic 429s. Here only
             // an explicit typed refusal may authorize another signed read.
+            if let Some(delay) = admission.context_delay(&response) {
+                drop(response);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
             if let Some(delay) = admission.delay(&response)? {
                 drop(response);
                 tokio::time::sleep(delay).await;

@@ -22,6 +22,19 @@ import stat
 import sys
 import time
 
+# This file also executes in isolation on the deployment host. Offline tests
+# check every role and filename against the native reset and release builder.
+BINARY_ROLES = {
+    "iroha3d": "iroha3d_taira",
+    "iroha_cli": "iroha",
+    "sorafs_node": "sorafs-node",
+    "kagami": "kagami",
+    "attachment_sanitizer": "attachment_sanitizer",
+    "iroha_taira_connect": "iroha-taira-connect",
+    "taira_bootle_lantern_broker": "taira_bootle_lantern_broker",
+    "sorafs_governance_dag": "sorafs_governance_dag",
+    "sorafs_external_software_signer": "sorafs_external_software_signer",
+}
 PLAN_SCHEMA = "taira.disk-capacity.plan.v1"
 RESULT_SCHEMA = "taira.disk-capacity.result.v1"
 MAX_PLAN_BYTES = 1024 * 1024
@@ -322,11 +335,11 @@ def derive_capacity(
         and build.get("release_qualified") is False,
         "completed exact-commit maintained build receipt required",
     )
-    names = {"iroha", "iroha3d_taira", "sorafs-node", "kagami"}
+    names = set(BINARY_ROLES.values())
     artifacts = build.get("artifacts", [])
     _require_derivation(
-        len(artifacts) == 4 and {row["name"] for row in artifacts} == names,
-        "four distinct actual built binaries required",
+        len(artifacts) == len(names) and {row["name"] for row in artifacts} == names,
+        "complete set of distinct built binaries required",
     )
     sizes = {
         row["name"]: _positive_derivation(row["size"], "binary size")
@@ -349,10 +362,7 @@ def derive_capacity(
         (f"taira-validator-{i}", role)
         for i in range(1, 5)
         for role in (
-            "iroha3d",
-            "iroha_cli",
-            "kagami",
-            "sorafs_node",
+            *BINARY_ROLES,
             "config",
             "genesis",
             "genesis_hash",
@@ -366,17 +376,11 @@ def derive_capacity(
         and {(r["slug"], r["role"]) for r in rows} == expected_roles,
         "exact four-validator and edge role inventory required",
     )
-    binary_roles = {
-        "iroha3d": "iroha3d_taira",
-        "iroha_cli": "iroha",
-        "kagami": "kagami",
-        "sorafs_node": "sorafs-node",
-    }
     role_sizes = []
     for row in rows:
         observed = _positive_derivation(row["bytes"], "artifact metadata length")
-        if row["role"] in binary_roles:
-            size = sizes[binary_roles[row["role"]]]
+        if row["role"] in BINARY_ROLES:
+            size = sizes[BINARY_ROLES[row["role"]]]
         elif row["role"] == "config":
             _require_derivation(
                 observed <= MIB, "config exceeds native 1 MiB materialization limit"

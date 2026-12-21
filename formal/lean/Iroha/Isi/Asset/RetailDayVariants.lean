@@ -47,6 +47,8 @@ isi "iroha.asset.retail_day.monetary_movement.v1" / "MintToReserve" where
     "crates/iroha_data_model/src/asset/retail_daily_limit.rs::pub fn retail_state_lookup_v1(",
     "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn decode(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_digest(",
+    "crates/iroha_core/src/state/canonical_text_digest.rs::impl<K, V: Clone> Recent<K, V> {",
+    "crates/iroha_core/src/state/canonical_text_digest.rs::pub(super) fn retail_activation_lookup(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn activation_for_exact_attempt(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub fn monetary_operation_exists("]
   model := run
@@ -100,6 +102,8 @@ isi "iroha.asset.retail_day.monetary_movement.v1" / "BurnReserve" where
     "crates/iroha_data_model/src/asset/retail_daily_limit.rs::pub fn retail_state_lookup_v1(",
     "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn decode(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_digest(",
+    "crates/iroha_core/src/state/canonical_text_digest.rs::impl<K, V: Clone> Recent<K, V> {",
+    "crates/iroha_core/src/state/canonical_text_digest.rs::pub(super) fn retail_activation_lookup(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn activation_for_exact_attempt(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub fn monetary_operation_exists("]
   model := run
@@ -152,6 +156,8 @@ isi "iroha.asset.retail_day.monetary_movement.v1" / "CreditRetail" where
     "crates/iroha_data_model/src/asset/retail_daily_limit.rs::pub fn retail_state_lookup_v1(",
     "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn decode(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_digest(",
+    "crates/iroha_core/src/state/canonical_text_digest.rs::impl<K, V: Clone> Recent<K, V> {",
+    "crates/iroha_core/src/state/canonical_text_digest.rs::pub(super) fn retail_activation_lookup(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn activation_for_exact_attempt(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub fn monetary_operation_exists("]
   model := run
@@ -204,6 +210,8 @@ isi "iroha.asset.retail_day.monetary_movement.v1" / "DefundRetail" where
     "crates/iroha_data_model/src/asset/retail_daily_limit.rs::pub fn retail_state_lookup_v1(",
     "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn decode(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_digest(",
+    "crates/iroha_core/src/state/canonical_text_digest.rs::impl<K, V: Clone> Recent<K, V> {",
+    "crates/iroha_core/src/state/canonical_text_digest.rs::pub(super) fn retail_activation_lookup(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn activation_for_exact_attempt(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub fn monetary_operation_exists("]
   model := run

@@ -54,7 +54,7 @@ use iroha_data_model::account::signing_key::{
 #[cfg(test)]
 use iroha_data_model::events::pipeline::PipelineEventBox;
 use iroha_data_model::execution_proofs::{ExecutionProofProfileV1, ExecutionProofVerificationV1};
-use iroha_data_model::game::GameSessionRecordV1;
+use iroha_data_model::game::{GameSessionRecordV1, ReplayGameSessionV1};
 use iroha_data_model::game_partition::GamePartitionStateV1;
 use iroha_data_model::governance::{
     anonymous_ballot::{
@@ -662,8 +662,161 @@ pub enum TleKeySessionLifecycleErrorV1 {
 
 /// Fixed threshold-key lifecycle certificate version.
 pub const THRESHOLD_KEY_LIFECYCLE_CERTIFICATE_VERSION_V1: u16 = 1;
-/// Maximum canonical public transcript bytes carried by one lifecycle action.
-pub const THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1: usize = 4 * 1024 * 1024;
+/// Base allowance for the canonical lifecycle transcript, including threshold material.
+const LIFECYCLE_BASE_BYTES: usize = 4 * 1024 * 1024;
+/// Absolute public-state ceiling for one lifecycle action. A full all-edge DKG
+/// has two signed publications per seat, two per directed edge and one
+/// validator identity per seat. The authorizing roster can be smaller than
+/// the target. Transaction, block and decode budgets apply independently.
+pub const THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1: usize =
+    ml_dsa_beacon_public_state_bytes(iroha_data_model::sumeragi::epoch::MAX_VALIDATORS);
+
+const fn ml_dsa_beacon_public_state_bytes(n: usize) -> usize {
+    // Canonical Norito frames each byte element with its compact length.
+    // The base already covers the enclosing field and sequence headers.
+    let signatures = 2 * n * (n + 1) * iroha_crypto::ML_DSA_65_SIGNATURE_BYTES;
+    let keys = n * (1 + iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES);
+    LIFECYCLE_BASE_BYTES + 2 * (signatures + keys)
+}
+
+/// Sizing guidance for a fresh ML-DSA network with equal maximum incumbent
+/// and target committee sizes. Includes the lifecycle signatures on top of
+/// the public-state allowance. Invalid committee sizes have no estimate.
+/// This is only an authoring estimate. The signed transaction and actual
+/// block budgets remain authoritative at ingress and execution.
+#[must_use]
+pub fn ml_dsa_beacon_install_budget_v1(seats: u16) -> Option<usize> {
+    let n = usize::from(seats);
+    if !(4..=iroha_data_model::sumeragi::epoch::MAX_VALIDATORS).contains(&n)
+        || !(n - 1).is_multiple_of(3)
+    {
+        return None;
+    }
+    let quorum = 2 * ((n - 1) / 3) + 1;
+    Some(ml_dsa_beacon_public_state_bytes(n) + 2 * quorum * iroha_crypto::ML_DSA_65_SIGNATURE_BYTES)
+}
+
+pub(crate) fn lifecycle_public_state_limit(
+    action: iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleActionV1,
+    ordered_roster: &[PeerId],
+) -> usize {
+    use iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey;
+
+    // Without a certified voting upgrade the target must use the incumbent
+    // suite. Public-state bytes supplied in a certificate cannot select a suite.
+    if !cfg!(all(test, sumeragi_core_mutation = "HC1013"))
+        && action == FinalizeGlobalBeaconKey
+        && (4..=iroha_data_model::sumeragi::epoch::MAX_VALIDATORS).contains(&ordered_roster.len())
+        && (ordered_roster.len() - 1).is_multiple_of(3)
+        && crate::beacon::dkg_roster_algorithm(ordered_roster)
+            == Some(iroha_crypto::Algorithm::MlDsa)
+    {
+        THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1
+    } else {
+        LIFECYCLE_BASE_BYTES
+    }
+}
+
+/// Small projection of an independently authenticated E+1 preparation. Never
+/// decode this authority from the threshold certificate or its public state.
+/// The incumbent roster remains the sole source of quorum and signing keys.
+pub(crate) struct FrozenLifecycleTarget {
+    network_id: NetworkId,
+    roster_hash: [u8; 32],
+    incumbent: [u8; 32],
+    target: [u8; 32],
+    selection_height: u64,
+    cutoff: u64,
+    voting_upgrade: bool,
+}
+
+impl FrozenLifecycleTarget {
+    fn frozen(
+        preparation: &iroha_data_model::nexus::ValidatorCommitteePreparationV1,
+        roster_hash: [u8; 32],
+        incumbent: [u8; 32],
+    ) -> Option<Self> {
+        // The session commits to the complete validated target, including the
+        // preparation version, every possession proof and the incumbent authorization.
+        Some(Self {
+            network_id: preparation.network_id,
+            roster_hash,
+            incumbent,
+            target: preparation.beacon_session_id().ok()?,
+            selection_height: preparation.selection_height,
+            cutoff: preparation.first_height.checked_sub(1)?,
+            voting_upgrade: preparation.version
+                == iroha_data_model::sumeragi::epoch::VOTING_UPGRADE_VERSION,
+        })
+    }
+
+    pub(crate) fn from_selection(
+        selected: &crate::validator_committee_evidence::VerifiedValidatorCommitteeSelectionV1,
+    ) -> Option<Self> {
+        Self::frozen(
+            selected.preparation(),
+            crate::beacon::global_threshold_beacon_roster_hash_v1(
+                &selected.incumbent_authority().validators,
+            ),
+            selected.incumbent_beacon().session_id,
+        )
+    }
+
+    /// Read the same scheduled authority and frozen transition at ingress and
+    /// execution. Do no extra committee work for ordinary-sized certificates.
+    pub(crate) fn from_world(
+        world: &impl WorldReadOnly,
+        height: u64,
+        certificate: &iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleCertificateV1,
+    ) -> Option<Self> {
+        use iroha_data_model::{
+            isi::consensus_keys::ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey,
+            sumeragi::epoch::{BeaconEpochBindingV1, VOTING_UPGRADE_VERSION},
+        };
+
+        if certificate.action != FinalizeGlobalBeaconKey
+            || certificate.effective_height != height
+            || certificate.public_state.len() <= LIFECYCLE_BASE_BYTES
+            || certificate.public_state.len() > THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1
+        {
+            return None;
+        }
+        let epoch = &world.consensus_schedule().ready(height).ok()?.epoch;
+        let BeaconEpochBindingV1::Installed(incumbent) = epoch.authorization.beacon else {
+            return None;
+        };
+        let transition = world
+            .validator_committee_transitions()
+            .get(&epoch.authorization.epoch.checked_add(1)?)?;
+        if transition.outcome.is_some()
+            || transition.preparation.version != VOTING_UPGRADE_VERSION
+            || certificate.network_id != epoch.network_id
+            || world.active_global_beacon_key_session() != Some(incumbent.session_id)
+        {
+            return None;
+        }
+        epoch.validate_preparation(&transition.preparation).ok()?;
+        let roster_hash = crate::beacon::global_threshold_beacon_roster_hash_iter_v1(
+            epoch.committee.iter().map(|seat| &seat.validator),
+        );
+        Self::frozen(&transition.preparation, roster_hash, incumbent.session_id)
+    }
+
+    pub(crate) fn matches(
+        &self,
+        certificate: &iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleCertificateV1,
+    ) -> bool {
+        use iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey;
+        certificate.action == FinalizeGlobalBeaconKey
+            && certificate.network_id == self.network_id
+            && certificate.roster_hash == self.roster_hash
+            && certificate.expected_active_session_id == Some(self.incumbent)
+            && (cfg!(all(test, sumeragi_core_mutation = "HC1015"))
+                || certificate.session_id == self.target)
+            && self.selection_height < certificate.effective_height
+            && certificate.effective_height < self.cutoff
+    }
+}
 
 /// Closed failures while authenticating a threshold-key lifecycle certificate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -748,6 +901,30 @@ pub fn verify_threshold_key_lifecycle_certificate_v1(
     current_height: u64,
     ordered_roster: &[PeerId],
 ) -> Result<(), ThresholdKeyLifecycleCertificateErrorV1> {
+    verify_lifecycle_certificate_with_target_v1(
+        certificate,
+        network_id,
+        current_height,
+        ordered_roster,
+        None,
+    )
+}
+
+pub(crate) fn verify_lifecycle_certificate_with_target_v1(
+    certificate: &iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleCertificateV1,
+    network_id: &NetworkId,
+    current_height: u64,
+    ordered_roster: &[PeerId],
+    target: Option<FrozenLifecycleTarget>,
+) -> Result<(), ThresholdKeyLifecycleCertificateErrorV1> {
+    let limit = if target.is_some_and(|target| target.voting_upgrade && target.matches(certificate))
+        && crate::beacon::dkg_roster_algorithm(ordered_roster)
+            == Some(iroha_crypto::Algorithm::BlsNormal)
+    {
+        THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1
+    } else {
+        lifecycle_public_state_limit(certificate.action, ordered_roster)
+    };
     use iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleActionV1 as Action;
     let installing = matches!(
         certificate.action,
@@ -760,7 +937,7 @@ pub fn verify_threshold_key_lifecycle_certificate_v1(
             .expected_active_session_id
             .is_some_and(|session_id| session_id == [0; 32])
         || certificate.transcript_hash == [0; 32]
-        || certificate.public_state.len() > THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1
+        || certificate.public_state.len() > limit
         || installing == certificate.public_state.is_empty()
     {
         return Err(ThresholdKeyLifecycleCertificateErrorV1::InvalidShape);
@@ -869,6 +1046,45 @@ mod threshold_key_lifecycle_certificate_tests {
     }
 
     #[test]
+    fn lifecycle_transcript_allowance_follows_the_authorizing_suite() {
+        use ThresholdKeyLifecycleActionV1::{FinalizeGlobalBeaconKey, InstallParliamentTleKey};
+
+        let (_, _, bls) = certified_fixture();
+        let mut pq = (1..=4)
+            .map(|seed| {
+                let pair =
+                    KeyPair::try_from_seed(vec![seed; 32], iroha_crypto::Algorithm::MlDsa).unwrap();
+                PeerId::new(pair.public_key().clone())
+            })
+            .collect::<Vec<_>>();
+        pq.sort();
+        // Four incumbent seats can authorize a 31-seat target. The identity
+        // signatures alone must fit before accounting for any threshold data.
+        // Use actual Norito frames, including their standalone headers as
+        // a conservative cross-check independent of the production formula.
+        let signature = Signature::from_bytes(&[1; iroha_crypto::ML_DSA_65_SIGNATURE_BYTES]);
+        let identity_bytes = 2 * 31 * 32 * norito::encode_canonical(&signature).unwrap().len()
+            + 31 * norito::encode_canonical(&pq[0]).unwrap().len();
+        assert!(
+            lifecycle_public_state_limit(FinalizeGlobalBeaconKey, &pq) > identity_bytes,
+            "ML-DSA lifecycle must admit a full target transcript"
+        );
+        assert_eq!(
+            lifecycle_public_state_limit(InstallParliamentTleKey, &pq),
+            LIFECYCLE_BASE_BYTES
+        );
+        assert_eq!(
+            lifecycle_public_state_limit(FinalizeGlobalBeaconKey, &bls),
+            LIFECYCLE_BASE_BYTES
+        );
+        pq[0] = bls[0].clone();
+        assert_eq!(
+            lifecycle_public_state_limit(FinalizeGlobalBeaconKey, &pq),
+            LIFECYCLE_BASE_BYTES
+        );
+    }
+
+    #[test]
     fn current_exact_roster_qc_is_required() {
         let (certificate, _keys, roster) = certified_fixture();
         assert_eq!(
@@ -960,13 +1176,8 @@ mod threshold_key_lifecycle_certificate_tests {
     }
 
     fn schedule_world(entries: &[Vec<PeerId>; 3], first_height: u64) -> World {
-        use crate::sumeragi::schedule::{
-            ChainParamsRecord, ConsensusSchedule, RetainedConsensusSchedule, ScheduledConfig,
-            ScheduledSlot,
-        };
-        let world = World::new();
         if entries.iter().all(Vec::is_empty) {
-            return world;
+            return World::new();
         }
         let signed = crate::sumeragi::epoch::tests::genesis_fixture(
             iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned,
@@ -982,6 +1193,18 @@ mod threshold_key_lifecycle_certificate_tests {
             .map(|member| member.validator.clone())
             .collect::<Vec<_>>();
         assert!(entries.iter().all(|entry| entry == &roster));
+        scheduled_epoch_world(&epoch, first_height)
+    }
+
+    fn scheduled_epoch_world(
+        epoch: &iroha_data_model::sumeragi::epoch::ValidatorEpochContextV1,
+        first_height: u64,
+    ) -> World {
+        use crate::sumeragi::schedule::{
+            ChainParamsRecord, ConsensusSchedule, RetainedConsensusSchedule, ScheduledConfig,
+            ScheduledSlot,
+        };
+        let world = World::new();
         let params = ChainParamsRecord::from_parameters(
             &iroha_data_model::parameter::system::SumeragiParameters::default(),
         );
@@ -1024,6 +1247,136 @@ mod threshold_key_lifecycle_certificate_tests {
             })
             .collect();
         certificate
+    }
+
+    #[test]
+    fn oversized_upgrade_requires_the_exact_frozen_session() {
+        use ThresholdKeyLifecycleCertificateErrorV1::{InvalidQuorum, InvalidShape};
+        use iroha_data_model::{
+            nexus::{
+                ValidatorCommitteePreparationV1, ValidatorCommitteeTransitionV1,
+                ValidatorElectionPolicyV1,
+            },
+            parameter::system::{SumeragiConsensusMode, SumeragiNposParameters},
+            sumeragi::epoch::{
+                BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, VOTING_UPGRADE_VERSION,
+                ValidatorCommitteeMemberV1, ValidatorEpochDecisionV1,
+            },
+        };
+        let (mut certificate, keys, roster) = certified_fixture();
+        let genesis =
+            crate::sumeragi::epoch::tests::genesis_fixture(SumeragiConsensusMode::Npos, 10, false);
+        let mut epoch = crate::sumeragi::epoch::authenticated_genesis(&genesis)
+            .unwrap()
+            .into_parts()
+            .0;
+        let incumbent = InstalledBeaconEpochBindingV1 {
+            session_id: [0x41; 32],
+            transcript_hash: [0x43; 32],
+        };
+        for _ in 0..2 {
+            let previous = epoch.clone();
+            let auth = &mut epoch.authorization;
+            auth.previous_authorization_id = previous.authorization.authorization_id().unwrap();
+            auth.epoch += 1;
+            auth.first_height += 10;
+            auth.last_height += 10;
+            auth.beacon = BeaconEpochBindingV1::Installed(incumbent);
+            auth.decision = ValidatorEpochDecisionV1::Retain;
+            epoch.validate_successor(&previous).unwrap();
+        }
+        let mut committee = (1..=31)
+            .map(|seed| {
+                let key = KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa).unwrap();
+                ValidatorCommitteeMemberV1 {
+                    validator: PeerId::new(key.public_key().clone()),
+                    proof_of_possession: iroha_crypto::consensus_pop_prove(key.private_key())
+                        .unwrap(),
+                }
+            })
+            .collect::<Vec<_>>();
+        committee.sort_by(|a, b| a.validator.cmp(&b.validator));
+        let preparation = ValidatorCommitteePreparationV1 {
+            version: VOTING_UPGRADE_VERSION,
+            network_id: epoch.network_id,
+            selection_epoch: 1,
+            selection_height: 20,
+            selection_anchor: HashOf::from_untyped_unchecked(Hash::new(b"selected upgrade")),
+            target_epoch: 3,
+            first_height: 31,
+            last_height: 40,
+            authority_generation: 1,
+            preparing_authorization_id: epoch.authorization.authorization_id().unwrap(),
+            election_seed: [9; 32],
+            eligibility:
+                ValidatorElectionPolicyV1 {
+                    epoch_length_blocks: 10,
+                    ..ValidatorElectionPolicyV1::from_npos_parameters(
+                        &SumeragiNposParameters::default(),
+                    )
+                    .unwrap()
+                },
+            committee,
+        };
+        epoch.validate_preparation(&preparation).unwrap();
+        let mut world = scheduled_epoch_world(&epoch, 24);
+        let height = 25;
+        assert_eq!(
+            threshold_key_lifecycle_roster_v1(&world.view(), height).unwrap(),
+            roster
+        );
+        world
+            .global_beacon_active_session
+            .insert(GLOBAL_THRESHOLD_BEACON_SINGLETON_KEY, incumbent.session_id);
+        certificate.action = ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey;
+        certificate.network_id = epoch.network_id;
+        certificate.session_id = preparation.beacon_session_id().unwrap();
+        // Isolate the certificate check. Transcript validity is a separate
+        // execution obligation and a quorum alone never installs this payload.
+        certificate.public_state = vec![0x44; LIFECYCLE_BASE_BYTES + 1];
+        let certificate = sign_at_height(certificate, &keys, height);
+        let check = |world: &World, cert: &ThresholdKeyLifecycleCertificateV1| {
+            verify_lifecycle_certificate_with_target_v1(
+                cert,
+                &epoch.network_id,
+                height,
+                &roster,
+                FrozenLifecycleTarget::from_world(&world.view(), height, cert),
+            )
+        };
+        assert_eq!(check(&world, &certificate), Err(InvalidShape));
+        world.validator_committee_transitions.insert(
+            preparation.target_epoch,
+            ValidatorCommitteeTransitionV1 {
+                preparation,
+                credentials: None,
+                readiness: Vec::new(),
+                pq_readiness: Vec::new(),
+                outcome: None,
+            },
+        );
+        assert_eq!(check(&world, &certificate), Ok(()));
+        let target =
+            FrozenLifecycleTarget::from_world(&world.view(), height, &certificate).unwrap();
+        let mut changed = certificate.clone();
+        for excluded in [20, 30] {
+            changed.effective_height = excluded;
+            assert!(!target.matches(&changed));
+        }
+        changed.effective_height = height;
+        changed.signatures.pop();
+        assert_eq!(check(&world, &changed), Err(InvalidQuorum));
+        changed.expected_active_session_id = Some([0x51; 32]);
+        let mut changed = sign_at_height(changed, &keys, height);
+        assert_eq!(check(&world, &changed), Err(InvalidShape));
+        changed.expected_active_session_id = Some(incumbent.session_id);
+        changed.session_id[0] ^= 1;
+        let changed = sign_at_height(changed, &keys, height);
+        assert_eq!(
+            check(&world, &changed),
+            Err(InvalidShape),
+            "a foreign beacon session must not inherit the upgrade allowance"
+        );
     }
 
     #[test]
@@ -1288,6 +1641,7 @@ macro_rules! with_world_overlay_fields {
             execution_proof_profiles,
             execution_proof_verifications,
             game_sessions,
+            replay_game_sessions,
             game_partitions,
             account_signing_keys,
             account_signing_key_reservations,
@@ -1594,7 +1948,7 @@ mod world_commit;
     )
 )]
 mod world_journals;
-pub use keyed_state::FundedKeyedStateRows;
+pub use keyed_state::{FundedKeyedStateRows, GameSessionProofRetentionV1};
 pub(crate) mod world_projection;
 pub use world_projection::world_state_accumulator::{
     NativeProviderSnapshotV1, NativeResourceNamesSnapshotV1, NativeZkX509StateV1,
@@ -1806,10 +2160,10 @@ macro_rules! world_field_transaction {
         $field.try_transaction_admitted()?
     };
     ($field:expr, assets) => {
-        fastpq_quantity_storage::QuantityStorageTransaction::new($field.transaction())
+        fastpq_quantity_storage::QuantityStorageTransaction::new($field.value_transaction())
     };
     ($field:expr, asset_definitions) => {
-        fastpq_quantity_storage::QuantityStorageTransaction::new($field.transaction())
+        fastpq_quantity_storage::QuantityStorageTransaction::new($field.value_transaction())
     };
     ($field:expr, triggers) => {
         $field.transaction()
@@ -1836,7 +2190,9 @@ macro_rules! build_world_transaction_from_fields {
         // Split fields through one concrete mutable borrow, without repeatedly
         // borrowing the entire prepaid owner through DerefMut.
         let fields = &mut **$state.fields.as_mut().expect("original World block fields");
-        Box::new(WorldTransaction {
+        // Allocate the destination before opening any child. Box::write lets
+        // the optimizer construct this wide journal in its final allocation.
+        Box::write(Box::new_uninit(), WorldTransaction {
             execution_deferral: std::cell::RefCell::default(),
             uid_binding_execution,
             policy_decode_controls,
@@ -4172,6 +4528,10 @@ pub struct World(Box<WorldData>);
 
 #[cfg(test)]
 mod evidence_table_tests;
+#[cfg(test)]
+mod game_session_fixture;
+#[cfg(test)]
+pub(crate) use game_session_fixture::original_session_for_test;
 #[cfg(any(test, feature = "iroha-core-tests"))]
 mod parameter_fixture;
 #[cfg(test)]
@@ -4418,8 +4778,10 @@ pub struct WorldData {
     pub(crate) execution_proof_profiles: Storage<Hash, ExecutionProofProfileV1>,
     /// Successfully verified mathematical statements, distinct from settlement.
     pub(crate) execution_proof_verifications: Storage<Hash, ExecutionProofVerificationV1>,
-    /// Authoritative generic game session records, including closed custody identities.
+    /// Original game session records, including closed custody identities.
     pub(crate) game_sessions: Storage<Hash, GameSessionRecordV1>,
+    /// Replay-capable rows staged and selected by the governed Stock addition.
+    pub(crate) replay_game_sessions: Storage<Hash, ReplayGameSessionV1>,
     /// Independent native game partition records with certified export/import state.
     pub(crate) game_partitions: Storage<Hash, GamePartitionStateV1>,
     /// Off-chain signing key of each account that registered one
@@ -5569,6 +5931,7 @@ pub struct WorldBlockFields<'world> {
     pub(crate) execution_proof_verifications:
         StorageField<'world, Hash, ExecutionProofVerificationV1>,
     pub(crate) game_sessions: StorageField<'world, Hash, GameSessionRecordV1>,
+    pub(crate) replay_game_sessions: StorageField<'world, Hash, ReplayGameSessionV1>,
     pub(crate) game_partitions: StorageField<'world, Hash, GamePartitionStateV1>,
     /// Off-chain signing key of each account that registered one.
     pub(crate) account_signing_keys: StorageField<'world, AccountId, AccountSigningKeyRecordV1>,
@@ -6945,6 +7308,7 @@ impl WorldBlock<'_> {
             execution_proof_profiles,
             execution_proof_verifications,
             game_sessions,
+            replay_game_sessions,
             game_partitions,
             account_signing_keys,
             account_signing_key_reservations,
@@ -7407,6 +7771,7 @@ pub struct WorldTransaction<'block, 'world> {
     /// Registered asset definitions.
     pub(crate) asset_definitions: fastpq_quantity_storage::QuantityStorageTransaction<
         'block,
+        'world,
         AssetDefinitionId,
         AssetDefinition,
     >,
@@ -7443,7 +7808,7 @@ pub struct WorldTransaction<'block, 'world> {
         WorldMap<'block, 'world, (AssetDefinitionId, AccountId), ()>,
     /// Registered assets.
     pub(crate) assets:
-        fastpq_quantity_storage::QuantityStorageTransaction<'block, AssetId, AssetValue>,
+        fastpq_quantity_storage::QuantityStorageTransaction<'block, 'world, AssetId, AssetValue>,
     /// Metadata attached to concrete asset balances.
     pub(crate) asset_metadata: WorldMap<'block, 'world, AssetId, Metadata>,
     /// Registered NFTs.
@@ -7534,6 +7899,7 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) execution_proof_verifications:
         WorldMap<'block, 'world, Hash, ExecutionProofVerificationV1>,
     pub(crate) game_sessions: WorldMap<'block, 'world, Hash, GameSessionRecordV1>,
+    pub(crate) replay_game_sessions: WorldMap<'block, 'world, Hash, ReplayGameSessionV1>,
     pub(crate) game_partitions: WorldMap<'block, 'world, Hash, GamePartitionStateV1>,
     /// Off-chain signing key of each account that registered one.
     pub(crate) account_signing_keys: WorldMap<'block, 'world, AccountId, AccountSigningKeyRecordV1>,
@@ -10007,6 +10373,7 @@ pub struct WorldView<'world> {
     pub(crate) execution_proof_verifications:
         StorageView<'world, Hash, ExecutionProofVerificationV1>,
     pub(crate) game_sessions: StorageView<'world, Hash, GameSessionRecordV1>,
+    pub(crate) replay_game_sessions: StorageView<'world, Hash, ReplayGameSessionV1>,
     pub(crate) game_partitions: StorageView<'world, Hash, GamePartitionStateV1>,
     /// Off-chain signing key of each account that registered one.
     pub(crate) account_signing_keys: StorageView<'world, AccountId, AccountSigningKeyRecordV1>,
@@ -13452,6 +13819,8 @@ mod view_lock_contention_log_tests {
 pub struct State {
     /// The world. Contains `domains`, `triggers`, `roles` and other data representing the current state of the blockchain.
     pub world: World,
+    /// Bounded local proposal evidence. Never persisted as authority.
+    pub(crate) pq_beacon_staging: crate::sumeragi::pq_beacon::BeaconStaging,
     /// Opt-in delivery of the original published block to local C10 event readers.
     c10_event_blocks:
         OnceLock<tokio::sync::broadcast::Sender<iroha_data_model::block::SharedSignedBlock>>,
@@ -13938,16 +14307,112 @@ impl AxtBlockStartSnapshot {
         snapshot
     }
 }
-/// Slash observability retained until the entire canonical block commits.
+/// Slash observability and both original digit charges travel together until
+/// the canonical block publishes the observations or discards its effects.
 struct PendingPublicLaneSlashObservability {
     lane_id: LaneId,
     #[cfg(feature = "telemetry")]
     previous_status: iroha_data_model::nexus::PublicLaneValidatorStatus,
     #[cfg(feature = "telemetry")]
     slashed_status: iroha_data_model::nexus::PublicLaneValidatorStatus,
-    bonded_amount: Quantity,
-    pending_unbond_amount: Quantity,
+    bonded_amount: iroha_primitives::numeric::ChargedQuantity,
+    pending_unbond_amount: iroha_primitives::numeric::ChargedQuantity,
 }
+
+/// A transaction keeps its observations separate until apply. Its original
+/// backing also pays for the merged list if the block has no spare capacity.
+#[derive(Default)]
+struct SlashObservations(
+    Option<iroha_allocation::ChargedBuffer<PendingPublicLaneSlashObservability>>,
+);
+
+impl std::ops::Deref for SlashObservations {
+    type Target = [PendingPublicLaneSlashObservability];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().map_or(&[], |rows| rows.as_slice())
+    }
+}
+
+impl SlashObservations {
+    fn capacity(&self) -> usize {
+        self.0.as_ref().map_or(0, |rows| rows.capacity())
+    }
+
+    /// Admit the next observation before the slash changes any balance.
+    /// Never mutate the block or relinquish an original row on refusal.
+    fn reserve_next(
+        &mut self,
+        block: &Self,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<(), iroha_allocation::ChargedBufferError> {
+        use iroha_allocation::{AllocationRefusal, ChargedBuffer};
+        let next = self
+            .len()
+            .checked_add(1)
+            .ok_or(AllocationRefusal::DemandOverflow)?;
+        let needed = if next <= block.capacity() - block.len() {
+            next
+        } else {
+            block
+                .len()
+                .checked_add(next)
+                .ok_or(AllocationRefusal::DemandOverflow)?
+        };
+        if needed <= self.capacity() {
+            return Ok(());
+        }
+        let capacity = needed
+            .checked_next_power_of_two()
+            .ok_or(AllocationRefusal::DemandOverflow)?;
+        #[cfg(all(test, sumeragi_core_mutation = "HC931"))]
+        let budget = &if self.0.is_some() {
+            iroha_allocation::AllocationBudget::new(budget.limit_bytes())
+        } else {
+            budget.clone()
+        };
+        let mut next_rows = ChargedBuffer::new(capacity, budget)?;
+        if let Some(mut current) = self.0.take() {
+            for row in current.drain_all() {
+                next_rows.push_reserved(row);
+            }
+        }
+        self.0 = Some(next_rows);
+        Ok(())
+    }
+
+    fn push_reserved(&mut self, row: PendingPublicLaneSlashObservability) {
+        self.0
+            .as_mut()
+            .expect("preflighted slash slot")
+            .push_reserved(row);
+    }
+
+    /// No fallible work remains at the transaction's publication boundary.
+    fn append(&mut self, staged: Self) {
+        if staged.is_empty() {
+            return;
+        }
+        let mut rows = staged.0.expect("nonempty staging owns its backing");
+        if rows.as_slice().len() <= self.capacity() - self.len() {
+            for row in rows.drain_all() {
+                self.push_reserved(row);
+            }
+        } else {
+            // The transaction reserved room for the old prefix as well.
+            // Move it into the tail, then restore canonical order in place.
+            let prefix = self.len();
+            if let Some(mut current) = self.0.take() {
+                for row in current.drain_all() {
+                    rows.push_reserved(row);
+                }
+            }
+            rows.as_mut_slice().rotate_right(prefix);
+            self.0 = Some(rows);
+        }
+    }
+}
+
 /// Struct for block's aggregated changes.
 ///
 /// The original fields stay in one retirement owner throughout execution.
@@ -13967,6 +14432,9 @@ pub(crate) use publication::capture_deferral::buffer_refusal_for_test as capture
 
 mod history_reader_releases;
 pub(crate) use history_reader_releases::StateViewReleases;
+#[cfg(test)]
+#[path = "state/queue_admission_view_tests.rs"]
+mod queue_admission_view_tests;
 #[path = "state/view_acquisition.rs"]
 pub(crate) mod view_acquisition;
 pub use view_acquisition::{StateViewError, StateViewWaiter};
@@ -14122,7 +14590,7 @@ pub struct StateBlockFields<'state> {
         Option<iroha_data_model::governance::types::ParliamentNoResultKindV1>,
     )>,
     /// Slash status and metrics waiting for the canonical block commit boundary.
-    pending_public_lane_slash_observability: Vec<PendingPublicLaneSlashObservability>,
+    pending_public_lane_slash_observability: SlashObservations,
     /// Gas used so far by accepted transactions in this block.
     pub gas_used_in_block: u64,
     /// Confidential gas charged so far in this block.
@@ -15526,10 +15994,9 @@ pub struct StateTransaction<'block, 'state> {
     pub(crate) pending_nexus_fee_receipt:
         Option<iroha_data_model::block::consensus::NexusFeeReceipt>,
     /// Parent block's slash-observability buffer.
-    block_pending_public_lane_slash_observability:
-        &'block mut Vec<PendingPublicLaneSlashObservability>,
+    block_pending_public_lane_slash_observability: &'block mut SlashObservations,
     /// Slash observability staged until this transaction is accepted.
-    pending_public_lane_slash_observability: Vec<PendingPublicLaneSlashObservability>,
+    pending_public_lane_slash_observability: SlashObservations,
     /// Block fee amount staged until the transaction is committed.
     #[cfg(feature = "telemetry")]
     pending_block_fee_amount: Quantity,
@@ -15966,19 +16433,27 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
         );
         self.pending_nexus_fee_event = Some(event);
     }
+    /// Admit staging and any block growth before applying a verified slash.
+    pub(crate) fn reserve_public_lane_slash_observability(
+        &mut self,
+    ) -> Result<(), iroha_allocation::ChargedBufferError> {
+        let budget = self.execution_budget();
+        self.pending_public_lane_slash_observability
+            .reserve_next(self.block_pending_public_lane_slash_observability, &budget)
+    }
     /// Stage slash observability until both this transaction and its block commit.
     pub(crate) fn stage_public_lane_slash_observability(
         &mut self,
         lane_id: LaneId,
         previous_status: iroha_data_model::nexus::PublicLaneValidatorStatus,
         slashed_status: iroha_data_model::nexus::PublicLaneValidatorStatus,
-        bonded_amount: Quantity,
-        pending_unbond_amount: Quantity,
+        bonded_amount: iroha_primitives::numeric::ChargedQuantity,
+        pending_unbond_amount: iroha_primitives::numeric::ChargedQuantity,
     ) {
         #[cfg(not(feature = "telemetry"))]
         let _ = (previous_status, slashed_status);
-        self.pending_public_lane_slash_observability
-            .push(PendingPublicLaneSlashObservability {
+        self.pending_public_lane_slash_observability.push_reserved(
+            PendingPublicLaneSlashObservability {
                 lane_id,
                 #[cfg(feature = "telemetry")]
                 previous_status,
@@ -15986,7 +16461,8 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
                 slashed_status,
                 bonded_amount,
                 pending_unbond_amount,
-            });
+            },
+        );
     }
     /// Stage block fee amount so telemetry only reflects committed transactions.
     #[cfg(feature = "telemetry")]
@@ -16156,7 +16632,7 @@ fn time_trigger_action_requires_clock_progress(
     parent_creation_time: Duration,
 ) -> bool {
     time_action_requires_clock_progress(
-        &action.filter,
+        &crate::smartcontracts::triggers::set::effective_time_filter(action),
         action.metadata(),
         action.repeats,
         action.retry_state.is_some(),
@@ -21660,6 +22136,28 @@ impl World {
         self.asset_escrows_by_buyer = by_buyer;
         self.asset_escrows_by_status = by_status;
     }
+    /// Visit the one authoritative game table on this World cut. The other table can
+    /// contain staged copies or old rows awaiting drain. Neither creates a second claim.
+    pub(crate) fn visit_selected_game_sessions(
+        &self,
+        mut visit: impl FnMut(&Hash, &ReplayGameSessionV1) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if crate::runtime::stock_replay::selected(self.runtime_selection.view().get()) {
+            for (id, session) in self.replay_game_sessions.view().iter() {
+                visit(id, session)?;
+            }
+        } else {
+            let stock = iroha_data_model::game::stock::stock_replay_profile_id_v1();
+            for (id, session) in self.game_sessions.view().iter() {
+                if session.profile_id == stock || session.manifest.profile_id == stock {
+                    return Err("Stock replay requires the governed game session release".into());
+                }
+                visit(id, &ReplayGameSessionV1::from(session.clone()))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Rebuild skipped custody and liability indexes from retained session records.
     pub(crate) fn rebuild_game_session_indexes(&mut self) -> Result<(), String> {
         use iroha_data_model::game::{
@@ -21669,7 +22167,7 @@ impl World {
         let mut custody = BTreeMap::<AccountId, Hash>::new();
         let mut accounts = BTreeMap::<AccountId, u32>::new();
         let mut assets = BTreeMap::<AssetDefinitionId, u32>::new();
-        for (id, session) in self.game_sessions.view().iter() {
+        self.visit_selected_game_sessions(|id, session| {
             if session.version != 1
                 || id != &session.session_id
                 || session.profile_id != session.manifest.profile_id
@@ -21706,7 +22204,7 @@ impl World {
             {
                 return Err("native game roster is impossible for its manifest and phase".into());
             }
-            let admission = GameAdmissionBodyV1::from_session(session);
+            let admission = GameAdmissionBodyV1::from_replay_session(session);
             admission.validate_for_manifest(&session.manifest)?;
             if session.phase != GamePhaseV1::Lobby
                 && session.roster_hash != game_roster_hash_v1(&session.network_id, id, &admission)
@@ -21808,7 +22306,8 @@ impl World {
                     .checked_add(1)
                     .ok_or_else(|| "game wallet reference overflow".to_owned())?;
             }
-        }
+            Ok(())
+        })?;
         // Publish only after every record validates; a rejected snapshot must not
         // leave partially rebuilt custody guards on an otherwise reusable world.
         self.game_custody_by_account = custody.into_iter().collect();
@@ -22663,6 +23162,8 @@ macro_rules! world_ro_accessors {
             storage execution_proof_verifications: Hash => ExecutionProofVerificationV1;
             /// Generic immutable manifests, certified progress, and settlement receipts.
             storage game_sessions: Hash => GameSessionRecordV1;
+            /// Game session records for the replay-capable selection.
+            storage replay_game_sessions: Hash => ReplayGameSessionV1;
             /// Independent native game partitions and durable transfer receipts.
             storage game_partitions: Hash => GamePartitionStateV1;
             /// Off-chain signing key of each account that registered one.
@@ -23272,7 +23773,7 @@ macro_rules! world_ro_accessors {
 }
 /// Borrow the current overlay row for balance, home and quantity checks.
 /// Display aliases live in a separate index and cannot affect these decisions.
-fn stored_asset_definition<'world>(
+pub(crate) fn stored_asset_definition<'world>(
     world: &'world (impl WorldReadOnly + ?Sized),
     id: &AssetDefinitionId,
 ) -> Result<&'world AssetDefinition, FindError> {
@@ -26686,6 +27187,7 @@ impl WorldTransaction<'_, '_> {
             execution_proof_profiles: _,
             execution_proof_verifications: _,
             game_sessions: _,
+            replay_game_sessions: _,
             game_partitions: _,
             account_signing_keys: _,
             account_signing_key_reservations: _,
@@ -27177,6 +27679,7 @@ impl WorldTransaction<'_, '_> {
         self.execution_proof_profiles.apply();
         self.execution_proof_verifications.apply();
         self.game_sessions.apply();
+        self.replay_game_sessions.apply();
         self.game_partitions.apply();
         self.account_signing_keys.apply();
         self.account_signing_key_reservations.apply();
@@ -29516,8 +30019,21 @@ impl State {
                 return Err("native NFT custody belongs to another network".into());
             }
         }
-        for (_, session) in self.world.game_sessions.view().iter() {
-            if session.network_id != self.network_id {
+        for network in self
+            .world
+            .game_sessions
+            .view()
+            .iter()
+            .map(|(_, row)| row.network_id)
+            .chain(
+                self.world
+                    .replay_game_sessions
+                    .view()
+                    .iter()
+                    .map(|(_, row)| row.network_id),
+            )
+        {
+            if network != self.network_id {
                 return Err("native game session belongs to another network".into());
             }
         }
@@ -30052,6 +30568,7 @@ impl State {
             stateless_validation_cache: parking_lot::Mutex::new(StatelessValidationCache::new(
                 stateless_cache_cap,
             )),
+            pq_beacon_staging: Default::default(),
             c10_event_blocks: OnceLock::new(),
             trigger_ivm_cache: parking_lot::Mutex::new(IvmCache::with_prepared_contract_cache(
                 pipeline_cache_size, PreparedContractCache::with_execution_budget(
@@ -32523,7 +33040,7 @@ impl State {
         &self,
         certificate: &iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleCertificateV1,
     ) -> core::result::Result<(HashOf<BlockHeader>, Vec<PeerId>), String> {
-        let (parent_hash, height, roster) = {
+        let (parent_hash, height, roster, upgrade) = {
             let view = self.view();
             let parent_hash = view
                 .latest_block_hash()
@@ -32533,13 +33050,15 @@ impl State {
                 .and_then(|parent| parent.checked_add(1))
                 .ok_or_else(|| "lifecycle execution height overflows".to_owned())?;
             let roster = threshold_key_lifecycle_roster_v1(view.world(), height)?;
-            (parent_hash, height, roster)
+            let upgrade = FrozenLifecycleTarget::from_world(view.world(), height, certificate);
+            (parent_hash, height, roster, upgrade)
         };
-        verify_threshold_key_lifecycle_certificate_v1(
+        verify_lifecycle_certificate_with_target_v1(
             certificate,
             self.network_id_ref(),
             height,
             &roster,
+            upgrade,
         )
         .map_err(|error| error.to_string())?;
         Ok((parent_hash, roster))
@@ -33079,33 +33598,41 @@ impl State {
         )
     }
 
+    /// Capture the published hash generation in one nonblocking attempt.
+    /// A stable generation establishes visibility only. The carrier reader
+    /// still authenticates every link from signed genesis.
+    ///
+    /// # Errors
+    /// Preserves the original physical reader or publisher release on contention.
+    pub fn try_published_block_hashes(&self) -> Result<BlockHashesView<'_>, StateViewError> {
+        let mut releases = self.block_hashes.reader_release_batch();
+        self.try_event_source(&mut releases, || {})
+            .map(|(hashes, _)| hashes)
+    }
+
     /// Begin one durable off-chain finalized read in the original State execution pool.
     ///
     /// The returned operation retains its immutable hash generation and physical
     /// frame/prefix across local refusal. Ordinary one-shot request readers remain
     /// unchanged; dropping this owner cancels its read without publishing authority.
     /// # Errors
-    /// Rejects absent history or the same finite source admission required by the
-    /// ordinary finalized-carrier reader before body I/O.
+    /// Rejects absent history or unrepresentable prefix bounds before body I/O.
+    /// The durable verifier advances at most two Kura-bounded frames per call,
+    /// independently of request pagination and one-shot response limits.
     pub fn begin_finalized_execution_carrier_read(
         &self,
         height: NonZeroUsize,
-        max_work: u64,
-        max_bytes: u64,
     ) -> Result<
         crate::smartcontracts::isi::tx::FinalizedExecutionCarrierReadAttempt<'_>,
-        crate::execution_attempt::ExecutionAttemptError<
-            iroha_data_model::query::error::QueryExecutionFail,
-        >,
+        FinalizedEventReadError,
     > {
         crate::smartcontracts::isi::tx::FinalizedExecutionCarrierReadAttempt::new(
             self,
             &self.kura,
-            self.block_hashes.view(),
+            self.try_published_block_hashes()?,
             height,
-            max_work,
-            max_bytes,
         )
+        .map_err(Into::into)
     }
 
     /// Read one block-event execution under its original finite State source owner.
@@ -41465,7 +41992,7 @@ impl<'state> StateBlock<'state> {
             pending_nexus_fee_receipt: None,
             block_pending_public_lane_slash_observability: &mut fields
                 .pending_public_lane_slash_observability,
-            pending_public_lane_slash_observability: Vec::new(),
+            pending_public_lane_slash_observability: SlashObservations::default(),
             #[cfg(feature = "telemetry")]
             pending_block_fee_amount: Quantity::zero(),
             zk_confidential_ops_in_tx: 0,
@@ -42383,6 +42910,7 @@ mod public_lane_slash_observability_staging_tests {
     use super::*;
     use crate::{kura::Kura, query::store::LiveQueryStore};
     use iroha_data_model::{block::BlockHeader, nexus::PublicLaneValidatorStatus};
+    use iroha_primitives::numeric::{ChargedQuantity, QuantityAccumulator};
 
     fn test_state() -> State {
         State::with_telemetry(
@@ -42396,22 +42924,141 @@ mod public_lane_slash_observability_staging_tests {
         )
     }
 
+    // Isolate just these two refunds on the real transaction pool. Other State
+    // allocations and retirements cannot satisfy the returned credit check.
+    fn stage_slash(
+        transaction: &mut StateTransaction<'_, '_>,
+        lane_id: LaneId,
+        slash_id: Hash,
+        bonded: u128,
+        pending: u128,
+    ) -> (iroha_allocation::RetainedAttemptCredits, usize) {
+        let budget = transaction.execution_budget();
+        let bonded = QuantityAccumulator::from_scaled_u128(bonded, 0).unwrap();
+        let pending = QuantityAccumulator::from_scaled_u128(pending, 0).unwrap();
+        let bytes =
+            bonded.admission_layout().unwrap().size() + pending.admission_layout().unwrap().size();
+        let ((bonded, pending), credits) = budget
+            .try_with_attempt_credits(None, || {
+                (
+                    ChargedQuantity::try_from_accumulator(bonded, &budget).unwrap(),
+                    ChargedQuantity::try_from_accumulator(pending, &budget).unwrap(),
+                )
+            })
+            .unwrap();
+        transaction
+            .reserve_public_lane_slash_observability()
+            .unwrap();
+        transaction.stage_public_lane_slash_observability(
+            lane_id,
+            PublicLaneValidatorStatus::Active,
+            PublicLaneValidatorStatus::Slashed(slash_id),
+            bonded,
+            pending,
+        );
+        let observation = &transaction.pending_public_lane_slash_observability[0];
+        assert!(observation.bonded_amount.belongs_to(&budget));
+        assert!(observation.pending_unbond_amount.belongs_to(&budget));
+        assert!(bytes > 0);
+        assert_eq!(credits.retained_bytes(), 0);
+        (credits, bytes)
+    }
+
+    #[test]
+    fn slash_observations_admit_original_growth_before_infallible_ordered_append() {
+        use crate::test_allocations::{allocations_during, refuse_one_layout_during};
+        use iroha_allocation::{AllocationBudget, ChargedBufferError};
+        use std::alloc::Layout;
+
+        let layout = Layout::array::<PendingPublicLaneSlashObservability>(4).unwrap();
+        let slot = layout.size() / 4;
+        let pool = AllocationBudget::new(7 * slot);
+        let row = |lane| PendingPublicLaneSlashObservability {
+            lane_id: LaneId::new(lane),
+            #[cfg(feature = "telemetry")]
+            previous_status: PublicLaneValidatorStatus::Active,
+            #[cfg(feature = "telemetry")]
+            slashed_status: PublicLaneValidatorStatus::Slashed(Hash::new("ordered")),
+            bonded_amount: ChargedQuantity::try_copy(&Quantity::zero(), &pool).unwrap(),
+            pending_unbond_amount: ChargedQuantity::try_copy(&Quantity::zero(), &pool).unwrap(),
+        };
+        let mut block = SlashObservations::default();
+        let mut first = SlashObservations::default();
+        first.reserve_next(&block, &pool).unwrap();
+        first.push_reserved(row(1));
+        block.append(first);
+        let prefix = block.as_ptr();
+        let mut staged = SlashObservations::default();
+        staged.reserve_next(&block, &pool).unwrap();
+        staged.push_reserved(row(2));
+        let original = staged.as_ptr();
+        let hold = pool.try_reserve_bytes(1).unwrap();
+        let expected = pool.try_reserve(layout).unwrap_err();
+        assert!(
+            matches!(staged.reserve_next(&block, &pool),
+                Err(ChargedBufferError::Admission(refusal)) if refusal == expected),
+            "HC931 slash observation growth must defer on the original execution pool"
+        );
+        drop(hold);
+        let (result, refused) =
+            refuse_one_layout_during(layout, || staged.reserve_next(&block, &pool));
+        assert!(refused);
+        assert!(
+            matches!(result, Err(ChargedBufferError::Allocator { requested_bytes }) if requested_bytes == layout.size())
+        );
+        assert_eq!(block.as_ptr(), prefix);
+        assert_eq!(staged.as_ptr(), original);
+        assert_eq!(block[0].lane_id, LaneId::new(1));
+        assert_eq!(staged[0].lane_id, LaneId::new(2));
+        assert_eq!(pool.reserved_bytes(), 3 * slot);
+
+        staged.reserve_next(&block, &pool).unwrap();
+        staged.push_reserved(row(3));
+        let merged = staged.as_ptr();
+        assert_eq!(allocations_during(|| block.append(staged)), 0);
+        assert_eq!(block.as_ptr(), merged);
+        assert_eq!(pool.reserved_bytes(), layout.size());
+
+        let mut last = SlashObservations::default();
+        last.reserve_next(&block, &pool).unwrap();
+        last.push_reserved(row(4));
+        assert_eq!(allocations_during(|| block.append(last)), 0);
+        assert_eq!(block.as_ptr(), merged);
+        assert_eq!(pool.reserved_bytes(), layout.size());
+        assert_eq!(block.len(), 4);
+        for (observation, expected) in block.iter().zip(1..=4) {
+            assert_eq!(observation.lane_id, LaneId::new(expected));
+        }
+        drop(block);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
     #[test]
     fn accepted_transaction_moves_slash_observability_to_the_block_boundary() {
+        let _status_guard = crate::status::operator_status_test_guard();
+        crate::status::reset_nexus_economics_for_tests();
         let state = test_state();
         let header = BlockHeader::new(core::num::NonZeroU64::MIN, None, None, 0, 0);
         let mut block = state.block(header);
         let lane_id = LaneId::new(71);
         let slash_id = Hash::new("block-boundary-slash");
+        crate::status::record_public_lane_bonded_delta(lane_id, &Quantity::from(12_u64), true);
+        crate::status::record_public_lane_pending_unbond_delta(
+            lane_id,
+            &Quantity::from(3_u64),
+            true,
+        );
+        let snapshot = || {
+            crate::status::nexus_staking_snapshot()
+                .lanes
+                .into_iter()
+                .find(|lane| lane.lane_id == lane_id)
+                .unwrap()
+        };
+        let (credits, bytes);
         {
             let mut transaction = block.transaction();
-            transaction.stage_public_lane_slash_observability(
-                lane_id,
-                PublicLaneValidatorStatus::Active,
-                PublicLaneValidatorStatus::Slashed(slash_id),
-                Quantity::from(5_u64),
-                Quantity::from(2_u64),
-            );
+            (credits, bytes) = stage_slash(&mut transaction, lane_id, slash_id, 5, 2);
             assert_eq!(transaction.pending_public_lane_slash_observability.len(), 1);
             transaction.apply();
         }
@@ -42430,8 +43077,26 @@ mod public_lane_slash_observability_staging_tests {
                 PublicLaneValidatorStatus::Slashed(slash_id)
             );
         }
-        assert_eq!(observation.bonded_amount, Quantity::from(5_u64));
-        assert_eq!(observation.pending_unbond_amount, Quantity::from(2_u64));
+        let budget = block.execution_budget();
+        assert!(observation.bonded_amount.belongs_to(&budget));
+        assert!(observation.pending_unbond_amount.belongs_to(&budget));
+        assert_eq!(observation.bonded_amount.get(), &Quantity::from(5_u64));
+        assert_eq!(
+            observation.pending_unbond_amount.get(),
+            &Quantity::from(2_u64)
+        );
+        assert_eq!(credits.retained_bytes(), 0);
+        let lane = snapshot();
+        assert_eq!(lane.bonded, Quantity::from(12_u64));
+        assert_eq!(lane.pending_unbond, Quantity::from(3_u64));
+        assert_eq!(lane.slash_total, 0);
+        block.commit_empty_block_for_testing().unwrap();
+        assert_eq!(credits.retained_bytes(), bytes);
+        let lane = snapshot();
+        assert_eq!(lane.bonded, Quantity::from(7_u64));
+        assert_eq!(lane.pending_unbond, Quantity::from(1_u64));
+        assert_eq!(lane.slash_total, 1);
+        crate::status::reset_nexus_economics_for_tests();
     }
 
     #[test]
@@ -42439,17 +43104,19 @@ mod public_lane_slash_observability_staging_tests {
         let state = test_state();
         let header = BlockHeader::new(core::num::NonZeroU64::MIN, None, None, 0, 0);
         let mut block = state.block(header);
+        let (credits, bytes);
         {
             let mut transaction = block.transaction();
-            transaction.stage_public_lane_slash_observability(
+            (credits, bytes) = stage_slash(
+                &mut transaction,
                 LaneId::new(72),
-                PublicLaneValidatorStatus::Active,
-                PublicLaneValidatorStatus::Slashed(Hash::new("discarded-slash")),
-                Quantity::from(3_u64),
-                Quantity::from(1_u64),
+                Hash::new("discarded-slash"),
+                3,
+                1,
             );
         }
 
+        assert_eq!(credits.retained_bytes(), bytes);
         assert!(block.pending_public_lane_slash_observability.is_empty());
     }
 
@@ -42469,6 +43136,7 @@ mod public_lane_slash_observability_staging_tests {
         let mut block = state.consensus_effects_probe_block(header).unwrap();
         let lane_id = LaneId::new(73);
         let status_before = crate::status::lane_scoped_status_fingerprint_for_tests();
+        let (credits, bytes);
 
         {
             let mut transaction = block.consensus_effects_transaction().unwrap();
@@ -42487,12 +43155,12 @@ mod public_lane_slash_observability_staging_tests {
             });
             #[cfg(feature = "telemetry")]
             transaction.stage_block_fee_amount(&(Quantity::from(4_u64)));
-            transaction.stage_public_lane_slash_observability(
+            (credits, bytes) = stage_slash(
+                &mut transaction,
                 lane_id,
-                PublicLaneValidatorStatus::Active,
-                PublicLaneValidatorStatus::Slashed(Hash::new("scratch-only slash")),
-                Quantity::from(7_u64),
-                Quantity::from(2_u64),
+                Hash::new("scratch-only slash"),
+                7,
+                2,
             );
             transaction.apply_consensus_effects();
         }
@@ -42514,8 +43182,12 @@ mod public_lane_slash_observability_staging_tests {
         assert_eq!(block.pending_public_lane_slash_observability.len(), 1);
         let observation = &block.pending_public_lane_slash_observability[0];
         assert_eq!(observation.lane_id, lane_id);
-        assert_eq!(observation.bonded_amount, Quantity::from(7_u64));
-        assert_eq!(observation.pending_unbond_amount, Quantity::from(2_u64));
+        assert_eq!(observation.bonded_amount.get(), &Quantity::from(7_u64));
+        assert_eq!(
+            observation.pending_unbond_amount.get(),
+            &Quantity::from(2_u64)
+        );
+        assert_eq!(credits.retained_bytes(), 0);
         assert!(
             crate::status::nexus_staking_snapshot()
                 .lanes
@@ -42544,6 +43216,7 @@ mod public_lane_slash_observability_staging_tests {
         }
 
         drop(block);
+        assert_eq!(credits.retained_bytes(), bytes);
         let live_world = state.world.view();
         assert_eq!(*live_world.governance_last_unlock_sweep_height, 0);
         crate::status::reset_nexus_economics_for_tests();
@@ -45627,11 +46300,11 @@ impl StateTransaction<'_, '_> {
             block_fastpq_quantity_candidate,
             mut pending_fastpq_quantity_candidate,
             block_pending_public_lane_slash_observability,
-            mut pending_public_lane_slash_observability,
+            pending_public_lane_slash_observability,
             ..
         } = self;
         block_pending_public_lane_slash_observability
-            .append(&mut pending_public_lane_slash_observability);
+            .append(pending_public_lane_slash_observability);
         pending_fastpq_quantity_candidate.observe(&world);
         world.apply();
         block_fastpq_quantity_candidate.apply(pending_fastpq_quantity_candidate);
@@ -45758,14 +46431,14 @@ impl StateTransaction<'_, '_> {
             pending_nexus_fee_event,
             pending_nexus_fee_receipt: _,
             block_pending_public_lane_slash_observability,
-            mut pending_public_lane_slash_observability,
+            pending_public_lane_slash_observability,
             #[cfg(feature = "telemetry")]
             pending_block_fee_amount,
             fastpq_transcripts,
             block_fastpq_quantity_candidate,
             mut pending_fastpq_quantity_candidate,
             fastpq_source_quota,
-            mut pending_transfer_transcripts,
+            pending_transfer_transcripts,
             block_fastpq_source_captures,
             mut pending_fastpq_source_captures,
             block_axt_envelopes,
@@ -45852,13 +46525,13 @@ impl StateTransaction<'_, '_> {
             }
             block_fastpq_source_captures.merge(pending_fastpq_source_captures);
             if let Some(hash) = tx_call_hash {
-                fastpq_transcripts
-                    .entry(hash)
-                    .or_default()
-                    .append(&mut pending_transfer_transcripts);
+                crate::exec_witness::merge_transfer_transcripts(
+                    fastpq_transcripts,
+                    hash,
+                    pending_transfer_transcripts,
+                );
             } else {
-                let transcripts = core::mem::take(&mut pending_transfer_transcripts);
-                for transcript in transcripts {
+                for transcript in pending_transfer_transcripts {
                     fastpq_transcripts
                         .entry(transcript.batch_hash)
                         .or_default()
@@ -45884,7 +46557,7 @@ impl StateTransaction<'_, '_> {
             *implicit_account_creations_in_block = new_total;
         }
         block_pending_public_lane_slash_observability
-            .append(&mut pending_public_lane_slash_observability);
+            .append(pending_public_lane_slash_observability);
         *committed_fragments += 1;
         prev_committed_topology.apply();
         committed_topology.apply();

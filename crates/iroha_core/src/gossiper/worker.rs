@@ -98,7 +98,7 @@ fn forward_deadline(
     match backlog {
         FreshBacklog::Idle => None,
         FreshBacklog::Ready => Some(now),
-        FreshBacklog::Linger if cfg!(all(test, sumeragi_core_mutation = "HC1006")) => {
+        FreshBacklog::Linger if cfg!(all(test, sumeragi_core_mutation = "HC1027")) => {
             Some(now + linger)
         }
         FreshBacklog::Linger => Some(armed.unwrap_or(now + linger)),

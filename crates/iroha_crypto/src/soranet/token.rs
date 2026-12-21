@@ -926,8 +926,7 @@ impl PersistentTokenStore {
     ///
     /// The path must be absolute and its parent chain must be custodied by the
     /// process owner or root; snapshots and sidecar locks are owner-private.
-    /// Persistent custody is currently supported only on Unix. Portable
-    /// callers can continue to use the in-memory [`TokenStore`].
+    /// Unix enforces owner/mode custody. Windows retains NTFS originals with a private DACL.
     ///
     /// # Errors
     /// Returns [`TokenStoreError`] if the snapshot cannot be read or parsed or if the
@@ -1559,18 +1558,7 @@ mod tests {
         let content = encode_canonical(&snapshot).expect("encode canonical token-store snapshot");
         write_private_test_file(path, &content);
     }
-    fn write_private_test_file(path: &std::path::Path, bytes: &[u8]) {
-        use std::io::Write as _;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path).expect("open private test file");
-        file.write_all(bytes).expect("write private test file");
-    }
+    use crate::soranet::snapshot_file::write_private_test_file;
     fn assert_mldsa_bad_encoding(err: VerifyError, field: &str, id: &str) {
         match err {
             VerifyError::Signature(MlDsaError::BadEncoding(err)) => {
@@ -2251,6 +2239,11 @@ mod tests {
     #[test]
     fn mint_rejects_subsecond_timestamps_in_whole_second_wire_format() {
         let whole = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // SystemTime uses 100 ns ticks on Windows. A smaller offset would be
+        // lost before mint sees the timestamp and would test a whole second.
+        let tick = Duration::from_nanos(if cfg!(windows) { 100 } else { 1 });
+        let subsecond = whole + tick;
+        assert_eq!(subsecond.duration_since(whole).unwrap(), tick);
         let mut rng = StdRng::seed_from_u64(0x51EC);
         let issued_error = AdmissionToken::mint(
             MlDsaSuite::MlDsa44,
@@ -2258,7 +2251,7 @@ mod tests {
             [0; 32],
             RELAY_ID,
             TRANSCRIPT,
-            whole + Duration::from_nanos(1),
+            subsecond,
             whole + Duration::from_secs(60),
             0,
             &mut rng,
@@ -2275,7 +2268,7 @@ mod tests {
             RELAY_ID,
             TRANSCRIPT,
             whole,
-            whole + Duration::from_secs(60) + Duration::from_nanos(1),
+            subsecond + Duration::from_secs(60),
             0,
             &mut rng,
         )

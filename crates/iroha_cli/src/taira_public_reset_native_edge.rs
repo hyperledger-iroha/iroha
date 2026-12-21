@@ -1044,7 +1044,7 @@ fn verify_prepared_upload(selected: &ArtifactV1, body: &mut impl Read) -> Result
     }
     let mut digest = Sha256::new();
     let mut remaining = selected.size;
-    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+    let mut buffer = crate::zeroed_stream_buffer()?;
     while remaining != 0 {
         let capacity = usize::try_from(remaining.min(buffer.len() as u64))?;
         let count = body.read(&mut buffer[..capacity])?;

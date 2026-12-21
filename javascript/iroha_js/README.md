@@ -194,6 +194,13 @@ explicit local-unit manifest can be loaded. Loading rechecks current consumed
 inputs and code before making an immutable native snapshot. No test is skipped
 when source, receipt, native or export checks fail.
 
+On an overloaded development host, set `NODE_ENV=test` and
+`IROHA_JS_LOCAL_UNIT_SLOW_VERIFY=1` for an individual test invocation to
+allow up to 900 seconds for the first local-unit verification instead of
+180 seconds. The same verifier must complete and authenticate every input.
+This setting has no effect on installed packages, transaction freshness,
+signing deadlines or the release verifier.
+
 This artifact has only host Debug local-unit scope. Package publication,
 `prepack`, Release/deploy and installed native qualification retain the strict
 V4 provenance path below and do not admit its local-unit manifest.
@@ -1087,7 +1094,8 @@ Node and `ToriiBrowserClient` limit single-transaction receipts and successful
 status responses to 1 MiB. The built-in Nexus browser transport limits each
 to 64 KiB. All three reject redirected acknowledgements and status responses,
 check the final URL when Fetch provides one, and require `application/json`
-for HTTP 200 status responses. A successful status response carrying
+for HTTP 200 status responses. Status JSON for both HTTP 200 and 404 must
+be UTF-8 without a byte order mark. A successful status response carrying
 `x-iroha-reject-code` is inconsistent and fails the read.
 Cancelling a request stops the local wait.
 The transaction may already have reached Torii.
@@ -1120,7 +1128,10 @@ must match the local hash. A malformed conflict remains
 an HTTP error even when its diagnostic text mentions a duplicate. The
 `submitSignedTransaction` helper follows the same rule with `waitForCommit: true`
 and returns `submission: null` when the duplicate response supplied no new receipt.
-Without a wait, the helper propagates the HTTP error. All three helpers
+Without a wait, the helper propagates the HTTP error. Its optional `signal`
+covers signing checks, submission and polling. Its polling deadline defaults
+to 30 seconds and `timeoutMs: null` disables that deadline. Cancelling after
+dispatch cannot withdraw the transaction from Torii. All three helpers
 snapshot the signed bytes and capture the waiter before submitting when a
 wait is requested. The SDK enforces the polling timeout and caller cancellation
 even if a custom waiter ignores its signal. A delegated
@@ -1134,7 +1145,14 @@ still yields to the event loop between attempts so cancellation can run.
 An attempt limit can end a wait before its deadline. Each poll snapshots
 its result before classification. A timeout retains only the last response
 validated within the deadline, even if a custom reader reuses its response
-object. Node and Nexus pass `onStatus` a separate copy.
+object. All three clients pass `onStatus` a separate copy. An injected waiter
+can report progress only while its wait is active. The callback kind must agree
+with the observation for the requested hash and global scope. An absent status
+uses `null` for both the kind and the observation. When using
+`ToriiBrowserClient` directly or through `NexusAppClient`, an explicit
+`timeoutMs: null` disables the polling deadline and `maxAttempts: null`
+disables the attempt limit. With no deadline, only an explicit positive
+`maxAttempts` limits the number of reads.
 Transaction waits and the Node rejection subscription observe cancellation
 even if another listener stops propagation on the caller's signal. The
 browser clients use `AbortSignal.any` for cancellation and timeouts. Cancelling a wait
@@ -1145,7 +1163,12 @@ status payload and `blockHeight`. Use `{ captureRejection: true }` to establish
 an event subscription before submission and attach `rejectionCode` and
 `rejectionReason` to that error. The client requires a direct, readable
 `text/event-stream` response for the requested transaction filter before
-posting the signed bytes. Once state reports rejection, the helper also
+posting the signed bytes. The helper attaches diagnostics only when the wait
+error and its global state payload both identify the submitted transaction as
+rejected. It leaves submission errors and cancellation reasons untouched.
+Event and explorer heights can fill a missing `blockHeight` only when they
+are exact positive 64-bit unsigned integers.
+Once state reports rejection, the helper also
 reads the bounded explorer transaction record, requires the exact requested
 hash and Rejected status, and prefers its full `rejection_reason.message` over
 the generic event text. Subscription failure prevents submission; a missing
@@ -1350,12 +1373,21 @@ Other typed frame APIs continue to enforce their current-layout contracts.
 
 Bare transfer payloads have no header: pass `{ layout: "dense" }` explicitly as
 the final options argument to `buildBrowserTransferPayload`,
-`browserTransactionPayloadHashHex` and `validateBrowserTransferSignable` (after
+`browserTransactionPayloadHashHex`, `browserTransactionIntentHashHex` and
+`validateBrowserTransferSignable` (after
 its constraints argument). Pass `{ layout: "dense", format: "bare" }` to
 `finalizeBrowserSignedTransaction` and `browserSignedTransactionHashHex` for an
 offline bare signed archive. Sign the dense payload's hash. Dense has no governed
 versioned submission mapping; these archives must not be submitted as current
 version-1 transactions. Omitting options preserves the current versioned output.
+
+Use `browserTransactionIntentHashHex(payloadBytes, networkPrefix)` to bind an
+unsigned, locally reviewed account payload to the external transaction ID
+expected in a receipt. This includes the external entrypoint encoding. Sign
+only the digest from `browserTransactionPayloadHashHex`. Neither hash function
+validates the fields, proves that a signature was made or establishes that a
+block executed the transaction. Check the exact payload against the review
+and verify the execution receipt independently.
 
 Transfer serialization, validation and hashing are JavaScript; account/address
 admission still requires the verified native owner. Native instruction codecs and
@@ -1542,6 +1574,15 @@ sponsor rejection never falls back to the authority.
 In standalone encoding examples below, `feePayment` denotes an already quoted
 ergonomic intent with canonical charge limits.
 
+### Submitting a signed standalone contract call
+
+For a compact `SignedTransaction` containing one `Executable::ContractCall`,
+use `browserSignedTransactionHashHex` to compute the transaction hash and
+`ToriiBrowserClient.submitTransaction` to submit the original signed bytes.
+The codec checks the invocation, the positive gas limit and the authority
+witness. Computing a hash does not verify the transaction signature. The
+instruction and batch signing helpers still require their own payload types.
+
 ### Mixed instruction and contract-call batches
 
 Use `buildExecutableBatchTransaction` when one atomic transaction must
@@ -1647,6 +1688,9 @@ retry an `unknown` or `submitted` outcome. This cancellation behavior is scoped
 to status-waiting submissions; `wait: false` must omit `signal` and every other
 status-only polling option. See `recipes/nexus_app_transfer.mjs` for an offline,
 canonical end-to-end example.
+Nexus preserves the SDK poller's rejection or timeout for the same transaction
+when you inject a `ToriiBrowserClient` or `ToriiClient`. An unrelated waiter
+error remains `status_wait_failed` with its original cause.
 Only global state can settle a wait. A state-resolved `Applied` requires a
 positive block height on both direct reads and waits. A state-resolved
 `Rejected` or `Expired` fails the wait. Queue and cache observations remain
@@ -2400,7 +2444,8 @@ console.log(receipt?.payload?.submitted_at_height);
 // A 200 response must match the requested hash and scope. A 404 returns null
 // only for an application/json envelope of at most 4096 bytes with code
 // pipeline_transaction_status_not_found and the same hash and scope in
-// details.pipeline_transaction_status_not_found. Other 404s throw.
+// details.pipeline_transaction_status_not_found. Any x-iroha-reject-code
+// header must match that code. Other 404s throw.
 //
 // Waits always read global status. State-resolved Applied succeeds and
 // state-resolved Rejected or Expired fails. Queue and cache hints stay pending.
@@ -3064,9 +3109,9 @@ if (resolved) {
   console.log(`${resolved.alias} → ${resolved.account_id}`);
 }
 
-const permissioned = await torii.resolveAlias("tidal-river-4160@mibank.paynet", {
+const permissioned = await torii.resolveAlias("merchant@banka.paynet", {
   canonicalAuth: {
-    accountId: "operator-1@mibank.paynet",
+    accountId: "operator-1@banka.paynet",
     privateKey: operatorPrivateKey,
   },
 });
@@ -3093,11 +3138,11 @@ an async signer callback:
 import { buildCanonicalJsonRequest } from "@iroha/iroha-js/canonical-request";
 
 const request = await buildCanonicalJsonRequest({
-  accountId: "operator-1@mibank.paynet",
+  accountId: "operator-1@banka.paynet",
   networkId,
   baseUrl: toriiBaseUrl,
   path: "/v1/aliases/resolve",
-  body: { alias: "tidal-river-4160@mibank.paynet" },
+  body: { alias: "merchant@banka.paynet" },
   sign: ({ messageBase64 }) => signWithWalletKey(messageBase64),
 });
 
@@ -3305,8 +3350,10 @@ These APIs expose projections only; automatic hedge execution remains absent.
 Pin registration accepts only an exact canonical `VersionedSignedTransaction`
 V1 containing exactly one native `RegisterPinManifest` instruction. Build and fee-quote that
 transaction locally; neither the raw private key nor any secret-bearing JSON
-request is sent to Torii. The immediate response is only an admission identity,
-not a finality, fee, custody, or pin-status receipt.
+request is sent to Torii. Both registration methods check the returned transaction
+hash against the signed bytes and reject conflicting headers. A missing or
+inconsistent response requires reconciliation by the local hash before retrying.
+Queue admission does not establish finality, fees, custody or pin status.
 The manifest submission epoch is derived from the block consensus timestamp;
 clients cannot supply or override it.
 
@@ -6099,7 +6146,9 @@ and `rejection_code`/`rejection_reason` when rejected), `Block` (`status`, and
 the block rejection variant as `rejection_code`), `Warning`, `Witness`,
 `ProofVerified`/`ProofRejected`, `ProofPruned`, the other data-event kinds
 (`Asset`, `Domain`, ...) and `Time`/`ExecuteTrigger`/`TriggerCompleted`/`Other`
-with a diagnostic `summary` that has no stable format. Integers beyond
+with a diagnostic `summary` that has no stable format. Transaction rejections
+use `ivm_fault` for IVM faults and `anonymous_ballot` for ballot failures.
+An `ivm_fault` event includes the execution details in `fault`. Integers beyond
 `Number.MAX_SAFE_INTEGER` are `bigint`. Torii may add event kinds; the SDK
 delivers unrecognized payloads unchanged, so keep a `default` branch.
 
@@ -6277,11 +6326,13 @@ closed browser instruction registry rejects unknown instructions; native racing
 instruction aliases are not supported.
 
 Stock requires a dedicated ML-DSA-65 gameplay key, distinct from the ML-DSA-65
-spending authority. Every `SignedGameCheckpointV1` includes a final `replay`
-field. Stock signs the length-delimited network, manifest, admission, checkpoint
-and replay with `stockCheckpointDigestV1`. Replay controls are in tick order and
-then slot order, with zero for removed slots. Other profiles supply an empty
-array. All signatures in a certificate must use one suite.
+spending authority. On a root that has activated the governed Stock release,
+`CommitStockCheckpointV1` carries `SignedStockCheckpointV1` with a final
+`replay` field. Stock signs the length-delimited network, manifest, admission,
+checkpoint and replay with `stockCheckpointDigestV1`. Replay controls are in
+tick order and then slot order, with zero for removed slots. All signatures
+in a certificate must use one suite. The installed `CommitGameCheckpointV1`
+continues to carry the two-field `SignedGameCheckpointV1`.
 
 For browser game transactions, include the approval's opaque `nativeIdentity`
 and the inspected Torii `baseUrl` with `networkId`, `networkPrefix` and
@@ -6348,9 +6399,9 @@ Check the verified remaining balance before requesting a separate claim.
 The requesting app supplies **only** the unsigned transaction bytes to this
 wallet path. The wallet owns all pins and callbacks, including the exact
 session ID, XOR asset, Nexus fee cap and authority key. Read the current
-canonical `GameSessionRecordV1` from the wallet's independently authenticated
-finalized ledger view. An endpoint response or an app-provided record alone
-cannot establish finality.
+canonical `ReplayGameSessionV1` from `world.replay_game_sessions` in the
+wallet's independently authenticated finalized ledger view. An endpoint
+response or an app-provided record alone cannot establish finality.
 
 ```js
 import {
@@ -6369,7 +6420,49 @@ const approved = await approveStockSettlementV1(payloadBytes, walletPins, {
 });
 ```
 
-Use `verifyNativeStockFinalityV1` in the wallet's read method. Supply
+For a live mirror, create a native history from wallet pins. The mirror
+provides only bounded pages and observations. Use an isolated reader for
+each operation. For example, a wallet handling a settlement can use
+
+```js
+import { createNativeStockHistoryV1 } from "@iroha/iroha-js/stock-settlement";
+
+const history = createNativeStockHistoryV1({ policyBytes, networkId, networkPrefix, previous });
+async function catchUp(reader, through) {
+  // The transport checks the decimal height, response bounds, deadline and page budget.
+  while (BigInt(reader.height) < BigInt(through)) {
+    const first = String(BigInt(reader.height) + 1n);
+    const pageBytes = await mirror.history(first, through);
+    reader.advance({ pageBytes, through });
+  }
+  if (reader.height !== through) throw new Error("Inconsistent Stock history");
+}
+
+const row = await mirror.observation(sessionId);
+await catchUp(history, row.height);
+const source = history.review({ observationBytes: row.bytes, sessionId });
+await wallet.requireFreshAndPersist(source);
+// Keep history private to this pending approval. After signing and submission,
+// obtain the hash from the signed local transaction.
+const execution = history.fork();
+const result = await mirror.execution(sessionId, transactionHashHex);
+await catchUp(execution, result.height);
+const receipt = execution.receipt({
+  observationBytes: result.bytes, sessionId, transactionHashHex, opening: false,
+});
+await wallet.persistExecution(receipt);
+```
+
+The wallet and mirror objects above represent application adapters. Only
+expose a review after checking freshness and persisting the position under
+unchanged pins. A fresh Open transaction has no prior review. Use
+`opening: true` on a reader without a pending approval. To reuse a prefix,
+fork it, call `clearReview()` on the fork, and scope it to the exact policy,
+network and saved position. A restart requires replay from pinned genesis.
+The native handle cannot be serialized. See the
+[frame and HTTP contract](../../docs/source/stock_replay.md#public-history-and-wallet-receipts).
+
+For a bounded archive use `verifyNativeStockFinalityV1`. Supply
 wallet-provisioned `policyBytes`, the selected `networkId`, `networkPrefix`,
 `sessionId`, and the wallet's last authenticated `previous` position.
 Only `evidenceBytes` can come from a mirror. Enforce a local freshness
@@ -6534,7 +6627,8 @@ Canonical staking values are available through `encodeValidatorStakingValueV1`
 and `decodeValidatorStakingValueV1` on the root and `norito` exports. The typed
 monetary preconditions, automatic reward entitlements (with mandatory exact
 `fee_claim`), signing generations and epoch authorizations use the Rust shared
-fixtures. Amounts remain exact decimal strings and unsigned heights accept
+fixtures. Monetary plans require a positive activation height and a slash amount
+no greater than the declared exposure. Amounts remain exact decimal strings and unsigned heights accept
 `bigint`; native identity validation is mandatory. These are bare value codecs,
 not preparation observations or evidence of authority. The executing network
 still verifies its pinned XOR, custody, signer and finality obligations.
@@ -6553,7 +6647,8 @@ block identity; it is not an independently authenticated state proof.
 Requests and responses use exact bounded Norito frames. The client checks the
 echoed request, epoch cut, expiry, recipients, selected accruals, and complete
 ordered balance set before returning the plan for review. There is one dispatch
-with no retry or redirect. Execution must recompute all monetary effects and
+with no retry or redirect. The client rejects an unexpected response URL or
+an HTTP 200 carrying a rejection code. Execution must recompute all monetary effects and
 preconditions before any signed plan changes ledger balances.
 
 JavaScript preparation retains one cancellation deadline through dispatch,

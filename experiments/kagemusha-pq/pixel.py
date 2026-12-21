@@ -6,14 +6,17 @@ Memory limits check observations on physical hardware. No device memory is simul
 
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
 import secrets
 import shlex
 import signal
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 
 
 PUBLIC = tuple(
@@ -23,6 +26,8 @@ PUBLIC = tuple(
     )
 )
 MAX_PUBLIC = 2 * 1024 * 1024
+MAX_SETUP = 512 * 1024
+MAX_COLUMNS = 64 * 1024 * 1024
 ADB = ("adb", "-d")
 
 
@@ -56,6 +61,41 @@ def executable_digest(path):
     return sha256(path)
 
 
+def pinned_blob(path, expected, name, limit, size):
+    """Authenticate a bounded snapshot before opening any USB session."""
+    if path is None and expected is None:
+        return None
+    if path is None or expected is None:
+        raise ValueError(f"--{name} and --{name}-sha384 must be supplied together")
+    if not re.fullmatch(r"[0-9a-f]{96}", expected):
+        raise ValueError(f"--{name}-sha384 requires exactly 96 lowercase hexadecimal characters")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Expected a regular public {name} file")
+        if not 0 < info.st_size <= limit:
+            raise ValueError(f"Public {name} must be nonempty and at most {size}")
+        data = source.read(info.st_size + 1)
+    if len(data) != info.st_size:
+        raise ValueError(f"Public {name} size changed while reading")
+    if hashlib.sha384(data).hexdigest() != expected:
+        raise ValueError(f"Public {name} SHA-384 mismatch")
+    return data
+
+
+def pinned_setup(path, expected):
+    return pinned_blob(path, expected, "setup", MAX_SETUP, "512 KiB")
+
+
+def pinned_columns(path, expected, setup, *, prover=False):
+    if prover and path is None and expected is None:
+        raise ValueError("--prover-columns requires --columns and --columns-sha384")
+    if setup is None and (path is not None or expected is not None):
+        raise ValueError("Public columns require --setup and --setup-sha384")
+    return pinned_blob(path, expected, "columns", MAX_COLUMNS, "64 MiB")
+
+
 def adb(*args):
     # Never query a device serial or copy adb's device diagnostics to the run log.
     result = subprocess.run(
@@ -71,7 +111,13 @@ def shell(command):
     return adb("shell", "-T", command)
 
 
-def stream(command, report, rounds):
+def push_checked(source, destination, digest):
+    adb("push", str(source), destination)
+    if shell(f"sha256sum {destination}").split() != [digest, destination]:
+        raise ValueError("USB transfer SHA-256 mismatch")
+
+
+def stream(command, report, rounds=None):
     # Merge the program's two streams on the device. Host adb diagnostics stay private.
     peak_kib = 0
     complete_rounds = 0
@@ -85,7 +131,7 @@ def stream(command, report, rounds):
             for line in child.stdout:
                 line = line.rstrip("\n")
                 report(line)
-                if line.startswith("stage="):
+                if rounds is not None and line.startswith("stage="):
                     # main.rs records /proc/self/status after every timed stage.
                     # A partial run cannot qualify on an early, lower reading.
                     sample = re.fullmatch(
@@ -105,29 +151,43 @@ def stream(command, report, rounds):
             raise
 
 
-def pull_public(remote, destination, report):
-    destination.mkdir(mode=0o700)
+def public_manifest(remote):
+    """Fingerprint bounded public files between runs, outside the timed stages."""
     directory = f"{remote}/public"
     shell(f"test -d {directory} && test ! -L {directory}")
+    manifest = {}
     for name in PUBLIC:
         src = f"{directory}/{name}"
-        dst = destination / name
         size = shell(f"test -f {src} && test ! -L {src} && stat -c %s {src}")
         if not size.isdecimal() or not 0 < int(size) <= MAX_PUBLIC:
             raise ValueError(f"Invalid public file length for {name}")
         checksum = shell(f"sha256sum {src}").split()
+        if len(checksum) != 2 or checksum[1] != src or not re.fullmatch(r"[0-9a-f]{64}", checksum[0]):
+            raise ValueError(f"Invalid public file checksum for {name}")
+        manifest[name] = (int(size), checksum[0])
+    return manifest
+
+
+def pull_public(remote, destination, report, expected=None):
+    manifest = public_manifest(remote)
+    if expected is not None and expected != manifest:
+        raise ValueError("Public records changed during verification")
+    destination.mkdir(mode=0o700)
+    for name, (size, digest) in manifest.items():
+        src = f"{remote}/public/{name}"
+        dst = destination / name
         try:
             adb("pull", src, str(dst))
-            if (dst.is_symlink() or not dst.is_file() or dst.stat().st_size != int(size)
-                    or checksum != [sha256(dst), src]):
+            if (dst.is_symlink() or not dst.is_file() or dst.stat().st_size != size
+                    or sha256(dst) != digest):
                 raise ValueError(f"Transfer mismatch for {name}")
         except BaseException:
             dst.unlink(missing_ok=True)
             raise
-        report(f"verified public/{name} bytes={size} sha256={checksum[0]}")
+        report(f"verified public/{name} bytes={size} sha256={digest}")
 
 
-def run(args, digest, report):
+def run(args, digest, setup, columns, report):
     if shell("getprop ro.product.model") != args.model:
         raise ValueError("USB handset does not match the selected model")
     api = shell("getprop ro.build.version.sdk")
@@ -147,21 +207,46 @@ def run(args, digest, report):
     try:
         shell(f"chmod 700 {remote}")
         exe = f"{remote}/pq"
-        adb("push", str(args.executable.resolve()), exe)
-        if shell(f"sha256sum {exe}").split() != [digest, exe]:
-            raise ValueError("Executable transfer mismatch")
+        push_checked(args.executable.resolve(), exe, digest)
+        def stage(name, data, pin):
+            # Send the authenticated snapshot even if the original path changes.
+            with tempfile.NamedTemporaryFile(dir=args.output) as snapshot:
+                snapshot.write(data)
+                snapshot.flush()
+                push_checked(snapshot.name, f"{remote}/{name}", hashlib.sha256(data).hexdigest())
+            report(f"verified {name} bytes={len(data)} sha384={pin}")
+            return (name, pin)
+
+        setup_args = stage("setup.bin", setup, args.setup_sha384) if setup is not None else ()
+        cache_args = stage("columns.bin", columns, args.columns_sha384) if columns is not None else ()
+        if args.prover_columns:
+            report("prover_columns=true")
         shell(f"chmod 700 {exe}")
         report("Executable verified. Starting local proof run.")
-        command = shlex.join([
-            "env", "RAYON_NUM_THREADS=4", "RUST_MIN_STACK=16777216",
-            "./pq", "run", args.pin, str(args.rounds), "public",
-        ])
-        status, peak_kib = stream(f"cd {remote} && umask 077 && exec {command}", report, args.rounds)
+
+        def command(*operation, extra=()):
+            argv = ["env", "RAYON_NUM_THREADS=4", "RUST_MIN_STACK=16777216",
+                    "./pq", *operation, "public", *setup_args, *extra]
+            return f"cd {remote} && umask 077 && exec {shlex.join(argv)}"
+
+        prover = command("run", args.pin, str(args.rounds), extra=cache_args if args.prover_columns else ())
+        status, peak_kib = stream(prover, report, args.rounds)
         report(f"program_exit_status={status}")
+        original = public_manifest(remote) if status == 0 and cache_args else None
+        if status == 0 and setup is not None:
+            report("verifier_begin=true")
+            status, _ = stream(command("verify", args.pin), report)
+            report(f"verifier_exit_status={status}")
+        if status == 0 and cache_args:
+            if public_manifest(remote) != original:
+                raise ValueError("Public records changed before cached verification")
+            report("cached_verifier_begin=true")
+            status, _ = stream(command("verify", args.pin, extra=cache_args), report)
+            report(f"cached_verifier_exit_status={status}")
         if status == 0:
-            pull_public(remote, args.output / "public", report)
+            pull_public(remote, args.output / "public", report, original)
             if args.peak_limit_mib is not None:
-                report(f"observed_process_vm_hwm_kib={peak_kib if peak_kib is not None else 'na'} "
+                report(f"process=prover observed_process_vm_hwm_kib={peak_kib if peak_kib is not None else 'na'} "
                        f"process_peak_limit_mib={args.peak_limit_mib}")
                 if peak_kib is None:
                     raise ValueError("Missing or invalid process VmHWM measurement")
@@ -170,11 +255,14 @@ def run(args, digest, report):
         return status
     finally:
         # Only the validated, per-invocation mktemp directory belongs to this run.
-        # Remove exactly the executable and known public outputs, even after a failed run.
+        # Remove only this invocation's known inputs and public outputs.
+        inputs = "pq setup.bin" if setup is not None else "pq"
+        if columns is not None:
+            inputs += " columns.bin"
         files = " ".join(f"public/{name}" for name in PUBLIC)
         shell(
             f"test ! -L {remote} && cd {remote} && test ! -L public && "
-            f"rm -f pq {files} && "
+            f"rm -f {inputs} {files} && "
             f"if test -d public; then rmdir public || exit 1; fi && "
             f"cd / && rmdir {remote}"
         )
@@ -186,6 +274,13 @@ def main(argv=None):
     parser.add_argument("executable", type=Path, help="Stripped Android arm64 executable")
     parser.add_argument("output", type=Path, help="New host directory for pixel.log and public/")
     parser.add_argument("--pin", required=True, help="Independently supplied circuit pin")
+    parser.add_argument("--setup", type=Path,
+                        help="Public setup file for proving and fresh-process verification")
+    parser.add_argument("--setup-sha384", help="Independent SHA-384 pin for --setup")
+    parser.add_argument("--columns", type=Path, help="Optional public columns for a second fresh verifier")
+    parser.add_argument("--columns-sha384", help="Independent SHA-384 pin for --columns")
+    parser.add_argument("--prover-columns", action="store_true",
+                        help="Also use the pinned --columns during prover preparation")
     parser.add_argument("--rounds", type=int, choices=range(1, 11), default=1)
     parser.add_argument("--model", default="Pixel 6",
                         help="Exact ro.product.model required before transfer (default Pixel 6)")
@@ -203,6 +298,8 @@ def main(argv=None):
         if value is not None and value <= 0:
             parser.error(f"--{name.replace('_', '-')} must be a positive integer")
     try:
+        setup = pinned_setup(args.setup, args.setup_sha384)
+        columns = pinned_columns(args.columns, args.columns_sha384, setup, prover=args.prover_columns)
         digest = executable_digest(args.executable)
         args.output = args.output.absolute()
         args.output.mkdir(mode=0o700)
@@ -215,7 +312,7 @@ def main(argv=None):
 
         status = 1
         try:
-            status = run(args, digest, report)
+            status = run(args, digest, setup, columns, report)
         except KeyboardInterrupt:
             status = 130
             report("Run interrupted.")

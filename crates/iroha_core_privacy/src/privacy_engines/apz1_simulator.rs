@@ -1,5 +1,5 @@
-//! Single-proof APZ1 simulation experiment for a funded, public test statement.
-//! Compiled only by the standalone model replay. No witness or node configuration is an input.
+//! Test-only simulation of one masked note proof from a public statement.
+//! The model replays use fresh seeds and retain oracle history across attempts.
 use super::*;
 use crate::privacy_engines::transparent_stark::{
     PrivacyOuterDigestV1 as Digest, TransparentStarkDigestContextV1, privacy_outer_merkle_node_v1,

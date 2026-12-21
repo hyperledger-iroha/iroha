@@ -1020,7 +1020,25 @@ impl World {
                 ));
             }
         }
-        let tip = u64::try_from(self.replicas[r].store.len()).unwrap_or(0);
+        // An intact record can finish anchored without ever probing. Check R2
+        // before the first reply can reach this instance.
+        let target = (replica.machine, replica.inst);
+        if self.checks.required_reanchor.contains(&target)
+            && self.machines[replica.machine].crashes == 1
+            && !cfg!(sumeragi_mutation = "MS31g")
+        {
+            let actual = replica.host.core().map(|core| {
+                let status = core.status();
+                (status.halted, status.unanchored)
+            });
+            if actual != Some((None, true)) {
+                return self.fail(format!(
+                    "F24: expected an unanchored restart for machine {} instance {}, got {actual:?}",
+                    replica.machine, replica.inst
+                ));
+            }
+        }
+        let tip = u64::try_from(replica.store.len()).unwrap_or(0);
         let obs = &mut self.oracle.reps[r];
         obs.emitted = tip;
         obs.committed = obs.committed.min(tip).max(tip);
@@ -1544,6 +1562,22 @@ impl World {
                 return self.fail(format!(
                     "O-HALT: expected {expected:?} on machine {machine} instance {instance}, got {actual:?}"
                 ));
+            }
+        }
+        // Progress checks skip stopped replicas. A surviving quorum alone
+        // cannot demonstrate recovery of any of the lost records.
+        if !cfg!(sumeragi_mutation = "MS31h") {
+            for &(machine, instance) in &self.checks.required_reanchor {
+                let recovered = self
+                    .replica_of(machine, instance)
+                    .filter(|&r| self.machines[machine].crashes > 0 && self.honest_running(r))
+                    .and_then(|r| self.replicas[r].host.core())
+                    .is_some_and(|core| !core.status().unanchored);
+                if !recovered {
+                    return self.fail(format!(
+                        "F24: expected a live anchored replica on machine {machine} instance {instance}"
+                    ));
+                }
             }
         }
         self.amx_finish();

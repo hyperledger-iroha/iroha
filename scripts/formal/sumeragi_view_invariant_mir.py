@@ -66,6 +66,7 @@ LAYOUT = {
     "Core": {"awaiting": 19, "height": 20, "view": 21, "safety": 32, "timeout_view": 33,
              "mine": 40, "high_pqc": 56, "high_tc": 57},
     "Qc": {"view": 4, "block_hash": 5},
+    "SafetyRecord": {"first_prepare": 12},
     "TimeoutCert": {"view": 3, "high_pqc": 6},
     "Mine": {"prepare": 1, "commit": 2, "timeout": 3},
 }
@@ -566,7 +567,7 @@ def sites(mir):
 # Fresh entry: select_keys' safety write, SafetyRecord::fresh, and enter_height's frame
 
 FRESH_FIELDS = {"prepare": "prepare", "prepare_signature": "signature", "lock": "lock",
-                "timeout": "timeout", "high_tc": "highTc"}
+                "timeout": "timeout", "high_tc": "highTc", "first_prepare": "firstPrepare"}
 
 SELECT_SAFETY = """
 19 _28 = std::option::Option::<Me>::None; | ((*_1).31: std::option::Option<machine::Me>) = move _28; | _29 = std::option::Option::<SafetyRecord>::None; | drop(((*_1).32: std::option::Option<safety::SafetyRecord>)) -> [return: bb20, unwind: bb21];
@@ -602,7 +603,7 @@ ENTRY_VALUES = [
 ]
 SIGNER_WRITERS = {"try_prepare", "record_vote", "sign_timeout", "persist", "propose_block",
                   "send_proposal", "advance_to", "on_qc", "select_keys", "restore_round",
-                  "enter_height", "restore"}
+                  "enter_height", "restore", "retain_first_prepare"}
 
 
 @lru_cache(maxsize=2)
@@ -610,6 +611,21 @@ def fresh_entry(mir):
     writers = {f for f, effects in signer_effects(mir).items()
                if any(not e.startswith("loan LocalKey") and "LocalKey.restore" not in e for e in effects)}
     require(writers == SIGNER_WRITERS - {"restore"}, f"signer writers {sorted(writers ^ (SIGNER_WRITERS - {'restore'}))}")
+    # The driver enriches the outgoing record after dequeue. Count this writer
+    # in all reach checks, but require an external destination and no Core caller.
+    retain = "retain_first_prepare"
+    args, body, _ = graph(mir)[retain]
+    require(args["_1"] == "&Core" and args["_2"] == "&mut SafetyRecord", "replay dispatch arguments")
+    require(not callers(mir, retain), "replay dispatch called inside Core")
+    require(signer_effects(mir)[retain] == {"write SafetyRecord.first_prepare"}, "replay dispatch effects")
+    require(not ((reach(mir, retain) - {retain}) & SIGNER_WRITERS), "replay dispatch reaches signer writer")
+    stores = [(clean, row) for clean, code in body.values() for row in code
+              if row.startswith("((*_2).") and " = " in row]
+    # A non-Copy signature makes the assignment drop the previous value.
+    # Both the normal and unwind paths write the same new pair to field 12.
+    target = "((*_2).12: std::option::Option<(safety::RecordedVote, types::signatures::IndividualWire)>) = move _53;"
+    require(sorted(stores) == [(False, target), (True, target)],
+            "replay dispatch destination")
     blocks = _blocks(mir, "select_keys")
     _match("select_keys", blocks, SELECT_SAFETY)
     stores = sorted(bb for bb, (clean, rows) in blocks.items()
@@ -637,7 +653,8 @@ def fresh_entry(mir):
     require(rows[-1] == "return;", "SafetyRecord::fresh return")
     agg = [r for r in rows if r.startswith("_0 = SafetyRecord { ")]
     require(len(agg) == 1, "SafetyRecord::fresh aggregate")
-    nones = {m[1] for r in rows if (m := re.fullmatch(r"(_\d+) = std::option::Option::<\w+>::None;", r))}
+    empty = re.compile(r"(_\d+) = std::option::Option::<(?:\w+|\(RecordedVote, IndividualWire\))>::None;")
+    nones = {m[1] for r in rows if (m := empty.fullmatch(r))}
     operands = dict(re.findall(r"(\w+): (?:move|copy) (_\d+)", agg[0]))
     image = {}
     for field, lean in FRESH_FIELDS.items():

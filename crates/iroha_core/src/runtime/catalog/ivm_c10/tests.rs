@@ -45,6 +45,11 @@ fn governed_c10_draft_activates_only_at_its_certified_boundary() {
     assert!(!selected(&catalog.baseline));
     validate_transition(&catalog.baseline, &catalog.baseline).unwrap();
     let change = draft(&chain);
+    assert!(
+        !change
+            .transitions
+            .contains(&SelectionTransitionV1::Activate(host.definition_id()))
+    );
     let published = catalog
         .baseline_definitions
         .iter()
@@ -56,6 +61,24 @@ fn governed_c10_draft_activates_only_at_its_certified_boundary() {
         .selection;
     assert_eq!(successor.id().unwrap(), change.successor);
     validate_transition(&catalog.baseline, &successor).unwrap();
+    let addition = catalog
+        .additions
+        .iter()
+        .find(|a| a.module == additions::IVM_C10.module)
+        .unwrap();
+    for storage in addition.storage.values() {
+        let mut partial = successor.clone();
+        partial.installed_storage.retain(|id| id != storage);
+        assert!(validate_transition(&catalog.baseline, &partial).is_err());
+    }
+    let mut partial = successor.clone();
+    partial.active.retain(|id| {
+        !matches!(&catalog.definitions[id], DefinitionDescriptorV1::Event(event) if event.name == EVENT)
+    });
+    assert!(validate_transition(&catalog.baseline, &partial).is_err());
+    let mut partial = successor.clone();
+    partial.services_profile = catalog.baseline.services_profile;
+    assert!(validate_transition(&catalog.baseline, &partial).is_err());
     let mut partial = successor.clone();
     partial.active.retain(|id| *id != host.definition_id());
     assert!(validate_transition(&catalog.baseline, &partial).is_err());

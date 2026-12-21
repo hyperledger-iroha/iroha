@@ -649,9 +649,8 @@ mod dual_selection_tests {
 
     #[test]
     fn boi_retained_and_spartan_require_their_own_complete_signed_inputs() {
-        let legacy = norito::json!({"schema":"iroha.kagemusha.wallet-financial-originals.v1","producerCatalogDigest":("11".repeat(32)),"verifierPack":(identity(b"old pack")),"producerInventory":(identity(b"old inventory")),"transport":(identity(b"old transport"))});
         let alternate = norito::json!({"schema":"iroha.kagemusha.spartan.wallet-financial-originals.v1","producerCatalogDigest":("22".repeat(32)),"assetDigest":("33".repeat(32)),"manifestDigest":("44".repeat(32)),"verifierPack":(identity(b"new pack")),"producerInventory":(identity(b"new inventory")),"transport":(identity(b"new transport"))});
-        let app = norito::json!({"walletRuntime":{"schema":"boi.current-wallet-runtime-pin.v1","previousEnrollmentReleases":[("12".repeat(32)),("34".repeat(32))],"currentRuntimeSha256":(hex::encode(BlobV1::of(b"old runtime").sha256)),"feeSponsor":{},"financialOriginals":(legacy),"spartan":{"generation":"boi-test-alternate","schemeId":("55".repeat(32)),"currentRuntimeSha256":(hex::encode(BlobV1::of(b"new runtime").sha256)),"financialOriginals":(alternate)}}});
+        let app = dual_release(alternate);
         let offered = |pack, inventory, runtime| RuntimeOriginals {
             app_manifest: b"application",
             envelope: b"envelope",
@@ -684,5 +683,207 @@ mod dual_selection_tests {
         ] {
             assert!(require_runtime(app, &offered(pack, inventory, runtime)).is_err());
         }
+    }
+
+    fn dual_release(alternate: Value) -> Value {
+        let legacy = norito::json!({"schema":"iroha.kagemusha.wallet-financial-originals.v1","producerCatalogDigest":("11".repeat(32)),"verifierPack":(identity(b"old pack")),"producerInventory":(identity(b"old inventory")),"transport":(identity(b"old transport"))});
+        norito::json!({"walletRuntime":{"schema":"boi.current-wallet-runtime-pin.v1","previousEnrollmentReleases":[("12".repeat(32)),("34".repeat(32))],"currentRuntimeSha256":(hex::encode(BlobV1::of(b"old runtime").sha256)),"feeSponsor":{},"financialOriginals":(legacy),"spartan":{"generation":"boi-test-alternate","schemeId":("55".repeat(32)),"currentRuntimeSha256":(hex::encode(BlobV1::of(b"new runtime").sha256)),"financialOriginals":(alternate)}}})
+    }
+
+    fn companion(value: &Value, input: &RuntimeOriginals<'_>) -> Result<WalletRelease> {
+        let app = dual_release(value.clone());
+        require_runtime(object(&app)?, input)
+    }
+
+    // These signed-record grammar checks use public fixture data only.
+    const FINANCIAL_SCHEMA: &str = "iroha.kagemusha.wallet-financial-originals.v1";
+    const SPARTAN_SCHEMA: &str = "iroha.kagemusha.spartan.wallet-financial-originals.v1";
+    const PACK: &[u8] = b"PUBLIC_SOFTWARE_DATA_UNADMITTED_SPARTAN_PACK";
+    const INVENTORY: &[u8] = b"PUBLIC_SOFTWARE_DATA_UNADMITTED_SPARTAN_INVENTORY";
+    const TRANSPORT: &[u8] = b"PUBLIC_SOFTWARE_DATA_UNADMITTED_SPARTAN_TRANSPORT";
+    const ROOT: &[u8] = b"/PUBLIC_SOFTWARE_DATA_UNADMITTED_CARRIER";
+    const MEMBERS: [&str; 7] = [
+        "schema",
+        "verifierPack",
+        "producerInventory",
+        "transport",
+        "producerCatalogDigest",
+        "assetDigest",
+        "manifestDigest",
+    ];
+
+    fn offered<'a>(pack: &'a [u8], inventory: &'a [u8], root: &'a [u8]) -> RuntimeOriginals<'a> {
+        RuntimeOriginals {
+            app_manifest: b"app",
+            envelope: b"envelope",
+            wallet_runtime: b"new runtime",
+            verifier_pack: pack,
+            producer_inventory: inventory,
+            signed_genesis: b"genesis",
+            originals_root: root,
+            registration_source: b"",
+        }
+    }
+    fn record(schema: &str) -> Value {
+        norito::json!({"schema":(schema),
+            "verifierPack":(identity(PACK)),"producerInventory":(identity(INVENTORY)),
+            "transport":(identity(TRANSPORT)),"producerCatalogDigest":(hex::encode([0x13; 32])),
+            "assetDigest":(hex::encode([0x21; 32])),"manifestDigest":(hex::encode([0x34; 32]))})
+    }
+    fn changed(mut value: Value, key: &str, replacement: Option<Value>) -> Value {
+        let Value::Object(map) = &mut value else {
+            panic!("fixture object")
+        };
+        if let Some(replacement) = replacement {
+            map.insert(key.into(), replacement);
+        } else {
+            map.remove(key);
+        }
+        value
+    }
+    fn retained_record() -> Value {
+        let mut value = record(FINANCIAL_SCHEMA);
+        for member in ["assetDigest", "manifestDigest"] {
+            value = changed(value, member, None);
+        }
+        value
+    }
+
+    #[test]
+    fn explicit_spartan_schema_selects_only_the_spartan_profile_pins() {
+        let input = offered(PACK, INVENTORY, ROOT);
+        let selected = companion(&record(SPARTAN_SCHEMA), &input).unwrap();
+        assert!(selected.financial.is_none());
+        let (_, profile) = selected.spartan.unwrap();
+        assert_eq!(profile.release.pack, BlobV1::of(PACK));
+        assert_eq!(profile.release.inventory, BlobV1::of(INVENTORY));
+        assert_eq!(profile.release.transport, BlobV1::of(TRANSPORT));
+        assert_eq!(profile.release.catalog_digest, [0x13; 32]);
+        assert_eq!(profile.asset, [0x21; 32]);
+        assert_eq!(profile.manifest_digest, [0x34; 32]);
+        // The retained graph record keeps its exact members and never yields a profile.
+        let graph = financial(&retained_record(), &input).unwrap();
+        assert_eq!(graph.unwrap().pack_identity, BlobV1::of(PACK));
+    }
+
+    #[test]
+    fn profiles_are_closed_and_selected_by_schema_never_by_shape() {
+        let input = offered(PACK, INVENTORY, ROOT);
+        // Spartan members under the retained schema, and the reverse, are refused.
+        assert!(financial(&record(FINANCIAL_SCHEMA), &input).is_err());
+        let reversed = changed(
+            retained_record(),
+            "schema",
+            Some(Value::String(SPARTAN_SCHEMA.into())),
+        );
+        assert!(companion(&reversed, &input).is_err());
+        for schema in [
+            "iroha.kagemusha.spartan.wallet-financial-originals.v2",
+            "iroha.kagemusha.wallet-financial-originals",
+            "",
+        ] {
+            assert!(companion(&record(schema), &input).is_err(), "{schema}");
+        }
+        for member in MEMBERS {
+            let missing = changed(record(SPARTAN_SCHEMA), member, None);
+            assert!(companion(&missing, &input).is_err(), "{member}");
+        }
+        for (member, value) in [
+            ("authority", Value::Bool(true)),
+            ("programs", Value::String("00".into())),
+            ("schema", Value::Null),
+        ] {
+            let candidate = changed(record(SPARTAN_SCHEMA), member, Some(value));
+            assert!(companion(&candidate, &input).is_err(), "{member}");
+        }
+    }
+
+    #[test]
+    fn spartan_pins_are_bounded_nonzero_and_canonical() {
+        let input = offered(PACK, INVENTORY, ROOT);
+        for (pin, bound) in [
+            ("verifierPack", MAX_PACK_BYTES),
+            ("producerInventory", MAX_INVENTORY_BYTES),
+            ("transport", MAX_JSON_BYTES),
+        ] {
+            for (member, value) in [
+                ("bytes", Value::from(0u64)),
+                ("bytes", Value::from(bound as u64 + 1)),
+                ("sha256", Value::String("0".repeat(64))),
+                ("sha256", Value::String("A".repeat(64))),
+                ("stored", Value::from(1u64)),
+            ] {
+                let pinned = changed(record(SPARTAN_SCHEMA)[pin].clone(), member, Some(value));
+                let candidate = changed(record(SPARTAN_SCHEMA), pin, Some(pinned));
+                assert!(companion(&candidate, &input).is_err(), "{pin}.{member}");
+            }
+        }
+        for pin in ["producerCatalogDigest", "assetDigest", "manifestDigest"] {
+            for value in [
+                Value::String("0".repeat(64)),
+                Value::String("A".repeat(64)),
+                Value::String("ab".repeat(31)),
+                Value::Null,
+            ] {
+                let candidate = changed(record(SPARTAN_SCHEMA), pin, Some(value));
+                assert!(companion(&candidate, &input).is_err(), "{pin}");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_spartan_blobs_use_the_carrier_readers_per_role_bounds() {
+        for (role, maximum) in [
+            ("verifierPack", MAX_PACK_BYTES),
+            ("producerInventory", MAX_INVENTORY_BYTES),
+            ("transport", MAX_JSON_BYTES),
+        ] {
+            for (size, accepted) in [(maximum, true), (maximum + 1, false)] {
+                let bytes = vec![0x42; size];
+                let selected = changed(record(SPARTAN_SCHEMA), role, Some(identity(&bytes)));
+                let pack = if role == "verifierPack" { &bytes } else { PACK };
+                let inventory = if role == "producerInventory" {
+                    &bytes[..]
+                } else {
+                    INVENTORY
+                };
+                let input = offered(pack, inventory, ROOT);
+                assert_eq!(
+                    spartan_profile(&selected, &input).is_ok(),
+                    accepted,
+                    "{role} at {size} bytes"
+                );
+            }
+        }
+        let inventory = vec![0x42; MAX_JSON_BYTES + 1];
+        let selected = changed(
+            record(SPARTAN_SCHEMA),
+            "producerInventory",
+            Some(identity(&inventory)),
+        );
+        assert!(spartan_profile(&selected, &offered(PACK, &inventory, ROOT)).is_ok());
+    }
+
+    #[test]
+    fn spartan_profile_binds_the_complete_offered_metadata_and_refuses_downgrade() {
+        let selected = record(SPARTAN_SCHEMA);
+        for (pack, inventory, root) in [
+            (&b"other pack"[..], INVENTORY, ROOT),
+            (PACK, &b"other inventory"[..], ROOT),
+            (INVENTORY, PACK, ROOT),
+            (&b""[..], INVENTORY, ROOT),
+            (PACK, &b""[..], ROOT),
+            (PACK, INVENTORY, &b""[..]),
+            (&b""[..], &b""[..], &b""[..]),
+        ] {
+            assert!(companion(&selected, &offered(pack, inventory, root)).is_err());
+        }
+        // Signed absence is complete absence; it never becomes either profile.
+        assert!(
+            financial(&Value::Null, &offered(b"", b"", b""))
+                .unwrap()
+                .is_none()
+        );
+        assert!(financial(&Value::Null, &offered(PACK, INVENTORY, ROOT)).is_err());
     }
 }

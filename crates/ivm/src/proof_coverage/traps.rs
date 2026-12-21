@@ -602,6 +602,7 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     producer!(
         "crates/ivm/src/json.rs",
         SyscallTrap: [DecodeError, NoritoInvalid, UnknownSyscall],
+        LocalDeferral: [DecodeDeferred],
     ),
     producer!(
         "crates/ivm/src/list.rs",
@@ -802,6 +803,8 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         "crates/ivm/src/zk/trace_storage.rs",
         LocalDeferral: [AllocationDeferred, ExecutionDeferred],
     ),
+    // Argument preparation distinguishes malformed JSON from an unfinished
+    // read whose original enclosing codec refusal belongs to the local retry.
     producer!(
         "crates/ivm_abi/src/arguments.rs",
         PrepareRejection: [DecodeError, NoritoInvalid],

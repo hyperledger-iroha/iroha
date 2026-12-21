@@ -764,7 +764,7 @@ mod tests {
         let owner_key = checked_random_keypair();
         let owner = AccountId::new(owner_key.public_key().clone());
         let reserve = AccountId::new(checked_random_keypair().public_key().clone());
-        let domain = DomainId::try_new("retail", "bpng").expect("fixture domain");
+        let domain = DomainId::try_new("retail", "bank").expect("fixture domain");
         let definition_id = AssetDefinitionId::derive_from_components(
             domain.clone(),
             "kina".parse().expect("fixture asset name"),
@@ -850,7 +850,7 @@ mod tests {
             ),
             Err(RetailActivationProofError::WrongOwner)
         );
-        let wrong_domain = DomainId::try_new("elsewhere", "bpng").unwrap();
+        let wrong_domain = DomainId::try_new("elsewhere", "bank").unwrap();
         assert_eq!(
             verify_finalized_retail_activation_v1(
                 &block,

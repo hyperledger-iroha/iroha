@@ -166,7 +166,7 @@ impl JsonPreflightSyntax {
             Self::InvalidUnicodeEscape => "invalid JSON Unicode escape",
             Self::UnexpectedLowSurrogate => "unexpected low surrogate",
             Self::InvalidNumber => "invalid JSON number",
-            Self::LeadingZero => "leading zeros are not allowed in JSON numbers",
+            Self::LeadingZero => super::Parser::LEADING_ZERO_MSG,
             Self::InvalidLiteral => "invalid JSON literal",
         }
     }
@@ -382,44 +382,38 @@ impl JsonPreflightProfile {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FrameState {
-    ArrayFirstOrEnd,
-    ArrayValue,
-    ArrayCommaOrEnd,
-    ObjectFirstKeyOrEnd,
-    ObjectKey,
-    ObjectColon,
-    ObjectValue,
-    ObjectCommaOrEnd,
+enum Container {
+    Array,
+    Object,
 }
+
 #[derive(Clone, Copy, Debug)]
 struct Frame {
-    state: FrameState,
+    kind: Container,
     value_start: usize,
     entries: usize,
 }
+
 impl Frame {
     const EMPTY: Self = Self {
-        state: FrameState::ArrayFirstOrEnd,
+        kind: Container::Array,
         value_start: 0,
         entries: 0,
     };
-    const fn is_object(self) -> bool {
-        matches!(
-            self.state,
-            FrameState::ObjectFirstKeyOrEnd
-                | FrameState::ObjectKey
-                | FrameState::ObjectColon
-                | FrameState::ObjectValue
-                | FrameState::ObjectCommaOrEnd
-        )
-    }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    Document,
+    ValuePrefix,
+    // The typed visitor owns the trailing-comma diagnostic after preflight.
+    ContainerPrefix,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct StringProfile {
     encoded_bytes: usize,
     decoded_bytes: usize,
-    capacity_bytes: usize,
     escaped: bool,
 }
 
@@ -470,7 +464,6 @@ struct Scanner<'a> {
     profile: JsonPreflightProfile,
     frames: [Frame; MAX_JSON_VALUE_NESTING_DEPTH],
     frame_len: usize,
-    root_complete: bool,
 }
 impl<'a> Scanner<'a> {
     fn new(bytes: &'a [u8], offset: usize, root_depth: usize, limits: JsonPreflightLimits) -> Self {
@@ -482,7 +475,6 @@ impl<'a> Scanner<'a> {
             profile: JsonPreflightProfile::default(),
             frames: [Frame::EMPTY; MAX_JSON_VALUE_NESTING_DEPTH],
             frame_len: 0,
-            root_complete: false,
         }
     }
     fn error(&self, syntax: JsonPreflightSyntax) -> JsonPreflightError {
@@ -545,51 +537,35 @@ impl<'a> Scanner<'a> {
             self.limits.max_values,
         )?;
         self.profile.values = values;
-        self.skip_whitespace();
         let value_start = self.offset;
         match self.peek() {
-            Some(b'{') => {
-                self.bump();
-                self.profile.objects = self.checked_add(self.profile.objects, 1)?;
-                self.push_frame(Frame {
-                    state: FrameState::ObjectFirstKeyOrEnd,
+            Some(open @ (b'{' | b'[')) => {
+                self.offset += 1;
+                let kind = if open == b'{' {
+                    self.profile.objects = self.checked_add(self.profile.objects, 1)?;
+                    Container::Object
+                } else {
+                    self.profile.arrays = self.checked_add(self.profile.arrays, 1)?;
+                    Container::Array
+                };
+                return self.push_frame(Frame {
+                    kind,
                     value_start,
                     entries: 0,
-                })
-            }
-            Some(b'[') => {
-                self.bump();
-                self.profile.arrays = self.checked_add(self.profile.arrays, 1)?;
-                self.push_frame(Frame {
-                    state: FrameState::ArrayFirstOrEnd,
-                    value_start,
-                    entries: 0,
-                })
+                });
             }
             Some(b'"') => {
                 let string = self.parse_string()?;
                 self.record_string(string, false)?;
-                self.complete_scalar(value_start)
             }
-            Some(b't') => {
-                self.parse_literal(b"true")?;
-                self.complete_scalar(value_start)
-            }
-            Some(b'f') => {
-                self.parse_literal(b"false")?;
-                self.complete_scalar(value_start)
-            }
-            Some(b'n') => {
-                self.parse_literal(b"null")?;
-                self.complete_scalar(value_start)
-            }
-            Some(b'-' | b'0'..=b'9') => {
-                self.parse_number()?;
-                self.complete_scalar(value_start)
-            }
-            Some(_) => Err(self.error(JsonPreflightSyntax::UnexpectedToken)),
-            None => Err(self.error(JsonPreflightSyntax::UnexpectedEnd)),
+            Some(b't') => self.parse_literal(b"true")?,
+            Some(b'f') => self.parse_literal(b"false")?,
+            Some(b'n') => self.parse_literal(b"null")?,
+            Some(b'-' | b'0'..=b'9') => self.parse_number()?,
+            Some(_) => return Err(self.error(JsonPreflightSyntax::UnexpectedToken)),
+            None => return Err(self.error(JsonPreflightSyntax::UnexpectedEnd)),
         }
+        self.complete_value(value_start)
     }
     fn push_frame(&mut self, frame: Frame) -> Result<(), JsonPreflightError> {
         if self.frame_len >= self.frames.len() {
@@ -604,22 +580,19 @@ impl<'a> Scanner<'a> {
         self.frame_len += 1;
         Ok(())
     }
-    fn complete_scalar(&mut self, value_start: usize) -> Result<(), JsonPreflightError> {
+    fn complete_value(&mut self, value_start: usize) -> Result<(), JsonPreflightError> {
         let span = self
             .offset
             .checked_sub(value_start)
             .ok_or_else(|| JsonPreflightError::arithmetic(self.offset))?;
         self.profile.value_span_bytes = self.checked_add(self.profile.value_span_bytes, span)?;
-        if self.frame_len == 0 {
-            self.root_complete = true;
-        }
         Ok(())
     }
     fn close_container(&mut self) -> Result<(), JsonPreflightError> {
         let frame = self.frames[self.frame_len - 1];
         self.frame_len -= 1;
         self.profile.max_container_entries = self.profile.max_container_entries.max(frame.entries);
-        if frame.is_object() {
+        if frame.kind == Container::Object {
             let nodes = crate::core::owned_btree_node_count_upper_bound(frame.entries)
                 .map_err(|_| JsonPreflightError::arithmetic(self.offset))?;
             self.profile.object_btree_node_upper_bound =
@@ -633,17 +606,9 @@ impl<'a> Scanner<'a> {
         if self.frame_len == 0 {
             self.profile.root_container_entries = frame.entries;
         }
-        let span = self
-            .offset
-            .checked_sub(frame.value_start)
-            .ok_or_else(|| JsonPreflightError::arithmetic(self.offset))?;
-        self.profile.value_span_bytes = self.checked_add(self.profile.value_span_bytes, span)?;
-        if self.frame_len == 0 {
-            self.root_complete = true;
-        }
-        Ok(())
+        self.complete_value(frame.value_start)
     }
-    fn add_entry(&mut self, array: bool) -> Result<(), JsonPreflightError> {
+    fn add_entry(&mut self) -> Result<(), JsonPreflightError> {
         let index = self.frame_len - 1;
         let entries = self.checked_add(self.frames[index].entries, 1)?;
         self.enforce(
@@ -652,7 +617,7 @@ impl<'a> Scanner<'a> {
             self.limits.max_container_entries,
         )?;
         self.frames[index].entries = entries;
-        if array {
+        if self.frames[index].kind == Container::Array {
             let total = self.checked_add(self.profile.array_entries, 1)?;
             self.enforce(
                 JsonPreflightResource::ArrayEntries,
@@ -685,47 +650,19 @@ impl<'a> Scanner<'a> {
         Ok(())
     }
     fn parse_number(&mut self) -> Result<(), JsonPreflightError> {
-        if self.peek() == Some(b'-') {
-            self.offset += 1;
-        }
-        match self.peek() {
-            Some(b'0') => {
-                self.offset += 1;
-                if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(self.error(JsonPreflightSyntax::LeadingZero));
-                }
-            }
-            Some(b'1'..=b'9') => {
-                self.offset += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.offset += 1;
-                }
-            }
-            _ => return Err(self.error(JsonPreflightSyntax::InvalidNumber)),
-        }
-        if self.peek() == Some(b'.') {
-            self.offset += 1;
-            let digits = self.offset;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.offset += 1;
-            }
-            if self.offset == digits {
-                return Err(self.error(JsonPreflightSyntax::InvalidNumber));
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.offset += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.offset += 1;
-            }
-            let digits = self.offset;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.offset += 1;
-            }
-            if self.offset == digits {
-                return Err(self.error(JsonPreflightSyntax::InvalidNumber));
-            }
-        }
+        use super::number::{self, ScanMode, Syntax};
+
+        let (end, _) =
+            number::scan(self.bytes, self.offset, ScanMode::Value).map_err(|(offset, issue)| {
+                let syntax = match issue {
+                    Syntax::LeadingZero => JsonPreflightSyntax::LeadingZero,
+                    Syntax::Integer | Syntax::Fraction | Syntax::Exponent => {
+                        JsonPreflightSyntax::InvalidNumber
+                    }
+                };
+                JsonPreflightError::syntax(offset, syntax)
+            })?;
+        self.offset = end;
         Ok(())
     }
     fn parse_string(&mut self) -> Result<StringProfile, JsonPreflightError> {
@@ -787,7 +724,6 @@ impl<'a> Scanner<'a> {
         Ok(StringProfile {
             encoded_bytes,
             decoded_bytes,
-            capacity_bytes: decoded_bytes,
             escaped,
         })
     }
@@ -817,13 +753,13 @@ impl<'a> Scanner<'a> {
             .profile
             .max_decoded_string_bytes
             .max(string.decoded_bytes);
-        self.profile.string_capacity_bytes =
-            self.checked_add(self.profile.string_capacity_bytes, string.capacity_bytes)?;
+        // Each string destination reserves its exact decoded length.
+        self.profile.string_capacity_bytes = decoded;
         if string.escaped {
             self.profile.max_escaped_string_capacity_bytes = self
                 .profile
                 .max_escaped_string_capacity_bytes
-                .max(string.capacity_bytes);
+                .max(string.decoded_bytes);
         }
         Ok(())
     }
@@ -854,99 +790,59 @@ impl<'a> Scanner<'a> {
             let digit = self
                 .bump()
                 .ok_or_else(|| self.error(JsonPreflightSyntax::InvalidUnicodeEscape))?;
-            let nibble = match digit {
-                b'0'..=b'9' => u32::from(digit - b'0'),
-                b'a'..=b'f' => u32::from(digit - b'a' + 10),
-                b'A'..=b'F' => u32::from(digit - b'A' + 10),
-                _ => return Err(self.error(JsonPreflightSyntax::InvalidUnicodeEscape)),
-            };
-            value = (value << 4) | nibble;
+            let nibble = super::hex_digit(digit)
+                .ok_or_else(|| self.error(JsonPreflightSyntax::InvalidUnicodeEscape))?;
+            value = (value << 4) | u32::from(nibble);
         }
         Ok(value)
     }
-    fn run(
-        mut self,
-        complete_document: bool,
-        allow_trailing_container_commas: bool,
-    ) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
+    fn run(mut self, mode: ScanMode) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
         self.skip_whitespace();
         self.start_value()?;
-        while !self.root_complete {
+        // The top frame is always between entries. Starting a nested value
+        // suspends its parent until the child frame closes.
+        while self.frame_len != 0 {
             self.skip_whitespace();
-            let index = self.frame_len - 1;
-            match self.frames[index].state {
-                FrameState::ArrayFirstOrEnd => {
-                    if self.peek() == Some(b']') {
-                        self.offset += 1;
-                        self.close_container()?;
-                    } else {
-                        self.add_entry(true)?;
-                        self.frames[index].state = FrameState::ArrayCommaOrEnd;
-                        self.start_value()?;
-                    }
+            let frame = self.frames[self.frame_len - 1];
+            let (end, invalid, trailing) = match frame.kind {
+                Container::Array => (
+                    b']',
+                    JsonPreflightSyntax::InvalidArray,
+                    JsonPreflightSyntax::TrailingArrayComma,
+                ),
+                Container::Object => (
+                    b'}',
+                    JsonPreflightSyntax::InvalidObject,
+                    JsonPreflightSyntax::TrailingObjectComma,
+                ),
+            };
+            if frame.entries != 0 && self.peek() != Some(end) {
+                self.expect(b',', invalid)?;
+                self.skip_whitespace();
+                if mode != ScanMode::ContainerPrefix && self.peek() == Some(end) {
+                    return Err(self.error(trailing));
                 }
-                FrameState::ArrayValue => {
-                    if self.peek() == Some(b']') {
-                        if allow_trailing_container_commas {
-                            self.offset += 1;
-                            self.close_container()?;
-                            continue;
-                        }
-                        return Err(self.error(JsonPreflightSyntax::TrailingArrayComma));
-                    }
-                    self.add_entry(true)?;
-                    self.frames[index].state = FrameState::ArrayCommaOrEnd;
-                    self.start_value()?;
-                }
-                FrameState::ArrayCommaOrEnd => match self.bump() {
-                    Some(b',') => self.frames[index].state = FrameState::ArrayValue,
-                    Some(b']') => self.close_container()?,
-                    _ => return Err(self.error(JsonPreflightSyntax::InvalidArray)),
-                },
-                FrameState::ObjectFirstKeyOrEnd => {
-                    if self.peek() == Some(b'}') {
-                        self.offset += 1;
-                        self.close_container()?;
-                    } else {
-                        self.add_entry(false)?;
-                        let key = self.parse_string()?;
-                        self.record_string(key, true)?;
-                        self.frames[index].state = FrameState::ObjectColon;
-                    }
-                }
-                FrameState::ObjectKey => {
-                    if self.peek() == Some(b'}') {
-                        if allow_trailing_container_commas {
-                            self.offset += 1;
-                            self.close_container()?;
-                            continue;
-                        }
-                        return Err(self.error(JsonPreflightSyntax::TrailingObjectComma));
-                    }
-                    self.add_entry(false)?;
-                    let key = self.parse_string()?;
-                    self.record_string(key, true)?;
-                    self.frames[index].state = FrameState::ObjectColon;
-                }
-                FrameState::ObjectColon => {
-                    if self.peek() != Some(b':') {
-                        return Err(self.error(JsonPreflightSyntax::ExpectedColon));
-                    }
-                    self.offset += 1;
-                    self.frames[index].state = FrameState::ObjectValue;
-                }
-                FrameState::ObjectValue => {
-                    self.frames[index].state = FrameState::ObjectCommaOrEnd;
-                    self.start_value()?;
-                }
-                FrameState::ObjectCommaOrEnd => match self.bump() {
-                    Some(b',') => self.frames[index].state = FrameState::ObjectKey,
-                    Some(b'}') => self.close_container()?,
-                    _ => return Err(self.error(JsonPreflightSyntax::InvalidObject)),
-                },
             }
+            if self.peek() == Some(end) {
+                self.offset += 1;
+                self.close_container()?;
+                continue;
+            }
+
+            self.add_entry()?;
+            if frame.kind == Container::Object {
+                let key = self.parse_string()?;
+                self.record_string(key, true)?;
+                self.skip_whitespace();
+                if self.peek() != Some(b':') {
+                    return Err(self.error(JsonPreflightSyntax::ExpectedColon));
+                }
+                self.offset += 1;
+                self.skip_whitespace();
+            }
+            self.start_value()?;
         }
-        if complete_document {
+        if mode == ScanMode::Document {
             self.skip_whitespace();
             if self.offset != self.bytes.len() {
                 return Err(self.error(JsonPreflightSyntax::TrailingCharacters));
@@ -977,47 +873,43 @@ pub fn preflight_slice(
             JsonPreflightSyntax::InvalidUtf8,
         ));
     }
-    let (mut profile, _) = Scanner::new(bytes, 0, 1, limits).run(true, false)?;
+    let (mut profile, _) = Scanner::new(bytes, 0, 1, limits).run(ScanMode::Document)?;
     profile.raw_bytes = bytes.len();
     Ok(profile)
+}
+fn profile_prefix(
+    input: &str,
+    start: usize,
+    root_depth: usize,
+    mode: ScanMode,
+) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
+    if root_depth == 0 || start > input.len() || !input.is_char_boundary(start) {
+        return Err(JsonPreflightError::syntax(
+            start.min(input.len()),
+            JsonPreflightSyntax::UnexpectedToken,
+        ));
+    }
+    Scanner::new(
+        input.as_bytes(),
+        start,
+        root_depth,
+        JsonPreflightLimits::lexical_unbounded(),
+    )
+    .run(mode)
 }
 pub(super) fn value_profile_at_depth(
     input: &str,
     start: usize,
     root_depth: usize,
 ) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
-    if root_depth == 0 || start > input.len() || !input.is_char_boundary(start) {
-        return Err(JsonPreflightError::syntax(
-            start.min(input.len()),
-            JsonPreflightSyntax::UnexpectedToken,
-        ));
-    }
-    Scanner::new(
-        input.as_bytes(),
-        start,
-        root_depth,
-        JsonPreflightLimits::lexical_unbounded(),
-    )
-    .run(false, false)
+    profile_prefix(input, start, root_depth, ScanMode::ValuePrefix)
 }
 pub(super) fn container_profile_at_depth(
     input: &str,
     start: usize,
     root_depth: usize,
 ) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
-    if root_depth == 0 || start > input.len() || !input.is_char_boundary(start) {
-        return Err(JsonPreflightError::syntax(
-            start.min(input.len()),
-            JsonPreflightSyntax::UnexpectedToken,
-        ));
-    }
-    Scanner::new(
-        input.as_bytes(),
-        start,
-        root_depth,
-        JsonPreflightLimits::lexical_unbounded(),
-    )
-    .run(false, true)
+    profile_prefix(input, start, root_depth, ScanMode::ContainerPrefix)
 }
 #[cfg(test)]
 mod tests {
@@ -1154,18 +1046,46 @@ mod tests {
     }
     #[test]
     fn preserves_actionable_container_syntax_classes() {
-        for (input, expected) in [
-            (&b"[0,]"[..], JsonPreflightSyntax::TrailingArrayComma),
-            (&b"{\"a\":0,}"[..], JsonPreflightSyntax::TrailingObjectComma),
-            (&b"{\"a\" 0}"[..], JsonPreflightSyntax::ExpectedColon),
+        for (input, offset, expected) in [
+            ("[0,]", 3, JsonPreflightSyntax::TrailingArrayComma),
+            (r#"{"a":0,}"#, 7, JsonPreflightSyntax::TrailingObjectComma),
+            (r#"{"a" 0}"#, 5, JsonPreflightSyntax::ExpectedColon),
+            ("[{} x]", 5, JsonPreflightSyntax::InvalidArray),
+            (r#"{"a":[] x}"#, 9, JsonPreflightSyntax::InvalidObject),
+            ("[1,", 3, JsonPreflightSyntax::UnexpectedEnd),
+            (r#"{"a":0,"#, 7, JsonPreflightSyntax::InvalidString),
         ] {
-            assert_eq!(
-                preflight_slice(input, generous())
-                    .expect_err("malformed container")
-                    .syntax_kind(),
-                Some(expected)
-            );
+            let error = JsonPreflightError::syntax(offset, expected);
+            assert_eq!(preflight_slice(input.as_bytes(), generous()), Err(error));
+            assert_eq!(value_profile_at_depth(input, 0, 1), Err(error));
         }
+    }
+
+    #[test]
+    fn visitor_counts_resume_after_nested_values_and_leave_the_suffix() {
+        let input = r#"  {"a" : [{}, [], ], "b": null, } next"#;
+        let (profile, end) = container_profile_at_depth(input, 2, 3).unwrap();
+        assert_eq!(&input[end..], " next");
+        assert_eq!(profile.root_container_entries(), 2);
+        assert_eq!(profile.object_entries(), 2);
+        assert_eq!(profile.array_entries(), 2);
+        assert_eq!(profile.max_nesting_depth(), 5);
+        assert_eq!(
+            value_profile_at_depth(input, 2, 3).unwrap_err(),
+            JsonPreflightError::syntax(
+                input.rfind(']').unwrap(),
+                JsonPreflightSyntax::TrailingArrayComma
+            )
+        );
+
+        let mut limits = generous();
+        limits.max_values = 1;
+        let input = br#"{"a" :   []}"#;
+        let error = preflight_slice(input, limits).unwrap_err();
+        assert_eq!(
+            error,
+            JsonPreflightError::resource(JsonPreflightResource::Values, 2, 1, 9)
+        );
     }
     #[test]
     fn profiles_strings_containers_and_value_spans() {

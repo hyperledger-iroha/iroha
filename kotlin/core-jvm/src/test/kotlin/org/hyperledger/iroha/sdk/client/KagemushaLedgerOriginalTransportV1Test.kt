@@ -67,9 +67,9 @@ class KagemushaLedgerOriginalTransportV1Test {
             client.getKagemushaWalletLedgerAttemptEpochV1(selection(), BigInteger.TEN, auth(), Runnable {}).join())
         val (finality, epoch) = executor.requests
         assertEquals(selection().path + "/finality", finality.uri.path.removePrefix("/torii"))
-        assertEquals(1_327_104L, finality.maximumResponseBytes)
+        assertEquals(2_113_536L, finality.maximumResponseBytes)
         assertEquals(selection().path + "/epochs/10", epoch.uri.path.removePrefix("/torii"))
-        assertEquals(262_144L, epoch.maximumResponseBytes)
+        assertEquals(1_048_576L, epoch.maximumResponseBytes)
         for (request in executor.requests) {
             assertEquals("GET", request.method); assertTrue(request.body.isEmpty())
             val timestamp = request.headers[CanonicalRequestSigner.HEADER_TIMESTAMP_MS]!!.single().toLong()
@@ -86,6 +86,22 @@ class KagemushaLedgerOriginalTransportV1Test {
             }
         }
         assertEquals(2, executor.requests.size)
+    }
+
+    @Test fun ledgerReadsAdmitTheExactOriginalButRejectOneAdditionalByte() {
+        for ((epoch, limit) in listOf(false to 2_113_536, true to 1_048_576)) {
+            for (size in listOf(limit, limit + 1)) {
+                val executor = Executor()
+                val original = ByteArray(size) { 7 }
+                executor.reply = { request -> CompletableFuture.completedFuture(TransportResponse(
+                    200, original, "", mapOf("Content-Type" to listOf("application/x-norito")), request.uri, false)) }
+                val read = if (epoch) client(executor).getKagemushaWalletLedgerAttemptEpochV1(
+                    selection(), BigInteger.TEN, auth(), Runnable {})
+                else client(executor).getKagemushaWalletLedgerAttemptFinalityV1(selection(), auth(), Runnable {})
+                if (size == limit) assertEquals(KagemushaWalletLedgerReadV1.Original(original), read.join())
+                else assertFailsWith<CompletionException> { read.join() }
+            }
+        }
     }
 
     @Test fun onlyTheTypedRejectCodeHeaderMakesAWait() {
@@ -119,7 +135,7 @@ class KagemushaLedgerOriginalTransportV1Test {
                 if (mode == 0) live = false
                 val headers = mapOf("Content-Type" to listOf(if (mode == 2) "application/json" else "application/x-norito")) +
                     if (mode == 3) mapOf("Content-Encoding" to listOf("gzip")) else emptyMap()
-                val body = if (mode == 4) ByteArray(1_327_105) else byteArrayOf(1)
+                val body = if (mode == 4) ByteArray(2_113_537) else byteArrayOf(1)
                 CompletableFuture.completedFuture(TransportResponse(200, body, "", headers,
                     if (mode == 1) URI.create("https://other.test/") else r.uri, mode == 1))
             }

@@ -3,8 +3,7 @@
 // unit tests, which do not reach every Linux entry point.
 #![cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
 use super::*;
-const NAMES: [&str; 4] = ["iroha3d_taira", "iroha", "sorafs-node", "kagami"];
-const PACKAGES: [&str; 4] = ["irohad", "iroha_cli", "sorafs_node", "iroha_kagami"];
+use crate::taira::RELEASE_BINARIES;
 const BASE: &str = "commit signer_fingerprint native_check_scope native_incremental native_linker environment_sha256 native_environment_sha256 tree target profile jobs source_unchanged toolchain_unchanged source_snapshot_sha256 source_root source_output_target compiler_tools tools command release_qualified deployed";
 fn fields(value: &Value, expected: impl IntoIterator<Item = String>) -> Result<()> {
     let actual = value
@@ -209,10 +208,24 @@ pub(in super::super) fn validate_records(
     let produced = array(result, "artifacts")?;
     let copied = array(binary, "artifacts")?;
     let transport = array(transfer, "rows")?;
+    let sources = [
+        ("source.pack", 4_u64 * 1024 * 1024 * 1024),
+        ("source-capture.json", 64 * 1024 * 1024),
+    ];
+    let proofs = [
+        ("preparation/result.json", &candidate.preparation),
+        ("preparation/request.json", &candidate.request),
+        ("preparation/checks.json", &candidate.checks),
+        ("preparation/capture.json", &candidate.capture),
+    ];
     need(
-        produced.len() == 4 && copied.len() == 4 && transport.len() == 10,
-        "four transferred binary roles required",
+        produced.len() == RELEASE_BINARIES.len()
+            && copied.len() == RELEASE_BINARIES.len()
+            && transport.len() == RELEASE_BINARIES.len() + sources.len() + proofs.len(),
+        "complete transferred release inventory required",
     )?;
+    let (binary_rows, other_rows) = transport.split_at(RELEASE_BINARIES.len());
+    let (source_rows, proof_rows) = other_rows.split_at(sources.len());
     let origin = Path::new(text(&produced[0], "path")?)
         .parent()
         .and_then(Path::parent)
@@ -220,65 +233,61 @@ pub(in super::super) fn validate_records(
         .and_then(Path::parent)
         .ok_or_else(|| eyre!("artifact origin missing"))?;
     validate_absolute_normal_path(origin, "preparation output origin")?;
-    for index in 0..4 {
-        names(&produced[index], "name package path sha256 size")?;
-        names(&copied[index], "name sha256 size")?;
+    for (index, &(role, name, package)) in RELEASE_BINARIES.iter().enumerate() {
+        let artifact = &produced[index];
+        let receipt = &copied[index];
+        names(artifact, "name package path sha256 size")?;
+        names(receipt, "name sha256 size")?;
         need(
-            text(&produced[index], "name")? == NAMES[index]
-                && text(&produced[index], "package")? == PACKAGES[index]
-                && text(&copied[index], "name")? == NAMES[index]
-                && copied[index] == transport[index],
+            text(artifact, "name")? == name
+                && text(artifact, "package")? == package
+                && text(receipt, "name")? == name
+                && *receipt == binary_rows[index],
             "binary role order differs",
         )?;
         need(
-            Path::new(text(&produced[index], "path")?)
-                == origin.join(attempt).join("bin").join(NAMES[index]),
+            Path::new(text(artifact, "path")?) == origin.join(attempt).join("bin").join(name),
             "artifact origin differs",
         )?;
         for key in ["size", "sha256"] {
             need(
-                produced[index].get(key) == copied[index].get(key),
+                artifact.get(key) == receipt.get(key),
                 "qualified/transferred binary differs",
             )?;
         }
-        require_lower_sha256(text(&copied[index], "sha256")?, "artifact hash")?;
-        need(
-            number(&copied[index], "size")? >= 20 && number(&copied[index], "size")? <= MAX_BINARY,
-            "binary size differs",
-        )?;
+        let hash = text(receipt, "sha256")?;
+        let size = number(receipt, "size")?;
+        require_lower_sha256(hash, "artifact hash")?;
+        need((20..=MAX_BINARY).contains(&size), "binary size differs")?;
+        if role == "iroha_cli" {
+            need(
+                hash == candidate.executable.sha256
+                    && size == candidate.executable.size
+                    && candidate.executable.mode == 0o755,
+                "candidate CLI differs from qualified import",
+            )?;
+        }
     }
-    for (index, name) in [(4, "source.pack"), (5, "source-capture.json")] {
-        names(&transport[index], "name sha256 size")?;
+    for (row, (name, maximum)) in source_rows.iter().zip(sources) {
+        names(row, "name sha256 size")?;
         need(
-            text(&transport[index], "name")? == name
-                && number(&transport[index], "size")? > 0
-                && number(&transport[index], "size")?
-                    <= if index == 4 {
-                        4 * 1024 * 1024 * 1024
-                    } else {
-                        64 * 1024 * 1024
-                    },
+            text(row, "name")? == name && (1..=maximum).contains(&number(row, "size")?),
             "source transport role differs",
         )?;
-        require_lower_sha256(text(&transport[index], "sha256")?, "source transport hash")?;
+        require_lower_sha256(text(row, "sha256")?, "source transport hash")?;
     }
     need(
-        source.get("sha256") == transport[4].get("sha256")
-            && source.get("size") == transport[4].get("size"),
+        source.get("sha256") == source_rows[0].get("sha256")
+            && source.get("size") == source_rows[0].get("size"),
         "source pack receipt differs",
     )?;
-    for (index, name, pin) in [
-        (6, "preparation/result.json", &candidate.preparation),
-        (7, "preparation/request.json", &candidate.request),
-        (8, "preparation/checks.json", &candidate.checks),
-        (9, "preparation/capture.json", &candidate.capture),
-    ] {
-        names(&transport[index], "name sha256 size")?;
+    for (row, (name, pin)) in proof_rows.iter().zip(proofs) {
+        names(row, "name sha256 size")?;
         need(
-            text(&transport[index], "name")? == name
+            text(row, "name")? == name
                 && pin.path == format!("{import}/{name}")
-                && text(&transport[index], "sha256")? == pin.sha256
-                && number(&transport[index], "size")? == pin.size
+                && text(row, "sha256")? == pin.sha256
+                && number(row, "size")? == pin.size
                 && pin.size > 0
                 && pin.size <= 16 * 1024 * 1024
                 && pin.mode == 0o400,
@@ -309,12 +318,6 @@ pub(in super::super) fn validate_records(
                 .into_iter()
                 .sum::<u64>(),
         "transfer allocation omits payload bytes",
-    )?;
-    need(
-        text(&copied[1], "sha256")? == candidate.executable.sha256
-            && number(&copied[1], "size")? == candidate.executable.size
-            && candidate.executable.mode == 0o755,
-        "candidate CLI differs from qualified import",
     )?;
     Ok(())
 }

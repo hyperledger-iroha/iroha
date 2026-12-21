@@ -1,0 +1,176 @@
+//! Match signed direct reward claims to their authenticated payments and replay outcomes.
+
+use super::minor_units;
+use iroha_crypto::Hash;
+use iroha_data_model::{
+    NetworkId, ValidationFail,
+    asset::AssetId,
+    fee_evidence::{FeeEvidencePayloadV1, FeeEvidenceRecordV1},
+    isi::{error::InstructionExecutionError, staking::ClaimPublicLaneRewards},
+    nexus::{PublicLaneMonetaryScopeV1, PublicLaneRewardClaimPlanV1},
+    sumeragi_finality::VerifiedSumeragiBlock,
+    transaction::{Executable, TransactionEntrypoint, error::TransactionRejectionReason},
+};
+use iroha_model_base::topology::LaneId;
+use iroha_primitives::numeric::XOR_QUANTITY_SCALE;
+use std::collections::{BTreeMap, BTreeSet};
+
+// Pin the two executed instruction failures independently of the runtime.
+const NO_CLAIM_CREDIT: &str = "signed fee reward claim has no eligible reserved credit";
+const STALE_CLAIM_PLAN: &str =
+    "fee reward claim differs from its exact current signed monetary plan";
+
+struct Payment {
+    transaction: Hash,
+    lane: LaneId,
+    height: u64,
+    receipt: u64,
+}
+
+/// Evidence for one verified fee window. Receipt numbers are global, whereas the
+/// signed plan's next-claim counter belongs to the original beneficiary.
+#[derive(Default)]
+pub struct SignedClaims {
+    payments: BTreeMap<PublicLaneRewardClaimPlanV1, Payment>,
+    paid: BTreeSet<u64>,
+    replayed: BTreeSet<u64>,
+}
+
+impl SignedClaims {
+    /// Inspect one block after the opening checkpoint, in certificate order.
+    /// The caller must first verify the entire fee window and supply exactly
+    /// the authenticated records for this block. Only direct, single-instruction
+    /// claims qualify. Other ways of executing claims remain in the accounting.
+    ///
+    /// # Errors
+    /// Returns an error for a missing or inconsistent outcome, a bad fee receipt
+    /// or a successful direct claim without a unique matching payment.
+    pub fn observe(
+        &mut self,
+        verified: &VerifiedSumeragiBlock,
+        records: &[FeeEvidenceRecordV1],
+        network: &NetworkId,
+    ) -> Result<(), String> {
+        let Some(custody) = records.iter().find_map(|record| match &record.payload {
+            FeeEvidencePayloadV1::RewardCustody(c) => Some(c),
+            _ => None,
+        }) else {
+            return Ok(());
+        };
+        if custody.xor_scale != XOR_QUANTITY_SCALE {
+            return Err("staking claims require canonical network XOR precision".into());
+        }
+        let binding = &custody.binding;
+        let source = AssetId::new(
+            binding.xor_asset_id.clone(),
+            binding.reward_pool_account_id.clone(),
+        );
+        let mut receipts = BTreeMap::new();
+        for record in records {
+            if let FeeEvidencePayloadV1::RewardClaim(receipt) = &record.payload
+                && receipts.insert(&receipt.beneficiary_id, receipt).is_some()
+            {
+                return Err("multiple full payments for one beneficiary in one block".into());
+            }
+        }
+
+        let block = verified.block();
+        let height = verified.height();
+        for (index, entry) in block.network_entrypoints().enumerate() {
+            let TransactionEntrypoint::External(input) = entry else {
+                continue;
+            };
+            let Executable::Instructions(instructions) = input.instructions() else {
+                continue;
+            };
+            let [instruction] = instructions.as_ref() else {
+                continue;
+            };
+            let Some(claim) = instruction
+                .as_any()
+                .downcast_ref::<ClaimPublicLaneRewards>()
+            else {
+                continue;
+            };
+            let (_, output) = block
+                .network_output_at(u32::try_from(index).map_err(|_| "claim index overflow")?)
+                .ok_or("missing certified reward claim outcome")?;
+            let plan = &claim.claim_plan;
+            let payment = &plan.fee_claim;
+            let valid = input.network_id() == Some(network)
+                && input.authority() == &claim.account
+                && claim.lane_id == binding.validator_lane_id
+                && plan.network_scope == PublicLaneMonetaryScopeV1::Network(*network)
+                && plan.valid_until_height >= height
+                && plan.has_canonical_shape(&claim.account)
+                && payment.source_asset == source
+                && input.verify_signature().is_ok();
+            if !valid {
+                if output.result.is_ok() {
+                    return Err("paid claim lacks a valid direct signed staking plan".into());
+                }
+                continue;
+            }
+            if let Some(fee) = output.result.nexus_fee_receipt() {
+                fee.validate_for_network_input(entry, height)?;
+            }
+            let transaction = Hash::from(input.hash());
+            match output.result.as_ref() {
+                Ok(_) => {
+                    let receipt = receipts
+                        .remove(&payment.beneficiary_id)
+                        .ok_or("missing receipt for a successful signed reward claim")?;
+                    if receipt.account_id != claim.account
+                        || receipt.beneficiary_revision != payment.beneficiary_revision
+                        || receipt.lifecycle_seal != payment.lifecycle_seal
+                        || receipt.claimed_at_height != height
+                        || minor_units(&payment.amount, XOR_QUANTITY_SCALE)
+                            .map_err(|e| e.to_string())?
+                            != receipt.xor_minor
+                    {
+                        return Err("signed staking payment differs from its funded receipt".into());
+                    }
+                    let paid = Payment {
+                        transaction,
+                        lane: claim.lane_id,
+                        height,
+                        receipt: receipt.sequence,
+                    };
+                    if !self.paid.insert(receipt.sequence)
+                        || self.payments.insert(plan.clone(), paid).is_some()
+                    {
+                        return Err("duplicate successful staking claim or receipt".into());
+                    }
+                }
+                Err(TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
+                    InstructionExecutionError::InvariantViolation(reason),
+                ))) if matches!(reason.as_ref(), NO_CLAIM_CREDIT | STALE_CLAIM_PLAN) => {
+                    // Lookup uses the entire plan, including expiry, recipient,
+                    // beneficiary revision and per-beneficiary sequence.
+                    if let Some(paid) = self.payments.get(plan)
+                        && paid.height < height
+                        && paid.lane == claim.lane_id
+                        && paid.transaction != transaction
+                    {
+                        self.replayed.insert(paid.receipt);
+                    }
+                }
+                Err(_) => (),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this receipt has a matching successful direct signed payment.
+    #[must_use]
+    pub fn paid(&self, sequence: u64) -> bool {
+        self.paid.contains(&sequence)
+    }
+
+    /// Whether this payment's still-valid plan was rejected in a later block
+    /// when submitted in a different signed transaction.
+    #[must_use]
+    pub fn replayed(&self, sequence: u64) -> bool {
+        self.replayed.contains(&sequence)
+    }
+}

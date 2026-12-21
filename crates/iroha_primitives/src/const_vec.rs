@@ -68,35 +68,13 @@ where
     T: JsonSerialize,
 {
     fn write_json(&self, out: &mut String) {
-        out.push('[');
-        let mut iter = self.0.iter();
-        if let Some(first) = iter.next() {
-            JsonSerialize::json_serialize(first, out);
-            for item in iter {
-                out.push(',');
-                JsonSerialize::json_serialize(item, out);
-            }
-        }
-        out.push(']');
+        self.0.as_ref().json_serialize(out);
     }
     fn write_json_to(
         &self,
         out: &mut dyn json::JsonWriteSink,
     ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), json::BoundedJsonError> {
-            out.push('[')?;
-            for (index, item) in self.0.iter().enumerate() {
-                if index != 0 {
-                    out.push(',')?;
-                }
-                JsonSerialize::json_serialize_to(item, out)?;
-            }
-            out.push(']')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
+        self.0.as_ref().json_serialize_to(out)
     }
 }
 #[cfg(feature = "json")]
@@ -502,6 +480,26 @@ mod tests {
             norito::json::from_json(&json).expect("deserialize const vec json");
         assert_eq!(json, "[3,5,8]");
         assert_eq!(decoded.into_vec(), vec![3, 5, 8]);
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn nested_vectors_share_checked_json_array_framing() {
+        use crate::{small::SmallVec, unique_vec::UniqueVec};
+        type Rows = ConstVec<UniqueVec<SmallVec<[u8; 2]>>>;
+        let expected = "[[[0,127,255],[]],[[1,2]]]";
+        let rows: Rows = norito::json::from_str(expected).unwrap();
+        assert!(rows[0][0].0.spilled());
+        assert!(!rows[1][0].0.spilled());
+        assert_eq!(norito::json::to_json(&rows).unwrap(), expected);
+        assert_eq!(
+            norito::json::to_json_bounded(&rows, expected.len()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            norito::json::to_json_bounded(&rows, expected.len() - 1),
+            Err(norito::json::BoundedJsonError::BodyTooLarge)
+        );
     }
     #[test]
     fn matches_vec_encoding_canonical_flags() {

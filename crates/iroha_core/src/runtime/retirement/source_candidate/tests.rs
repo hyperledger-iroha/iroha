@@ -1,6 +1,7 @@
 //! Original root cuts and fail-closed source joins; census fixtures confer no authority.
 
 use super::*;
+use crate::runtime::retirement::tests::change_retained_source;
 use crate::{
     state::{State, World},
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
@@ -216,7 +217,11 @@ fn source_join_requires_original_execution_and_rechecks_source_before_evidence()
     ));
     // The retained native file owner detects changed custody before the digest
     // comparison. Preserve that original I/O refusal instead of reclassifying it.
-    std::fs::write(directory.path().join("handler.rs"), b"substituted").unwrap();
+    change_retained_source(
+        &sources,
+        directory.path().join("handler.rs"),
+        b"substituted",
+    );
     assert!(matches!(
         sources.recheck_preimages(),
         Err(source_ownership::Error::Io { path, source })

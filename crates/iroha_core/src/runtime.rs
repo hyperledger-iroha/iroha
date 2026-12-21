@@ -36,6 +36,7 @@ pub(crate) mod retirement;
 pub mod soracloud_service_permission;
 pub(crate) mod sorafs_authority;
 mod sorafs_reliability;
+pub mod stock_replay;
 pub use sorafs_reliability::sorafs_reliability_enabled;
 /// The owner-authorized, all-four-certified one-time Taira SoraFS transition.
 pub mod sorafs_repair;
@@ -119,6 +120,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::MULTISIG_REGISTRATION.module
         || through == catalog::additions::SCCP_RISK.module
         || through == catalog::additions::PRIVATE_SWAP.module
+        || through == catalog::additions::KAGEMUSHA_REDEMPTION.module
         || through == catalog::additions::PRIVATE_SETTLEMENT_PADDING.module
         || through == catalog::additions::SORAFS_RELIABILITY.module
     {

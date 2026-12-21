@@ -774,8 +774,22 @@ impl crate::state::StateBlock<'_> {
                 .project_keyed_state_transition()
                 .map_err(|error| error.to_string());
         }
+        self.lthash_transition().map(|(transition, _)| transition)
+    }
+
+    /// Keep the post-execution lanes until the original journal has bound its
+    /// own root and count. Callers without a journal discard them immediately.
+    fn lthash_transition(
+        &self,
+    ) -> Result<
+        (
+            crate::sumeragi::commitment::WorldStateTransition,
+            WorldStateAccumulator,
+        ),
+        String,
+    > {
         let (parent, post) = self.world.state_transition(self._curr_block.is_genesis())?;
-        Ok(crate::sumeragi::commitment::WorldStateTransition {
+        let transition = crate::sumeragi::commitment::WorldStateTransition {
             parent_world_state_root: parent
                 .root(self.world.runtime_selection.get_before_block())?
                 .into(),
@@ -785,7 +799,8 @@ impl crate::state::StateBlock<'_> {
                 self.state_ref.pipeline_parallelism().pool().as_deref(),
             )
             .map_err(|error| error.to_string())?,
-        })
+        };
+        Ok((transition, post))
     }
 }
 

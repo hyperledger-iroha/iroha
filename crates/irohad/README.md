@@ -130,8 +130,8 @@ production readiness remains unavailable until the committed key and exact
 runtime custody are present.
 
 `iroha3d beacon-prepare-custody` (also available in `iroha3d_taira`) consumes
-canonical `staking committee export-custody-evidence` output plus independent
-`--network-id`, `--trusted-context-id`, `--anchor-height`, `--target-epoch` and
+canonical [`iroha app staking committee export-custody-evidence` output](BEACON_BOOTSTRAP.md#export-rotation-evidence)
+plus independent `--network-id`, `--chain-id`, `--target-epoch` and
 `--transition-id` pins. It requires the incumbent quorum's exact
 `FinalizeGlobalBeaconKey` certificate and the selecting/current finality chain.
 Its output proves pending custody preparation only; it does not prove certificate
@@ -141,8 +141,11 @@ The pending share arrives as three canonical 32-byte scalar components on
 owner-only disposable inherited FD 198, which is consumed and scrubbed. Existing
 members also supply `--current-catalog` and the complete retained credential on
 FD 200, which is read without modifying its file. The import verifies the exact
-current session and local seat, preserves all retained sessions and appends the
-exact frozen target session. `--handle`, `--revision`, `--chain-id` and `--output`
+current session, authority generation and local seat. It carries the current
+share into the new credential alongside the exact frozen target. A previous
+attempt can be left in the old generation only after the certified selecting
+boundary resolves it. The command rejects foreign seats, inconsistent current
+bindings and any other session finalized after that boundary. `--handle`, `--revision`, `--chain-id` and `--output`
 produce a strictly advanced catalog, private credential and public receipt in a
 new fsynced generation directory through a no-replace atomic rename. The output's
 parent must already exist under non-writable, non-symlink ancestors. The command
@@ -153,9 +156,10 @@ broker generation; the output catalog preserves their public qualifications.
 Restart imports both sessions under the matched catalog revision and inventory
 digest. The authenticated consensus boundary controls session selection and
 retirement. Retention across scheduling epochs keeps the current authority's
-credential. Append-only preparation does not implement secret pruning; the
-existing 64-session bound fails closed rather than removing credentials without
-retirement evidence. Secret owners and final frame buffers are zeroized on drop;
+credential. Each new generation contains at most the current and target
+sessions. The public receipt records the preceding credential hash and the
+retained incumbent session when present. Earlier immutable directories stay
+intact. Keep them under the same custody controls as the running credential. Secret owners and final frame buffers are zeroized on drop;
 this software custody does not establish allocator-wide erasure of temporary
 codec allocations, process-memory compromise resistance or physical disk erasure.
 

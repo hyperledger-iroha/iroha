@@ -56,36 +56,40 @@ theorem PrepareQC.honestVote (qc : PrepareQC H v x) :
   exact ⟨p, honest, signed p hp⟩
 
 /-- §7.5 Lemma 1 for Prepare. Different signer subsets still agree. -/
-theorem prepareAgreement (rules : HonestRules H)
+theorem prepareAgreementFromSigning
+    (signing : ∀ p, C.Honest p → Signer.Follows (H.events p))
     (first : PrepareQC H v x) (second : PrepareQC H v y) : x = y := by
   obtain ⟨Q, left⟩ := first
   obtain ⟨R, right⟩ := second
   obtain ⟨p, hp, hr, honest⟩ := Q.honestIntersection R
   obtain ⟨i, hi⟩ := left p hp
   obtain ⟨j, hj⟩ := right p hr
-  exact Signer.prepareUnique (rules.signing p honest) hi hj
+  exact Signer.prepareUnique (signing p honest) hi hj
 
 /-- A CommitQC has an honest committer whose lock came from a checked PrepareQC. -/
-theorem CommitQC.honestPrepare (rules : HonestRules H) (qc : CommitQC H v x) :
+theorem CommitQC.prepareFromSigning
+    (signing : ∀ p, C.Honest p → Signer.Follows (H.events p))
+    (learned : ∀ p, C.Honest p → ∀ t v x, H.events p t = .learn v x → PrepareQC H v x) (qc : CommitQC H v x) :
     PrepareQC H v x := by
   obtain ⟨Q, signed⟩ := qc
   obtain ⟨p, hp, honest⟩ := Q.honestSigner
   obtain ⟨t, he⟩ := signed p hp
-  have allowed := rules.signing p honest t
+  have allowed := signing p honest t
   rw [he] at allowed
-  obtain ⟨i, _, learned⟩ := Signer.lockLearned allowed.2
-  exact rules.learned p honest i v x learned
+  obtain ⟨i, _, acquired⟩ := Signer.lockLearned allowed.2
+  exact learned p honest i v x acquired
 
 /-- §7.5 Lemma 3. Every TC at or after a commit carries a genuine PrepareQC
 between the commit view and the TC view, regardless of when either QC arrives. -/
-theorem TimeoutCert.seesCommit (rules : HonestRules H) (tc : TimeoutCert H w)
+theorem TimeoutCert.carriedFromSigning
+    (signing : ∀ p, C.Honest p → Signer.Follows (H.events p)) (tc : TimeoutCert H w)
     (commit : CommitQC H v x) (afterCommit : v ≤ w) :
     ∃ u y, tc.high = some (u, y) ∧ v ≤ u ∧ u ≤ w ∧ PrepareQC H u y := by
   obtain ⟨Q, signed⟩ := commit
   obtain ⟨p, hp, ht, honest⟩ := Q.honestIntersection tc.signers
   obtain ⟨i, hi⟩ := signed p hp
   obtain ⟨j, hj⟩ := tc.signed p ht
-  have carry := Signer.commitTimeoutCarry (rules.signing p honest) hi hj afterCommit
+  have carry := Signer.commitTimeoutCarry (signing p honest) hi hj afterCommit
   have lower := Nat.le_trans carry (tc.upper p ht)
   obtain ⟨m, hm, attains⟩ := tc.attained
   have upper := Nat.le_trans (Nat.le_of_eq attains) (tc.bounded m hm)
@@ -95,6 +99,19 @@ theorem TimeoutCert.seesCommit (rules : HonestRules H) (tc : TimeoutCert H w)
     obtain ⟨u, y⟩ := pair
     simp [hq, Signer.rank] at lower upper
     exact ⟨u, y, rfl, lower, upper, tc.checked u y hq⟩
+
+theorem prepareAgreement (rules : HonestRules H)
+    (first : PrepareQC H v x) (second : PrepareQC H v y) : x = y :=
+  prepareAgreementFromSigning rules.signing first second
+
+theorem CommitQC.honestPrepare (rules : HonestRules H) (qc : CommitQC H v x) :
+    PrepareQC H v x :=
+  CommitQC.prepareFromSigning rules.signing rules.learned qc
+
+theorem TimeoutCert.seesCommit (rules : HonestRules H) (tc : TimeoutCert H w)
+    (commit : CommitQC H v x) (afterCommit : v ≤ w) :
+    ∃ u y, tc.high = some (u, y) ∧ v ≤ u ∧ u ≤ w ∧ PrepareQC H u y :=
+  TimeoutCert.carriedFromSigning rules.signing tc commit afterCommit
 
 /-- §7.5. Every PrepareQC at or above a CommitQC's view certifies its entire value. -/
 theorem preparedAfterCommit (rules : HonestRules H) (commit : CommitQC H v x)

@@ -29,6 +29,11 @@ use iroha_sumeragi::types::{Committee, PublicKey};
 /// The schedule lag: the state after `h` schedules height `h + LAG` (§10.1).
 pub const LAG: u64 = 2;
 
+pub use super::epoch_election::{
+    UpgradeElectionRehearsal, UpgradeRotation, UpgradeSeatSupport, assess_upgrade_rotation,
+    rehearse_upgrade_election,
+};
+
 pub use iroha_data_model::sumeragi_finality::{
     CHAIN_TRANSPORT_FRAME_LIMIT, ChainParamsRecord, GenesisCommitteeError, ScheduleError,
     consensus_key, genesis_registrations, global_committee,
@@ -40,7 +45,8 @@ mod execution;
 #[cfg(test)]
 pub(crate) use execution::authenticate_successor_context;
 pub(crate) use execution::{
-    compare_portable_successor_context, compare_successor_context, require_successor_cut,
+    boundary_capture_attempt_error, compare_portable_successor_context, compare_successor_context,
+    require_successor_cut,
 };
 mod retained;
 #[cfg(any(test, feature = "iroha-core-tests"))]

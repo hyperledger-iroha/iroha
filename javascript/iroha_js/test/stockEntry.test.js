@@ -35,6 +35,25 @@ test("paid Stock entry selects one exact native operation and fee cap", () => {
       invitation: null, resources: [],
     },
     StartGameSessionV1: { session_id: sessionId },
+    CommitStockCheckpointV1: {
+      session_id: sessionId,
+      checkpoint: {
+        checkpoint: {
+          session_id: sessionId, epoch: "0", tick: 6,
+          transcript_root: sessionId, state_root: sessionId, terminal: true,
+        },
+        signatures: [{ slot: 0, signature: "01".repeat(3309) }],
+        replay: Array(12).fill(0),
+      },
+      frontier: null,
+    },
+    ExpireGameSessionV1: { session_id: sessionId },
+    AdvanceGameDeadlineV1: { session_id: sessionId },
+    ChallengeGameSessionV1: { session_id: sessionId, epoch: "0", slot: 0, signature: "01".repeat(3309) },
+    CommitGameInputsV1: { input: {session_id: sessionId, epoch: "0", start_tick: 0, slot: 0,
+      commitment: sessionId, signature: "01".repeat(3309)} },
+    RevealGameInputsV1: { reveal: {session_id: sessionId, epoch: "0", start_tick: 0, slot: 0,
+      payload: Array(12).fill(0), salt: sessionId} },
   };
   for (const [operation, body] of Object.entries(bodies)) {
     const instruction = buildGameInstructionV1(operation, body);
@@ -52,6 +71,9 @@ test("paid Stock entry selects one exact native operation and fee cap", () => {
     assert.throws(() => inspectStockEntryPayloadV1(tx, asset, "1", operation));
     assert.throws(() => inspectStockEntryPayloadV1(tx, asset, maxFee, "SettleGameSessionV1"));
     assert.throws(() => inspectStockEntryPayloadV1(tx, asset, maxFee, "CommitGameCheckpointV1"));
+    if (operation !== "CommitStockCheckpointV1") {
+      assert.throws(() => inspectStockEntryPayloadV1(tx, asset, maxFee, "CommitStockCheckpointV1"));
+    }
     assert.throws(() => inspectStockEntryPayloadV1(signable([instruction, instruction]), asset, maxFee, operation));
   }
 });
@@ -67,9 +89,16 @@ test("Stock lobby projection checks manifest binding and ordered checkpoint resu
   const result = { terminal_tick: 8100, winner_slots: [0] };
   const sdk = createStockNativeBridgeV1(createNativeRuntime({
     inspectStockLobbyV1: () => JSON.stringify(lobby),
+    inspectStockRecoveryV1: () => JSON.stringify({lobby, epoch: "0", next_tick: 0, missing_slots: []}),
     verifyStockCheckpointV1: () => JSON.stringify(result),
   }));
   assert.equal(sdk.inspectNativeStockLobbyV1(f.record, networkPrefix).manifestHash, manifestHash);
+  const recover = (op, height = "200") => sdk.inspectNativeStockRecoveryV1(f.record, op,
+    encodeGameValueV1("ExpireGameSessionV1", {session_id: sessionId}), height, networkPrefix);
+  assert.equal(recover("ExpireGameSessionV1").phase, "lobby");
+  assert.throws(() => recover("AdvanceGameDeadlineV1"));
+  assert.throws(() => recover("ExpireGameSessionV1", "0"));
+  assert.throws(() => recover("JoinGameSessionV1"));
   lobby.manifest_hash = sessionId;
   assert.throws(() => sdk.inspectNativeStockLobbyV1(f.record, networkPrefix));
   assert.deepEqual(sdk.verifyNativeStockCheckpointV1(f.record, Buffer.of(1), networkPrefix),

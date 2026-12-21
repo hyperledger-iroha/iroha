@@ -178,8 +178,7 @@ pub(super) fn equal<'a, K: WorkKey>(
 ) -> Result<bool, Error<'a>> {
     left.prepay(work)?;
     right.prepay(work)?;
-    // AccountId equality compares compact bytes directly. Unlike Ord it cannot
-    // format a ParseError for an in-memory malformed compact key.
+    // Account equality compares fixed commitments without inspecting controllers.
     Ok(left == right)
 }
 

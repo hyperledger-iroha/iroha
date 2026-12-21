@@ -3309,7 +3309,7 @@ pub struct NexusStorage {
     pub retained_carrier_shell_bytes: usize,
     /// Process-local prune-key and pending-penalty backing pool, distinct from carrier shells.
     pub consensus_evidence_preparation_bytes: usize,
-    /// Process-local flat stake-index share-key backing pool.
+    /// Process-local pool for stake-index keys, groups, charges and quantity magnitudes.
     pub consensus_stake_index_bytes: usize,
     /// Budget weights for dividing the disk cap across subsystems.
     pub disk_budget_weights: NexusStorageWeights,

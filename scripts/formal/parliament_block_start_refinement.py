@@ -121,7 +121,8 @@ CONTEXT = {
     "owned": "d2b896824f0ca996909471c458c5eea0f8fc912b107e917617755f11f4b4140d",
     "carrier": "55fdaeff19109e313d2a31920bac29856b54edd29530ebed2664a81d3e6fb07d",
     "start": "a787ba1476ce47dcdefc57f62bea27a888e50357c2baaefb3dc76e53b7ccf54e",
-    "construct": "48f3bde18bee6ce0681cd898db9e03359b14c8f9746616a958159235e000c862",
+    # SlashObservations starts empty. Its reserved rows transfer at apply_prepared.
+    "construct": "2de9a1ef9db3fb051f09e9d749f4f678ee32ad0a9fc5138781e3226e9ba9a735",
     # The migration child takes the original height's lane map. The transaction
     # wraps that map in Tree, so materialize() returns it without recomputing it.
     "phase": "513bcaf7a009a50931948dbec441b093b5a7cf84e9e03f74f0ede84daf7022f4",

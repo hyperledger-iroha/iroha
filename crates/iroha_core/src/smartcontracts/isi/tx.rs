@@ -825,6 +825,9 @@ pub struct FinalizedExecutionCarrierReadAttempt<'state> {
     height: NonZeroUsize,
     expected_hash: HashOf<BlockHeader>,
     max_work: u64,
+    // A writer may win the post-I/O capture. Keep the verified result under
+    // its original charge until the current publication confirms membership.
+    unpublished: Option<FinalizedExecutionCarrier>,
     read: crate::sumeragi::certified_chain::NativeExecutionReadAttempt<'state>,
 }
 impl<'state> FinalizedExecutionCarrierReadAttempt<'state> {
@@ -833,12 +836,23 @@ impl<'state> FinalizedExecutionCarrierReadAttempt<'state> {
         kura: &'state crate::kura::Kura,
         hashes: crate::state::BlockHashesView<'state>,
         height: NonZeroUsize,
-        max_work: u64,
-        max_bytes: u64,
     ) -> Result<Self, crate::execution_attempt::ExecutionAttemptError<QueryExecutionFail>> {
         let expected_hash = hashes.get(height.get() - 1).copied().ok_or_else(|| {
             QueryExecutionFail::Conversion("canonical carrier height is unavailable".into())
         })?;
+        // Durable replay authenticates exactly this immutable prefix. Kura
+        // caps each frame. Each target row occupies at least one wire byte.
+        // Logical totals grant no physical credit and do not affect HTTP.
+        let end = u64::try_from(height.get())
+            .map_err(|_| QueryExecutionFail::GasBudgetExceeded)?
+            .max(2);
+        let frame = crate::kura::STRICT_INIT_MAX_BLOCK_BYTES;
+        let max_work = end
+            .checked_add(frame)
+            .ok_or(QueryExecutionFail::GasBudgetExceeded)?;
+        let max_bytes = end
+            .checked_mul(frame)
+            .ok_or(QueryExecutionFail::GasBudgetExceeded)?;
         let limits = admit_finalized_execution_read(
             kura,
             &hashes,
@@ -863,6 +877,7 @@ impl<'state> FinalizedExecutionCarrierReadAttempt<'state> {
             height,
             expected_hash,
             max_work,
+            unpublished: None,
             read,
         })
     }
@@ -872,42 +887,58 @@ impl<'state> FinalizedExecutionCarrierReadAttempt<'state> {
         self.height
     }
 
+    /// Transfer a completed predecessor's verified prefix into a fresh
+    /// operation when State and the original journal binding agree. A
+    /// different State, gap, H1 or abandoned attempt must start from genesis.
+    pub fn inherit_prefix(&mut self, previous: Self) {
+        if previous.unpublished.is_none()
+            && std::ptr::eq(self.state, previous.state)
+            && self.hashes.get(previous.height.get() - 1).copied() == Some(previous.expected_hash)
+        {
+            self.read.inherit_prefix(previous.read);
+        }
+    }
+
     /// Continue this same immutable source and original pool, retaining local refusal.
+    /// Returns `None` after two authenticated source frames if more remain.
+    /// Yield to the scheduler and resume this operation without publishing anything.
     ///
     /// # Errors
     /// Preserves the original source, finite-limit, canonical/authority and local
     /// refusal classification. A removed or rebound State target is rejected.
-    /// Native completion consumes this operation; further calls reject the invalid
-    /// reentry without reporting the still-committed source as absent.
+    /// A busy State preserves the pending result and its release observation.
+    /// Returning the result consumes this operation. Reentry is rejected.
     pub fn advance(
         &mut self,
-    ) -> Result<
-        FinalizedExecutionCarrier,
-        crate::execution_attempt::ExecutionAttemptError<QueryExecutionFail>,
-    > {
-        if self.read.is_completed() {
+    ) -> Result<Option<FinalizedExecutionCarrier>, crate::state::FinalizedEventReadError> {
+        if self.read.is_completed() && self.unpublished.is_none() {
             return Err(QueryExecutionFail::Conversion(
                 "finalized carrier read attempt already completed".into(),
             )
             .into());
         }
         self.recheck_binding()?;
-        let verified = self
-            .read
-            .advance(&self.hashes)
-            .map_err(finalized_execution_read_error)?;
-        let carrier = finalized_execution_carrier_from_read(verified, self.max_work)?;
-        self.recheck_binding()?;
-        Ok(carrier)
+        if self.unpublished.is_none() {
+            self.advance_source()?;
+            self.recheck_binding()?;
+        }
+        Ok(self.unpublished.take())
     }
 
-    fn recheck_binding(
-        &self,
-    ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<QueryExecutionFail>> {
+    fn advance_source(&mut self) -> Result<(), crate::state::FinalizedEventReadError> {
+        self.unpublished = self
+            .read
+            .advance(&self.hashes)
+            .map_err(finalized_execution_read_error)?
+            .map(|verified| finalized_execution_carrier_from_read(verified, self.max_work))
+            .transpose()?;
+        Ok(())
+    }
+
+    fn recheck_binding(&self) -> Result<(), crate::state::FinalizedEventReadError> {
         if self
             .state
-            .block_hashes
-            .view()
+            .try_published_block_hashes()?
             .get(self.height.get() - 1)
             .copied()
             != Some(self.expected_hash)

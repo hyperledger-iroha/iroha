@@ -10,7 +10,10 @@ use sorafs_manifest::signer::custody::{SignerCustodyErrorV1, SignerCustodyRecord
 use std::time::Instant;
 
 const POSITIVE_RECORD_LIFETIME_MS: u64 = 45_000;
-const EXPIRING_RECORD_LIFETIME_MS: u64 = 8_000;
+// Enrollment, Current and Reserve all spend this real lifetime. The delayed
+// BeforeProvider still needs its own original time for certified publication.
+const EXPIRING_RECORD_LIFETIME_MS: u64 = 12_000;
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 const ATTEMPT_BOUND: Duration = Duration::from_secs(35);
 
 fn enroll_record_with_lifetime(fixture: &mut Fixture, lifetime_ms: u64) -> u64 {
@@ -62,9 +65,9 @@ fn renewal_record_attempt(delay_before_provider: bool) {
         POSITIVE_RECORD_LIFETIME_MS
     };
     let expiry = enroll_record_with_lifetime(&mut fixture, lifetime_ms);
-    // The existing native reservation controls use this same original ten-second timeout.
-    // It is fixed before preparing any Check; no deadline or capability is modified.
-    let source = source_with_timeout(&fixture, queue.clone(), Duration::from_secs(10));
+    // Choose the timeout once, before preparing any Check. Even a fast
+    // setup leaves time for publication after the deliberate expiry.
+    let source = source_with_timeout(&fixture, queue.clone(), CHECK_TIMEOUT);
     let review = PreparedReview::new(&source);
     assert!(now_ms() < expiry);
     assert!(expiry < fixture.policy.active_until_unix_ms);
@@ -97,7 +100,9 @@ fn renewal_record_attempt(delay_before_provider: bool) {
                     .unwrap();
                 let action = native.request.action.clone();
                 let before = matches!(&action, Action::Check(check) if matches!(check.phase, Phase::BeforeProvider(_)));
+                let transaction_deadline = signed.creation_time() + signed.time_to_live().unwrap();
                 if before && delay_before_provider {
+                    assert!(u128::from(expiry) < transaction_deadline.as_millis());
                     while now_ms() < expiry && !worker_stopped.load(Ordering::Acquire) {
                         assert!(started.elapsed() < ATTEMPT_BOUND);
                         std::thread::sleep(Duration::from_millis(2));
@@ -106,7 +111,6 @@ fn renewal_record_attempt(delay_before_provider: bool) {
                         break;
                     }
                 }
-                let transaction_deadline = signed.creation_time() + signed.time_to_live().unwrap();
                 let committed_at = now_ms();
                 assert!(fixture.commit_signed(signed, committed_at));
                 let finalized_at = now_ms();

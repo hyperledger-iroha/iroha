@@ -742,6 +742,24 @@ pub fn allocate(
     )
 }
 
+/// Exact amount attributable to a chronological prefix of validator service.
+pub(crate) fn cumulative_reward(
+    gross: u128,
+    count: u64,
+    total_service: u64,
+) -> Result<u128, String> {
+    if total_service == 0 || count > total_service {
+        return Err("reward prefix outside funded service".into());
+    }
+    BigInt::from(gross)
+        .checked_mul(&BigInt::from(count))
+        .and_then(|value| value.checked_div_rem(&BigInt::from(total_service)))
+        .map_err(|error| error.to_string())?
+        .0
+        .try_to_u128()
+        .ok_or_else(|| "reward cumulative amount overflow".to_owned())
+}
+
 /// Allocate one historical exposure page from an already funded validator reward.
 ///
 /// At cumulative service count `c`, exactly `floor(gross * c / total_service)`
@@ -766,15 +784,7 @@ pub fn allocate_page(
     if total_service == 0 || service_start >= total_service {
         return Err("reward exposure page starts outside authenticated service".into());
     }
-    let cumulative = |count: u64| -> Result<u128, String> {
-        BigInt::from(gross)
-            .checked_mul(&BigInt::from(count))
-            .and_then(|value| value.checked_div_rem(&BigInt::from(total_service)))
-            .map_err(|error| error.to_string())?
-            .0
-            .try_to_u128()
-            .ok_or_else(|| "reward cumulative amount overflow".to_owned())
-    };
+    let cumulative = |count| cumulative_reward(gross, count, total_service);
     let initial = cumulative(service_start)?;
     let mut previous = initial;
     let mut service = service_start;
@@ -960,6 +970,18 @@ mod tests {
             page_index,
             exposure,
         }
+    }
+
+    #[test]
+    fn cumulative_reward_preserves_full_width_prefixes() {
+        assert_eq!(cumulative_reward(u128::MAX, 0, 3).unwrap(), 0);
+        assert_eq!(cumulative_reward(u128::MAX, 1, 2).unwrap(), u128::MAX / 2);
+        assert_eq!(
+            cumulative_reward(u128::MAX, u64::MAX, u64::MAX).unwrap(),
+            u128::MAX
+        );
+        assert!(cumulative_reward(1, 0, 0).is_err());
+        assert!(cumulative_reward(1, 2, 1).is_err());
     }
 
     #[test]

@@ -439,9 +439,15 @@ fn expected(row: &Value) -> Value {
         }
         "boundary" => {
             let panel = panel(&tx, 9, &[], 1);
-            let eligibility = parliament_iface::pause_eligibility(&*tx.world, &panel, T0).is_ok();
+            let eligibility = parliament_iface::pause_eligibility(
+                &*tx.world,
+                &panel,
+                T0,
+                &tx.gov.citizenship_bond_amount,
+            )
+            .is_ok();
             drop(tx);
-            let draw = parliament_iface::pause_draw(&block.world, [1; 32], 1, [2; 32], 9).is_ok();
+            let draw = parliament_iface::pause_draw(&block, [1; 32], 1, [2; 32], 9).is_ok();
             json!({"draw_available":draw,"eligibility_available":eligibility,"binding_ballot_available":(parliament_iface::parliament_binding_ballot_available(&block.world).unwrap())})
         }
         other => panic!("unknown category {other}"),

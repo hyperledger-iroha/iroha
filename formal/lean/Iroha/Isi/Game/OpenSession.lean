@@ -44,7 +44,7 @@ def openCustody (ctx : Ctx A) (a : OpenArgs) : AccountId :=
 /-- Only entry checks the fee asset. Existing claims and refunds retain their original asset. -/
 def stockAssetOk (ctx : Ctx A) (m : Manifest) (asset : AssetDefId) (stake : Nat) : Bool :=
   stake == 0 || m.profile != ctx.crypto.stockProfile ||
-    (m.payout == .equalWinnersOrRefund && ctx.entryAsset == some asset)
+    (m.payout == .equalWinnersOrRefund && ctx.policy.asset == some asset)
 
 def openGuards (ctx : Ctx A) (f : State A) (l : Ledger) (who : AccountId) (a : OpenArgs) : Guards :=
   [ (rulesOk ctx a, .policy),
@@ -53,7 +53,8 @@ def openGuards (ctx : Ctx A) (f : State A) (l : Ledger) (who : AccountId) (a : O
     (l.account who, .notFound),
     (ctx.crypto.validManifest a.manifest, .policy),
     (stockAssetOk ctx a.manifest a.asset a.stake, .policy),
-    ((openScale f l a).isSome, .policy) ]
+    ((openScale f l a).isSome, .policy),
+    (a.manifest.profile != ctx.crypto.stockProfile || ctx.policy.stock == .admitting, .policy) ]
 
 /-- `assets_in_account_iter(custody)` is empty. -/
 def CustodyEmpty (l : Ledger) (c : AccountId) : Prop := ∀ k : AssetKey, k.account = c → l.bal k = none
@@ -183,21 +184,33 @@ theorem openSession_authority {ctx : Ctx A} {who : AccountId} {a : OpenArgs}
 theorem openSession_stock {ctx : Ctx A} {who : AccountId} {a : OpenArgs}
     {w w' : World (State A)} (h : (openSession ctx who a).run w = .ok ((), w'))
     (hp : a.manifest.profile = ctx.crypto.stockProfile) (hn : a.stake ≠ 0) :
-    a.manifest.payout = .equalWinnersOrRefund ∧ ctx.entryAsset = some a.asset := by
+    a.manifest.payout = .equalWinnersOrRefund ∧ ctx.policy.asset = some a.asset := by
   obtain ⟨hg, _⟩ := openSession_ok.1 h
   simp only [openGuards, passed_cons] at hg
   simpa [stockAssetOk, hp, hn] using hg.2.2.2.2.2.1
 
+/-- Stock admission must be open even for an unstaked session. -/
+theorem openSession_stock_admission {ctx : Ctx A} {who : AccountId} {a : OpenArgs}
+    {w w' : World (State A)} (h : (openSession ctx who a).run w = .ok ((), w'))
+    (hp : a.manifest.profile = ctx.crypto.stockProfile) :
+    ctx.policy.stock = .admitting := by
+  obtain ⟨hg, _⟩ := openSession_ok.1 h
+  simp only [openGuards, passed_cons] at hg
+  simpa [hp] using hg.2.2.2.2.2.2.2.1
+
 isi "iroha.instruction.v1::game::OpenGameSessionV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for OpenGameSessionV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn stock_admission_open",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_asset",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_payout_capacity",
+    "crates/iroha_data_model/src/game.rs::macro_rules! game_session_records",
+    "crates/iroha_data_model/src/game.rs::impl TryFrom<SignedStockCheckpointV1> for SignedGameCheckpointV1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn save(st",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn update_session_indexes"]
   model := openSession
   characterization := [openSession_ok]
   effects := [openSession_within]
-  authority := [openSession_authority, openSession_stock]
+  authority := [openSession_authority, openSession_stock, openSession_stock_admission]
   conservation := [openSession_value]
   invariant := [openSession_once]
 

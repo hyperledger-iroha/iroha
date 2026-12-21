@@ -71,6 +71,29 @@ COMMITS = r"VecDeque::<std::sync::Arc<exec::Commit>>::"
 WAKE_CALL = "_1 = std::sync::OnceLock::<Thread>::new() -> [return: bb1, unwind continue];"
 
 
+def test_publication_debug_span_follows_the_reviewed_derive(gate, monkeypatch, tmp_path):
+    path = gate.DRIVER_DIR + "traits.rs"
+    source = tmp_path / path
+    source.parent.mkdir(parents=True)
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    header = "#[derive(Debug, thiserror::Error)]\npub enum PublicationError {\n}\n"
+    source.write_text("// Earlier documentation\n" + header, encoding="utf-8")
+    assert gate.publication_debug_span() == f"{path}:2:10: 2:15"
+    for changed in (header + header, header.replace("Debug, ", ""), header.replace("PublicationError", "Other")):
+        source.write_text(changed, encoding="utf-8")
+        with pytest.raises(gate.Unsupported, match="expected one reviewed PublicationError derive"):
+            gate.publication_debug_span()
+
+
+def test_publication_debug_span_must_match_the_emitted_formatter(production):
+    gate, mir = production
+    span = gate.publication_debug_span()
+    changed = replace_once(mir, span + ">::fmt(_1: &driver::traits::PublicationError",
+                           span + "0>::fmt(_1: &driver::traits::PublicationError")
+    with pytest.raises(gate.Unsupported, match="Debug impl of driver::traits::PublicationError: 0 candidates"):
+        gate.generate_all(changed)
+
+
 def test_generated_programs_are_current(production):
     gate, mir = production
     program, collect = gate.generate_all(mir)

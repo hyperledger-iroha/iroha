@@ -112,13 +112,15 @@ impl ActivationWitness {
             .next()
             .is_some_and(|service| service.reference_closure == closure)
             && lifecycle.next().is_none();
+        // Pin every wire, interface and owner, including auxiliary groups that share
+        // a services profile. Hash the fixed Norito payload directly into the writer.
+        let bindings = iroha_crypto::HashOf::try_new(&self.selection.bindings).map_err(refusal)?;
         let supported_owners = lifecycle_binding_owners(&self.selection).is_some_and(|owners| {
             owners.lifecycle == implementation_id
                 && SUPPORTED_LIFECYCLE_PAIRS.contains(&(
                     services_id.0,
                     owners.lifecycle.0,
-                    owners.parliament.map(|id| id.0),
-                    owners.spartan.map(|id| id.0),
+                    *bindings.as_ref(),
                 ))
         });
         if self.selection.services_profile != services_id
@@ -429,8 +431,9 @@ mod tests {
             (
                 selection.services_profile.0,
                 owners.lifecycle.0,
-                owners.parliament.map(|id| id.0),
-                owners.spartan.map(|id| id.0),
+                *iroha_crypto::HashOf::try_new(&selection.bindings)
+                    .unwrap()
+                    .as_ref(),
             )
         };
         let post_lifecycle = activate_for_testing(
@@ -444,7 +447,7 @@ mod tests {
         let spartan_lifecycle = activate_for_testing("iroha.kagemusha.spartan.v1", &post_lifecycle);
         let spartan_combined = activate_for_testing("iroha.kagemusha.spartan.v1", &post_combined);
         assert_eq!(time_then_ironwood, ironwood_then_time);
-        let selections = [
+        let mut selections = vec![
             catalog.lifecycle.clone(),
             time_then_ironwood,
             post_lifecycle,
@@ -452,9 +455,31 @@ mod tests {
             spartan_lifecycle,
             spartan_combined,
         ];
+        for index in 0..4 {
+            let root = &selections[index];
+            let c10 = "iroha.runtime.ivm_c10.v1";
+            let kernel = "iroha.runtime.lifecycle.v1";
+            let bridge = "iroha.runtime.contract_lifecycle.v1";
+            let registration = activate_for_testing(c10, root);
+            let lifecycle = activate_for_testing(kernel, root);
+            let contract = activate_for_testing(bridge, &lifecycle);
+            let both = activate_for_testing(c10, &lifecycle);
+            let all = activate_for_testing(c10, &contract);
+            let mut crossed = witness_for_selection(all.clone());
+            crossed
+                .selection
+                .bindings
+                .iter_mut()
+                .find(|binding| binding.wire_id == iroha_data_model::runtime::C10_WIRE_IDS[0])
+                .unwrap()
+                .interface = root.bindings[0].interface;
+            assert!(lifecycle_binding_owners(&crossed.selection).is_some());
+            assert!(crossed.selected_identity().is_err());
+            selections.extend([registration, lifecycle, contract, both, all]);
+        }
         assert_eq!(
             SUPPORTED_LIFECYCLE_PAIRS,
-            selections.each_ref().map(pair).as_slice()
+            selections.iter().map(pair).collect::<Vec<_>>()
         );
         for (index, profile) in SUPPORTED_LIFECYCLE_PAIRS.iter().enumerate() {
             assert!(!SUPPORTED_LIFECYCLE_PAIRS[..index].contains(profile));
@@ -506,20 +531,92 @@ mod tests {
         (previous, scoped)
     }
 
-    // The deployed certificate is a separate release requirement. A new catalog's
-    // internally consistent witness must never substitute for these selections.
+    // Account commitment, item 26. Core and the CLI pin the synthetic catalog
+    // separately from the four-seat authority in taira_read_scope_v1.md.
     #[test]
     fn lifecycle_activation_matches_the_certified_taira_scope() {
+        use iroha_crypto::{Algorithm, KeyPair, Signature};
+        use iroha_data_model::runtime::{
+            lifecycle::{ChangeSetV1, RootScopeV1, RuntimeNoticeV1, SelectionTransitionV1},
+            taira_read_scope::{
+                KEYED_PREDECESSOR, SCOPED_PERMISSION, SCOPED_SUCCESSOR,
+                TAIRA_READ_SCOPE_VERSION_V1, TairaReadScopeCertificateV1, TairaReadScopePlanV1,
+            },
+        };
+        use iroha_model_base::chain::ChainId;
+
         pyo3::Python::initialize();
         let (keyed, scoped) = scoped_transition(&merged_selections_for_testing()[0]);
+        let (candidate_keyed, candidate_scoped) = (keyed.id().unwrap(), scoped.id().unwrap());
+        // Core and the CLI independently derive these test-only catalog selections.
+        assert_ne!(candidate_keyed, KEYED_PREDECESSOR);
+        assert_ne!(candidate_scoped, SCOPED_SUCCESSOR);
         assert_eq!(
-            scoped.id().unwrap(),
-            iroha_data_model::runtime::taira_read_scope::SCOPED_SUCCESSOR
+            hex::encode(candidate_keyed.0),
+            "1dc0a1e04d9b646901874a4ccbd8135ffccba9e83f0c1fa6e2678d3fe6701a23"
         );
         assert_eq!(
-            keyed.id().unwrap(),
-            iroha_data_model::runtime::taira_read_scope::KEYED_PREDECESSOR
+            hex::encode(candidate_scoped.0),
+            "1d92f9411b1c524583cf6295bffa2e130cea53658d713f9a9e747f4914e34ee5"
         );
+        assert_eq!(
+            hex::encode(KEYED_PREDECESSOR.0),
+            "fdda49f61f74f9fe50344a952ccfe7c965beaa446c9c727ab20b349a05ca6b29"
+        );
+        assert_eq!(
+            hex::encode(SCOPED_SUCCESSOR.0),
+            "108d5cfd34150bd0502911564429fbd942f8048db63059fe61a2e24f89e2b1b5"
+        );
+
+        // A test committee exercises the real certificate verifier on an isolated
+        // network. Neither candidate root may enter even the unsigned plan.
+        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+            Hash::new(b"scoped Taira SDK witness"),
+        ));
+        let keys: [KeyPair; 4] = std::array::from_fn(|i| {
+            KeyPair::try_from_seed(vec![i as u8 + 1; 32], Algorithm::Ed25519).unwrap()
+        });
+        let plan = TairaReadScopePlanV1 {
+            version: TAIRA_READ_SCOPE_VERSION_V1,
+            chain_id: ChainId::from("sdk-read-scope-test"),
+            network_id: network,
+            operation_id: [11; 32],
+            change_set: ChangeSetV1 {
+                network,
+                root: RootScopeV1::Universal,
+                predecessor: KEYED_PREDECESSOR,
+                successor: SCOPED_SUCCESSOR,
+                effective_height: 12,
+                publish: vec![iroha_core::runtime::state_scope_permission::descriptor()],
+                transitions: vec![SelectionTransitionV1::Activate(SCOPED_PERMISSION)],
+                qualification: [1; 32],
+            },
+            notice: RuntimeNoticeV1 {
+                blocks: 5,
+                ms: 1,
+                approval_cushion_ms: 1,
+            },
+            committee: keys.each_ref().map(|k| k.public_key().clone()),
+            expires_at_unix_ms: 100_000,
+            authorization_digest: [19; 32],
+            release_digest: [20; 32],
+            source_closure_digest: [21; 32],
+        };
+        let bytes = plan.signing_bytes().unwrap();
+        let signatures = keys.map(|key| Signature::new(key.private_key(), &bytes));
+        let certificate = TairaReadScopeCertificateV1 { plan, signatures };
+        certificate.verify().unwrap();
+        for (predecessor, successor) in [
+            (candidate_keyed, SCOPED_SUCCESSOR),
+            (KEYED_PREDECESSOR, candidate_scoped),
+            (candidate_keyed, candidate_scoped),
+        ] {
+            let mut invalid = certificate.clone();
+            invalid.plan.change_set.predecessor = predecessor;
+            invalid.plan.change_set.successor = successor;
+            assert!(invalid.plan.validate().is_err());
+            assert!(invalid.verify().is_err());
+        }
     }
 
     #[test]

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Bring up, verify, inspect, or stop one disposable four-peer Taira devnet.
 
-``up`` requires an explicit owner-only Inrou guest-canary workspace, builds the
-current Kagami, fixed-FD Taira daemon, CLI, and SoraFS node; asks Kagami
-for a fresh four-validator NPoS Nexus network using the canonical Taira chain
-id; seats the SORA Parliament in genesis (sixteen citizens under the
-recommended ``[gov]`` profile, refusing a network that cannot seat every body);
-validates all four configs; starts the peers; and proves finality with one
+``up`` requires an explicit owner-only Inrou guest-canary workspace. It builds
+Kagami, the fixed-FD Taira daemon, CLI, SoraFS node and attachment sanitizer.
+Kagami generates a fresh four-validator NPoS Nexus network with the canonical
+Taira chain ID. The CLI seats the SORA Parliament in genesis with sixteen
+citizens under the recommended ``[gov]`` profile and refuses a network that
+cannot seat every body. The harness validates all four configs, starts
+the peers and proves finality with one
 signed ``iroha tx ping`` submission followed by the typed transaction-status
 waiter.
 The generated profile enables the sole first-release Inrou backend, one
@@ -42,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import errno
 import fcntl
 import grp
@@ -72,6 +74,7 @@ from pathlib import Path
 from typing import Any, NoReturn, TypeVar
 
 try:
+    import taira_cargo_artifact as cargo_artifact
     import taira_source_observation as source_observation
     from taira_constants import (
         CHAIN_ID as DEFAULT_CHAIN_ID,
@@ -80,6 +83,7 @@ try:
         network_id_from_genesis_hash,
     )
 except ModuleNotFoundError:
+    from scripts import taira_cargo_artifact as cargo_artifact
     from scripts import taira_source_observation as source_observation
     from scripts.taira_constants import (
         CHAIN_ID as DEFAULT_CHAIN_ID,
@@ -347,12 +351,7 @@ INROU_CHECK_REPORT_KEYS_V1 = frozenset(
     }
 )
 COMPILED_TOOL_EVIDENCE_KEYS_V1 = frozenset({"path", "sha256", "bytes"})
-COMPILED_TOOLCHAIN_NAMES_V1 = (
-    "kagami",
-    "iroha3d_taira",
-    "iroha",
-    "sorafs-node",
-)
+COMPILED_TOOLCHAIN_NAMES_V1 = tuple(cargo_artifact.DEVNET_BINARIES)
 SOURCE_OBSERVATION_KEYS_V1 = frozenset(
     {
         "branch",
@@ -544,6 +543,8 @@ CLI_SURFACES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "--out-file",
             "--bound-manifest-out",
             "--nexus-context-output",
+            "--sccp-reset-history",
+            "--fresh-sccp-reset-nonce",
             "--expected-hash-out",
         ),
     ),
@@ -2260,23 +2261,9 @@ def cargo_build_command(
         profile,
         "--target",
         target_triple,
-        "-p",
-        "iroha_kagami",
-        "--bin",
-        "kagami",
-        "-p",
-        "irohad",
-        "--bin",
-        "iroha3d_taira",
-        "-p",
-        "iroha_cli",
-        "--bin",
-        "iroha",
-        "-p",
-        "sorafs_node",
-        "--bin",
-        "sorafs-node",
     ]
+    for name, package in cargo_artifact.DEVNET_BINARIES.items():
+        command.extend(["-p", package, "--bin", name])
     return command
 
 
@@ -2408,19 +2395,81 @@ def qualification_bin_dir(
     return current, (metadata.st_dev, metadata.st_ino)
 
 
+@contextlib.contextmanager
+def qualification_profile_lock(directory: Path, identity: tuple[int, int]):
+    """Serialize published file changes with Cargo, outside the build itself."""
+
+    lock = directory / ".cargo-lock"
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+                or info.st_mode & 0o022
+            ):
+                fail("unsafe Taira Cargo profile lock")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+
+            def revalidate() -> None:
+                current = directory.lstat()
+                if (
+                    (current.st_dev, current.st_ino) != identity
+                    or directory.resolve(strict=True) != directory
+                    or not os.path.samestat(info, lock.lstat())
+                    or os.fstat(fd).st_nlink != 1
+                ):
+                    fail("Taira Cargo profile or lock changed")
+
+            revalidate()
+            yield
+            revalidate()
+        finally:
+            os.close(fd)
+    except (OSError, cargo_artifact.contract.ReleaseArtifactError) as error:
+        fail(f"cannot prepare Taira Cargo outputs under {directory}: {error}")
+
+
 def clear_qualification_binary(path: Path) -> None:
     """Remove one exact generated binary so Cargo must produce it in this invocation."""
 
     if not path.exists() and not path.is_symlink():
         return
     metadata = path.lstat()
-    if (
-        not stat.S_ISREG(metadata.st_mode)
-        or stat.S_ISLNK(metadata.st_mode)
-        or metadata.st_nlink != 1
-    ):
+    if not stat.S_ISREG(metadata.st_mode):
         fail(f"refusing non-regular qualification binary output: {path}")
+    if metadata.st_nlink != 1:
+        # A previous Cargo invocation may have stopped before capture.
+        cargo_artifact.capture_devnet_pair(path)
+        if _stable_file_identity(path.lstat()) != _stable_file_identity(metadata):
+            fail(f"qualification binary changed before removal: {path}")
     path.unlink()
+
+
+def prepare_qualification_binary(path: Path) -> Path:
+    """Detach only a verified Cargo pair so execution stays single-link."""
+
+    path = require_executable(path)
+    before = path.lstat()
+    if before.st_nlink == 1:
+        return path
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            digest = cargo_artifact.capture_devnet_pair(path, output=output)
+            os.fchmod(output.fileno(), 0o700)
+            if (
+                executable_evidence(temporary) != {"sha256": digest, "bytes": before.st_size}
+                or not os.path.samestat(os.fstat(output.fileno()), temporary.lstat())
+                or _stable_file_identity(path.lstat()) != _stable_file_identity(before)
+            ):
+                fail(f"qualification binary changed during capture: {path}")
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return path
 
 
 def current_source_observation(run: Runner) -> dict[str, str]:
@@ -2435,7 +2484,7 @@ def current_source_observation(run: Runner) -> dict[str, str]:
 def binary_paths(
     args: argparse.Namespace,
     run: Runner,
-) -> tuple[Path, Path, Path, Path, str]:
+) -> tuple[dict[str, Path], str]:
     """Build the mandatory current-workspace qualification binaries."""
 
     target_dir, target_identity = qualification_target_dir(args.target_dir)
@@ -2445,9 +2494,9 @@ def binary_paths(
         target_triple,
         target_identity,
     )
-    names = ["kagami", "iroha3d_taira", "iroha", "sorafs-node"]
-    for name in names:
-        clear_qualification_binary(bin_dir / name)
+    with qualification_profile_lock(bin_dir, bin_dir_identity):
+        for name in COMPILED_TOOLCHAIN_NAMES_V1:
+            clear_qualification_binary(bin_dir / name)
     print(f"Building current Taira binaries ({TAIRA_BUILD_PROFILE})...", flush=True)
     run(
         cargo_build_command(
@@ -2465,12 +2514,12 @@ def binary_paths(
         != bin_dir_identity
     ):
         fail("Taira qualification output directory changed during the Cargo build")
-    kagami, irohad, iroha = (
-        require_executable(bin_dir / name)
-        for name in ("kagami", "iroha3d_taira", "iroha")
-    )
-    sorafs_node = require_executable(bin_dir / "sorafs-node")
-    return kagami, irohad, iroha, sorafs_node, target_triple
+    with qualification_profile_lock(bin_dir, bin_dir_identity):
+        binaries = {
+            name: prepare_qualification_binary(bin_dir / name)
+            for name in COMPILED_TOOLCHAIN_NAMES_V1
+        }
+    return binaries, target_triple
 
 
 def executable_evidence(path: Path) -> dict[str, int | str]:
@@ -2538,26 +2587,15 @@ def executable_evidence(path: Path) -> dict[str, int | str]:
 
 
 def compiled_toolchain_evidence(
-    kagami: Path,
-    irohad: Path,
-    iroha: Path,
-    sorafs_node: Path,
+    binaries: dict[str, Path],
 ) -> dict[str, dict[str, int | str]]:
     """Bind every current-workspace binary used by one qualification run."""
 
-    binaries = {
-        "kagami": kagami,
-        "iroha3d_taira": irohad,
-        "iroha": iroha,
-        "sorafs-node": sorafs_node,
-    }
-    items = tuple(binaries.items())
-
-    def inspect(item: tuple[str, Path]) -> tuple[str, dict[str, int | str]]:
-        name, path = item
+    def inspect(name: str) -> tuple[str, dict[str, int | str]]:
+        path = binaries[name]
         return name, {"path": str(require_executable(path)), **executable_evidence(path)}
 
-    return dict(parallel_map(items, inspect))
+    return dict(parallel_map(COMPILED_TOOLCHAIN_NAMES_V1, inspect))
 
 
 def help_has_option(help_text: str, option: str) -> bool:
@@ -2567,22 +2605,13 @@ def help_has_option(help_text: str, option: str) -> bool:
 
 
 def preflight_cli_surfaces(
-    kagami: Path,
-    irohad: Path,
-    iroha: Path,
-    sorafs_node: Path,
+    binaries: dict[str, Path],
     run: Runner,
     *,
     full_doctor: bool,
 ) -> None:
     """Prove every compiled command used by ``up`` before replacing a cohort."""
 
-    binaries: dict[str, Path] = {
-        "kagami": kagami,
-        "iroha3d_taira": irohad,
-        "iroha": iroha,
-        "sorafs-node": sorafs_node,
-    }
     surfaces = [*CLI_SURFACES, *INROU_CANARY_CLI_SURFACES]
     if full_doctor:
         surfaces.append(
@@ -6193,7 +6222,7 @@ def require_compiled_toolchain_evidence(
     value: object,
     target_triple: str,
 ) -> dict[str, dict[str, int | str]]:
-    """Require all and only the four compiled tools used by qualification."""
+    """Require the exact compiled tools used by qualification."""
 
     if not isinstance(value, dict) or set(value) != set(COMPILED_TOOLCHAIN_NAMES_V1):
         fail("Inrou guest qualification has malformed compiled toolchain evidence")
@@ -8507,21 +8536,18 @@ def up(
             f"{requested_target_dir} and {target}"
         )
     source_observation = current_source_observation(run)
-    kagami, irohad, iroha, sorafs_node, target_triple = binary_paths(args, run)
+    binaries, target_triple = binary_paths(args, run)
     if current_source_observation(run) != source_observation:
         fail(
             "observed non-ignored worktree changed while building the Taira "
             "qualification toolchain"
         )
-    toolchain_evidence = compiled_toolchain_evidence(kagami, irohad, iroha, sorafs_node)
-    preflight_cli_surfaces(
-        kagami,
-        irohad,
-        iroha,
-        sorafs_node,
-        run,
-        full_doctor=args.full_doctor,
-    )
+    toolchain_evidence = compiled_toolchain_evidence(binaries)
+    preflight_cli_surfaces(binaries, run, full_doctor=args.full_doctor)
+    kagami = binaries["kagami"]
+    irohad = binaries["iroha3d_taira"]
+    iroha = binaries["iroha"]
+    sorafs_node = binaries["sorafs-node"]
     _require_unchanged_inrou_canary_workspace(
         inrou_canary_workspace,
         phase="before the disposable cohort was replaced",
@@ -8709,7 +8735,7 @@ def up(
             run_full_doctor(target, iroha, roots[0], run)
         if current_source_observation(run) != source_observation:
             fail("observed non-ignored worktree changed during Taira qualification")
-        if compiled_toolchain_evidence(kagami, irohad, iroha, sorafs_node) != toolchain_evidence:
+        if compiled_toolchain_evidence(binaries) != toolchain_evidence:
             fail("compiled Taira toolchain changed during qualification")
         guest_qualification = write_inrou_guest_qualification(
             target,

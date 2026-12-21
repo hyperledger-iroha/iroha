@@ -20,10 +20,12 @@ async fn game_session_proof_get(
             .to_str()
             .unwrap();
         assert_eq!(content_type.split(';').next(), Some(accept));
-        assert_eq!(
-            response.headers()[axum::http::header::CACHE_CONTROL],
-            "private, no-store"
-        );
+        if path.ends_with("/proof") {
+            assert_eq!(
+                response.headers()[axum::http::header::CACHE_CONTROL],
+                "private, no-store"
+            );
+        }
     }
     let bytes = axum::body::to_bytes(response.into_body(), 32 * 1024 * 1024)
         .await
@@ -32,16 +34,24 @@ async fn game_session_proof_get(
     bytes
 }
 
-fn game_session_proof_fixture(keyed: bool) -> (PoolProofFixture, Hash) {
+fn game_session_proof_fixture(keyed: bool, replay: bool) -> (PoolProofFixture, Hash) {
     use iroha_data_model::{
         execution_proofs::{RACE_MAX_TICKS_V1, RaceTrackV1},
         game::{GameAccessV1, GameManifestV1, GamePayoutPolicyV1},
         isi::game::OpenGameSessionV1,
     };
-    let mut fixture = configured_pool_proof_fixture(keyed, |cfg| {
-        cfg.torii.query_fanout_max_working_set_bytes = 768_000_000u64.into();
-        cfg.torii.query_fanout_max_retained_bytes = 2_048_000_000u64.into();
-    });
+    let mut fixture = configured_pool_proof_world(
+        keyed,
+        |cfg| {
+            cfg.torii.query_fanout_max_working_set_bytes = 768_000_000u64.into();
+            cfg.torii.query_fanout_max_retained_bytes = 2_048_000_000u64.into();
+        },
+        |world| {
+            if replay {
+                iroha_core::runtime::stock_replay::install_for_test(world);
+            }
+        },
+    );
     let id = Hash::new(b"public-by-id-session");
     let open = OpenGameSessionV1::new(
         id,
@@ -133,12 +143,59 @@ fn authenticated_game_session_tip(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn game_session_proof_authenticates_one_public_row_and_refuses_other_selectors() {
+    check_game_session_projection(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn game_session_proof_uses_selected_table_even_for_an_ordinary_game() {
+    check_game_session_projection(true).await;
+}
+
+async fn check_game_session_projection(replay: bool) {
     use iroha_core::state::WorldReadOnly as _;
     use iroha_data_model::sumeragi_finality::{
         KeyedStateRowsV1, SelectedStateSchemaV1, keyed_state::StateKeyV1,
     };
     use mv::storage::StorageReadOnly as _;
-    let (f, id) = game_session_proof_fixture(true);
+    let (f, id) = game_session_proof_fixture(true, replay);
+    let capabilities = game_session_proof_get(
+        &f.fixture,
+        "/v1/games/capabilities",
+        "application/json",
+        StatusCode::OK,
+    )
+    .await;
+    let capabilities: norito::json::Value = norito::json::from_slice(&capabilities).unwrap();
+    let stock_id =
+        norito::json::to_value(&iroha_data_model::game::stock_replay_profile_id_v1()).unwrap();
+    assert_eq!(
+        capabilities["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|profile| profile["profile_id"] == stock_id),
+        replay,
+    );
+    let list = game_session_proof_get(
+        &f.fixture,
+        "/v1/games/sessions",
+        "application/json",
+        StatusCode::OK,
+    )
+    .await;
+    let list: norito::json::Value = norito::json::from_slice(&list).unwrap();
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        list["items"][0]["session_id"],
+        norito::json::to_value(&id).unwrap()
+    );
+    let direct = game_session_proof_get(
+        &f.fixture,
+        &format!("/v1/games/sessions/{id}"),
+        "application/json",
+        StatusCode::OK,
+    )
+    .await;
     let path = format!("/v1/games/sessions/{id}/proof");
     let norito =
         game_session_proof_get(&f.fixture, &path, "application/x-norito", StatusCode::OK).await;
@@ -154,16 +211,34 @@ async fn game_session_proof_authenticates_one_public_row_and_refuses_other_selec
             &iroha_core::runtime::release_catalog().unwrap().definitions,
         )
         .unwrap();
-        let keys = [StateKeyV1 {
-            table: "world.game_sessions".to_owned(),
+        let mut keys = [StateKeyV1 {
+            table: if replay {
+                "world.replay_game_sessions"
+            } else {
+                "world.game_sessions"
+            }
+            .to_owned(),
             key: norito::codec::encode_adaptive(&id),
         }];
         proof.verify(&tip, &schema, &keys).unwrap();
-        let expected = view.world().game_sessions().get(&id).unwrap();
-        assert_eq!(
-            proof.rows[0].value.as_ref().unwrap(),
-            &norito::codec::encode_adaptive(expected)
-        );
+        let original = proof.rows[0].value.as_deref().unwrap();
+        if replay {
+            let expected = view.world().replay_game_sessions().get(&id).unwrap();
+            norito::codec::verify_exact_payload(expected, original).unwrap();
+            assert_eq!(direct.as_ref(), norito::json::to_vec(expected).unwrap());
+        } else {
+            let expected = view.world().game_sessions().get(&id).unwrap();
+            assert_eq!(original, norito::codec::encode_adaptive(expected));
+            assert_eq!(direct.as_ref(), norito::json::to_vec(expected).unwrap());
+        }
+        let other_table = if replay {
+            "world.game_sessions"
+        } else {
+            "world.replay_game_sessions"
+        };
+        let table = std::mem::replace(&mut keys[0].table, other_table.to_owned());
+        assert!(proof.verify(&tip, &schema, &keys).is_err());
+        keys[0].table = table;
         proof.rows[0].value.as_mut().unwrap()[0] ^= 1;
         assert!(proof.verify(&tip, &schema, &keys).is_err());
     }
@@ -186,7 +261,7 @@ async fn game_session_proof_authenticates_one_public_row_and_refuses_other_selec
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn game_session_proof_refuses_an_uncommitted_keyed_tree_on_lthash() {
-    let (f, id) = game_session_proof_fixture(false);
+    let (f, id) = game_session_proof_fixture(false, false);
     game_session_proof_get(
         &f.fixture,
         &format!("/v1/games/sessions/{id}/proof"),

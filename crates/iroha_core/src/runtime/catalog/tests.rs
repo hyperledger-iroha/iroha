@@ -553,7 +553,7 @@ mod addition_tests {
     #[test]
     fn the_release_catalog_is_its_baseline_plus_its_additions() {
         let catalog = release_catalog().expect("release catalog");
-        let rebuilt = build(crate::runtime::catalog::additions::ADDITIONS);
+        let rebuilt = ReleaseCatalog::build().expect("release with native migrations");
         assert_eq!(rebuilt.baseline, catalog.baseline);
         assert_eq!(rebuilt.definitions, catalog.definitions);
         assert_eq!(rebuilt.additions, catalog.additions);
@@ -701,6 +701,15 @@ mod addition_tests {
                 expected.insert(*id);
             }
         }
+        expected.extend(catalog.migrations.keys().copied());
+        expected.extend(
+            catalog
+                .stock
+                .owners
+                .values()
+                .flat_map(|binding| [binding.interface, binding.implementation]),
+        );
+        expected.extend(catalog.stock.replacements.values().copied());
         let actual = catalog.definitions.keys().copied().collect::<BTreeSet<_>>();
         assert!(
             actual == expected,

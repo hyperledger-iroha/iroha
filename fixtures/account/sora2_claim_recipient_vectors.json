@@ -833,6 +833,57 @@
         }
       ],
       "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "0",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000018",
+          "version": 1
+        },
+        {
+          "amount": "0",
+          "burn_index": 0,
+          "recipient": "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000019",
+          "version": 2
+        }
+      ],
+      "case_id": "B19",
+      "claims": [],
+      "derived": "attested",
+      "note": "a zero burn reserves no XOR for either recipient version",
+      "rows": [
+        {
+          "amount": "0",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "zero_amount"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000018"
+        },
+        {
+          "amount": "0",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "zero_amount"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000019"
+        }
+      ],
+      "store": []
     }
   ],
   "checkpoint": 1000,

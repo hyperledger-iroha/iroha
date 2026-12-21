@@ -3,15 +3,16 @@
 use std::{collections::BTreeSet, time::Instant};
 
 use iroha::config::Config;
-use iroha_crypto::{Algorithm, PublicKey};
+use iroha_crypto::PublicKey;
 use iroha_data_model::{account::AccountId, asset::AssetDefinitionId};
 use iroha_model_base::peer::PeerId;
 use iroha_primitives::numeric::Quantity;
 use norito::{Decode, Encode};
 
 use super::*;
+use crate::verify::http::is_validator_endpoint_key;
 
-/// Explicit endpoint hint for a BLS validator; it cannot grant voting membership.
+/// Explicit endpoint hint for a native validator. It cannot grant voting membership.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_deploy::bootstrap::BootstrapPeerV1")]
 pub struct BootstrapPeer {
@@ -66,7 +67,7 @@ pub(super) fn validate(metadata: &NetworkMetadata) -> Result<()> {
     }
     let mut peers = BTreeSet::new();
     for peer in &metadata.peers {
-        if peer.node_id.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
+        if !is_validator_endpoint_key(&peer.node_id)
             || !peers.insert(&peer.node_id)
             || !metadata.torii_roots.contains(&peer.torii_root)
         {

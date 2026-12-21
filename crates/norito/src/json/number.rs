@@ -13,52 +13,89 @@ fn end_of_digits(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn check_leading_zero(input: &str, start: usize, end: usize) -> Result<(), Error> {
-    if end > start + 1 && input.as_bytes()[start] == b'0' {
+fn leading_zero(bytes: &[u8], start: usize) -> bool {
+    matches!(bytes.get(start..), Some([b'0', b'0'..=b'9', ..]))
+}
+
+fn check_leading_zero(input: &str, start: usize) -> Result<(), Error> {
+    if leading_zero(input.as_bytes(), start) {
         return Err(Parser::new(input).err_at(start + 1, Parser::LEADING_ZERO_MSG));
     }
     Ok(())
 }
 
-/// Return the token and whether it contains a fraction or exponent. The
-/// reader and typed float parser report missing digits at the token start,
-/// while the value parser and tape report the first missing digit.
-fn scan(input: &str, start: usize, missing_at_start: bool) -> Result<(&str, bool), Error> {
-    let bytes = input.as_bytes();
+pub(super) enum Syntax {
+    LeadingZero,
+    Integer,
+    Fraction,
+    Exponent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScanMode {
+    Value,
+    Token,
+}
+
+/// Scan without converting the magnitude. Preflight and the reader can
+/// accept numbers outside the native range and need the original offsets.
+pub(super) fn scan(
+    bytes: &[u8],
+    start: usize,
+    mode: ScanMode,
+) -> Result<(usize, bool), (usize, Syntax)> {
     let integer = start + usize::from(bytes.get(start) == Some(&b'-'));
-    let mut i = end_of_digits(bytes, integer);
-    if i == integer && !missing_at_start {
-        let (byte, line, col) = pos_from_offset(input, integer);
-        return Err(Error::ExpectedDigits { byte, line, col });
+    if leading_zero(bytes, integer) {
+        return Err((integer + 1, Syntax::LeadingZero));
     }
-    check_leading_zero(input, integer, i)?;
-    let integer_end = i;
-    if bytes.get(i) == Some(&b'.') {
-        let fraction = i + 1;
-        i = end_of_digits(bytes, fraction);
-        if i == fraction {
-            let (byte, line, col) = pos_from_offset(input, i);
-            return Err(Error::ExpectedFracDigits { byte, line, col });
+    let integer_end = end_of_digits(bytes, integer);
+    // The reader and typed float parser diagnose a malformed suffix first.
+    // Values and tape parsing reject a missing integer at its first digit.
+    if integer_end == integer && mode == ScanMode::Value {
+        return Err((integer, Syntax::Integer));
+    }
+    let mut end = integer_end;
+    if bytes.get(end) == Some(&b'.') {
+        let fraction = end + 1;
+        end = end_of_digits(bytes, fraction);
+        if end == fraction {
+            return Err((end, Syntax::Fraction));
         }
     }
-    if matches!(bytes.get(i), Some(b'e' | b'E')) {
-        i += 1;
-        let exponent = i + usize::from(matches!(bytes.get(i), Some(b'+' | b'-')));
-        i = end_of_digits(bytes, exponent);
-        if i == exponent {
-            let (byte, line, col) = pos_from_offset(input, i);
-            return Err(Error::ExpectedExpDigits { byte, line, col });
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        end += 1;
+        let exponent = end + usize::from(matches!(bytes.get(end), Some(b'+' | b'-')));
+        end = end_of_digits(bytes, exponent);
+        if end == exponent {
+            return Err((end, Syntax::Exponent));
         }
     }
-    if integer == integer_end {
-        let (byte, line, col) = pos_from_offset(input, start);
-        return Err(Error::ExpectedDigits { byte, line, col });
+    if integer_end == integer {
+        return Err((start, Syntax::Integer));
     }
-    Ok((&input[start..i], i != integer_end))
+    Ok((end, end != integer_end))
+}
+
+fn scan_text(input: &str, start: usize, mode: ScanMode) -> Result<(&str, bool), Error> {
+    let (end, decimal) = scan(input.as_bytes(), start, mode).map_err(|(offset, syntax)| {
+        let (byte, line, col) = pos_from_offset(input, offset);
+        match syntax {
+            Syntax::LeadingZero => Error::WithPos {
+                msg: Parser::LEADING_ZERO_MSG,
+                byte,
+                line,
+                col,
+            },
+            Syntax::Integer => Error::ExpectedDigits { byte, line, col },
+            Syntax::Fraction => Error::ExpectedFracDigits { byte, line, col },
+            Syntax::Exponent => Error::ExpectedExpDigits { byte, line, col },
+        }
+    })?;
+    Ok((&input[start..end], decimal))
 }
 
 pub(super) fn token(input: &str, start: usize) -> Result<&str, Error> {
-    scan(input, start, true).map(|(text, _)| text)
+    scan_text(input, start, ScanMode::Token).map(|(text, _)| text)
 }
 
 pub(super) enum Target {
@@ -69,7 +106,7 @@ pub(super) enum Target {
 /// Parse an exact integer when possible. A signed zero must retain its
 /// sign, and integral overflow must never be rounded through a float.
 pub(super) fn parse(p: &mut Parser<'_>, target: Target) -> Result<Number, Error> {
-    let (text, decimal) = scan(p.input(), p.i, false)?;
+    let (text, decimal) = scan_text(p.input(), p.i, ScanMode::Value)?;
     // The complete token has been consumed even on a semantic range error.
     p.i += text.len();
     if decimal || text == "-0" {
@@ -107,17 +144,17 @@ pub(super) fn on_tape<T>(
     parse: impl FnOnce(&mut Parser<'_>, Source) -> Result<T, Error>,
 ) -> Result<T, Error> {
     walker.skip_ws_raw();
-    let mut p = walker.parser_at_raw()?;
-    let value = parse(&mut p, Source::Tape)?;
-    if !matches!(
-        p.peek(),
-        None | Some(b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}')
-    ) {
-        return Err(p.err_at(p.i, "invalid number"));
-    }
-    walker.raw = p.i;
-    walker.skip_ws();
-    Ok(value)
+    walker.with_parser(|p| {
+        let value = parse(p, Source::Tape)?;
+        if !matches!(
+            p.peek(),
+            None | Some(b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}')
+        ) {
+            return Err(p.err_at(p.i, "invalid number"));
+        }
+        p.skip_ws();
+        Ok(value)
+    })
 }
 
 pub(super) fn float(p: &mut Parser<'_>, source: Source) -> Result<f64, Error> {
@@ -129,7 +166,7 @@ pub(super) fn float(p: &mut Parser<'_>, source: Source) -> Result<f64, Error> {
                 let (byte, line, col) = p.pos_meta(p.i.min(p.s.len()));
                 return Err(Error::UnexpectedEof { byte, line, col });
             }
-            scan(p.input(), p.i, false)?.0
+            scan_text(p.input(), p.i, ScanMode::Value)?.0
         }
     };
     let value = text
@@ -176,7 +213,7 @@ pub(super) fn unsigned(p: &mut Parser<'_>, source: Source) -> Result<u64, Error>
         end += 1;
     }
     // Preserve overflow precedence even for an invalid zero-prefixed value.
-    check_leading_zero(p.input(), start, end)?;
+    check_leading_zero(p.input(), start)?;
     if source == Source::Tape {
         require_integer(p, end)?;
     }
@@ -206,7 +243,7 @@ pub(super) fn unsigned_wide(p: &mut Parser<'_>, source: Source) -> Result<u128, 
     if p.i == end {
         return Err(p.err_at(end.min(p.s.len()), "expected number"));
     }
-    check_leading_zero(p.input(), p.i, end)?;
+    check_leading_zero(p.input(), p.i)?;
     require_integer(p, end)?;
     p.i = end;
     if source == Source::Parser {
@@ -232,7 +269,7 @@ pub(super) fn signed(p: &mut Parser<'_>, source: Source) -> Result<i64, Error> {
     if source == Source::Tape && end - digits >= super::U128_DECIMAL_DIGITS {
         magnitude(p, digits, "i64 overflow")?;
     }
-    check_leading_zero(p.input(), digits, end)?;
+    check_leading_zero(p.input(), digits)?;
     require_integer(p, end)?;
     let value = p.input()[p.i..end].parse::<i64>().map_err(|_| {
         p.err_at(
@@ -364,6 +401,37 @@ nonzero_integer!(usize, json_from_value);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn number_readers_preserve_missing_digit_precedence() {
+        use crate::json::{JsonPreflightSyntax, preflight::value_profile_at_depth};
+
+        for (input, offset, syntax) in [
+            ("[ -01]", 4, JsonPreflightSyntax::LeadingZero),
+            ("[ -.]", 3, JsonPreflightSyntax::InvalidNumber),
+            ("[ 1.]", 4, JsonPreflightSyntax::InvalidNumber),
+            ("[ 1e+]", 5, JsonPreflightSyntax::InvalidNumber),
+        ] {
+            let error = value_profile_at_depth(input, 0, 1).unwrap_err();
+            assert_eq!(
+                (error.offset(), error.syntax_kind()),
+                (offset, Some(syntax))
+            );
+        }
+        let mut parser = Parser::new("-.");
+        assert!(matches!(
+            parser.parse_f64(),
+            Err(Error::ExpectedFracDigits { byte: 2, .. })
+        ));
+        assert!(matches!(
+            parse(&mut parser, Target::Value),
+            Err(Error::ExpectedDigits { byte: 1, .. })
+        ));
+        assert_eq!(parser.position(), 0);
+        // The lexical scanner accepts a complete token outside the native range.
+        assert_eq!(value_profile_at_depth("[1e309]", 0, 1).unwrap().1, 7);
+        assert!(Parser::new("1e309").parse_f64().is_err());
+    }
 
     #[test]
     fn strict_leading_zeros_are_shared_by_number_readers() {

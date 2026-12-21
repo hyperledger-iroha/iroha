@@ -46,6 +46,7 @@ use crate::{
     publication_lock::PublicationMutex,
     state::{State, StateReadOnly, WorldReadOnly},
     status,
+    sumeragi::lanes::routing::IngressFeeReads,
     telemetry::StateTelemetry,
     tx::{
         CheckedTransaction, allows_unregistered_authority_with_selection,
@@ -327,6 +328,7 @@ fn resolve_routing_plan_for_queue_admission(
     policy_route::resolve_plan_for_admission(plan, nexus, committed_height)
 }
 
+#[cfg(test)]
 fn state_height_for_routing(state: &State) -> u64 {
     u64::try_from(state.committed_height()).unwrap_or(u64::MAX)
 }
@@ -1160,8 +1162,6 @@ struct QueueAdmissionNotification {
     incarnation: u64,
     lane_id: LaneId,
     dataspace_id: DataSpaceId,
-    _enqueue_timestamp_ms: u64,
-    _routing_plan: RoutingPlan,
     signed_transaction_hash: Option<HashOf<iroha_data_model::transaction::SignedTransaction>>,
 }
 
@@ -1349,6 +1349,13 @@ enum TeuBacklogPublication {
     /// Once after the caller's whole batch, through [`Queue::publish_teu_backlog_with_state`].
     AfterBatch,
 }
+/// Scratch borrowed for one admission against the caller's fenced view.
+/// Privacy retirements are unique per operation. Only the root scope of
+/// an unmetered fee quote may be carried over to another input in the batch.
+struct AdmissionResources<'a> {
+    retired: &'a mut QueuePrivacyRetirements,
+    fee_reads: &'a mut IngressFeeReads,
+}
 /// Exact detached owners retained by the operation which owns the outer guards.
 ///
 /// Each operation supplies a fresh slot for its one possible manifest publication
@@ -1447,6 +1454,7 @@ trait QueueAdmissionStateAccess {
 struct EagerAdmissionStateAccess<'view, 'state> {
     /// The actual committed observation shared by ordinary and native admission.
     view: &'view StateView<'state>,
+    fee_reads: Option<&'view mut IngressFeeReads>,
     next_block_height: u64,
     ledger_time_ms: u64,
     /// Who submits the transaction; only the SCCP forgery ingress reads it.
@@ -1460,6 +1468,7 @@ impl EagerAdmissionStateAccess<'_, '_> {
     ) -> EagerAdmissionStateAccess<'view, 'state> {
         EagerAdmissionStateAccess {
             view,
+            fee_reads: None,
             next_block_height,
             ledger_time_ms,
             origin: SubmissionOrigin::Remote,
@@ -1664,6 +1673,7 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
             *self.view.network_id(),
             transaction.payload(),
             pause_time,
+            &self.view.gov.citizenship_bond_amount,
         )
         .map_err(|error| Error::NexusFeeAdmissionRejected {
             code: FeeRejectionCode::OperationNotAllowed,
@@ -1766,6 +1776,7 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
             self.next_block_height,
             route_dataspace_id,
             sccp_committed_time_ms,
+            self.fee_reads.as_deref_mut(),
         )
     }
     fn extract_lane_identity_metadata(
@@ -1794,7 +1805,92 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
         )
     }
 }
+/// Earliest eligible block time for a signed Keepalive on the newly applied
+/// parent. No deadline means that no candidate time currently establishes K5.
+pub(crate) struct KeepaliveRetirement {
+    next_due_ms: Option<u64>,
+}
+
 impl Queue {
+    /// Observe K5 once on the authenticated tip, before releasing its State
+    /// view. An unavailable dependency gives no authority to retire anything.
+    pub(crate) fn keepalive_retirement(
+        &self,
+        view: &StateView<'_>,
+        scope: iroha_data_model::block::consensus::SumeragiRootScope,
+    ) -> Option<KeepaliveRetirement> {
+        use crate::smartcontracts::isi::sccp::{hold, keepalive, parliament_iface};
+        use iroha_data_model::block::consensus::SumeragiRootScope;
+
+        if self
+            .pending_sccp_exempt
+            .lock()
+            .keepalive_holders(None)
+            .next()
+            .is_none()
+        {
+            return None;
+        }
+        let time = hold::committed_time_ms(view).ok()??;
+        let next_height = u64::try_from(view.height()).ok()?.checked_add(1)?;
+        let world = view.world();
+        let governance = if scope == SumeragiRootScope::Global {
+            parliament_iface::next_governance_progress_on_global_root(
+                world,
+                Some(time),
+                next_height,
+            )
+            .ok()?
+        } else {
+            None
+        };
+        let next_due_ms = keepalive::next_progress_at_ms(world, Some(time), next_height)
+            .into_iter()
+            .chain(governance)
+            .min();
+        Some(KeepaliveRetirement { next_due_ms })
+    }
+
+    /// Apply K5 after exact committed inputs have left the queue. Due work
+    /// starts at the inclusive deadline. Use each original signature's
+    /// creation time plus one, independently of the local keeper and clock.
+    pub(crate) fn retire_obsolete_keepalives(&self, tip: KeepaliveRetirement) -> usize {
+        self.with_resident_refunds(
+            || {
+                let mut removed = 0;
+                let mut after = None;
+                loop {
+                    // Release both read guards before removal. Resume strictly
+                    // after that key without copying the pending transaction set.
+                    let obsolete = self
+                        .pending_sccp_exempt
+                        .lock()
+                        .keepalive_holders(after)
+                        .find(|hash| {
+                            let Some(queued) = self.txs.get(hash) else {
+                                return false;
+                            };
+                            Self::sccp_signed_transaction(queued.as_accepted().entrypoint())
+                                .and_then(|signed| signed.payload().creation_time_ms.checked_add(1))
+                                .is_some_and(|candidate| {
+                                    tip.next_due_ms.is_none_or(|due| candidate < due)
+                                })
+                        });
+                    let Some(hash) = obsolete else { break };
+                    after = Some(hash);
+                    removed += usize::from(self.remove_pending_hash_locked(hash, None).is_some());
+                }
+                removed
+            },
+            |removed| {
+                if removed != 0 {
+                    self.publish_backpressure_state(None);
+                }
+                removed
+            },
+        )
+    }
+
     /// Retain a fresh, still-due Keepalive or retire this authority's obsolete pending source.
     /// The normal removal owner releases its pending index, routing and fee reservations.
     /// # Errors
@@ -1807,7 +1903,7 @@ impl Queue {
         wall_ms: u64,
     ) -> Result<bool, crate::smartcontracts::isi::sccp::keepalive::DueWorkUnavailable> {
         use crate::smartcontracts::isi::sccp::keepalive;
-        let _guard = self.push_remove_lock.lock();
+        let guard = self.push_remove_lock.lock();
         let holder = self.pending_sccp_exempt.lock().keepalive_holder(authority);
         let Some(hash) = holder else {
             return Ok(false);
@@ -1839,7 +1935,11 @@ impl Queue {
             ) == Ok(true);
         drop(queued);
         if !retain {
-            self.remove_pending_hash_locked(hash, None);
+            // The last resident shell can wake the original budget waiter
+            // synchronously. Finish all queue mutations before refunding it.
+            let removed = self.remove_pending_hash_locked(hash, None);
+            drop(guard);
+            drop(removed);
         }
         Ok(retain)
     }
@@ -1857,7 +1957,7 @@ impl Queue {
         let height = u64::try_from(view.height())
             .unwrap_or(u64::MAX)
             .saturating_add(1);
-        pending.keepalive_holders().any(|hash| {
+        pending.keepalive_holders(None).any(|hash| {
             let Some(queued) = self.txs.get(&hash) else {
                 return false;
             };
@@ -2086,6 +2186,7 @@ impl Queue {
                 }
                 state.with_lane_admission_view(|view| {
                     let mut accepted = 0;
+                    let mut fee_reads = IngressFeeReads::default();
                     for ((tx, plan), retired) in txs.into_iter().zip(retired.as_mut_slice()) {
                         if let Err(original) = self.sync_nexus_routing_with_view(view, retired) {
                             return Err(Failure {
@@ -2108,7 +2209,10 @@ impl Queue {
                             tx,
                             plan,
                             view,
-                            retired,
+                            AdmissionResources {
+                                retired,
+                                fee_reads: &mut fee_reads,
+                            },
                             SubmissionOrigin::Remote,
                             TeuBacklogPublication::AfterAdmission,
                         )?;
@@ -3633,27 +3737,29 @@ impl Queue {
         next_block_height: u64,
         route_dataspace_id: Option<DataSpaceId>,
         sccp_committed_time_ms: Option<u64>,
+        fee_reads: Option<&mut IngressFeeReads>,
     ) -> Result<Option<FeeAdmissionReservation>, Error> {
         let Some(transaction) = tx.external() else {
             return Ok(None);
         };
         let observation_time_ms = self.nexus_fee_admission_observation_time_ms(tx);
         // Every policy step of one quote reads the same immutable root metadata of `world`.
-        use crate::sumeragi::lanes::routing::{RootScopeReadScope, with_reused_root_scope_reads};
-        let quote = with_reused_root_scope_reads(RootScopeReadScope::FeeQuote, || {
-            quote_external_nexus_fee_admission(
-                world,
-                nexus,
-                pipeline,
-                zk_gas,
-                transaction,
-                observation_time_ms,
-                sccp_committed_time_ms,
-                next_block_height,
-                route_dataspace_id,
-            )
-        })
-        .map_err(Self::map_nexus_fee_admission_error)?;
+        let quote = fee_reads
+            .unwrap_or(&mut IngressFeeReads::default())
+            .quote(|| {
+                quote_external_nexus_fee_admission(
+                    world,
+                    nexus,
+                    pipeline,
+                    zk_gas,
+                    transaction,
+                    observation_time_ms,
+                    sccp_committed_time_ms,
+                    next_block_height,
+                    route_dataspace_id,
+                )
+            })
+            .map_err(Self::map_nexus_fee_admission_error)?;
         quote
             .map(|quote| {
                 Self::fee_admission_reservation_from_quote(
@@ -3932,8 +4038,8 @@ impl Queue {
 
     /// Capture the complete bounded global FIFO window and advance its retry cursor once.
     /// A short suffix still wraps in admission order. When a transfer-only window
-    /// has unused lookahead, share only enough whole chunks to fill the slots for
-    /// now. Skipped inputs can require all of the original remaining candidates.
+    /// has unused lookahead, initially resolve just one identity per usable slot.
+    /// Skips can still require all of the original remaining candidates.
     pub(crate) fn pending_input_window<'q, 'state>(
         &'q self,
         state_view: &'q StateView<'state>,
@@ -3952,9 +4058,6 @@ impl Queue {
             && !cfg!(all(test, sumeragi_core_mutation = "HC346"))
         {
             fill_slots
-                .div_ceil(SELECTION_FENCE_CHUNK)
-                .saturating_mul(SELECTION_FENCE_CHUNK)
-                .min(window.len())
         } else {
             window.len()
         };
@@ -3981,10 +4084,17 @@ impl Queue {
         window: Vec<(u64, EntrypointHash)>,
         initial: usize,
     ) -> Option<PendingInputWindow<'q, 'state>> {
+        // Keep the original rounded reservation before the first eligibility
+        // check. A refill starts with an empty deque and fits even when the
+        // initial request was smaller than one fence chunk.
+        let capacity = initial
+            .div_ceil(SELECTION_FENCE_CHUNK)
+            .saturating_mul(SELECTION_FENCE_CHUNK)
+            .min(window.len());
         let mut pending = PendingInputWindow {
             queue: self,
             view: state_view,
-            ready: VecDeque::with_capacity(initial),
+            ready: VecDeque::with_capacity(capacity),
             remaining: window.into_iter(),
             sccp_budget: SccpExemptBlockBudgetV1::new(state_view.world()),
             ballots: anonymous_ballots::BallotOfferV1::at(Self::duration_to_millis(
@@ -4160,9 +4270,10 @@ impl Queue {
     }
     /// Gossip from one applied State and exact locally pending identity.
     pub fn gossip_batch_with_state(&self, n: u32, state: &State) -> Vec<GossipBatchEntry> {
-        let _lifecycle = state.lock_lane_lifecycle_work_admission();
-        let view = state.view();
-        self.gossip_batch(n, &view)
+        // A keyed publisher may hold the transaction index writer while
+        // waiting for lane admission to retire the block's fee holds. Give
+        // up the fence on a busy read before trying the view again.
+        state.with_lane_admission_view(|view| self.gossip_batch(n, view))
     }
     /// Sample up to `n` gossip entries from the backlog.
     ///
@@ -4293,22 +4404,6 @@ impl Queue {
         } else {
             Err(RoutingResolveError::StaleRoutingPlan)
         }
-    }
-    fn sync_nexus_routing_with_state(
-        &self,
-        state: &State,
-        retired: &mut QueuePrivacyRetirements,
-    ) -> Result<Nexus, crate::execution_attempt::ExecutionDeferred> {
-        let nexus = state.nexus_snapshot();
-        if !self.nexus_routing_matches(&nexus) {
-            self.reconfigure_nexus_with_state_retaining_privacy(
-                &nexus,
-                state,
-                self.lane_compliance_engine(),
-                retired,
-            )?;
-        }
-        Ok(nexus)
     }
     fn sync_nexus_routing_with_view(
         &self,
@@ -4449,34 +4544,31 @@ impl Queue {
         tx: &AcceptedTransaction<'_>,
         state: &State,
     ) -> Result<RoutingPlan, RoutingResolveError> {
-        let mut retired_state = QueuePrivacyRetirements::default();
-        let mut retired_view = QueuePrivacyRetirements::default();
+        let mut retired = QueuePrivacyRetirements::default();
         state
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
-                let _lifecycle_guard = state.lock_lane_lifecycle_work_admission();
-                let state_view =
-                    self.synced_routing_view(state, &mut retired_state, &mut retired_view)?;
-                self.local_routing_plan_in_view(tx, &state_view)
-                    .map(|local| local.plan)
+                self.with_synced_routing_view(state, &mut retired, |view| {
+                    self.local_routing_plan_in_view(tx, view)
+                        .map(|local| local.plan)
+                })
             })
     }
-    /// Align routing with `state`, then acquire one committed view and align routing with it.
-    ///
-    /// Callers hold the lane-lifecycle admission fence for as long as they use the view.
-    fn synced_routing_view<'state>(
+    /// Align routing with the committed view used by the operation.
+    /// A busy view releases the admission fence before retrying. Nothing
+    /// mutates the queue until the entire view has been acquired.
+    fn with_synced_routing_view<T>(
         &self,
-        state: &'state State,
-        retired_state: &mut QueuePrivacyRetirements,
-        retired_view: &mut QueuePrivacyRetirements,
-    ) -> Result<StateView<'state>, RoutingResolveError> {
-        self.sync_nexus_routing_with_state(state, retired_state)?;
-        let state_view = state.view();
-        self.sync_nexus_routing_with_view(&state_view, retired_view)?;
-        Ok(state_view)
+        state: &State,
+        retired: &mut QueuePrivacyRetirements,
+        admit: impl FnOnce(&StateView<'_>) -> Result<T, RoutingResolveError>,
+    ) -> Result<T, RoutingResolveError> {
+        state.with_lane_admission_view(|view| {
+            self.sync_nexus_routing_with_view(view, retired)?;
+            admit(view)
+        })
     }
-    /// Derive the resolved local plan of `tx` from a view that routing was aligned with.
-    ///
+
     /// A resident input keeps its queued route. Callers hold the lane-lifecycle admission fence.
     fn local_routing_plan_in_view(
         &self,
@@ -4551,33 +4643,29 @@ impl Queue {
         state: &State,
         advertised: &RoutingPlan,
     ) -> GossipAdmission {
-        let mut retired_state = QueuePrivacyRetirements::default();
-        let mut retired_view = QueuePrivacyRetirements::default();
+        let mut alignment = QueuePrivacyRetirements::default();
         let mut retired = QueuePrivacyRetirements::default();
         state
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
-                let _lifecycle = state.lock_lane_lifecycle_work_admission();
-                let view =
-                    match self.synced_routing_view(state, &mut retired_state, &mut retired_view) {
-                        Ok(view) => view,
-                        Err(error) => return GossipAdmission::Unrouted(error),
-                    };
-                let local = match self.local_routing_plan_in_view(&tx, &view) {
-                    Ok(local) => local,
-                    Err(error) => return GossipAdmission::Unrouted(error),
-                };
-                if local.plan != *advertised {
-                    return GossipAdmission::PlanMismatch(local.plan);
-                }
-                GossipAdmission::Pushed(self.push_in_fenced_view(
-                    tx,
-                    &view,
-                    Some(local),
-                    &mut retired,
-                    SubmissionOrigin::Remote,
-                    TeuBacklogPublication::AfterBatch,
-                ))
+                self.with_synced_routing_view(state, &mut alignment, |view| {
+                    let local = self.local_routing_plan_in_view(&tx, view)?;
+                    if local.plan != *advertised {
+                        return Ok(GossipAdmission::PlanMismatch(local.plan));
+                    }
+                    Ok(GossipAdmission::Pushed(self.push_in_fenced_view(
+                        tx,
+                        view,
+                        Some(local),
+                        AdmissionResources {
+                            retired: &mut retired,
+                            fee_reads: &mut IngressFeeReads::default(),
+                        },
+                        SubmissionOrigin::Remote,
+                        TeuBacklogPublication::AfterBatch,
+                    )))
+                })
+                .unwrap_or_else(GossipAdmission::Unrouted)
             })
     }
     /// Resolve the complete routing plan for an exact unsigned payload.
@@ -4593,21 +4681,22 @@ impl Queue {
         payload: &TransactionPayload,
         state: &State,
     ) -> Result<RoutingPlan, RoutingResolveError> {
-        let mut retired_state = QueuePrivacyRetirements::default();
+        let mut retired = QueuePrivacyRetirements::default();
         state
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
-                let _lifecycle_guard = state.lock_lane_lifecycle_work_admission();
-                let nexus = self.sync_nexus_routing_with_state(state, &mut retired_state)?;
-                let plan = self
-                    .router
-                    .read()
-                    .try_route_plan_with_state(payload, state)?;
-                resolve_routing_plan_for_queue_admission(
-                    plan,
-                    &nexus,
-                    state_height_for_routing(state),
-                )
+                self.with_synced_routing_view(state, &mut retired, |view| {
+                    let router = Arc::clone(&*self.router.read());
+                    let plan = match router.try_route_plan_without_state(payload)? {
+                        Some(plan) => plan,
+                        None => router.try_route_plan_with_view(payload, view)?,
+                    };
+                    resolve_routing_plan_for_queue_admission(
+                        plan,
+                        view.nexus(),
+                        state_view_height_for_routing(view),
+                    )
+                })
             })
     }
     /// Returns whether the queue currently tracks the entrypoint hash.
@@ -4672,12 +4761,12 @@ impl Queue {
         !admissions.is_empty()
             && admissions.iter().all(|(hash, incarnation)| {
                 self.txs.get(hash).is_some_and(|tx| {
-                    (cfg!(all(test, sumeragi_core_mutation = "HC1001"))
+                    (cfg!(all(test, sumeragi_core_mutation = "HC1017"))
                         || tx.incarnation() == *incarnation)
                         && !self.is_expired_at(tx.as_accepted(), now)
                 })
             })
-            && (cfg!(all(test, sumeragi_core_mutation = "HC1000"))
+            && (cfg!(all(test, sumeragi_core_mutation = "HC1016"))
                 || crate::state::is_stable_state_view_generation(
                     generation,
                     state.state_view_generation(),
@@ -4764,7 +4853,10 @@ impl Queue {
             tx,
             plan,
             state_view,
-            &mut retired,
+            AdmissionResources {
+                retired: &mut retired,
+                fee_reads: &mut IngressFeeReads::default(),
+            },
             SubmissionOrigin::Remote,
             TeuBacklogPublication::AfterAdmission,
         )
@@ -4789,7 +4881,10 @@ impl Queue {
                         tx,
                         view,
                         routing_plan,
-                        &mut retired,
+                        AdmissionResources {
+                            retired: &mut retired,
+                            fee_reads: &mut IngressFeeReads::default(),
+                        },
                         origin,
                         TeuBacklogPublication::AfterAdmission,
                     )
@@ -4806,7 +4901,7 @@ impl Queue {
         tx: AcceptedTransaction<'static>,
         view: &StateView<'_>,
         routing_plan: Option<LocalRoutingPlan>,
-        retired: &mut QueuePrivacyRetirements,
+        resources: AdmissionResources<'_>,
         origin: SubmissionOrigin,
         teu_backlog: TeuBacklogPublication,
     ) -> Result<RoutingDecision, Failure> {
@@ -4816,7 +4911,7 @@ impl Queue {
                 err,
             });
         }
-        if let Err(original) = self.sync_nexus_routing_with_view(view, retired) {
+        if let Err(original) = self.sync_nexus_routing_with_view(view, resources.retired) {
             return Err(Failure {
                 tx: Box::new(tx),
                 err: Error::Deferred(original),
@@ -4845,14 +4940,14 @@ impl Queue {
                 });
             }
         };
-        self.admit_in_view(tx, plan, view, retired, origin, teu_backlog)
+        self.admit_in_view(tx, plan, view, resources, origin, teu_backlog)
     }
     fn admit_in_view(
         &self,
         tx: AcceptedTransaction<'static>,
         routing_plan: RoutingPlan,
         view: &StateView<'_>,
-        retired: &mut QueuePrivacyRetirements,
+        resources: AdmissionResources<'_>,
         origin: SubmissionOrigin,
         teu_backlog: TeuBacklogPublication,
     ) -> Result<RoutingDecision, Failure> {
@@ -4898,11 +4993,12 @@ impl Queue {
         };
         let mut access = EagerAdmissionStateAccess::new(view, height, view.query_ledger_time_ms())
             .with_origin(origin);
+        access.fee_reads = Some(resources.fee_reads);
         let prepared = self.prepare_checked_for_enqueue(
             checked,
             routing_plan,
             &mut access,
-            retired,
+            resources.retired,
             #[cfg(feature = "telemetry")]
             view.telemetry,
         )?;
@@ -4910,23 +5006,10 @@ impl Queue {
         let telemetry = Some(view.telemetry);
         #[cfg(not(feature = "telemetry"))]
         let telemetry = None;
-        match self.enqueue_prepared_admissions(vec![prepared], telemetry, &view.execution_budget())
-        {
-            Ok(notifications) => {
-                #[cfg(feature = "telemetry")]
-                if teu_backlog == TeuBacklogPublication::AfterAdmission {
-                    self.publish_teu_backlog_metrics(telemetry);
-                }
-                #[cfg(not(feature = "telemetry"))]
-                let _ = teu_backlog;
-                self.publish_admission_notifications(&notifications);
-                Ok(route)
-            }
-            Err((notifications, error)) => {
-                self.publish_admission_notifications(&notifications);
-                Err(error)
-            }
-        }
+        let notification =
+            self.enqueue_prepared_admission(prepared, telemetry, &view.execution_budget())?;
+        self.publish_admission_notification(notification, telemetry, teu_backlog);
+        Ok(route)
     }
     /// Return a refused admission to its caller, moving rather than copying the input.
     fn refused(err: Error, checked: CheckedTransaction<'static>) -> Failure {
@@ -5424,19 +5507,16 @@ impl Queue {
             pending_teu,
         })
     }
-    #[expect(
-        clippy::result_large_err,
-        reason = "Failed enqueue returns the original admission notifications and refusal without another allocation"
-    )]
-    fn enqueue_prepared_admissions(
+    /// Publish one prepared input to the resident indexes. Even a batch admits
+    /// in order, with one independent outcome and wakeup per successful input.
+    fn enqueue_prepared_admission(
         &self,
-        prepared: Vec<PreparedQueueAdmission>,
+        admission: PreparedQueueAdmission,
         telemetry: Option<&StateTelemetry>,
         budget: &iroha_allocation::AllocationBudget,
-    ) -> Result<Vec<QueueAdmissionNotification>, (Vec<QueueAdmissionNotification>, Failure)> {
+    ) -> Result<QueueAdmissionNotification, Failure> {
         budget.with_deferred_refund_notifications(|_| {
-            let mut notifications = Vec::with_capacity(prepared.len());
-            for admission in prepared {
+            let notification = {
                 let PreparedQueueAdmission {
                     checked,
                     hash,
@@ -5456,23 +5536,23 @@ impl Queue {
                 let ledger = {
                     let _initialization = self.push_remove_lock.lock();
                     if let Err(err) = self.check_startup_admission() {
-                        return Err((notifications, Self::refused(err, checked)));
+                        return Err(Self::refused(err, checked));
                     }
                     match self.resident_ledger(budget) {
                         Ok(ledger) => ledger,
-                        Err(err) => return Err((notifications, Self::refused(err, checked))),
+                        Err(err) => return Err(Self::refused(err, checked)),
                     }
                 };
                 let _resident_mutation = ledger.mutation();
-                let guard = self.push_remove_lock.lock();
+                let _guard = self.push_remove_lock.lock();
                 if let Err(err) = self.check_startup_admission() {
-                    return Err((notifications, Self::refused(err, checked)));
+                    return Err(Self::refused(err, checked));
                 }
                 if self.txs.contains_key(&hash) {
-                    return Err((notifications, Self::refused(Error::IsInQueue, checked)));
+                    return Err(Self::refused(Error::IsInQueue, checked));
                 }
                 if self.is_expired(checked.as_accepted()) {
-                    return Err((notifications, Self::refused(Error::Expired, checked)));
+                    return Err(Self::refused(Error::Expired, checked));
                 }
                 // A signerless ballot was admitted against its partition's own budget.
                 let partition = ResidentPartition::of(checked.as_accepted());
@@ -5483,45 +5563,39 @@ impl Queue {
                             .saturating_add(Self::retained_byte_cost(encoded_len))
                             > self.max_retained_bytes.get())
                 {
-                    return Err((notifications, Self::refused(Error::Full, checked)));
+                    return Err(Self::refused(Error::Full, checked));
                 }
                 let authority = checked.as_ref().authority_opt().cloned();
                 if authority.as_ref().is_some_and(|id| {
                     self.queued_tx_count_for_user(id) >= self.capacity_per_user.get()
                 }) {
-                    return Err((
-                        notifications,
-                        Self::refused(Error::MaximumTransactionsPerUser, checked),
-                    ));
+                    return Err(Self::refused(Error::MaximumTransactionsPerUser, checked));
                 }
                 if let Some(keys) = sccp_exempt.as_ref()
                     && let Err(error) = self.pending_sccp_exempt.lock().validate_claim(&hash, keys)
                 {
-                    return Err((
-                        notifications,
-                        Self::refused(Self::sccp_pending_claim_error(error), checked),
+                    return Err(Self::refused(
+                        Self::sccp_pending_claim_error(error),
+                        checked,
                     ));
                 }
                 let original_shell =
                     match QueuedTransaction::reserve(ledger, encoded_len, partition) {
                         Ok(shell) => shell,
-                        Err(err) => return Err((notifications, Self::refused(err, checked))),
+                        Err(err) => return Err(Self::refused(err, checked)),
                     };
                 let Some(incarnation) = self.advance_pending_ownership_generation(hash) else {
-                    return Err((
-                        notifications,
-                        Self::refused(
-                            Error::AdmissionInvariant {
-                                reason: "original Queue admission identity exhausted".to_owned(),
-                            },
-                            checked,
-                        ),
+                    return Err(Self::refused(
+                        Error::AdmissionInvariant {
+                            reason: "original Queue admission identity exhausted".to_owned(),
+                        },
+                        checked,
                     ));
                 };
                 if let Some(hold) = fee_reservation
                     && let Err(err) = self.fee_admission_reservations.lock().reserve(hash, hold)
                 {
-                    return Err((notifications, Self::refused(err, checked)));
+                    return Err(Self::refused(err, checked));
                 }
                 // Every fallible policy/capacity decision precedes the original index publication.
                 if !self.insert_pending_order_locked(
@@ -5537,15 +5611,12 @@ impl Queue {
                     },
                 ) {
                     self.fee_admission_reservations.lock().release(&hash);
-                    return Err((
-                        notifications,
-                        Self::refused(
-                            Error::AdmissionInvariant {
-                                reason: "admission FIFO already indexes this incarnation or frame"
-                                    .to_owned(),
-                            },
-                            checked,
-                        ),
+                    return Err(Self::refused(
+                        Error::AdmissionInvariant {
+                            reason: "admission FIFO already indexes this incarnation or frame"
+                                .to_owned(),
+                        },
+                        checked,
                     ));
                 }
                 if let Some(keys) = sccp_exempt {
@@ -5561,7 +5632,7 @@ impl Queue {
                     QueuedTransaction::initialize(original_shell, checked, incarnation),
                 );
                 self.track_active_transaction(partition);
-                self.routing_plans.insert(hash, routing_plan.clone());
+                self.routing_plans.insert(hash, routing_plan);
                 self.tx_enqueued_at_ms.insert(hash, enqueued_at_ms);
                 self.insert_tx_encoded_len(hash, encoded_len);
                 self.tx_gas_cost.insert(hash, proposal_gas_cost);
@@ -5577,60 +5648,64 @@ impl Queue {
                         teu: pending_teu,
                     },
                 );
-                notifications.push(QueueAdmissionNotification {
+                QueueAdmissionNotification {
                     hash,
                     incarnation,
                     lane_id: routing_decision.lane_id,
                     dataspace_id: routing_decision.dataspace_id,
-                    _enqueue_timestamp_ms: enqueued_at_ms,
-                    _routing_plan: routing_plan,
                     signed_transaction_hash,
-                });
-                drop(guard);
-            }
-            // The admitting caller republishes the TEU backlog gauges after this enqueue.
+                }
+            };
+            // Release both mutation guards before notifying observers.
             self.publish_backpressure_state(telemetry);
-            Ok(notifications)
+            Ok(notification)
         })
     }
-    fn publish_admission_notifications(&self, notifications: &[QueueAdmissionNotification]) {
-        if notifications.is_empty() {
-            return;
+    fn publish_admission_notification(
+        &self,
+        notification: QueueAdmissionNotification,
+        telemetry: Option<&StateTelemetry>,
+        teu_backlog: TeuBacklogPublication,
+    ) {
+        #[cfg(feature = "telemetry")]
+        if teu_backlog == TeuBacklogPublication::AfterAdmission {
+            self.publish_teu_backlog_metrics(telemetry);
         }
-        for notification in notifications {
+        #[cfg(not(feature = "telemetry"))]
+        let _ = (telemetry, teu_backlog);
+        {
             let mut pending = self.pending_order.lock();
-            if cfg!(all(test, sumeragi_core_mutation = "HC1002")) {
+            if cfg!(all(test, sumeragi_core_mutation = "HC1023")) {
                 pending.schedule_gossip(notification.incarnation);
             } else {
                 pending.schedule_fresh_gossip(notification.incarnation);
             }
-            drop(pending);
-            if let Some(hash) = notification.signed_transaction_hash {
-                let _ = self.events_sender.send(
-                    TransactionEvent {
-                        hash,
-                        block_height: None,
-                        lane_id: notification.lane_id,
-                        dataspace_id: notification.dataspace_id,
-                        status: TransactionStatus::Queued,
-                    }
-                    .into(),
-                );
-            }
-            iroha_logger::debug!(
-                tx = %notification.hash,
-                lane_id = %notification.lane_id,
-                dataspace_id = %notification.dataspace_id,
-                queued = self.queued_len(),
-                "transaction enqueued"
+        }
+        if let Some(hash) = notification.signed_transaction_hash {
+            let _ = self.events_sender.send(
+                TransactionEvent {
+                    hash,
+                    block_height: None,
+                    lane_id: notification.lane_id,
+                    dataspace_id: notification.dataspace_id,
+                    status: TransactionStatus::Queued,
+                }
+                .into(),
             );
         }
+        iroha_logger::debug!(
+            tx = %notification.hash,
+            lane_id = %notification.lane_id,
+            dataspace_id = %notification.dataspace_id,
+            queued = self.queued_len(),
+            "transaction enqueued"
+        );
         trace!(
             len = self.queued_len(),
-            "Transaction queue length after batch admission"
+            "Transaction queue length after admission"
         );
         // Fresh admissions leave at once instead of waiting for the next gossip tick.
-        if !cfg!(all(test, sumeragi_core_mutation = "HC1004")) {
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1025")) {
             self.fresh_gossip_wake.notify_one();
         }
         self.wake_sumeragi();

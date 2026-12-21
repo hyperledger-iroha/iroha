@@ -2,6 +2,7 @@
 use super::*;
 
 const SERVICE: &str = "ivm_c10_execution_v1";
+const EVENT: &str = "iroha.events.ivm_c10.v1";
 const SERVICE_CLOSURE: &[u8] = b"iroha.runtime.ivm_c10.v1:ExecutionOutputC10V1:TransactionResultC10V1:EventBoxC10V1:profile-bound-dispatch-v1";
 
 pub(crate) fn selected(selection: &RootSelectionV1) -> bool {
@@ -88,7 +89,7 @@ impl ReleaseCatalog {
         }
         let layout = layout_suffix(crate::state::authority_registry::V1_LAYOUT);
         let event = self.publish(DefinitionDescriptorV1::Event(EventDescriptorV1 {
-            name: "iroha.events.ivm_c10.v1".into(),
+            name: EVENT.into(),
             schema: SchemaV1::Codec(format!(
                 "norito:{}@{layout}",
                 norito::schema::identity::nominal_name::<iroha_data_model::ivm_c10::EventBoxC10V1>(

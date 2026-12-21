@@ -1838,6 +1838,7 @@ fn original_worker_consuming_failure_halts_driver_status_without_reexecution() {
             Box::new(crypto)
         };
         let (mut kernel, _) = Kernel::start(KernelStart {
+            body_custody: crate::sumeragi::driver::custody::BodyCustody::unbounded(),
             allocation_budget: chain.state().ivm_execution_budget(),
             local: LocalParams::default(),
             init: Init {

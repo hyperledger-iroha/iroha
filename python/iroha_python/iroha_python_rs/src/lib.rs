@@ -15,6 +15,7 @@ mod identifier;
 mod identity_codec_v1;
 mod ironwood_inspection;
 mod ironwood_payment;
+mod orchard_state_rows;
 mod privacy_capability_manifest;
 pub mod privacy_native_actions;
 pub mod privacy_wallet_bundle;
@@ -9896,6 +9897,44 @@ impl Instruction {
 }
 #[pymethods]
 impl Instruction {
+    /// Build the canonical Global Orchard pool bootstrap from exact public selections.
+    #[classmethod]
+    #[pyo3(signature = (*, pool_id_hex, asset, reserve_account, chain_discriminant))]
+    fn bootstrap_privacy_orchard_pool(
+        _cls: &Bound<'_, PyType>,
+        pool_id_hex: &str,
+        asset: &str,
+        reserve_account: &str,
+        #[pyo3(from_py_with = exact_chain_discriminant)] chain_discriminant: u16,
+    ) -> PyResult<Self> {
+        privacy_wallet_worker::orchard_pool_instruction(
+            pool_id_hex,
+            asset,
+            reserve_account,
+            chain_discriminant,
+        )
+        .map(Self::new)
+        .map_err(|_| PyValueError::new_err("invalid Orchard pool, asset or reserve account"))
+    }
+    /// Construct one admitted public setup shape from canonical public parameters.
+    #[classmethod]
+    #[pyo3(signature = (*, protocol, setup_step, public_params_json, chain_discriminant))]
+    fn privacy_public_setup_v1(
+        _cls: &Bound<'_, PyType>,
+        protocol: &str,
+        setup_step: &str,
+        public_params_json: &str,
+        #[pyo3(from_py_with = exact_chain_discriminant)] chain_discriminant: u16,
+    ) -> PyResult<Self> {
+        privacy_wallet_worker::public_setup_from_json(
+            protocol,
+            setup_step,
+            public_params_json,
+            chain_discriminant,
+        )
+        .map(Self::new)
+        .map_err(|_| PyValueError::new_err("invalid privacy public setup selection"))
+    }
     #[classmethod]
     #[pyo3(signature = (payload, *, chain_discriminant))]
     fn from_json(
@@ -16446,6 +16485,14 @@ fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<state_rows::PyStateProofSchema>()?;
     module.add_function(wrap_pyfunction!(
         state_rows::verify_state_rows_v1_py,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        orchard_state_rows::orchard_bootstrap_rows_request_v1_py,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        orchard_state_rows::verify_orchard_bootstrap_rows_v1_py,
         module
     )?)?;
     module.add_class::<ironwood_payment::state_rows::PyIronwoodStateSchema>()?;

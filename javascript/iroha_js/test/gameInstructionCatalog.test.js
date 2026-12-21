@@ -31,6 +31,15 @@ const examples = {
     session_id, checkpoint,
     frontier: { ...commitment, signatures: checkpoint.signatures },
   },
+  CommitStockCheckpointV1: {
+    session_id,
+    checkpoint: {
+      checkpoint: checkpoint.checkpoint,
+      signatures: [{ slot: 0, signature: "01".repeat(3309) }],
+      replay: [1, 2, 3],
+    },
+    frontier: null,
+  },
   ChallengeGameSessionV1: { session_id, epoch: 2, slot: 0, signature },
   CommitGameInputsV1: { input: {
     session_id, epoch: 2, start_tick: 0, slot: 0,

@@ -1147,7 +1147,7 @@ final class ToriiCollectionClientTests: XCTestCase {
         for row in [
             #"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM"}"#,
             #"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM","owning_domain":null,"owning_dataspace":null}"#,
-            #"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM","owning_domain":"treasury.bpng","owning_dataspace":null}"#,
+            #"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM","owning_domain":"banka.paynet","owning_dataspace":null}"#,
         ] {
             let definition = try decoder.decode(ToriiAssetDefinition.self, from: Data(row.utf8))
             XCTAssertNil(definition.owningDataspace)
@@ -1165,7 +1165,7 @@ final class ToriiCollectionClientTests: XCTestCase {
         for home in ["0", "7", "9007199254740992", "true", "{}", "[]"] {
             XCTAssertThrowsError(try decoder.decode(ToriiAssetDefinition.self, from: Data(#"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM","owning_dataspace":\#(home)}"#.utf8)), home)
         }
-        XCTAssertThrowsError(try decoder.decode(ToriiAssetDefinition.self, from: Data(#"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM","owning_domain":"treasury.bpng","owning_dataspace":"7"}"#.utf8)))
+        XCTAssertThrowsError(try decoder.decode(ToriiAssetDefinition.self, from: Data(#"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM","owning_domain":"banka.paynet","owning_dataspace":"7"}"#.utf8)))
     }
 
     func testOnlyIdentityFieldsAreRequired() throws {
@@ -1400,7 +1400,7 @@ final class ToriiEventStreamPolicyTests: XCTestCase {
             XCTAssertEqual(components?.queryItems,
                            [URLQueryItem(name: "filter", value: #"tx_status in ["Approved", "Rejected"] and tx_lane_id = 0"#)])
             let stream = """
-            data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.hash)","lane_id":0,"dataspace_id":0,"block_height":4,"status":"Rejected","rejection_code":"ivm_execution","rejection_reason":"contract execution failed"}
+            data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.hash)","lane_id":0,"dataspace_id":0,"block_height":4,"status":"Rejected","rejection_code":"ivm_fault","rejection_reason":"IVM execution failed."}
 
             data: {"category":"Pipeline","event":"Block","status":"Rejected","rejection_code":"EmptyBlock"}
 
@@ -1423,8 +1423,8 @@ final class ToriiEventStreamPolicyTests: XCTestCase {
             return XCTFail("unexpected events \(events)")
         }
         XCTAssertEqual(transaction.status, .rejected)
-        XCTAssertEqual(transaction.rejectionCode, .ivmExecution)
-        XCTAssertEqual(transaction.rejectionReason, "contract execution failed")
+        XCTAssertEqual(transaction.rejectionCode, .ivmFault)
+        XCTAssertEqual(transaction.rejectionReason, "IVM execution failed.")
         XCTAssertEqual(transaction.blockHeight, 4)
         XCTAssertEqual(block, ToriiPipelineBlockEvent(status: .rejected, rejectionCode: "EmptyBlock"))
         XCTAssertEqual(events[2], .data(ToriiEventNotice(category: "Data", event: "Asset", summary: "Asset(..)")))
@@ -1631,13 +1631,29 @@ final class ToriiEventDecodingTests: XCTestCase {
         XCTAssertEqual(ToriiPipelineBlockEvent.Status.applied.name, "Applied")
     }
 
-    func testRejectionCodesKeepTheirWireSpelling() {
-        for code in ["account_does_not_exist", "limit_check", "validation", "instruction_execution",
-                     "ivm_execution", "trigger_execution", "future_code"] {
-            XCTAssertEqual(ToriiTransactionRejectionCode(rawValue: code).rawValue, code)
+    func testRejectionCodesKeepTheirWireSpelling() throws {
+        let codes: [(String, ToriiTransactionRejectionCode)] = [
+            ("account_does_not_exist", .accountDoesNotExist),
+            ("limit_check", .limitCheck),
+            ("validation", .validation),
+            ("instruction_execution", .instructionExecution),
+            ("ivm_fault", .ivmFault),
+            ("trigger_execution", .triggerExecution),
+            ("anonymous_ballot", .anonymousBallot),
+            ("future_code", .other("future_code"))
+        ]
+        let hash = String(repeating: "ab", count: 32)
+        for (wire, code) in codes {
+            let event = try decode("""
+            {"category":"Pipeline","event":"Transaction","hash":"\(hash)","lane_id":0,
+             "dataspace_id":7,"block_height":9,"status":"Rejected","rejection_code":"\(wire)"}
+            """)
+            guard case let .transaction(transaction) = event else {
+                return XCTFail("Expected a transaction for \(wire)")
+            }
+            XCTAssertEqual(transaction.rejectionCode, code)
+            XCTAssertEqual(code.rawValue, wire)
         }
-        XCTAssertEqual(ToriiTransactionRejectionCode(rawValue: "future_code"), .other("future_code"))
-        XCTAssertEqual(ToriiTransactionRejectionCode(rawValue: "trigger_execution"), .triggerExecution)
     }
 
     func testProofEventsDecode() throws {
