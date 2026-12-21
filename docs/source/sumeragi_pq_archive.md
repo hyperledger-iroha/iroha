@@ -183,6 +183,9 @@ encoding. H is the final BLS voting height. The three satisfy
   current-format certified blocks after A. Supply a signed current-format
   keyed State snapshot at S greater than A, containing the matching
   ratified adoption anchor at F. Kura must retain the certified successor S+1.
+  At S = A+1 the signed payload SHA-256 and the manifest tip must match
+  the exact target snapshot and first block in the migration statement.
+  A later snapshot has its own signed digest and certified successor.
   The earliest possible recovery requires **two already certified
   current-format blocks at A+1 and A+2**, plus the A+1 snapshot.
 - The bounded offline proof files at every height 1 through A on each
@@ -192,6 +195,241 @@ encoding. H is the final BLS voting height. The three satisfy
   It binds the network and F to both block hashes and execution results
   at A and A+1. A missing file, a substituted anchor or an incomplete
   export stops recovery. Neither the directory length nor H selects A.
+
+#### Validator-certified migration
+
+For the original Taira migration, Kura requires the foundation at 5,527
+and two additional private files in `pq-finality/`. Each verifier prepares
+`taira-migration-evidence.norito` from its independent local inputs. The
+collector supplies `taira-migration-certificate.norito`. The finalizing
+committee at A supplies all four signatures in committee order. The archive
+walk derives the actual keys from the ratified history. During restoration
+the native current blocks must certify the two published World roots and
+preserve NPoS. The certificate does not change the active runtime or
+authorize an ML-DSA vote.
+
+Keep the old frames, receipts and private evidence outside live storage.
+Choose A and its hash and result from the same verified checkpoint.
+The seven tab-separated receipt columns in order are `entrypoint_hex`,
+`height`, `position`, `anonymous`, `rejected`, `input_sha256`, `output_sha256`.
+Include the header and use lower-case 32-byte hex values, canonical decimal
+integers, boolean digits, LF endings and strictly increasing entrypoint
+bytes. Include rejections, the latest block and anonymous inputs. The
+external replay index excludes the anonymous inputs. Keep the original
+transaction bytes and full execution outputs with the archive.
+
+```sh
+verify_taira_cut() {
+  taira-verify-history --migration "$ARCHIVE_DIR" "$A" "$A_BLOCK_HEX" \
+    "$A_RESULT_HEX" "$RECEIPTS" "$@"
+}
+verify_taira_cut stage-history "$STAGING/history.norito"
+verify_taira_cut stage-consensus "$STAGING/consensus.norito"
+verify_taira_cut stage-stakes "$LOCAL/source-principals.norito" "$PRINCIPALS_SHA256" \
+  "$STAGING/stakes.norito"
+```
+
+Use the principal digest obtained from the independently reconciled
+registration and custody audit. Each command verifies the original prefix, receipt positions and contents,
+transaction roots, epoch transitions and NPoS obligations. They create
+exclusive offline outputs. The consensus projection covers public history.
+The full validator records, beacon sessions, readiness and custody still
+need independent restoration. The self-stake import covers only original
+principal with continuous custody since genesis and no pending unbond.
+Refuse any changed tenure until its actual liability history is established.
+
+#### Produce and check the migration records
+
+`verify_taira_cut produce-records "$LOCAL" "$SNAPSHOT_SHA256" "$INPUT_SHA256" "$NEW_DIR"`
+prepares the monetary rows, account controllers, permissions, stake lots,
+election records, replay index and original transaction and receipt pages.
+Use the source files listed below and the verified consensus projection.
+The producer publishes a new private directory atomically, reopens it and
+reconstructs the inventories from the stored bytes. Retain the printed
+`generation_sha256` only after a successful exit.
+
+`produce-escrow` also requires canonical `source-bindings.norito`
+(`StakeBindingsV1`). Check the full registration and currency records,
+escrow asset, reserved principal and entire backing balance independently.
+`produce-custody` additionally reads the original `source.snapshot` and
+`source-wallet-rows.bin` on the custody host and reconstructs reserve owners.
+
+Compute the input pin independently as SHA-256 of the concatenation of
+`iroha:taira:producer-inputs:v1` followed by a NUL, the network ID, A as
+big-endian u64, its block hash, execution result, source snapshot SHA-256,
+a mode byte (0 for records, 2 for escrow, 1 for full custody), and the
+SHA-256 of each source file in order. The files are `source-issue.norito`,
+`source-grants.norito`, `source-principals.norito` and, for both escrow and
+custody, `source-bindings.norito`. All IDs and digests in this concatenation
+are 32 raw bytes. Use the Iroha header hash for the block in this pin.
+Use the Sumeragi core hash in the staking and NPoS tip tuples. The two
+command-line digests use hexadecimal.
+
+This directory contains preparation records only. Obtain the target evidence
+from the independently executed and restored native state before signing.
+
+#### Check the native components
+
+Build the offline verifier with `--features native-successor`. For a stop
+after the foundation the archive commands above now retain the final two
+original headers, certified results and certificates from the same complete
+receipt audit. The native parent check verifies the original quorum certificate
+against the prior election and the independently supplied height, block hash
+and result. It reports the parent height and signer count and releases its
+allocation. This verifies historical ancestry only. The execution service
+still needs state and a proposal tied to the same parent.
+
+For the separate component command, supply the
+previously verified generation digest and the digest of an independently
+authenticated, compact, sorted source catalog. Keep both separate from the
+files being verified.
+
+```sh
+cargo run --locked -p iroha_adoption_import --features native-successor \
+  --bin taira-verify-history -- --migration native-components \
+  "$GENERATION" "$GENERATION_SHA256" "$LOCAL" "$RECEIPTS" \
+  "$CATALOG" "$CATALOG_SHA256" "$CUSTODY" "$ALIASES" "$CURRENCY" "$NEW_DIR"
+```
+
+The catalog binds the exact snapshot, account set and registration digest,
+asset registration, public beacon history, consensus key registry and full
+election records. Under `public_registry`, include the original bytes of
+`consensus_keys` and `consensus_keys_by_pk` as `encoded_hex` with the
+authenticated `sha256` of each field. Core verifies the index, roster and
+proofs of possession against the scheduled configuration.
+
+The custody directory holds `source-accounts.json` and `source-wallet-rows.bin`.
+The separate alias directory holds `source-aliases.json`, a canonical array
+of pairs of original alias objects and historical account strings. The
+source audit in `alias_inventory` must bind the same snapshot, registrations,
+identifiers and alias bytes and verify every primary and additional binding.
+Only initial rekey records with no affected recovery entries are supported.
+The optional currency directory adds the complete transparent XOR balance
+table to this same World. Supply the following canonical inputs separately
+from the independently authenticated `currency_inventory` in the catalog.
+
+| File | Original contents |
+|---|---|
+| `source-accounts.json` | Union of issue accounts, XOR holders and owner, validators and escrow |
+| `source-aliases.json` | All initial bindings for that union |
+| `source-balances.json` | Every positive XOR holding keyed by the full original asset identifier |
+| `source-definition.json` | Entire XOR registration including its owner and supply |
+
+The reader recomputes each address from its historical controller, checks
+shared registrations and aliases, and requires exact amounts at the escrow
+keys in the independently reconstructed stake inventory. Core recalculates
+the supply for each definition from its own balances. A positive escrow
+liability alone never creates an asset.
+
+The predecessor gas escrow used a non-signing Ed25519 address. The reader
+authenticates the original Taira genesis and derives both identities from
+its authority and `LOCALNET_GAS_CUSTODY`. The resulting protocol account
+must hold the entire original balance and have no controller record.
+
+Omit only `CURRENCY` for the isolated issue. Omit all three private
+directories for the limited balance projection. That projection omits
+account labels, alias bindings, metadata, UAIDs and wallet records.
+Keep the original sealed sources. When reading through private copies,
+verify the file digests before and after each run and expose only the
+copies to the importer under read-only mounts.
+
+Core restores the external replay index including the source tip, rebuilds
+stake fields and checks a cold World component. The component root covers
+only the staging World. Keep the signed transaction pages and original
+custody files. No component output grants a native execution parent or
+provides a target snapshot, release authorization or startup checkpoint.
+
+#### Inspect a complete donor offline
+
+Build the verifier with `--features native-successor`. Give it a separate
+read-only directory containing only the signed donor's `snapshot.data`.
+Obtain its digest independently from the verified manifest and require
+the same digest in the reconciled generation. Keep the private mounts
+isolated from live Kura and from signing services.
+
+```sh
+taira-verify-history --migration native-state \
+  "$GENERATION" "$GENERATION_SHA256" "$SOURCE" "$RECEIPTS" \
+  "$CATALOG" "$CATALOG_SHA256" "$CUSTODY" "$ALIASES" "$CURRENCY" \
+  "$DONOR" "$DONOR_SHA256" "$NEW_REVIEW_DIR"
+```
+
+The reader repeats the component checks, derives the complete account
+and controller tables, and compares the projected owners, registrations,
+aliases and balances with the complete tables. It verifies registration
+indexes across all wallet schemes, relates receipts to retained transactions,
+and checks the independent stake inventory. Election rows may gain only
+an empty PQ readiness list. Retain all historical signatures and undo data.
+Unknown source fields are refused. New
+tables require an empty native default and must respect runtime selection.
+Core checks individual storage codecs before attempting the combined
+cold read. The process discards the reconstructed bytes.
+
+The only output file is `state-review.json`. A successful command means
+the report was written and read back. Any `diagnostic` or `rejected` field
+blocks further use. Consult `field_codes` for each affected store. Multiple
+codes preserve the first conversion refusal and subsequent reader errors.
+For example, 50 means the original runtime selection omits the store,
+230 and 231 identify a failed State or World field read, and 720 means
+Core refused the complete wallet ledger after the source checks.
+Even a clean read leaves `full_state`,
+`snapshot_created` and `upgrade_authorized` false. The authenticated
+execution journal, runtime authorization and two independently certified
+successors remain mandatory. Never use a review digest as a State root.
+
+After independent native execution, `snapshot::taira_candidate::capture`
+checks the original signed source, the first two current certificates and
+the executed and published roots against a disposable State. It can emit
+the bounded unsigned payload before migration signatures are collected.
+Live snapshot publication still requires the commissioned boundary.
+
+#### Certify the native transition
+
+Each validator prepares its own private `LOCAL` directory after authenticating
+the release, authority for the transition and isolated reconstruction. Obtain
+target exports from actual candidate storage. The following inputs are required.
+
+| Files | Content |
+|---|---|
+| `source.snapshot`, `target.snapshot` | Authenticated payloads at A and A+1 |
+| `source.world`, `target.world` | Raw 32-byte post-publication roots from cold reconstruction |
+| `authorization.norito`, `release.norito` | Independently reviewed authorization and release manifests |
+| `pre-execution-npos.norito` | Reconstructed consensus projection immediately before A+1 |
+| `target-history.norito` | Original replay index and receipts read back from the target |
+| `source-issue.norito`, `target-issue.norito` | Remapped issue and independently read target rows |
+| `source-principals.norito`, `target-stakes.norito` | Original self-stakes and current shares including every liability start height |
+| `source-grants.norito`, `target-grants.norito` | Ordered account and permission tuples |
+| `source-*.bin`, `target-*.bin` | Exact preimages for `movements`, `authorities`, `wallet-rows` and `wallet-actions` |
+
+Review the proposed A+1 block hash and result independently. Compute the
+following outputs privately. The tool consumes votes and attestations only
+as public verification inputs and never opens a signer.
+
+```sh
+verify_taira_cut evidence "$LOCAL" "$FIRST_CURRENT_BLOCK_HEX" "$FIRST_CURRENT_RESULT_HEX" \
+  "$STAGING/taira-migration-evidence.norito"
+verify_taira_cut statement "$LOCAL" "$FIRST_CURRENT_BLOCK_HEX" "$FIRST_CURRENT_RESULT_HEX" \
+  "$STAGING/statement.bin"
+verify_taira_cut assemble "$LOCAL" "$FIRST_CURRENT_BLOCK_HEX" "$FIRST_CURRENT_RESULT_HEX" \
+  "$SIGNATURE_DIR" "$STAGING/taira-migration-certificate.norito"
+verify_taira_cut boundary "$LOCAL" "$FIRST_CURRENT_BLOCK_HEX" "$FIRST_CURRENT_RESULT_HEX" \
+  "$CURRENT_DIR" "$STAGING/taira-migration-certificate.norito" "$STAGING/taira-encoding.norito"
+```
+
+The signature directory holds four raw signatures named `0.sig` through
+`3.sig` over the complete statement. Each seat must verify its own evidence
+and release before it attests. The boundary command requires full native
+decisions A+1 and A+2 under decimal filenames ending in `.norito`. It checks
+their normal certificates and continuity before producing the pin. Retain
+the original decisions and isolated restore rehearsal separately.
+Hashing manifests or snapshots does not verify their authorization. None of
+these commands produces a successor block, a candidate snapshot, a signer
+enrollment or a live upgrade.
+
+#### Independent encoding audit
+
+The following single-successor audit remains available for inspection.
+Its output alone is insufficient to commission a migrated validator.
 
 To prepare the pin offline, [export the predecessor proofs](stock_replay.md#check-the-original-taira-archive)
 through A. Place the unchanged full proof for A+1 in a different directory

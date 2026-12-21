@@ -12,9 +12,15 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Only the offline successor builder links the full native execution engine.
+native-successor = ["dep:iroha_core"]
+
 [dependencies]
 iroha_claim_issuer = { workspace = true }
+iroha_core = { workspace = true, features = ["node", "simd"], optional = true }
 iroha_fs = { workspace = true }
+iroha_model_base = { workspace = true }
 norito = { workspace = true, default-features = false, features = ["base-codec"] }
 iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
 iroha_crypto = { workspace = true, default-features = false }

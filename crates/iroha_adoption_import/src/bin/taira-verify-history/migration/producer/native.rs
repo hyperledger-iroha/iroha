@@ -1,0 +1,1070 @@
+//! Offline bridge from an independently pinned, verified record generation
+//! to real native World and replay storage. Nothing in this module signs.
+use super::super::{RetainedHistory, digest};
+use super::{
+    Files, Generation, Inputs, MAX_FILE, OriginalStore, Path, PrivateDirectory, Result,
+    StakeStoreV1, TransitionRecordsV1, hash, money, validate_files, wallet_rows,
+};
+use iroha_adoption_import::{
+    predecessor::predecessor_decode_i105,
+    retained_history::producer::ReplayOwnersV1,
+    transition_consensus::producer::native::{NativeNposRowsV1, verify_transitions},
+};
+use iroha_core::state::{
+    AllocationBudget,
+    taira_successor::{
+        IssueRegistration, IssueRows, native_membership,
+        npos::{NposRows, Services},
+        stage_world,
+    },
+};
+use iroha_data_model::{
+    Identifiable,
+    account::{
+        Account, AccountDetails, AccountId, address::ChainDiscriminantGuard, rekey::AccountAlias,
+    },
+    asset::{AssetDefinition, AssetId, AssetValue},
+    sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
+};
+use norito::json::{self, JsonDeserialize, Value};
+use std::{collections::BTreeMap, io::BufReader, str};
+
+#[path = "native/identities.rs"]
+mod identities;
+#[path = "native/owners.rs"]
+mod owners;
+#[path = "native/reconstruct.rs"]
+mod reconstruct;
+#[path = "native/sccp.rs"]
+mod sccp;
+#[path = "native/triggers.rs"]
+mod triggers;
+#[path = "native/wallet.rs"]
+mod wallet;
+
+const LIMIT: usize = 8 << 20;
+const TAIRA_DISCRIMINANT: u16 = 369;
+const USAGE: &str = "native-components GENERATION SHA256 SOURCE RECEIPTS CATALOG CATALOG_SHA256 [CUSTODY ALIASES [CURRENCY]] NEW_DIR";
+
+fn object(v: &Value) -> Result<&json::native::Map> {
+    let Value::Object(value) = v else {
+        return Err("expected source object".into());
+    };
+    Ok(value)
+}
+fn member<'a>(v: &'a Value, name: &str) -> Result<&'a Value> {
+    object(v)?
+        .get(name)
+        .ok_or_else(|| format!("missing public field {name}").into())
+}
+fn field<T: JsonDeserialize>(v: &Value, name: &str) -> Result<T> {
+    json::from_value(member(v, name)?.clone())
+        .map_err(|_| format!("invalid native field {name}").into())
+}
+fn checked_json(bytes: &[u8]) -> Result<Value> {
+    let v: Value = json::from_str(str::from_utf8(bytes)?).map_err(|_| "invalid source JSON")?;
+    if json::to_json_bounded(&v, MAX_FILE)?.as_bytes() != bytes {
+        return Err("noncanonical source JSON".into());
+    }
+    Ok(v)
+}
+
+fn registry_field(catalog: &Value, name: &str) -> Result<Vec<u8>> {
+    let record = member(member(catalog, "public_registry")?, name)?;
+    let bytes = hex::decode(field::<String>(record, "encoded_hex")?)?;
+    if bytes.is_empty() || hash(&bytes) != digest(&field::<String>(record, "sha256")?)? {
+        return Err("original registry field differs".into());
+    }
+    Ok(bytes)
+}
+
+fn services(catalog: &Value, rows: &TransitionRecordsV1) -> Result<Services> {
+    let original = member(catalog, "public_consensus")?;
+    let mut transitions = member(original, "validator_committee_transitions")?.clone();
+    let Value::Object(ref mut table) = transitions else {
+        return Err("invalid election store".into());
+    };
+    // Taira's predecessor never enrolled a PQ voter. Read only the exact
+    // historical layout with no credentials and no outstanding readiness.
+    // The target has no PQ signatures until they are genuinely produced.
+    for source in table.values_mut() {
+        let Value::Object(row) = source else {
+            return Err("invalid election row".into());
+        };
+        if row.len() != 4
+            || row.get("credentials") != Some(&Value::Null)
+            || row.get("readiness") != Some(&Value::Array(Vec::new()))
+            || !row.contains_key("preparation")
+            || !row.contains_key("outcome")
+        {
+            return Err("unreconciled validator credential or readiness".into());
+        }
+        row.insert("pq_readiness".into(), Value::Array(Vec::new()));
+    }
+    let transitions = json::from_value(transitions).map_err(|_| "invalid election progress")?;
+    verify_transitions(rows, &transitions)?;
+    let pulses: BTreeMap<
+        [u8; 32],
+        iroha_data_model::consensus::FinalizedGlobalThresholdBeaconPulseV1,
+    > = field(original, "global_beacon_pulses")?;
+    if pulses != rows.consensus.pulses {
+        return Err("public pulse history differs".into());
+    }
+    Ok(Services {
+        consensus_keys: registry_field(catalog, "consensus_keys")?,
+        consensus_keys_by_pk: registry_field(catalog, "consensus_keys_by_pk")?,
+        global_beacon_key_sessions: field(original, "global_beacon_key_sessions")?,
+        global_beacon_dkg: field(original, "global_beacon_dkg")?,
+        global_beacon_active_session: field(original, "global_beacon_active_session")?,
+        global_beacon_latest_pulse: field(original, "global_beacon_latest_pulse")?,
+        validator_committee_transitions: transitions,
+    })
+}
+
+// The independently authenticated source audit must cover every alias, not
+// just preferred labels. This path never collapses an actual rekey history.
+fn initial_aliases(
+    catalog: &Value,
+    raw: &[u8],
+    addresses: &BTreeMap<String, iroha_data_model::account::AccountId>,
+) -> Result<BTreeMap<AccountAlias, iroha_data_model::account::AccountId>> {
+    let audit = member(catalog, "alias_inventory")?;
+    let registration = member(member(catalog, "registrations")?, "controllers")?;
+    if !field::<bool>(audit, "initial_only")?
+        || field::<bool>(audit, "upgrade_authorized")?
+        || field::<u64>(audit, "height")? != field::<u64>(catalog, "height")?
+        || member(audit, "source_sha256")? != member(member(catalog, "consensus")?, "source")?
+        || member(audit, "records_sha256")? != member(registration, "records_sha256")?
+        || member(audit, "ids_sha256")? != member(registration, "ids_sha256")?
+    {
+        return Err("unverified alias continuity".into());
+    }
+    read_aliases(audit, raw, addresses, addresses.len())
+}
+
+fn read_aliases(
+    audit: &Value,
+    raw: &[u8],
+    addresses: &BTreeMap<String, AccountId>,
+    primary: usize,
+) -> Result<BTreeMap<AccountAlias, AccountId>> {
+    let counts = member(audit, "counts")?;
+    if hash(raw) != digest(&field::<String>(audit, "aliases_sha256")?)?
+        || field::<usize>(counts, "accounts")? != addresses.len()
+        || field::<usize>(counts, "primary_initial")? != primary
+        || field::<usize>(counts, "records_with_history")? != 0
+        || field::<usize>(counts, "selected_account_recovery_policies")? != 0
+        || field::<usize>(counts, "selected_account_recovery_requests")? != 0
+        || field::<usize>(counts, "additional_aliases")?
+            != field::<usize>(counts, "additional_initial")?
+        || primary.checked_add(field::<usize>(counts, "additional_initial")?)
+            != Some(field::<usize>(counts, "bound_aliases")?)
+    {
+        return Err("unverified alias continuity".into());
+    }
+    let Value::Array(bindings) = checked_json(raw)? else {
+        return Err("invalid original alias table".into());
+    };
+    let mut aliases = BTreeMap::new();
+    for row in bindings {
+        let Value::Array(pair) = row else {
+            return Err("invalid original alias row".into());
+        };
+        let [key, Value::String(retired)] = pair.as_slice() else {
+            return Err("invalid original alias pair".into());
+        };
+        let label: AccountAlias =
+            json::from_value(key.clone()).map_err(|_| "invalid original alias key")?;
+        let id = addresses
+            .get(retired)
+            .ok_or("unmapped original alias holder")?;
+        if aliases.insert(label, id.clone()).is_some() {
+            return Err("duplicate original alias".into());
+        }
+    }
+    if aliases.len() != field::<usize>(counts, "bound_aliases")? {
+        return Err("missing original aliases".into());
+    }
+    Ok(aliases)
+}
+
+fn registration(
+    catalog: &Value,
+    financial: money::FinancialStoreV1,
+    issue: &super::MigratedIssueV1,
+    authorities: &[u8],
+    custody: Option<&(PrivateDirectory, PrivateDirectory)>,
+) -> Result<IssueRows> {
+    let info = member(catalog, "issue")?;
+    if !object(member(info, "withheld_sha256")?)?.is_empty()
+        || field::<u64>(info, "metadata_rows")? != 0
+    {
+        return Err("registration requires the original metadata".into());
+    }
+    let mut values = object(member(info, "public_fields")?)?.clone();
+    let (id, money) = financial.definition;
+    if values.len() != 10 {
+        return Err("invalid registration shape".into());
+    }
+    for (name, v) in [
+        ("id", json::to_value(&id)?),
+        ("owned_by", json::to_value(&money.owned_by)?),
+        ("total_quantity", json::to_value(&money.total_quantity)?),
+    ] {
+        if values.insert(name.to_string(), v).is_some() {
+            return Err("duplicate monetary field".into());
+        }
+    }
+    let definition: AssetDefinition =
+        json::from_value(Value::Object(values)).map_err(|_| "invalid native definition")?;
+    if definition.spec() != money.spec
+        || definition.balance_scope_policy() != money.balance_scope_policy
+        || definition.owned_by() != &issue.owner
+        || definition.id() != &issue.id
+        || definition.total_quantity() != &issue.supply
+    {
+        return Err("definition fails monetary reconciliation".into());
+    }
+    let registrations = member(member(catalog, "registrations")?, "controllers")?;
+    if field::<usize>(registrations, "count")? != issue.accounts.len() {
+        return Err("registration count differs".into());
+    }
+    let mut accounts = BTreeMap::new();
+    let mut wallets = BTreeMap::new();
+    let mut details = if let Some((directory, _)) = custody {
+        let bytes = directory.read("source-accounts.json", LIMIT)?;
+        if hash(&bytes) != digest(&field::<String>(registrations, "records_sha256")?)? {
+            return Err("account source changed".into());
+        }
+        let raw = directory.read("source-wallet-rows.bin", MAX_FILE)?;
+        if hash(&raw) != issue.controls.wallet_rows {
+            return Err("wallet ledger source changed".into());
+        }
+        wallets = wallet_rows(&raw, issue.controls.wallet_count)?;
+        let reserve = money::reserve_rows(issue, &wallets, TAIRA_NETWORK_ID_V1)?;
+        money::verify_reserve_rows(issue, &wallets, TAIRA_NETWORK_ID_V1, &reserve)?;
+        // Only registration and permanent index encodings have an authenticated
+        // mapping to this release. Keep the remaining original rows in custody.
+        wallets = reserve;
+        Some(object(&checked_json(&bytes)?)?.clone())
+    } else {
+        None
+    };
+    let proof: Value =
+        json::from_str(str::from_utf8(authorities)?).map_err(|_| "invalid authority evidence")?;
+    let mut addresses = BTreeMap::new();
+    for r in field::<Vec<Value>>(&proof, "controllers")? {
+        let literal: String = field(&r, "retired")?;
+        let target: String = field(&r, "target")?;
+        let (_, retired) = predecessor_decode_i105(&literal, Some(TAIRA_DISCRIMINANT))
+            .map_err(|_| "invalid historical controller address")?;
+        if addresses.insert(retired, (literal, target)).is_some() {
+            return Err("repeated source account".into());
+        }
+    }
+    let mut keys: Vec<_> = addresses.values().map(|(key, _)| key.clone()).collect();
+    keys.sort();
+    if hash(json::to_json_bounded(&keys, LIMIT)?.as_bytes())
+        != digest(&field::<String>(registrations, "ids_sha256")?)?
+    {
+        return Err("registration addresses differ".into());
+    }
+    let mut mapping = BTreeMap::new();
+    for row in &issue.accounts {
+        let (literal, target) = addresses
+            .remove(&row.retired)
+            .ok_or("missing historical registration")?;
+        if row
+            .account
+            .canonical_i105()
+            .map_err(|_| "invalid native address")?
+            != target
+        {
+            return Err("controller target or Taira network differs".into());
+        }
+        let record: AccountDetails = if let Some(d) = details.as_mut() {
+            let value = d.remove(&literal).ok_or("missing account details")?;
+            json::from_value(value).map_err(|_| "invalid original account details")?
+        } else {
+            // The unqualified balance projection contains only the certified
+            // identities. Never present it as a recovery of identity metadata.
+            AccountDetails::default()
+        };
+        let id = row.account.clone();
+        if mapping.insert(literal, id.clone()).is_some() {
+            return Err("duplicate original controller".into());
+        }
+        let account = Account {
+            id: id.clone(),
+            metadata: record.metadata,
+            label: record.label,
+            uaid: record.uaid,
+            opaque_ids: record.opaque_ids,
+        };
+        if accounts.insert(id, account).is_some() {
+            return Err("controller collision".into());
+        }
+    }
+    if !addresses.is_empty() || details.is_some_and(|d| !d.is_empty()) {
+        return Err("surplus registration".into());
+    }
+    let aliases = if let Some((_, directory)) = custody {
+        initial_aliases(
+            catalog,
+            &directory.read("source-aliases.json", LIMIT)?,
+            &mapping,
+        )?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(IssueRows {
+        aliases,
+        definitions: BTreeMap::from([(
+            id,
+            IssueRegistration {
+                definition,
+                incarnation: field(info, "incarnation")?,
+                home: field(info, "direct_home")?,
+                binding: field(info, "alias_binding")?,
+            },
+        )]),
+        accounts,
+        controllers: financial.account_controllers,
+        holdings: financial.assets,
+        permissions: financial.account_permissions,
+        wallets,
+    })
+}
+
+// The old gas custody public key was a deterministic non-signing placeholder.
+// Recompute it from signed genesis. Only that exact historical ID can map
+// to this protocol account, which must match the independently staged reserve.
+fn currency_rekey(escrow: &AccountId) -> Result<iroha_adoption_import::AdoptionRekey> {
+    use iroha_adoption_import::{AdoptionRekey, DerivedRow, PredecessorDerivation};
+    use iroha_data_model::{
+        account::protocol_domains::LOCALNET_GAS_CUSTODY,
+        sumeragi_finality::{SumeragiFinalityProof, taira_history::TairaOriginV1},
+    };
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/sumeragi/taira-adoption/1.norito"
+    ));
+    let proof: SumeragiFinalityProof =
+        norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))?;
+    let origin = TairaOriginV1::authenticate(&proof)
+        .map_err(|_| "currency genesis authentication refused")?;
+    let seed = origin.authority().to_string().into_bytes();
+    let expected = AccountId::protocol(LOCALNET_GAS_CUSTODY, &[&seed]);
+    if escrow != &expected {
+        return Err("unexpected currency escrow account".into());
+    }
+    let fields = vec![seed];
+    let mut rekey = AdoptionRekey::new();
+    let retired = rekey
+        .insert_derived(DerivedRow {
+            domain: LOCALNET_GAS_CUSTODY,
+            predecessor: PredecessorDerivation::NonSigningKey(fields.clone()),
+            fields,
+            stored: None,
+        })
+        .map_err(|_| "currency escrow derivation failed")?;
+    let target = rekey
+        .rekey(&retired)
+        .map_err(|_| "invalid currency escrow mapping")?;
+    if AccountId::from_id_bytes(target) != expected {
+        return Err("currency escrow identity differs".into());
+    }
+    Ok(rekey)
+}
+
+// Read the registration, union of original principals and complete currency
+// table in the same private sandbox. Never infer a holding from a liability.
+fn add_currency(
+    catalog: &Value,
+    directory: &PrivateDirectory,
+    stakes: &NposRows,
+    rows: &mut IssueRows,
+) -> Result<()> {
+    use iroha_adoption_import::{decode_retired_literal, retired_controller};
+    use iroha_primitives::numeric::{Quantity, XorQuantity};
+    use std::collections::BTreeSet;
+
+    let audit = member(catalog, "currency_inventory")?;
+    let groups = member(audit, "registrations")?;
+    let original = member(catalog, "registrations")?;
+    let union = member(groups, "union")?;
+    let aliases = member(audit, "aliases")?;
+    let info = member(catalog, "xor")?;
+    let source = member(catalog, "consensus")?;
+    let consensus = member(source, "projection")?;
+    let backing = member(consensus, "escrow")?;
+    let custody = member(consensus, "custody")?;
+    let counts = member(aliases, "counts")?;
+
+    if !field::<bool>(audit, "initial_registration_eligible")?
+        || !field::<bool>(audit, "all_principals_registered")?
+        || !field::<bool>(audit, "xor_supply_matches")?
+        || field::<bool>(audit, "upgrade_authorized")?
+        || field::<usize>(audit, "xor_metadata_rows")? != 0
+        || !object(member(info, "withheld_sha256")?)?.is_empty()
+        || member(audit, "height")? != member(catalog, "height")?
+        || member(audit, "source_sha256")? != member(source, "source")?
+        || member(audit, "receipt_sha256")?
+            != member(member(catalog, "alias_inventory")?, "receipt_sha256")?
+        || member(audit, "xor_definition_sha256")? != member(info, "definition_sha256")?
+        || member(audit, "xor_balances_sha256")? != member(catalog, "xor_balances_sha256")?
+        || member(audit, "genesis_registrations_sha256")?
+            != member(custody, "genesis_registrations_sha256")?
+        || member(audit, "self_stakes_matched")? != member(custody, "self_stakes_matched")?
+        || member(audit, "escrow_holdings_sha256")? != member(backing, "holdings_sha256")?
+        || member(audit, "reserves_sha256")? != member(backing, "reserves_sha256")?
+        || member(aliases, "ids_sha256")? != member(union, "ids_sha256")?
+        || member(aliases, "records_sha256")? != member(union, "records_sha256")?
+        || !field::<bool>(aliases, "initial_only")?
+    {
+        return Err("unverified currency inventory".into());
+    }
+    for key in [
+        "controllers",
+        "xor_holders",
+        "xor_owner",
+        "stakers",
+        "escrow",
+    ] {
+        if member(groups, key)? != member(original, key)? {
+            return Err("inconsistent currency principals".into());
+        }
+    }
+    let read = |filename: &str, record: &Value, key: &str| -> Result<Value> {
+        let raw = directory.read(filename, LIMIT)?;
+        if hash(&raw) != digest(&field::<String>(record, key)?)? {
+            return Err("changed currency source".into());
+        }
+        checked_json(&raw)
+    };
+    let registrations = read("source-accounts.json", union, "records_sha256")?;
+    let accounts = object(&registrations)?;
+    let old = accounts.keys().cloned().collect::<BTreeSet<_>>();
+    if accounts.len() != field::<usize>(union, "count")?
+        || hash(json::to_json_bounded(&old.iter().collect::<Vec<_>>(), LIMIT)?.as_bytes())
+            != digest(&field::<String>(union, "ids_sha256")?)?
+    {
+        return Err("currency account set differs".into());
+    }
+    let ids = old
+        .iter()
+        .map(|literal| decode_retired_literal(literal, TAIRA_DISCRIMINANT))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| "invalid currency address")?;
+    let escrow = stakes
+        .escrow_holdings
+        .keys()
+        .next()
+        .ok_or("missing currency escrow")?
+        .account();
+    if stakes.escrow_holdings.len() != 1 {
+        return Err("unexpected currency escrow count".into());
+    }
+    let table = currency_rekey(escrow)?
+        .account_table(ids, TAIRA_DISCRIMINANT)
+        .map_err(|_| "currency controller mapping refused")?;
+    let mut mapping = BTreeMap::new();
+    let mut required = rows.accounts.keys().cloned().collect::<BTreeSet<_>>();
+    let mut primary = 0_usize;
+    for row in table.rows() {
+        let id = AccountId::from_id_bytes(row.new_id);
+        let controller = if row.derived.is_some() {
+            if &id != escrow {
+                return Err("unrecognized currency protocol account".into());
+            }
+            None
+        } else {
+            let key =
+                retired_controller(&row.retired).map_err(|_| "invalid currency controller")?;
+            if !id.is_bound_to(&key) {
+                return Err("currency controller differs".into());
+            }
+            Some(key)
+        };
+        if id.canonical_i105().map_err(|_| "invalid target")? != row.new_i105
+            || mapping
+                .insert(row.retired_i105.clone(), id.clone())
+                .is_some()
+        {
+            return Err("ambiguous currency controller".into());
+        }
+        let details: AccountDetails = field(&registrations, &row.retired_i105)
+            .map_err(|_| "unsupported currency account details")?;
+        primary += usize::from(details.label.is_some());
+        if let Some(prior) = rows.accounts.get(&id) {
+            if prior.metadata != details.metadata
+                || prior.label != details.label
+                || prior.uaid != details.uaid
+                || prior.opaque_ids != details.opaque_ids
+                || rows.controllers.get(&id) != controller.as_ref()
+            {
+                return Err("inconsistent shared registration".into());
+            }
+        } else {
+            if let Some(key) = controller {
+                rows.controllers.insert(id.clone(), key);
+            }
+            rows.accounts.insert(
+                id.clone(),
+                Account {
+                    id,
+                    metadata: details.metadata,
+                    label: details.label,
+                    uaid: details.uaid,
+                    opaque_ids: details.opaque_ids,
+                },
+            );
+        }
+    }
+    if rows.accounts.len() != old.len()
+        || mapping.len() != old.len()
+        || field::<usize>(counts, "primary_initial")? != primary
+        || field::<usize>(counts, "primary_labels")? != primary
+    {
+        return Err("incomplete currency account mapping".into());
+    }
+    let raw = directory.read("source-aliases.json", LIMIT)?;
+    let bindings = read_aliases(aliases, &raw, &mapping, primary)?;
+    if rows.aliases.iter().any(|(k, v)| bindings.get(k) != Some(v)) {
+        return Err("currency aliases conflict with initial records".into());
+    }
+    rows.aliases = bindings;
+    let mut original = read("source-definition.json", audit, "xor_definition_sha256")?;
+    let owner: String = field(&original, "owned_by")?;
+    let target = mapping.get(&owner).ok_or("currency owner not registered")?;
+    required.insert(target.clone());
+    let Value::Object(ref mut fields) = original else {
+        return Err("invalid currency registration".into());
+    };
+    fields.insert("owned_by".to_owned(), json::to_value(target)?);
+    let definition: AssetDefinition =
+        json::from_value(original).map_err(|_| "currency definition rejected")?;
+    let id = definition.id().clone();
+    let prefix = format!("{id}#");
+    if rows.definitions.contains_key(&id)
+        || stakes.escrow_holdings.is_empty()
+        || stakes
+            .escrow_holdings
+            .keys()
+            .any(|asset| asset.definition() != &id)
+    {
+        return Err("currency differs from stake backing".into());
+    }
+    let balances = read("source-balances.json", audit, "xor_balances_sha256")?;
+    let holdings = object(&balances)?;
+    if holdings.len() != field::<usize>(member(groups, "xor_holders")?, "count")? {
+        return Err("currency holder count differs".into());
+    }
+    let mut total = Quantity::zero();
+    for (key, value) in holdings {
+        let old_id = key
+            .strip_prefix(&prefix)
+            .ok_or("currency balance identity differs")?;
+        let account = mapping.get(old_id).ok_or("unregistered currency holder")?;
+        required.insert(account.clone());
+        let units: Quantity =
+            json::from_value(value.clone()).map_err(|_| "invalid currency units")?;
+        XorQuantity::try_from_quantity(units.clone()).map_err(|_| "invalid currency precision")?;
+        if units.is_zero()
+            || definition.spec().check(units.as_numeric()).is_err()
+            || rows
+                .holdings
+                .insert(
+                    AssetId::new(id.clone(), account.clone()),
+                    AssetValue::new(units.clone()),
+                )
+                .is_some()
+        {
+            return Err("invalid or repeated currency balance".into());
+        }
+        total = total.checked_add(&units).map_err(|_| "currency overflow")?;
+    }
+    required.extend(
+        stakes
+            .public_lane_validators
+            .keys()
+            .map(|(_, account)| account.clone()),
+    );
+    if definition.total_quantity() != &total {
+        return Err("currency supply differs".into());
+    }
+    if !required.iter().eq(rows.accounts.keys()) {
+        return Err("currency principal set differs".into());
+    }
+    if stakes
+        .escrow_holdings
+        .iter()
+        .any(|(k, v)| rows.holdings.get(k).map(|q| &q.0) != Some(v))
+    {
+        return Err("currency backing differs".into());
+    }
+    rows.definitions.insert(
+        id,
+        IssueRegistration {
+            definition,
+            incarnation: field(info, "incarnation")?,
+            home: field(info, "direct_home")?,
+            binding: field(info, "alias_binding")?,
+        },
+    );
+    Ok(())
+}
+
+/// Manifest of private components, deliberately distinct from generation.norito
+/// and all launchable State and snapshot formats.
+#[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_adoption_import::OfflineNativeComponentsV1")]
+struct Components {
+    record_generation: [u8; 32],
+    catalog: [u8; 32],
+    height: u64,
+    issue_account_details: bool,
+    component_root: [u8; 32],
+    fields: BTreeMap<String, [u8; 32]>,
+}
+
+fn publish_components(path: &Path, mut manifest: Components, files: Files) -> Result<[u8; 32]> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = PrivateDirectory::open(parent)?;
+    let name = path.file_name().ok_or("missing destination")?;
+    if files.is_empty()
+        || files.contains_key("components.norito")
+        || files.values().any(|v| v.is_empty() || v.len() > MAX_FILE)
+    {
+        return Err("invalid component output".into());
+    }
+    manifest.fields = files.iter().map(|(k, v)| (k.clone(), hash(v))).collect();
+    let wire = norito::encode_canonical(&manifest)?;
+    let mut entries: Vec<_> = files
+        .iter()
+        .map(|(name, v)| (name.as_str(), v.as_slice()))
+        .collect();
+    entries.push(("components.norito", wire.as_slice()));
+    let owned = dir.publish_private_child(name, &entries)?;
+    let reopened = PrivateDirectory::open(path)?;
+    if owned.identity()? != reopened.identity()?
+        || reopened.entries(64)?.len() != entries.len()
+        || reopened.read("components.norito", LIMIT)?.as_slice() != wire
+    {
+        return Err("published component identity changed".into());
+    }
+    for (name, pin) in &manifest.fields {
+        if hash(&reopened.read(name, MAX_FILE)?) != *pin {
+            return Err("published component changed".into());
+        }
+    }
+    reopened.revalidate()?;
+    owned.revalidate()?;
+    dir.revalidate()?;
+    Ok(hash(&wire))
+}
+
+fn read_catalog(path: &str, pin: [u8; 32], g: &Generation) -> Result<Value> {
+    let bytes = super::super::read(Path::new(path), LIMIT)?;
+    if hash(&bytes) != pin {
+        return Err("unverified catalog".into());
+    }
+    let d = checked_json(&bytes)?;
+    let consensus = member(&d, "consensus")?;
+    if field::<u64>(&d, "height")? != g.height
+        || field::<u64>(consensus, "height")? != g.height
+        || digest(&field::<String>(consensus, "source")?)? != g.source_snapshot
+        || field::<bool>(&d, "upgrade_authorized")?
+        || field::<String>(&d, "state")? != "native_sources_compared"
+    {
+        return Err("catalog does not describe the source snapshot".into());
+    }
+    Ok(d)
+}
+
+pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
+    // Match the live node's address context for both registration and the
+    // round trip through the native JSON snapshot fields. Keep it thread-local.
+    let _network = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let [
+        dir,
+        manifest_pin,
+        source,
+        receipts,
+        catalog,
+        catalog_pin,
+        options @ ..,
+    ] = args
+    else {
+        return Err(USAGE.into());
+    };
+    let (private, currency, out, donor) = match options {
+        [dest] if !whole => (None, None, dest, None),
+        [custody, aliases, rest @ .., dest]
+            if (!whole && rest.len() <= 1) || (whole && rest.len() == 3) =>
+        {
+            (
+                Some((
+                    PrivateDirectory::open(Path::new(custody))?,
+                    PrivateDirectory::open(Path::new(aliases))?,
+                )),
+                rest.first()
+                    .map(|folder| PrivateDirectory::open(Path::new(folder)))
+                    .transpose()?,
+                dest,
+                if let [_, folder, pin] = rest {
+                    Some((PrivateDirectory::open(Path::new(folder))?, digest(pin)?))
+                } else {
+                    None
+                },
+            )
+        }
+        _ if whole => return Err(reconstruct::USAGE.into()),
+        _ => return Err(USAGE.into()),
+    };
+    let destination = Path::new(out);
+    if destination.try_exists()? {
+        return Err("expected an unused component directory".into());
+    }
+    let dir = PrivateDirectory::open(Path::new(dir))?;
+    let pin = digest(manifest_pin)?;
+    let wire = dir.read("generation.norito", 1 << 20)?;
+    if hash(&wire) != pin {
+        return Err("unverified record generation".into());
+    }
+    let g = decode!(Generation, &wire);
+    if g.network != TAIRA_NETWORK_ID_V1
+        || !g.includes_escrow
+        || g.height <= super::super::FOUNDATION_HEIGHT
+        || g.files.len() > 125
+        || g.files.keys().any(|name| {
+            name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        })
+    {
+        return Err("invalid Taira generation".into());
+    }
+    validate_files(&dir, &g)?;
+    let catalog_pin = digest(catalog_pin)?;
+    let catalog = read_catalog(catalog, catalog_pin, &g)?;
+    let source = Inputs::new(
+        Path::new(source),
+        g.source_snapshot,
+        g.source_inputs,
+        if g.includes_custody {
+            "produce-custody"
+        } else {
+            "produce-escrow"
+        },
+        (g.height, g.block, g.result),
+    )?;
+    let get = |name: &str| -> Result<Vec<u8>> {
+        let bytes = dir.read(name, MAX_FILE)?;
+        if g.files.get(name) != Some(&hash(&bytes)) {
+            return Err("unbound stored rows".into());
+        }
+        Ok(bytes.to_vec())
+    };
+    for (k, v) in &source.files {
+        if &get(k)? != v {
+            return Err("source projection differs".into());
+        }
+    }
+    let original = RetainedHistory::read(
+        BufReader::new(super::super::regular(Path::new(receipts), MAX_FILE)?),
+        g.height,
+    )?;
+    if original.commitments() != g.transaction_commitments {
+        return Err("receipt commitment mismatch".into());
+    }
+    let count = g
+        .files
+        .keys()
+        .filter(|k| k.starts_with("transactions-"))
+        .count();
+    let store = OriginalStore {
+        membership: get("membership.norito")?,
+        pages: (0..count)
+            .map(|i| get(&format!("transactions-{i:03}.norito")))
+            .collect::<Result<Vec<_>>>()?,
+    };
+    if store.readback(&original)? != original {
+        return Err("original receipt archive differs".into());
+    }
+    let replay = decode!(ReplayOwnersV1, &store.membership);
+    drop(store);
+    let budget = AllocationBudget::new(512 << 20);
+    let tx = native_membership(&budget, replay.height, &replay.blocks, &replay.latest_block)?;
+    eprintln!(
+        "native_membership_verified={} receipts={}",
+        original.external_index().len(),
+        original.receipts().len()
+    );
+    let rows = decode!(TransitionRecordsV1, &get("npos.norito")?);
+    let escrow = decode!(StakeStoreV1, &get("escrow.norito")?);
+    if norito::encode_canonical(&rows.consensus)?
+        != source
+            .src
+            .read("pre-execution-npos.norito", MAX_FILE)?
+            .as_slice()
+        || rows.consensus.tip.0 != g.height
+        || rows.consensus.tip.2 != g.result
+    {
+        return Err("stale consensus projection".into());
+    }
+    let binding = source.bindings.as_ref().ok_or("missing stake binding")?;
+    let staged = NativeNposRowsV1::prepare(&rows, &escrow, &source.principal, binding)?;
+    let wire = staged.to_bytes()?;
+    staged.verify_readback(&wire)?;
+    let services = services(&catalog, &rows)?;
+    let stakes = decode!(NposRows, &wire);
+    let monetary = get("monetary.norito")?;
+    money::verify_readback(&source.issue, &source.grants, &monetary)?;
+    let financial = decode!(money::FinancialStoreV1, &monetary);
+    let mut issue = registration(
+        &catalog,
+        financial,
+        &source.issue,
+        &get("authorities.bin")?,
+        private.as_ref(),
+    )?;
+    if let Some(dir) = &currency {
+        add_currency(&catalog, dir, &stakes, &mut issue)?;
+        dir.revalidate()?;
+    }
+    let world = stage_world(&budget, Some(&issue), &stakes, Some(&services))?;
+    let mut files = Files::from([
+        ("transactions.json".into(), tx),
+        ("world.json".into(), world.field),
+        ("native-npos.norito".into(), wire),
+        ("target-history.norito".into(), original.to_bytes()?),
+    ]);
+    for (name, bytes) in stakes.stake_fields()? {
+        files.insert(format!("{name}.json"), bytes);
+    }
+    source.src.revalidate()?;
+    if let Some((private, aliases)) = &private {
+        private.revalidate()?;
+        aliases.revalidate()?;
+    }
+    dir.revalidate()?;
+    if let Some((donor, donor_pin)) = donor {
+        let (custody, _) = private
+            .as_ref()
+            .ok_or("missing retained wallet inventory")?;
+        let input = custody.read("source-wallet-rows.bin", MAX_FILE)?;
+        if hash(&input) != source.issue.controls.wallet_rows {
+            return Err("wallet ledger source changed".into());
+        }
+        let originals = wallet_rows(&input, source.issue.controls.wallet_count)?;
+        custody.revalidate()?;
+        let escrow_account = stakes
+            .escrow_holdings
+            .keys()
+            .next()
+            .ok_or("missing escrow")?
+            .account();
+        let review = reconstruct::check(
+            &donor,
+            donor_pin,
+            &g,
+            pin,
+            catalog_pin,
+            &files,
+            escrow_account,
+            &originals,
+        )
+        .map_err(|code| {
+            eprintln!("native_state_error={code}");
+            "offline state reconstruction refused"
+        })?;
+        donor.revalidate()?;
+        return reconstruct::publish(destination, g.height, &review);
+    }
+    let manifest = Components {
+        record_generation: pin,
+        catalog: catalog_pin,
+        height: g.height,
+        issue_account_details: private.is_some(),
+        component_root: world.component_root,
+        fields: BTreeMap::new(),
+    };
+    let result = publish_components(destination, manifest, files)?;
+    println!(
+        "native_components_sha256={} height={} entries={} accounts={} balances={} validators={} account_details={} full_state=false snapshot_created=false",
+        hex::encode(result),
+        g.height,
+        world.entries,
+        issue.accounts.len(),
+        issue.holdings.len(),
+        escrow.validators.len(),
+        private.is_some()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_components_use_taira_addresses_and_restore_the_outer_network() {
+        use iroha_crypto::{Algorithm, KeyPair};
+        use iroha_data_model::account::AccountId;
+        let pair = KeyPair::from_seed(vec![7; 32], Algorithm::Ed25519);
+        let id = AccountId::new(pair.public_key().clone());
+        let _outer = ChainDiscriminantGuard::enter(753);
+        let before = id.canonical_i105().unwrap();
+        {
+            let _taira = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+            let target = id.canonical_i105().unwrap();
+            assert!(target.starts_with("test"));
+            assert_ne!(before, target);
+            assert_eq!(json::to_value(&id).unwrap(), Value::String(target));
+        }
+        assert_eq!(id.canonical_i105().unwrap(), before);
+    }
+    #[test]
+    fn native_components_rebind_initial_aliases_only() {
+        use iroha_crypto::{Algorithm, KeyPair};
+        use iroha_data_model::account::AccountId;
+        use iroha_model_base::topology::DataSpaceId;
+        let key = KeyPair::from_seed(vec![27; 32], Algorithm::Ed25519);
+        let id = AccountId::new(key.public_key().clone());
+        let addresses = BTreeMap::from([("old".to_owned(), id.clone())]);
+        let alias = AccountAlias::domainless("driver".parse().unwrap(), DataSpaceId::new(7));
+        let value = Value::Array(vec![Value::Array(vec![
+            json::to_value(&alias).unwrap(),
+            Value::String("old".to_owned()),
+        ])]);
+        let bytes = json::to_json_bounded(&value, LIMIT).unwrap();
+        let pin = hex::encode(hash(bytes.as_bytes()));
+        let template = r#"{
+            "height":10,"consensus":{"source":"source"},
+            "registrations":{"controllers":{"ids_sha256":"ids","records_sha256":"records"}},
+            "alias_inventory":{"initial_only":true,"upgrade_authorized":false,
+                "height":10,"ids_sha256":"ids","records_sha256":"records",
+                "source_sha256":"source","aliases_sha256":"PIN",
+                "counts":{"accounts":1,"primary_initial":1,"records_with_history":0,
+                    "selected_account_recovery_policies":0,"selected_account_recovery_requests":0,
+                    "bound_aliases":1,"additional_aliases":0,"additional_initial":0}}}"#
+            .replace("PIN", &pin);
+        let check =
+            |s: &str| initial_aliases(&json::from_str(s).unwrap(), bytes.as_bytes(), &addresses);
+        assert_eq!(check(&template).unwrap(), BTreeMap::from([(alias, id)]));
+        for changed in [
+            template.replace(&pin, &"0".repeat(64)),
+            template.replace("history\":0", "history\":1"),
+            template.replace("requests\":0", "requests\":1"),
+            template.replace("bound_aliases\":1", "bound_aliases\":2"),
+            template.replace("only\":true", "only\":false"),
+        ] {
+            assert!(check(&changed).is_err());
+        }
+    }
+    #[test]
+    fn native_currency_genesis_escrow_has_no_signing_controller() {
+        use iroha_adoption_import::{
+            PredecessorDerivation, rekey_controller_id, retired_controller,
+        };
+        use iroha_data_model::{
+            account::protocol_domains::LOCALNET_GAS_CUSTODY,
+            sumeragi_finality::{SumeragiFinalityProof, taira_history::TairaOriginV1},
+        };
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/sumeragi/taira-adoption/1.norito"
+        ));
+        let proof: SumeragiFinalityProof = norito::decode_canonical_with_limits(
+            bytes,
+            norito::canonical_decode_limits(bytes.len()),
+        )
+        .unwrap();
+        let key = TairaOriginV1::authenticate(&proof)
+            .unwrap()
+            .authority()
+            .to_string()
+            .into_bytes();
+        let escrow = AccountId::protocol(LOCALNET_GAS_CUSTODY, &[&key]);
+        let original =
+            PredecessorDerivation::NonSigningKey(vec![key]).retired_id(LOCALNET_GAS_CUSTODY);
+        let signing = AccountId::from_id_bytes(rekey_controller_id(&original).unwrap());
+        assert!(currency_rekey(&signing).is_err());
+        let mapping = currency_rekey(&escrow).unwrap();
+        let table = mapping
+            .account_table([original.clone()], TAIRA_DISCRIMINANT)
+            .unwrap();
+        let row = &table.rows()[0];
+        assert!(row.derived.is_some());
+        assert_eq!(AccountId::from_id_bytes(row.new_id), escrow);
+        assert!(!escrow.is_bound_to(&retired_controller(&original).unwrap()));
+    }
+    #[test]
+    fn native_currency_accounts_may_have_no_primary_label() {
+        use iroha_crypto::{Algorithm, KeyPair};
+        let pair = KeyPair::from_seed(vec![19; 32], Algorithm::Ed25519);
+        let addresses = BTreeMap::from([(
+            "holder".to_owned(),
+            AccountId::new(pair.public_key().clone()),
+        )]);
+        let template = r#"{"aliases_sha256":"PIN","counts":{"accounts":1,"primary_initial":0,
+            "records_with_history":0,"selected_account_recovery_policies":0,
+            "selected_account_recovery_requests":0,"bound_aliases":0,
+            "additional_aliases":0,"additional_initial":0}}"#
+            .replace("PIN", &hex::encode(hash(b"[]")));
+        let audit = json::from_str(&template).unwrap();
+        assert!(
+            read_aliases(&audit, b"[]", &addresses, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(read_aliases(&audit, b"[]", &addresses, 1).is_err());
+        assert!(read_aliases(&audit, b"[{}]", &addresses, 0).is_err());
+    }
+
+    #[test]
+    fn native_components_refuse_noncanonical_or_duplicate_source_values() {
+        assert!(checked_json(br#"{"x":true}"#).is_ok());
+        for malformed in [
+            br#"{"x":true,"x":true}"#.as_slice(),
+            br#"{ "x":true}"#,
+            br#"{"x":tru}"#,
+        ] {
+            assert!(checked_json(malformed).is_err());
+        }
+    }
+    #[test]
+    fn native_components_pin_every_field_and_never_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = root.path().join("output");
+        let build = || {
+            publish_components(
+                &path,
+                Components {
+                    record_generation: [1; 32],
+                    catalog: [2; 32],
+                    height: 10000,
+                    issue_account_details: false,
+                    component_root: [3; 32],
+                    fields: BTreeMap::new(),
+                },
+                Files::from([("field".into(), vec![5; 32])]),
+            )
+        };
+        let expected = build().unwrap();
+        assert!(build().is_err());
+        assert_eq!(
+            hash(&std::fs::read(path.join("components.norito")).unwrap()),
+            expected
+        );
+    }
+}

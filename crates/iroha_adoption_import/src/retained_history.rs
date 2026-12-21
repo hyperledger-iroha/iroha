@@ -6,11 +6,15 @@
 //! either. These digests supplement the retained original proofs and block
 //! bodies. They do not replace them or attest to executing retired actions.
 
+/// Lossless transaction and receipt pages for the offline migration.
+pub mod producer;
+
 use std::{
     collections::BTreeMap,
     io::{BufRead, Read as _},
 };
 
+use crate::transition_consensus::{Progress, TransitionConsensus, TransitionError};
 use iroha_crypto::{Hash, HashOf, MerkleTree};
 use iroha_data_model::{
     block::execution_output::ExecutionOutputV1,
@@ -36,6 +40,9 @@ const MAX_IMAGE: usize = 64 * 1024 * 1024;
 /// Input refusals never echo transaction or account data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum HistoryError {
+    /// The retained NPoS window or election history failed reconstruction.
+    #[error(transparent)]
+    Consensus(#[from] TransitionError),
     /// The source could not be read to completion.
     #[error("unable to read retained history")]
     Read,
@@ -367,8 +374,10 @@ impl RetainedHistory {
         let seen = self.verify_block(genesis, origin.commitment())?;
         Ok(RetainedHistoryAudit {
             inventory: self,
+            consensus: Progress::begin(&origin)?,
             history: origin.into_history(),
             seen,
+            penultimate: None,
             last: None,
             failed: false,
         })
@@ -417,8 +426,10 @@ impl RetainedHistory {
 /// permanently invalidates this audit, including an attempted extra edge.
 pub struct RetainedHistoryAudit<'a> {
     inventory: &'a RetainedHistory,
+    consensus: Progress,
     history: TairaHistoryV1,
     seen: usize,
+    penultimate: Option<TairaSourceAnchorV1>,
     last: Option<TairaSourceAnchorV1>,
     failed: bool,
 }
@@ -449,8 +460,11 @@ impl RetainedHistoryAudit<'_> {
             return Err(HistoryError::Source);
         }
         self.seen += self.inventory.verify_block(proof, anchor.commitment())?;
+        self.consensus.advance(&anchor)?;
         if anchor.height() == self.inventory.through() {
             self.last = Some(anchor);
+        } else if anchor.height().checked_add(1) == Some(self.inventory.through()) {
+            self.penultimate = Some(anchor);
         }
         self.failed = false;
         Ok(())
@@ -462,10 +476,56 @@ impl RetainedHistoryAudit<'_> {
     /// # Errors
     /// Refuses a partial, failed or genesis-only pass.
     pub fn finish(self) -> Result<TairaSourceAnchorV1, HistoryError> {
+        self.finish_with_consensus().map(|(anchor, _)| anchor)
+    }
+
+    /// Return the final source anchor and the NPoS projection reconstructed
+    /// from the very same authenticated walk.
+    ///
+    /// # Errors
+    /// Refuses incomplete receipt coverage or inconsistent consensus history.
+    pub fn finish_with_consensus(
+        self,
+    ) -> Result<(TairaSourceAnchorV1, TransitionConsensus), HistoryError> {
+        self.finish_checked()
+            .map(|(_, last, consensus)| (last, consensus))
+    }
+
+    /// Return A−1 and A from the same completed receipt and election audit.
+    /// Neither is a transaction receipt or a native execution owner.
+    ///
+    /// # Errors
+    /// Refuses missing, incomplete or failed audits and cuts before height three.
+    pub fn finish_with_archive_parent(
+        self,
+    ) -> Result<
+        (
+            TairaSourceAnchorV1,
+            TairaSourceAnchorV1,
+            TransitionConsensus,
+        ),
+        HistoryError,
+    > {
+        let (previous, last, consensus) = self.finish_checked()?;
+        Ok((previous.ok_or(HistoryError::Source)?, last, consensus))
+    }
+
+    fn finish_checked(
+        self,
+    ) -> Result<
+        (
+            Option<TairaSourceAnchorV1>,
+            TairaSourceAnchorV1,
+            TransitionConsensus,
+        ),
+        HistoryError,
+    > {
         if self.failed || self.seen != self.inventory.receipts().len() {
             return Err(HistoryError::Source);
         }
-        self.last.ok_or(HistoryError::Source)
+        let anchor = self.last.ok_or(HistoryError::Source)?;
+        let consensus = self.consensus.finish(self.history, &anchor)?;
+        Ok((self.penultimate, anchor, consensus))
     }
 }
 
@@ -528,6 +588,14 @@ fn identity(input: &[u8], height: u64) -> Result<([u8; 32], bool), HistoryError>
 fn project(
     proof: &SumeragiFinalityProof,
     mut accept: impl FnMut(RetainedReceiptV1) -> Result<(), HistoryError>,
+    leaf: impl FnMut(Hash),
+) -> Result<(), HistoryError> {
+    project_original(proof, |row, _, _| accept(row), leaf)
+}
+
+fn project_original(
+    proof: &SumeragiFinalityProof,
+    mut accept: impl FnMut(RetainedReceiptV1, &[u8], &[u8]) -> Result<(), HistoryError>,
     mut leaf: impl FnMut(Hash),
 ) -> Result<(), HistoryError> {
     let _flags = codec::DecodeFlagsGuard::enter(codec::default_encode_flags());
@@ -575,15 +643,19 @@ fn project(
         let input = field(&mut inputs)?;
         let height = proof.height();
         let (entrypoint, anonymous) = identity(input, height)?;
-        accept(RetainedReceiptV1 {
-            entrypoint,
-            height,
-            position: index,
-            anonymous,
-            rejected,
-            input_sha256: Sha256::digest(input).into(),
-            output_sha256: Sha256::digest(event).into(),
-        })?;
+        accept(
+            RetainedReceiptV1 {
+                entrypoint,
+                height,
+                position: index,
+                anonymous,
+                rejected,
+                input_sha256: Sha256::digest(input).into(),
+                output_sha256: Sha256::digest(event).into(),
+            },
+            input,
+            event,
+        )?;
         position += 1;
     }
     if position != count || !inputs.is_empty() || !outputs.is_empty() {

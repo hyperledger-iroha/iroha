@@ -85,6 +85,8 @@ fn exact_controller_policy_and_reserve_registration_must_survive() {
     let import = stage();
     let raw = norito::encode_canonical(import.staged()).unwrap();
     let target: MigratedIssueV1 = norito::decode_canonical(&raw).unwrap();
+    let rebuilt = IssueMigration::from_projection(&target).unwrap();
+    assert_eq!(rebuilt.staged(), &target);
     assert_eq!(
         import.compare(&target).unwrap(),
         <[u8; 32]>::from(Sha256::digest(&raw))
@@ -102,8 +104,11 @@ fn exact_controller_policy_and_reserve_registration_must_survive() {
     assert_eq!(import.compare(&mutated), Err(MigrationRefusal::Controller));
     let mut mutated = target.clone();
     mutated.accounts[0].controller = mutated.accounts[1].controller.clone();
+    assert!(IssueMigration::from_projection(&mutated).is_err());
     assert_eq!(import.compare(&mutated), Err(MigrationRefusal::Controller));
     let mut mutated = target;
+    mutated.supply = "7.25".parse().unwrap();
+    assert!(IssueMigration::from_projection(&mutated).is_err());
     mutated.controls.wallet_rows[0] ^= 1;
     assert_eq!(import.compare(&mutated), Err(MigrationRefusal::Controls));
 }

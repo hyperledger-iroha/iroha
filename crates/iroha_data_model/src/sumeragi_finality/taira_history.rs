@@ -170,13 +170,13 @@ impl TairaHistoryV1 {
         &mut self,
         proof: &SumeragiFinalityProof,
     ) -> Result<ExecutionResultCommitment, FinalityReadError> {
-        Ok(self.advance_archive(proof)?.commitment().clone())
+        Ok(self.advance_archive(proof)?.certified_result.into_parts().1)
     }
 
     fn advance_archive(
         &mut self,
         proof: &SumeragiFinalityProof,
-    ) -> Result<CertifiedResultV1, FinalityReadError> {
+    ) -> Result<ArchivedEdge, FinalityReadError> {
         need(
             !self.current,
             "current history cannot switch back to archive mode",
@@ -210,10 +210,18 @@ impl TairaHistoryV1 {
     }
 }
 
+// Moved from this exact verified image, never reconstructed by a second
+// decoder or borrowed from an independently supplied block.
+pub(super) struct ArchivedEdge {
+    header: CoreHeader,
+    certificate: CommitCertificate,
+    certified_result: CertifiedResultV1,
+}
+
 pub(super) fn advance(
     native: &mut SumeragiFinalityVerifier,
     proof: &SumeragiFinalityProof,
-) -> Result<CertifiedResultV1, FinalityReadError> {
+) -> Result<ArchivedEdge, FinalityReadError> {
     let height = proof.height();
     need(
         matches!(&native.genesis, GenesisOrigin::TairaArchive(_))
@@ -239,7 +247,11 @@ pub(super) fn advance(
     )?;
     native.decisions.insert(height, decision);
     native.retain_recent_decisions(3);
-    Ok(checked.certified_result)
+    Ok(ArchivedEdge {
+        header,
+        certificate: wire.certificate,
+        certified_result: checked.certified_result,
+    })
 }
 
 /// Compare an archived execution to the read-only Kura frame. Replicas
