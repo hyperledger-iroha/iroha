@@ -13,13 +13,14 @@ use super::{
 use iroha_core::state::taira_successor::{cold, encoding};
 use iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
 
-pub(super) const USAGE: &str = "native-state GENERATION SHA256 SOURCE RECEIPTS CATALOG CATALOG_SHA256 CUSTODY ALIASES CURRENCY DONOR DONOR_SHA256 [--rehearse-runtime | [--archive-terminal-support] [--prepare-manifests | --manifest-approvals DIRECTORY]] NEW_DIR";
+pub(super) const USAGE: &str = "native-state GENERATION SHA256 SOURCE RECEIPTS CATALOG CATALOG_SHA256 CUSTODY ALIASES CURRENCY DONOR DONOR_SHA256 [--rehearse-custody | --rehearse-runtime | [--archive-terminal-support] [--prepare-manifests | --manifest-approvals DIRECTORY]] NEW_DIR";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Strict,
     Archive,
     Runtime,
+    Custody,
 }
 const LIMIT: usize = 1 << 30;
 const REPORT_LIMIT: usize = 65_536;
@@ -31,9 +32,13 @@ type Status = BTreeMap<String, &'static str>;
 // images byte-for-byte. A DOM round trip could change numeric spelling or
 // field order in authenticated data. Only decode the typed owners we change.
 pub(in crate::migration) fn parts(input: &str) -> Checked<Parts<'_>> {
+    bounded_parts(input, 1024)
+}
+
+fn bounded_parts(input: &str, maximum: usize) -> Checked<Parts<'_>> {
     let mut parser = json::Parser::new(input);
     let mut map = json::MapVisitor::new(&mut parser).map_err(|_| 1u32)?;
-    if map.total_entries() > 1024 {
+    if map.total_entries() > maximum {
         return Err(2);
     }
     let mut entries = Parts::new();
@@ -93,6 +98,80 @@ fn join(table: &Parts<'_>, order: &[&str]) -> Checked<String> {
     }
     out.push('}');
     Ok(out)
+}
+
+// Verify the storage delta for a separately commissioned encoding boundary.
+// This does not admit a lifecycle event. The authenticated donor has no
+// pending change and therefore no sixth Scheduled row to restore on undo.
+pub(in crate::migration) fn verify_transition(
+    source: &str,
+    target_world: &Parts<'_>,
+    source_height: u64,
+    committee: &[iroha_crypto::PublicKey],
+) -> Checked<()> {
+    let state = parts(source)?;
+    let original = parts(state.get("world").ok_or(1286u32)?)?;
+    let root = original.get("runtime_selection").ok_or(1286u32)?;
+    let retained = super::runtime::historical::retained_journal(
+        original.get("runtime_change_sets").ok_or(1286u32)?,
+        root,
+        source_height,
+        committee,
+    )?;
+    let previous = parts(root)?;
+    let projection = projected_runtime(&original, source_height)?;
+    check_runtime_images(
+        target_world,
+        &retained,
+        previous.get("blocks").ok_or(1286u32)?,
+        &projection,
+    )
+}
+
+struct Projection {
+    root: String,
+    definitions: String,
+    additions: BTreeSet<String>,
+}
+
+// Native cold inspection checks the canonical codec first. Compare both
+// images, including inactive publications. A null undo entry means that
+// this definition was absent at A. A missing entry means it already existed.
+fn check_runtime_images(
+    target: &Parts<'_>,
+    retained: &str,
+    previous: &str,
+    projection: &Projection,
+) -> Checked<()> {
+    if target.get("runtime_change_sets").map(|s| s.as_ref()) != Some(retained) {
+        return Err(1281);
+    }
+    let root = parts(target.get("runtime_selection").ok_or(1286u32)?)?;
+    let defs = parts(target.get("runtime_definitions").ok_or(1286u32)?)?;
+    if root.len() != 2 || root.get("blocks").map(|s| s.as_ref()) != Some(projection.root.as_str()) {
+        return Err(1282);
+    }
+    let undo = parts(root.get("revert").ok_or(1283u32)?)?;
+    if undo.len() != 1 || undo.get("value").map(|s| s.as_ref()) != Some(previous) {
+        return Err(1283);
+    }
+    // The pinned catalog has 1,241 publications before the seven additions.
+    const MAX_PUBLICATIONS: usize = 2048;
+    if defs.len() != 2
+        || bounded_parts(defs.get("blocks").ok_or(1284u32)?, MAX_PUBLICATIONS)?
+            != bounded_parts(&projection.definitions, MAX_PUBLICATIONS)?
+    {
+        return Err(1284);
+    }
+    let revert = parts(defs.get("revert").ok_or(1285u32)?)?;
+    if revert.len() != projection.additions.len()
+        || revert
+            .iter()
+            .any(|(k, v)| !projection.additions.contains(*k) || v != "null")
+    {
+        return Err(1285);
+    }
+    Ok(())
 }
 
 fn value(s: &str) -> Checked<Value> {
@@ -273,8 +352,39 @@ fn owner_keys(raw: &str, addresses: &BTreeMap<String, String>) -> Checked<String
 // cause even if the subsequent cold decode rejects the same field.
 #[derive(Default)]
 struct Refusals {
+    custody: Option<Custody>,
     first: Option<u32>,
     fields: BTreeMap<String, Vec<u32>>,
+}
+
+/// Read-only commitments. Neither the projected metadata nor the isolated
+/// storage view is returned. Execution refusals remain visible independently
+/// of a successful storage-only read.
+#[derive(norito::derive::JsonSerialize)]
+struct Custody {
+    archived_changes: usize,
+    historical_sha256: String,
+    journal_sha256: String,
+    multisig_sha256: String,
+    split_storage_read: bool,
+    contracts_sha256: String,
+    active_images: usize,
+    detached_callbacks: usize,
+    storage_read: bool,
+    executable: bool,
+}
+
+fn require_blockers(report: &Refusals) -> Checked<()> {
+    for (key, cause) in [
+        ("world.runtime_change_sets", 1239),
+        ("world.contract_code", 1198),
+        ("world.contract_manifests", 1198),
+    ] {
+        if report.fields.get(key).and_then(|v| v.first()) != Some(&cause) {
+            return Err(1280);
+        }
+    }
+    Ok(())
 }
 
 impl Refusals {
@@ -496,7 +606,7 @@ fn historical_ballots(world: &Parts<'_>, sccp: &str, height: u64) -> Checked<[St
 // Check the complete publication map before installing anything in the
 // disposable World. Both cells have empty undo at these two cuts. Preserve
 // their donor undo exactly. Never add an activation to the source journal.
-fn review_runtime(world: &mut Parts<'_>, status: &mut Status, height: u64) -> Checked<()> {
+fn projected_runtime(world: &Parts<'_>, height: u64) -> Checked<Projection> {
     use super::runtime_plan::Draft;
     use norito::json::JsonKeyCodec;
     const ROOT: &str = "runtime_selection";
@@ -520,17 +630,37 @@ fn review_runtime(world: &mut Parts<'_>, status: &mut Status, height: u64) -> Ch
     if change.qualification != [0; 32] {
         return Err(1246);
     }
+    let mut additions = BTreeSet::new();
     let mut keyed = BTreeMap::new();
     for (id, descriptor) in descriptors {
         let mut raw = String::new();
         id.encode_json_key(&mut raw);
         let name = json::from_str::<String>(&raw).map_err(|_| 1247u32)?;
+        if draft.additions.contains_key(&id) {
+            additions.insert(name.clone());
+        }
         if keyed.insert(name, descriptor).is_some() {
             return Err(1248);
         }
     }
     let root = json::to_json_bounded(&draft.selection, 4 << 20).map_err(|_| 1249u32)?;
     let defs = json::to_json_bounded(&keyed, 64 << 20).map_err(|_| 1250u32)?;
+    Ok(Projection {
+        root,
+        definitions: defs,
+        additions,
+    })
+}
+
+fn review_runtime(world: &mut Parts<'_>, status: &mut Status, height: u64) -> Checked<()> {
+    const ROOT: &str = "runtime_selection";
+    const DEFS: &str = "runtime_definitions";
+    const NEW: &str = "parliament_anonymous_runtime_enactments";
+    let Projection {
+        root,
+        definitions: defs,
+        ..
+    } = projected_runtime(world, height)?;
     world.insert(
         ROOT,
         Cow::Owned(format!(r#"{{"revert":null,"blocks":{root}}}"#)),
@@ -587,6 +717,30 @@ fn materialize(
     const CHANGES: &str = "runtime_change_sets";
     let history = world.get(CHANGES).ok_or(1101u32)?;
     let selection = world.get("runtime_selection").ok_or(1102u32)?;
+    // Bind the optional storage review to the untouched donor and original
+    // runtime, before deriving any projected fields. No fallback on failure.
+    let closed = if mode == Mode::Custody {
+        let archive = super::runtime::historical::project(
+            history,
+            selection,
+            g.height,
+            g.source_snapshot,
+            committee,
+        )?;
+        if archive.len() != 5
+            || archive.index().is_empty()
+            || archive.evidence() != history.as_ref()
+        {
+            return Err(1267);
+        }
+        Some((
+            archive.len(),
+            archive.commitment(),
+            archive.journal().to_owned(),
+        ))
+    } else {
+        None
+    };
     let support = if mode != Mode::Strict {
         // Authentic closed decisions still cannot serve as current-format
         // records. Preserve them byte-for-byte, including both storage images.
@@ -607,7 +761,7 @@ fn materialize(
         }
         Err(code) => diagnostic.reject(&mut status, format!("world.{CHANGES}"), code),
     }
-    if mode == Mode::Runtime {
+    if matches!(mode, Mode::Runtime | Mode::Custody) {
         if let Err(code) = support
             && code != 1239
         {
@@ -619,6 +773,9 @@ fn materialize(
         // Same non-live comparison point as the independently constructed
         // release review for the 22,451 predecessor. Never build a block here.
         if let Err(code) = review_runtime(&mut world, &mut status, 22_451) {
+            if mode == Mode::Custody {
+                return Err(code);
+            }
             diagnostic.reject(&mut status, "world.runtime_selection".into(), code);
         }
     }
@@ -633,7 +790,61 @@ fn materialize(
             world.insert(MANIFESTS, Cow::Owned(text));
             status.insert(format!("world.{MANIFESTS}"), "converted");
         }
-        Err(code) => diagnostic.reject(&mut status, format!("world.{MANIFESTS}"), code),
+        Err(code) => {
+            diagnostic.reject(&mut status, format!("world.{MANIFESTS}"), code);
+            if code == 1198 {
+                diagnostic.reject(&mut status, "world.contract_code".into(), code);
+            }
+        }
+    }
+    let mut multisig_archive = None;
+    if let Some((count, commitment, journal)) = closed {
+        require_blockers(&diagnostic)?;
+        let inspection = super::contracts::custody::inspect(
+            world.get("contract_code").ok_or(1270u32)?,
+            world.get(MANIFESTS).ok_or(1270u32)?,
+            world.get("contract_instances").ok_or(1270u32)?,
+            &census.addresses,
+        )?;
+        // Retain the complete closed lineage in the native codec. The
+        // separately verified signatures remain solely in the original.
+        // No new activation or Parliament bootstrap receipt is synthesized.
+        let journal_sha256 = hex::encode(hash(journal.as_bytes()));
+        world.insert(CHANGES, Cow::Owned(journal));
+        world.insert(MANIFESTS, Cow::Owned(inspection.metadata));
+        // The old UID and FI paths bind rendered account identifiers. Recheck
+        // both keys and payloads in this disposable projection. Never apply
+        // account remapping to a multisig occurrence or its approvals.
+        const SMART: &str = "smart_contract_state";
+        let tip = parts(state.get("native_execution_tip").ok_or(1290u32)?)?;
+        let current = parts(tip.get("blocks").ok_or(1290u32)?)?;
+        let time = json::from_str::<u64>(current.get("creation_time_ms").ok_or(1290u32)?)
+            .map_err(|_| 1290u32)?;
+        let (converted, evidence) = super::asset_state::custody(
+            world.get(SMART).ok_or(1104u32)?,
+            &census.addresses,
+            g.height,
+            time,
+            g.source_snapshot,
+        )?;
+        let multisig_sha256 = hex::encode(evidence.recheck()?);
+        multisig_archive = Some(evidence);
+        world.insert(SMART, Cow::Owned(converted));
+        // Isolated paired read only. An approved archive and non-reuse rule
+        // are still missing. This must never satisfy ordinary storage admission.
+        diagnostic.reject(&mut status, format!("world.{SMART}"), 1287);
+        diagnostic.custody = Some(Custody {
+            archived_changes: count,
+            historical_sha256: hex::encode(commitment),
+            journal_sha256,
+            multisig_sha256,
+            split_storage_read: false,
+            contracts_sha256: hex::encode(inspection.commitment),
+            active_images: inspection.referenced,
+            detached_callbacks: inspection.pending,
+            storage_read: false,
+            executable: false,
+        });
     }
     const PRIVACY: [&str; 4] = [
         "privacy_commitments",
@@ -710,6 +921,27 @@ fn materialize(
             diagnostic.reject(&mut status, format!("world.{LEDGER}"), code);
         }
     }
+    // Provider identity is duplicated in the typed capacity payload and
+    // its retained metadata. Compare both to the ORIGINAL owner map before
+    // converting the standalone governor-controlled owner table below.
+    const CAPACITY: &str = "capacity_declarations";
+    let declarations = {
+        let _guard = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            super::TAIRA_DISCRIMINANT,
+        );
+        encoding::capacity_declarations(
+            world.get(CAPACITY).ok_or(1150u32)?,
+            world.get("provider_owners").ok_or(1150u32)?,
+            &census.addresses,
+        )
+    };
+    match declarations {
+        Ok(text) => {
+            world.insert(CAPACITY, Cow::Owned(text));
+            status.insert(format!("world.{CAPACITY}"), "converted");
+        }
+        Err(code) => diagnostic.reject(&mut status, format!("world.{CAPACITY}"), code),
+    }
     for name in super::owners::FIELDS
         .iter()
         .copied()
@@ -764,6 +996,20 @@ fn materialize(
         .any(|k| status.get(&format!("world.{k}")) == Some(&"rejected"));
     match ballots {
         Ok(projected) if !owner_rejected => {
+            // Only the independently checked closed decisions can explain
+            // the redundant genesis entry. Keep the ordinary importer strict.
+            // Even a successful projection still needs the historical bridge
+            // sender to be bound to its mapped owner at a certified boundary.
+            if mode == Mode::Custody && status.get("state.sccp") == Some(&"converted") {
+                let raw = state.get("sccp").ok_or(82u32)?;
+                match super::sccp::project_profiles(raw) {
+                    Ok(view) => {
+                        state.insert("sccp", Cow::Owned(view));
+                        diagnostic.reject(&mut status, "state.sccp".into(), 654);
+                    }
+                    Err(code) => diagnostic.reject(&mut status, "state.sccp".into(), code),
+                }
+            }
             for (name, bytes) in ballot_fields.into_iter().zip(projected) {
                 world.insert(name, Cow::Owned(bytes));
                 status.insert(format!("world.{name}"), "converted");
@@ -881,11 +1127,51 @@ fn materialize(
             {
                 return Err(59);
             }
-            if diagnostic.first.is_none() {
+            if mode == Mode::Custody {
+                require_blockers(&diagnostic)?;
+                if readback.keyed
+                    && diagnostic.fields.len() == 4
+                    && diagnostic
+                        .fields
+                        .get("world.smart_contract_state")
+                        .map(Vec::as_slice)
+                        == Some(&[1287][..])
+                    && diagnostic.fields.values().all(|v| v.len() == 1)
+                {
+                    diagnostic
+                        .custody
+                        .as_mut()
+                        .ok_or(1280u32)?
+                        .split_storage_read = true;
+                }
+            } else if diagnostic.first.is_none() {
                 status.insert("state.world".into(), "verified");
             }
         }
-        Err(e) => record_failure(&mut status, &mut diagnostic, e),
+        Err(e) => {
+            // Keep the original failure. The isolated projection can additionally
+            // diagnose independent families sharing this one storage field.
+            record_failure(&mut status, &mut diagnostic, e);
+            if mode == Mode::Custody && e.field() == "smart_contract_state" {
+                match cold::inspect_contract_fields(candidate.as_bytes(), &budget) {
+                    Ok(errors) => {
+                        for error in errors {
+                            record_failure(&mut status, &mut diagnostic, error);
+                        }
+                    }
+                    Err(error) => record_failure(&mut status, &mut diagnostic, error),
+                }
+            }
+        }
+    }
+    if let Some(evidence) = multisig_archive {
+        let report = diagnostic.custody.as_ref().ok_or(1280u32)?;
+        if report.storage_read
+            || report.executable
+            || report.multisig_sha256 != hex::encode(evidence.recheck()?)
+        {
+            return Err(1295);
+        }
     }
     Ok((status, census, diagnostic))
 }
@@ -932,6 +1218,10 @@ pub(super) fn check(
     put!("controllers", counts.controllers);
     put!("protocol_accounts", (counts.accounts - counts.controllers));
     put!("aliases", counts.aliases);
+    if mode == Mode::Custody {
+        require_blockers(&diagnostic)?;
+        put!("custody", diagnostic.custody.as_ref().ok_or(1280u32)?);
+    }
     if let Some(code) = diagnostic.first {
         put!("field_codes", diagnostic.fields);
         put!("diagnostic", code);

@@ -363,7 +363,7 @@ fn signed_app(trust: &RuntimeTrust, manifest: &[u8], envelope: &[u8]) -> Result<
             "signatureBase64",
             &STANDARD,
         ),
-        RuntimeAuthority::BoiTairaV1 => (
+        RuntimeAuthority::BoiTairaV1 | RuntimeAuthority::BoiTairaV2 => (
             "boi.taira-app-runtime-manifest-signature.v1",
             "boi:taira-app-runtime-manifest:v1",
             "signatureBase64Url",
@@ -417,7 +417,7 @@ fn signed_app(trust: &RuntimeTrust, manifest: &[u8], envelope: &[u8]) -> Result<
             cbsi::application(&document)?;
             document
         }
-        RuntimeAuthority::BoiTairaV1 => {
+        RuntimeAuthority::BoiTairaV1 | RuntimeAuthority::BoiTairaV2 => {
             let document = json(manifest, APP_MANIFEST_MAX, true)?;
             boi::application(&document)?;
             document
@@ -485,6 +485,11 @@ impl Selection {
         if !input.registration_source.is_empty() {
             return Err(invalid());
         }
+        // Both BOI keys authenticate the same signed format. The artifact selects one key.
+        let is_boi = matches!(
+            trust.authority,
+            RuntimeAuthority::BoiTairaV1 | RuntimeAuthority::BoiTairaV2
+        );
         let mut boi_spartan_scheme = None;
         let mut spartan = None;
         let (app, application, financial) = match trust.authority {
@@ -508,7 +513,7 @@ impl Selection {
                     }),
                 )
             }
-            RuntimeAuthority::BoiTairaV1 => {
+            RuntimeAuthority::BoiTairaV1 | RuntimeAuthority::BoiTairaV2 => {
                 let app = boi::application(&document)?;
                 let selected = boi::require_runtime(app, input)?;
                 if let Some((scheme, profile)) = selected.spartan {
@@ -544,7 +549,7 @@ impl Selection {
         let runtime_schema = match trust.authority {
             RuntimeAuthority::ApplicationReleaseV1 => return Err(invalid()),
             RuntimeAuthority::CbsiReleaseV1 => "cbsi.kagemusha.wallet-runtime.v1",
-            RuntimeAuthority::BoiTairaV1 => {
+            RuntimeAuthority::BoiTairaV1 | RuntimeAuthority::BoiTairaV2 => {
                 runtime_fields.extend([
                     "enrollment_sessions",
                     "eligibility_template_hex",
@@ -571,7 +576,7 @@ impl Selection {
         {
             return Err(invalid());
         }
-        if trust.authority == RuntimeAuthority::BoiTairaV1 {
+        if is_boi {
             boi::runtime_tools(runtime)?;
         }
         if !field(runtime, "challenge_lifetime_ms")?
@@ -589,7 +594,7 @@ impl Selection {
             &sha(text(generation, "scheme_id")?)?,
         )
         .map_err(|_| invalid())?;
-        if trust.authority == RuntimeAuthority::BoiTairaV1 {
+        if is_boi {
             use iroha_data_model::kagemusha::{
                 KAGEMUSHA_ELIGIBILITY_MAX_BYTES_V1, KagemushaEligibilityPolicyTemplateV1,
             };
@@ -709,7 +714,7 @@ impl Selection {
                 "app_policy_original_base64",
                 "enrollment_policy_original_base64",
             ];
-            if trust.authority == RuntimeAuthority::BoiTairaV1 {
+            if is_boi {
                 fields.push("verifier_configuration_path");
                 // Android roots are pinned by SPKI in the policy and a KeyMint chain carries
                 // its own root; only the Apple App Attestation root is a selected DER original.
@@ -727,9 +732,7 @@ impl Selection {
             } else {
                 format!("srv/etc/kagemusha/wallet-e1-{name}.json")
             };
-            if trust.authority == RuntimeAuthority::BoiTairaV1
-                && text(platform, "verifier_configuration_path")? != verifier
-            {
+            if is_boi && text(platform, "verifier_configuration_path")? != verifier {
                 return Err(invalid());
             }
             let app_digest = sha(text(platform, "app_policy_hex")?)?;
@@ -744,7 +747,7 @@ impl Selection {
                 KagemushaWalletEnrollmentPolicyV1::decode_canonical(&original, &scheme.scheme_id())
                     .map_err(|_| invalid())?;
             enrollment.validate_for_app(&app).map_err(|_| invalid())?;
-            if trust.authority == RuntimeAuthority::BoiTairaV1 {
+            if is_boi {
                 use iroha_data_model::kagemusha::KagemushaWalletAppIdentityV1;
                 let identity_matches = match &app.identity {
                     KagemushaWalletAppIdentityV1::Android { package_name, .. } => {
@@ -761,7 +764,7 @@ impl Selection {
             // A policy naming an unimplemented or unqualified vendor adapter fails
             // configuration here, before any session or challenge can select it.
             require_qualified_adapters(&enrollment.platform)?;
-            if trust.authority == RuntimeAuthority::BoiTairaV1 && name == "apple" {
+            if is_boi && name == "apple" {
                 let root = raw(platform, "attestation_root_der_base64", 16_384)?;
                 if BlobV1::of(&root).sha256 != apple_root_pin(&enrollment)? {
                     return Err(invalid());
@@ -817,11 +820,11 @@ impl Selection {
         }
         // BOI signs the deployed validator source separately from the client source.
         // It remains authenticated provenance DATA, not a finality trust override.
-        if trust.authority == RuntimeAuthority::BoiTairaV1 {
+        if is_boi {
             consensus_fields.push("nodeSourceCommit");
         }
         let consensus = exact(field(app, "consensus")?, &consensus_fields)?;
-        if trust.authority == RuntimeAuthority::BoiTairaV1 {
+        if is_boi {
             let commit = text(consensus, "nodeSourceCommit")?;
             if commit.len() != 40
                 || !commit
@@ -833,7 +836,7 @@ impl Selection {
         }
         sha(text(consensus, "signedGenesisSha256")?)?;
         sha(text(consensus, "genesisBlockHash")?)?;
-        if trust.authority == RuntimeAuthority::BoiTairaV1 {
+        if is_boi {
             boi::checkpoint(consensus)?;
         } else {
             sha(text(consensus, "finalityVerifierSha256")?)?;
@@ -883,9 +886,9 @@ impl Selection {
             .map_err(|_| invalid())?;
         // Each independently selected application format owns its exact mode label.
         // BOI signs short labels and CBSI signs protocol tags.
-        let mode = match (trust.authority, epoch.mode.is_permissioned()) {
-            (RuntimeAuthority::BoiTairaV1, true) => "permissioned",
-            (RuntimeAuthority::BoiTairaV1, false) => "npos",
+        let mode = match (is_boi, epoch.mode.is_permissioned()) {
+            (true, true) => "permissioned",
+            (true, false) => "npos",
             (_, true) => "iroha3-consensus::permissioned-sumeragi@v1",
             (_, false) => "iroha3-consensus::npos-sumeragi@v1",
         };
@@ -938,7 +941,7 @@ impl Selection {
                 field(app, "asset")?,
                 &["assetAlias", "assetDefinitionId", "scale"],
             )?,
-            RuntimeAuthority::BoiTairaV1 => boi::asset(app)?,
+            RuntimeAuthority::BoiTairaV1 | RuntimeAuthority::BoiTairaV2 => boi::asset(app)?,
         };
         if AssetDefinitionId::from_str(text(selected_asset, "assetDefinitionId")?)
             .map_err(|_| invalid())?

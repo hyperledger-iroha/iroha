@@ -88,6 +88,28 @@ fn check_history(
     Ok(())
 }
 
+// If a composite check has no schema field, distinguish a refusal of
+// the World itself from a later refusal while attaching State stores.
+// This extra parse is only attempted after rejection. No value from
+// either attempt can be returned to a caller as a usable World.
+fn check_world_only(input: &str, budget: &AllocationBudget) -> Result<(), StateRestoreError> {
+    let mut state = SnapshotJsonMap::parse_admitted(input, "state", STATE_SNAPSHOT_FIELDS, budget)?;
+    state.require_source_order(STATE_SNAPSHOT_FIELDS, "state")?;
+    let mut map = state
+        .remove("world")
+        .ok_or_else(|| json::Error::missing_field("world"))?
+        .into_object("world", canonical_world_field_order(), budget)?;
+    map.omit_uninstalled_world_members()?;
+    map.require_source_order(canonical_world_field_order(), "world")?;
+    let chain: ChainId = take_required(&mut state, "chain_id")?;
+    let ivm = IVM::try_new(0).map_err(StateRestoreError::VmInitialization)?;
+    let seed = IvmSeed {
+        ivm: &ivm,
+        _marker: PhantomData,
+    };
+    parse_world_for_chain(budget, map, &seed, Some(&chain)).map(drop)
+}
+
 pub(in crate::state) fn inspect(
     source: &str,
     height: u64,
@@ -96,7 +118,22 @@ pub(in crate::state) fn inspect(
 ) -> Result<ColdReadback, ColdError> {
     let map = SnapshotJsonMap::parse_admitted(source, "state", STATE_SNAPSHOT_FIELDS, budget)
         .map_err(ColdError::decode)?;
-    let (mut data, mut map) = DecodedStorage::decode(map, budget).map_err(ColdError::decode)?;
+    let (mut data, mut map) = DecodedStorage::decode(map, budget).map_err(|error| {
+        let fault = ColdError::phase(error, 270);
+        if fault.code() != 270 {
+            return fault;
+        }
+        match check_world_only(source, budget) {
+            Ok(()) => ColdError::new(290, "world"),
+            Err(second) => {
+                if ColdError::phase(second, 270) == fault {
+                    ColdError::new(291, "world")
+                } else {
+                    fault
+                }
+            }
+        }
+    })?;
     if data.chain_id.as_str() != TAIRA_CHAIN_ID_V1
         || data.network_id.as_bytes() != &TAIRA_NETWORK_ID_V1
     {
@@ -149,7 +186,7 @@ pub(in crate::state) fn inspect(
             nexus: None,
         },
     )
-    .map_err(ColdError::decode)?;
+    .map_err(|error| ColdError::phase(error, 271))?;
     validate_restored_crypto_policy(&data.world, data.block_hashes.len())
         .map_err(|_| ColdError::new(223, "parameters"))?;
     crate::smartcontracts::isi::multisig::validate_persisted_proposals(
@@ -199,6 +236,64 @@ pub(in crate::state) fn inspect(
         world_root,
         keyed: data.keyed_state,
     })
+}
+
+// Repeat just the field decoding phase after a rejected restore. Never return
+// the partially checked World. Failures in one family can affect another,
+// notably when FI references a UID binding, so retain every refusal.
+pub(in crate::state) fn inspect_contract_fields(
+    input: &str,
+    budget: &AllocationBudget,
+) -> Result<Vec<ColdError>, StateRestoreError> {
+    let mut state = SnapshotJsonMap::parse_admitted(input, "state", STATE_SNAPSHOT_FIELDS, budget)?;
+    state.require_source_order(STATE_SNAPSHOT_FIELDS, "state")?;
+    let mut map = state
+        .remove("world")
+        .ok_or_else(|| json::Error::missing_field("world"))?
+        .into_object("world", canonical_world_field_order(), budget)?;
+    map.omit_uninstalled_world_members()?;
+    map.require_source_order(canonical_world_field_order(), "world")?;
+    let chain: ChainId = take_required(&mut state, "chain_id")?;
+    let network: NetworkId = take_required(&mut state, "network_id")?;
+    let ivm = IVM::try_new(0).map_err(StateRestoreError::VmInitialization)?;
+    let seed = IvmSeed {
+        ivm: &ivm,
+        _marker: PhantomData,
+    };
+    let mut world = decode_world_fields_for_chain(budget, map, &seed, Some(&chain))?;
+    let mut errors = Vec::new();
+    let mut check = |code, refused| {
+        if refused {
+            errors.push(ColdError::new(code, "smart_contract_state"));
+        }
+    };
+    {
+        use crate::{
+            smartcontracts::isi::{escrow, multisig},
+            state::{asset_fi, asset_uid, asset_uid_enrollment, asset_uid_reader},
+        };
+        let view = world.view();
+        check(
+            246,
+            multisig::validate_persisted_proposals(&view, Some(&network)).is_err(),
+        );
+        check(
+            247,
+            escrow::controlled::validate_persistence(&view).is_err(),
+        );
+        check(248, asset_uid::validate_persistence(&view).is_err());
+        check(249, asset_fi::validate_persistence(&view).is_err());
+        check(
+            250,
+            asset_uid_enrollment::validate_persistence(&view).is_err(),
+        );
+        check(251, asset_uid_reader::validate_persistence(&view).is_err());
+    }
+    check(
+        252,
+        crate::state::retail_daily_limit_state::validate_persistence(&mut world).is_err(),
+    );
+    Ok(errors)
 }
 
 fn typed<T: JsonDeserialize + JsonSerialize>(

@@ -199,14 +199,12 @@ fn authorize(
     Ok(Ok(raw))
 }
 
-fn verify(
+// Both the strict importer and the non-executing storage review start here.
+// There is no way to supply a replacement signing frame to this reader.
+fn original_row(
     raw: &str,
     key: ContractArtifactId,
-    addresses: &Addresses,
-    review: &Review,
-    used: &mut BTreeSet<String>,
-    pending: &mut BTreeMap<String, Request>,
-) -> Checked<String> {
+) -> Checked<(HistoricalPayload, String, Vec<u8>, ManifestProvenance)> {
     let spans = fields(raw, 0..raw.len())?;
     let span = member(&spans, "provenance")?;
     let original: ManifestProvenance = canonical(&raw[span.clone()], 911)?;
@@ -228,6 +226,70 @@ fn verify(
         .signature
         .verify(&original.signer, &bytes)
         .map_err(|_| 918u32)?;
+    Ok((old, body, bytes, original))
+}
+
+/// Derive a *non-executable* metadata view for the cold decoder. The caller
+/// must retain the exact signed source separately. Never attach a historical
+/// signature to a different payload or allow this path to request a signature.
+pub(super) fn inspect_metadata(
+    raw: &str,
+    key: ContractArtifactId,
+    abi: Hash,
+    addresses: &Addresses,
+) -> Checked<(String, bool)> {
+    let (old, body, bytes, _) = original_row(raw, key)?;
+    if old.abi_hash != Some(abi) {
+        return Err(1274);
+    }
+    let callbacks = old
+        .entrypoints
+        .iter()
+        .flatten()
+        .map(|e| e.triggers.len())
+        .sum::<usize>();
+    let mut projected = translate(old, addresses)?;
+    if body == projected {
+        let manifest: ContractManifest = canonical(raw, 1275)?;
+        if callbacks != 0
+            || norito::encode_canonical(&manifest.signature_payload()).map_err(|_| 1275u32)?
+                != bytes
+        {
+            return Err(1275);
+        }
+        return Ok((raw.to_owned(), false));
+    }
+    if callbacks != 1 || projected.pop() != Some('}') {
+        return Err(1276);
+    }
+    projected.push_str(",\"provenance\":null}");
+    let manifest: ContractManifest = canonical(&projected, 1276)?;
+    if manifest.provenance.is_some()
+        || manifest.code_hash != Some(key.code_hash)
+        || manifest.abi_hash != Some(abi)
+        || norito::encode_canonical(&manifest.signature_payload()).map_err(|_| 1276u32)? == bytes
+    {
+        return Err(1276);
+    }
+    Ok((projected, true))
+}
+
+fn verify(
+    raw: &str,
+    key: ContractArtifactId,
+    addresses: &Addresses,
+    review: &Review,
+    used: &mut BTreeSet<String>,
+    pending: &mut BTreeMap<String, Request>,
+    incompatible_host: &mut bool,
+) -> Checked<String> {
+    let (old, body, bytes, original) = original_row(raw, key)?;
+    if old.abi_hash != Some(Hash::prehashed(iroha_adoption_import::TAIRA_DRAFT_HOST_ABI)) {
+        // Continue checking the other originals, including their undo images.
+        // Never request an author signature over an unusable callback.
+        *incompatible_host = true;
+        return Ok(raw.to_owned());
+    }
     let projected = translate(old, addresses)?;
     if projected == body {
         // Unchanged text can keep its signature only if the native signing
@@ -259,12 +321,26 @@ pub(super) fn convert(raw: &str, addresses: &Addresses, review: &mut Review) -> 
     review.pending.clear();
     let mut used = BTreeSet::new();
     let mut pending = BTreeMap::new();
+    let mut incompatible_host = false;
     let out = storage(raw, |_, key: ContractArtifactId, row| {
         let projected = row
-            .map(|value| verify(value, key, addresses, review, &mut used, &mut pending))
+            .map(|value| {
+                verify(
+                    value,
+                    key,
+                    addresses,
+                    review,
+                    &mut used,
+                    &mut pending,
+                    &mut incompatible_host,
+                )
+            })
             .transpose()?;
         Ok((key, projected))
     })?;
+    if incompatible_host {
+        return Err(1198);
+    }
     if review
         .approvals
         .as_ref()
@@ -287,7 +363,7 @@ mod tests {
         ContractManifestSignaturePayload {
             seiyaku_name: None,
             code_hash: Some(Hash::new(b"code")),
-            abi_hash: Some(Hash::new(b"abi")),
+            abi_hash: Some(Hash::prehashed(iroha_adoption_import::TAIRA_DRAFT_HOST_ABI)),
             compiler_fingerprint: None,
             features_bitmap: None,
             access_set_hints: None,
@@ -372,6 +448,17 @@ mod tests {
         let body = json::to_json(&payload).unwrap();
         let mut old: HistoricalPayload = canonical(&body, 915).unwrap();
         let unchanged = store(&row(body, &original));
+        let mut retired = payload.clone();
+        retired.abi_hash = Some(Hash::new(b"retired host"));
+        let proof = signed(1, &norito::encode_canonical(&retired).unwrap());
+        let incompatible = store(&row(json::to_json(&retired).unwrap(), &proof));
+        assert_eq!(
+            convert(&incompatible, &Addresses::new(), &mut review),
+            Err(1198)
+        );
+        assert!(review.requests().is_err());
+        let tampered = store(&row(json::to_json(&retired).unwrap(), &original));
+        assert_eq!(convert(&tampered, &Addresses::new(), &mut review), Err(918));
         assert_eq!(
             convert(&unchanged, &Addresses::new(), &mut review),
             Ok(unchanged)
@@ -399,6 +486,31 @@ mod tests {
         assert!(review.requests().is_err());
 
         let source = row(body, &signed(1, &norito::encode_canonical(&old).unwrap()));
+        let artifact = ContractArtifactId::new(DataSpaceId::new(8), payload.code_hash.unwrap());
+        let mut one: HistoricalPayload = canonical(&json::to_json(&old).unwrap(), 915).unwrap();
+        one.entrypoints.as_mut().unwrap()[0].triggers.truncate(1);
+        let single = row(
+            json::to_json(&one).unwrap(),
+            &signed(1, &norito::encode_canonical(&one).unwrap()),
+        );
+        let abi = payload.abi_hash.unwrap();
+        assert_eq!(
+            inspect_metadata(&single, artifact, abi, &Addresses::new()),
+            Err(916)
+        );
+        let (metadata, detached) = inspect_metadata(&single, artifact, abi, &addresses).unwrap();
+        assert!(detached);
+        let typed: ContractManifest = canonical(&metadata, 912).unwrap();
+        assert!(typed.provenance.is_none());
+        assert_eq!(
+            typed.entrypoints.unwrap()[0].triggers[0].authority.as_ref(),
+            Some(&account)
+        );
+        assert!(convert(&store(&metadata), &addresses, &mut Review::default()).is_err());
+        assert_eq!(
+            inspect_metadata(&source, artifact, abi, &addresses),
+            Err(1276)
+        );
         let id = hex::encode(hash(source.as_bytes()));
         let input = store(&source);
         assert_eq!(convert(&input, &addresses, &mut review), Err(919));

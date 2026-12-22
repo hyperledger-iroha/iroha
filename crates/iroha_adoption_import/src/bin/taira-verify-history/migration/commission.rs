@@ -153,8 +153,13 @@ fn publish(path: &Path, files: &[(&str, &[u8])]) -> Result<()> {
     Ok(())
 }
 
-fn verify_target(local: &Path, review: &Review, release: &[u8]) -> Result<()> {
-    use super::producer::native::reconstruct::parts;
+fn verify_target(
+    local: &Path,
+    review: &Review,
+    release: &[u8],
+    next_committee: &[PublicKey],
+) -> Result<()> {
+    use super::producer::native::reconstruct::{parts, verify_transition};
     use iroha_core::state::{AllocationBudget, taira_successor::cold};
     let raw = read(&local.join("target.snapshot"), 1 << 30)?;
     if <[u8; 32]>::from(Sha256::digest(&raw)) != review.reconciliation.target_snapshot {
@@ -177,6 +182,19 @@ fn verify_target(local: &Path, review: &Review, release: &[u8]) -> Result<()> {
     let parse = |code: u32| format!("missing or invalid target runtime record ({code})");
     let state = parts(std::str::from_utf8(&raw)?).map_err(parse)?;
     let world = parts(state.get("world").ok_or("missing target World")?).map_err(parse)?;
+    {
+        let source = read(&local.join("source.snapshot"), 1 << 30)?;
+        if <[u8; 32]>::from(Sha256::digest(&source)) != review.source.snapshot_sha256 {
+            return Err("source snapshot changed during lineage review".into());
+        }
+        verify_transition(
+            std::str::from_utf8(&source)?,
+            &world,
+            review.source.height,
+            next_committee,
+        )
+        .map_err(parse)?;
+    }
     let selection = parts(
         world
             .get("runtime_selection")
@@ -260,7 +278,15 @@ pub(super) fn run(source: &Source, action: &str, args: &[String], output: &Path)
     {
         return Err("incomplete transition, cannot request approval".into());
     }
-    verify_target(local, &review, &executable)?;
+    let next_committee = source
+        .consensus
+        .next()?
+        .epoch
+        .committee
+        .iter()
+        .map(|seat| seat.validator.public_key().clone())
+        .collect::<Vec<_>>();
+    verify_target(local, &review, &executable, &next_committee)?;
     let message = norito::encode_canonical_with_prefix(&review, APPROVAL)?;
     match (action, rest) {
         ("commission-request", []) => {

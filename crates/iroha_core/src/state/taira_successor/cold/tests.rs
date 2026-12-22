@@ -22,6 +22,52 @@ fn taira_cold_bounds_and_refusals_never_echo_input() {
 }
 
 #[test]
+fn taira_cold_derived_rejections_retain_only_the_check_and_phase() {
+    let classify = |field: &str, fallback| {
+        ColdError::phase(
+            StateRestoreError::Serialization(json::Error::InvalidField {
+                field: field.into(),
+                message: "private".into(),
+            }),
+            fallback,
+        )
+    };
+    for (path, code) in [
+        ("state.lane_manifests", 253),
+        ("world.numeric_ledgers", 254),
+        ("state.world.validator_committee", 255),
+        ("world.global_beacon", 256),
+        ("uaid_accounts", 262),
+        ("account_scope_directory", 263),
+        ("asset_definition_domains", 266),
+    ] {
+        assert_eq!(classify(path, 270).code(), code);
+    }
+    for fallback in [270, 271] {
+        let unknown = classify("state.world.unknown.private", fallback);
+        assert_eq!(unknown.code(), fallback);
+        assert_eq!(unknown.field(), "world");
+        assert!(!unknown.to_string().contains("private"));
+        assert_eq!(classify("world.accounts.private", fallback).code(), 201);
+    }
+    for (path, code) in [
+        ("validation_fee_rewards.rights.blocks", 272),
+        ("validation_fee_rewards.service_height.revert", 275),
+        ("state.service_state", 278),
+        ("sccp_committee_generations", 279),
+        ("sccp_outbound_messages", 282),
+        ("sccp_light_client_sets", 288),
+    ] {
+        let fault = classify(path, 270);
+        assert_eq!(fault.code(), code);
+        assert_eq!(fault.field(), if code >= 279 { "sccp" } else { "world" });
+        assert!(!fault.to_string().contains("private"));
+        assert_ne!(classify(path, 271).code(), code);
+    }
+    assert_eq!(classify("sccp_light_client_sets.private", 270).code(), 270);
+}
+
+#[test]
 fn taira_cold_schema_has_exact_top_level_and_dynamic_omissions() {
     let (state, world) = schema();
     assert_eq!(&state[..3], &["chain_id", "network_id", "world"]);
@@ -53,6 +99,30 @@ fn taira_cold_full_native_fixture_diagnoses_independent_fields_but_rejects_forei
     let budget = AllocationBudget::new(512 << 20);
     let errors = inspect_fields(source.as_bytes(), &budget).unwrap();
     assert_eq!(errors, []);
+    assert!(
+        inspect_contract_fields(source.as_bytes(), &budget)
+            .unwrap()
+            .is_empty()
+    );
+    // Typed storage can decode the map but each domain must still check its
+    // own bytes. Diagnostics never return a logical key or a row value.
+    // The test chain already contains SNS policies. Insert the two earlier
+    // keys in canonical order and retain every existing row.
+    let original = r#""smart_contract_state":{"revert":{},"blocks":{"#;
+    assert_eq!(source.matches(original).count(), 1);
+    let additions = r#""asset_uid_policy_v1/hidden":[1],"multisig/proposal/hidden":[2]"#;
+    let poisoned = source.replacen(original, &format!("{original}{additions},"), 1);
+    let errors = inspect_contract_fields(poisoned.as_bytes(), &budget).unwrap();
+    assert_eq!(
+        errors.iter().map(ColdError::code).collect::<Vec<_>>(),
+        [246, 248]
+    );
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.field() == "smart_contract_state")
+    );
+    assert!(inspect(poisoned.as_bytes(), 2, [7; 32], &budget).is_err());
     assert_eq!(
         inspect(source.as_bytes(), 2, [7; 32], &budget)
             .unwrap_err()

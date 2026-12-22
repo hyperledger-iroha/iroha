@@ -2,6 +2,23 @@
 use super::*;
 
 #[test]
+fn isolated_readback_cannot_clear_execution_refusals() {
+    let mut report = Refusals::default();
+    let mut fields = Status::new();
+    for (key, code) in [
+        ("world.contract_manifests", 1198),
+        ("world.runtime_change_sets", 1239),
+        ("world.contract_code", 1198),
+    ] {
+        assert_eq!(require_blockers(&report), Err(1280));
+        report.reject(&mut fields, key.to_owned(), code);
+    }
+    assert!(require_blockers(&report).is_ok());
+    report.fields.get_mut("world.runtime_change_sets").unwrap()[0] = 1202;
+    assert_eq!(require_blockers(&report), Err(1280));
+}
+
+#[test]
 fn projected_runtime_never_replaces_previous_storage_or_reuses_a_changed_selection() {
     let definitions = r#"{"revert":{},"blocks":{}}"#;
     for (cell, table, code) in [
@@ -156,4 +173,60 @@ fn whole_state_requires_all_authenticated_inputs_and_never_overwrites() {
     );
     assert_eq!(std::fs::read(out.join("state-review.json")).unwrap(), b"{}");
     assert!(super::super::run(&[], true).is_err());
+}
+
+#[test]
+fn retained_decisions_and_both_definition_images_are_bound_to_the_source() {
+    let plan = Projection {
+        root: "2".to_owned(),
+        definitions: r#"{"inactive":4,"new":6}"#.to_owned(),
+        additions: BTreeSet::from(["new".to_owned()]),
+    };
+    let original = r#"{"revert":{},"blocks":{"closed":1}}"#;
+    let root = r#"{"revert":{"value":1},"blocks":2}"#;
+    let defs = r#"{"revert":{"new":null},"blocks":{"new":6,"inactive":4}}"#;
+    let check = |history: &str, selection: &str, publications: &str| {
+        let target = Parts::from([
+            ("runtime_change_sets", Cow::Borrowed(history)),
+            ("runtime_selection", Cow::Borrowed(selection)),
+            ("runtime_definitions", Cow::Borrowed(publications)),
+        ]);
+        check_runtime_images(&target, original, "1", &plan)
+    };
+    assert_eq!(check(original, root, defs), Ok(()));
+    for changed in [
+        original.replace("closed", "substitute"),
+        original.replace("{}", r#"{"closed":null}"#),
+        original.replace("{}", r#"{"sixth":{"value":"Scheduled"}}"#),
+        original.replace("1}", r#"1,"sixth":2}"#),
+    ] {
+        assert_eq!(check(&changed, root, defs), Err(1281));
+    }
+    assert_eq!(check(original, &root.replace('2', "3"), defs), Err(1282));
+    assert_eq!(check(original, &root.replace('1', "3"), defs), Err(1283));
+    assert_eq!(check(original, root, &defs.replace('4', "3")), Err(1284));
+    for changed in [
+        defs.replace("null", r#"{"value":6}"#),
+        defs.replace(r#""new":null"#, ""),
+        defs.replace("null", r#"null,"inactive":null"#),
+        defs.replacen("new", "inactive", 1),
+    ] {
+        assert_eq!(check(original, root, &changed), Err(1285));
+    }
+}
+
+#[test]
+fn complete_publication_map_is_bounded_separately_from_world_fields() {
+    let pairs = (0..1248)
+        .map(|i| format!(r#""{i:064X}":{i}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let raw = format!("{{{pairs}}}");
+    assert_eq!(parts(&raw), Err(2));
+    assert_eq!(bounded_parts(&raw, 2048).unwrap().len(), 1248);
+    assert_eq!(bounded_parts(&raw, 1247), Err(2));
+    assert_eq!(
+        bounded_parts(&format!(r#"{{{pairs},{pairs}}}"#), 4096),
+        Err(6)
+    );
 }

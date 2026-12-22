@@ -306,6 +306,11 @@ impl Draft {
         let [host] = hosts.as_slice() else {
             return Err("unexpected active host set".into());
         };
+        if !matches!(selected.get(host), Some(DefinitionDescriptorV1::HostProfile(profile))
+            if profile.abi_hash == iroha_adoption_import::TAIRA_DRAFT_HOST_ABI)
+        {
+            return Err("draft host differs from the manifest verifier".into());
+        }
         let mut expected = BTreeSet::from([pin(&interface), pin(host)]);
         for id in &replacements {
             let Some(DefinitionDescriptorV1::Implementation(implementation)) = selected.get(id)

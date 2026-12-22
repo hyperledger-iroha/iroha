@@ -16,6 +16,7 @@ pub(super) enum RuntimeAuthority {
     BoiTairaV1 = 2,
     CbsiReleaseV1 = 3,
     ApplicationReleaseV1 = 4,
+    BoiTairaV2 = 5,
 }
 
 /// Mobile packagers read the authority tag and Ed25519 key from the same immutable
@@ -51,6 +52,7 @@ fn authority_from_tag(tag: u8) -> Option<RuntimeAuthority> {
         2 => Some(RuntimeAuthority::BoiTairaV1),
         3 => Some(RuntimeAuthority::CbsiReleaseV1),
         4 => Some(RuntimeAuthority::ApplicationReleaseV1),
+        5 => Some(RuntimeAuthority::BoiTairaV2),
         _ => None,
     }
 }
@@ -73,6 +75,7 @@ mod tests {
                 2 => Some(RuntimeAuthority::BoiTairaV1),
                 3 => Some(RuntimeAuthority::CbsiReleaseV1),
                 4 => Some(RuntimeAuthority::ApplicationReleaseV1),
+                5 => Some(RuntimeAuthority::BoiTairaV2),
                 _ => None,
             };
             assert_eq!(authority_from_tag(tag), expected);

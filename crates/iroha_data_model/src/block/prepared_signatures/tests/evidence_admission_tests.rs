@@ -48,6 +48,21 @@ fn frames(block: &SignedBlock) -> &NposEvidenceAdmissions {
 }
 
 #[test]
+fn borrowed_vote_pair_matches_the_native_frame_in_both_orders() {
+    let pair = vote_pair(1);
+    let native = pair.decode_native().unwrap();
+    assert_eq!(
+        pair.native_frame(),
+        norito::encode_canonical(&native).unwrap()
+    );
+    let NativeEvidence::VoteEquivocation(left, right) = native else {
+        panic!("vote pair")
+    };
+    let reversed = NativeEvidence::VoteEquivocation(right, left);
+    assert_eq!(Evidence::from_native(&reversed).unwrap(), pair);
+}
+
+#[test]
 fn evidence_admissions_preserve_original_wire_schema_json_and_order() {
     let encode = |value: &dyn SerializePayload| {
         let mut bytes = Vec::new();

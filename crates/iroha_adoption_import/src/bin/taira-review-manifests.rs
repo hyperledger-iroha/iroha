@@ -62,7 +62,10 @@ fn review(dir: &Path, expected: &str) -> Result<Frames> {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || signer != request.original_signer
             || request.payload.code_hash.is_none()
-            || request.payload.abi_hash.is_none()
+            || request.payload.abi_hash
+                != Some(iroha_crypto::Hash::prehashed(
+                    iroha_adoption_import::TAIRA_DRAFT_HOST_ABI,
+                ))
             || !request
                 .payload
                 .entrypoints
@@ -224,7 +227,7 @@ mod tests {
         let payload = ContractManifestSignaturePayload {
             seiyaku_name: None,
             code_hash: Some(Hash::new([n])),
-            abi_hash: Some(Hash::new(b"abi")),
+            abi_hash: Some(Hash::prehashed(iroha_adoption_import::TAIRA_DRAFT_HOST_ABI)),
             compiler_fingerprint: None,
             features_bitmap: None,
             access_set_hints: None,
@@ -339,6 +342,12 @@ mod tests {
         unsigned.payload_hex = hex::encode(norito::encode_canonical(&unsigned.payload).unwrap());
         let missing_abi = stage(&root.join("missing-abi"), &rows);
         assert!(review(&root.join("missing-abi"), &missing_abi).is_err());
+        let historical = rows.get_mut(&row).unwrap();
+        historical.payload.abi_hash = Some(Hash::new(b"retired host"));
+        historical.payload_hex =
+            hex::encode(norito::encode_canonical(&historical.payload).unwrap());
+        let retired = stage(&root.join("retired"), &rows);
+        assert!(review(&root.join("retired"), &retired).is_err());
         let other = KeyPair::from_seed(vec![13; 32], Algorithm::Ed25519);
         rows.insert(row, request(&other, 1));
         let mixed = stage(&root.join("mixed"), &rows);

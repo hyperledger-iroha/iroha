@@ -61,7 +61,30 @@ impl ColdError {
                         .find(|&m| m == member)
                         .unwrap_or("state")
                 };
-                Self::new(201, name)
+                // Derived indexes and checks spanning multiple stores have
+                // no corresponding snapshot member. Keep their categories
+                // fixed even if a decoder adds a private key to the path.
+                let code = match field.strip_prefix("state.").unwrap_or(&field) {
+                    "lane_manifests" => 253,
+                    "world.numeric_ledgers" => 254,
+                    "world.validator_committee" => 255,
+                    "world.global_beacon" => 256,
+                    "world.instruction_payloads" => 257,
+                    "world.privacy_state" => 258,
+                    "world.private_swap_state" => 259,
+                    "world.private_settlement_state" => 260,
+                    "world.resource_policy" | "world.resource_policy.revert" => 261,
+                    "uaid_accounts" => 262,
+                    "account_scope_directory" | "world.account_scope_directory" => 263,
+                    "kaigi_relay_registry" => 264,
+                    "kaigi_account_dependencies" => 265,
+                    "asset_definition_domains" => 266,
+                    "world.consensus_schedule" => 267,
+                    "world.game_partitions" => 268,
+                    "world.sumeragi_amx_participant" => 269,
+                    _ => 201,
+                };
+                Self::new(code, name)
             }
             E::Serialization(_) => Self::new(202, "state"),
             E::Parameters(_) => Self::new(203, "parameters"),
@@ -74,6 +97,58 @@ impl ColdError {
             }
             _ => Self::new(400, "state"),
         }
+    }
+
+    // Identify the restore phase even when a nested failure has no
+    // schema field. Never expose formatted diagnostics or unknown paths.
+    pub(in crate::state) fn phase(error: StateRestoreError, fallback: u32) -> Self {
+        // These envelopes are checked while DecodedStorage is assembled,
+        // before DecodedServices. Their labels do not name top-level stores.
+        // Classify only fixed labels, never include a rejected key or value.
+        if fallback == 270
+            && let StateRestoreError::Serialization(json::Error::InvalidField { field, message }) =
+                &error
+        {
+            let category = match field.as_str() {
+                "validation_fee_rewards.rights.blocks" => 272,
+                "validation_fee_rewards.rights.revert" => 273,
+                "validation_fee_rewards.service_height.blocks" => 274,
+                "validation_fee_rewards.service_height.revert" => 275,
+                "state.service_state" if message.starts_with("invalid current pricing:") => 276,
+                "state.service_state" if message.starts_with("invalid predecessor pricing:") => 277,
+                "state.service_state" => 278,
+                "sccp_committee_generations" => 279,
+                "sccp_forgery_offences" | "sccp_forgery_max_generation" => 280,
+                "sccp_anchor_chunks"
+                | "sccp_block_leaves"
+                | "sccp_block_commitments"
+                | "sccp_history_leaves" => 281,
+                "sccp_outbound_messages" | "sccp_outbound_by_nonce" => 282,
+                "sccp_control_messages"
+                | "sccp_fast_pauses"
+                | "sccp_fast_pause_suspended_until_ms"
+                | "sccp_fast_pause_rounds" => 283,
+                "sccp_routes" | "sccp_destination_words" | "sccp_governance_revisions" => 284,
+                "sccp_inbound_messages" | "sccp_pending_counts" => 285,
+                "sccp_reconciliations"
+                | "sccp_reconciliation_proven"
+                | "sccp_pending_refund_amount" => 286,
+                "sccp_light_clients" => 287,
+                "sccp_light_client_sets" => 288,
+                "sccp_light_client_checkpoints"
+                | "sccp_light_client_stride_index"
+                | "sccp_light_client_profiles" => 289,
+                _ => 0,
+            };
+            if category != 0 {
+                return Self::new(category, if category >= 279 { "sccp" } else { "world" });
+            }
+        }
+        let mut result = Self::decode(error);
+        if result.code == 201 && matches!(result.field, "world" | "state") {
+            result.code = fallback;
+        }
+        result
     }
 }
 
@@ -129,6 +204,19 @@ pub fn inspect_fields(
     budget: &AllocationBudget,
 ) -> Result<Vec<ColdError>, ColdError> {
     taira_cold::inspect_fields(checked_input(input)?, budget)
+}
+
+/// Identify independent native contract persistence refusals on a disposable
+/// World. An empty result is not a successful restore. No State, signed content,
+/// paths or governance authority can be obtained from this supplementary check.
+///
+/// # Errors
+/// Refuses malformed envelopes and fields before calling the domain validators.
+pub fn inspect_contract_fields(
+    input: &[u8],
+    budget: &AllocationBudget,
+) -> Result<Vec<ColdError>, ColdError> {
+    taira_cold::inspect_contract_fields(checked_input(input)?, budget).map_err(ColdError::decode)
 }
 
 /// Read the complete current-format envelope in isolation. Supply the ledger

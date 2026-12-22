@@ -781,12 +781,20 @@ file and verify its approved digest. Each command takes `--verifier`,
 `--verifier-sha256`, `--archive`, `--height`, `--block`, `--result` and
 `--receipts`. Use the phase's `--help` for the additional inputs.
 
-1. Run `stage` to reproduce the source inventory. Preserve the original foundation at 5,527.
-2. Run `prepare` independently on each validator with the two certified successors,
-   local evidence and an independent readback from restored storage.
-3. Once the authorized signing process has produced four signatures over
+1. Run `stage` to reproduce the source inventory. Preserve the original
+   foundation at 5,527.
+2. On each validator, run `consensus` with a fresh output path for
+   `$LOCAL/pre-execution-npos.norito`. Keep the [original exports](sumeragi_pq_archive.md#certify-the-native-transition)
+   for both snapshots, Worlds, obligations, assets and release authorization
+   in the same private directory.
+3. Run `prepare` independently on each validator with the two certified
+   successors and local evidence. For `prepare`, `assemble` and `verify`, pass
+   `--target-history "$LOCAL/target-history.norito"` from independently
+   restored storage. The verifier reconstructs the evidence from the local
+   exports and compares the NPoS schedule with the authenticated archive.
+4. Once the authorized signing process has produced four signatures over
    identical statements, pass them to `assemble` in the source finalizing committee's order.
-4. Run `verify` on each validator against its own originals. Retain the local results.
+5. Run `verify` on each validator against its own originals. Retain the local results.
 
 ### Lower-level updater and recovery
 

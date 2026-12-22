@@ -1,13 +1,14 @@
 //! Archive-only inspection of the five committee-bound decisions on the
-//! independently pinned historical donors. Do not infer support windows or
-//! translate these signatures to current attestations. In particular, a
-//! successful inspection must still block execution of this table.
+//! independently pinned historical donors. Preserve every committee-bound
+//! signature with its original encoding. The one-shot activations can be
+//! projected into a native journal only together with that evidence.
+//! No archived signature can become an attestation for a new decision.
 use super::{Checked, LIMIT, Selection, selection_id};
 use iroha_crypto::{PublicKey, Signature};
 use iroha_data_model::{
     NetworkId,
     runtime::{
-        definition::SelectionId,
+        definition::{DefinitionId, SelectionId},
         lifecycle::{
             ChangeSetId, ChangeSetStatusV1, ChangeSetV1, RootScopeV1, RuntimeNoticeV1,
             SUPPORT_ATTESTATION_DOMAIN, checked_change_set_id_v1, committee_digest,
@@ -20,6 +21,9 @@ use norito::{
     json,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+#[path = "historical/closed.rs"]
+mod closed;
 
 // SHA-256 of each complete retained snapshot.data, already recomputed by the
 // native reader. The two images have the same sealed change-set history.
@@ -38,6 +42,39 @@ const CUTS: [(u64, &str); 2] = [
 // reader in scripts/taira_parliament_archive/rules.rs.
 const PREDECESSOR: &str = "39ae412e4c8b40a167f0f8c8075c96d812f3c52295ef563733d0e818c5a18479";
 const SUCCESSOR: &str = "1699284d27115267a5171f2ae2ec7b9718378c1b780a0b0d8925d192dc329a2b";
+
+// Schedule height, observed activation and canonical change identity from
+// the five original four-signature certificates. The first predecessor is
+// the separate SoraFS repair at 10,471. Neither the repair nor these five
+// signatures can authorize a sixth change.
+const REPAIRED: &str = "f4f73c1261d087963bdfdd045b09551e9dbefbc889b9e735b62f72d9e49e07bb";
+const SCHEDULES: [(u64, u64, &str); 5] = [
+    (
+        12_754,
+        12_794,
+        "39dca694f521d14e4ddfd2ce278a7356c84ffee7da72493a79999dae23f8f91f",
+    ),
+    (
+        17_136,
+        17_149,
+        "c959bb9acd2c103c5e3be4283fa4a2fedd5c743d9dd87ba92db521937ac15b99",
+    ),
+    (
+        17_150,
+        17_169,
+        "3e7a390c0daa855e77a1f56e0809e09019d033efdd3721d1e729c74e8ca4feeb",
+    ),
+    (
+        17_173,
+        17_186,
+        "af462945d26e3f37d1fbb4a80232ae34c13b1c6e734b02c701a93ab6e18590fb",
+    ),
+    (
+        17_188,
+        17_201,
+        "82d7cfbc4386b41bbb1d00fdfa69943b011918212087656e35af22ecba44a3c3",
+    ),
+];
 
 #[derive(JsonDeserialize, JsonSerialize)]
 #[norito(deny_unknown_fields)]
@@ -130,8 +167,8 @@ fn check_signatures(
             || body.committee != digest
             || body.tested_checkpoint == 0
             || body.tested_checkpoint >= change.effective_height
-            || body.valid_from > change.effective_height
-            || body.valid_until <= change.effective_height
+            || body.valid_from != change.effective_height
+            || change.effective_height.checked_add(1) != Some(body.valid_until)
             || body.release == [0; 32]
         {
             return Err(1235);
@@ -143,12 +180,17 @@ fn check_signatures(
     Ok(())
 }
 
+struct Verified {
+    by_activation: BTreeMap<u64, (ChangeSetId, Record)>,
+    services: DefinitionId,
+}
+
 fn checked_history(
     raw: &str,
     selection: &str,
     height: u64,
     committee: &[PublicKey],
-) -> Checked<ChangeSetV1> {
+) -> Checked<Verified> {
     let keys: BTreeSet<_> = committee.iter().collect();
     if keys.len() != 4 || committee.len() != 4 {
         return Err(1231);
@@ -195,34 +237,55 @@ fn checked_history(
             return Err(1234);
         }
         check_signatures(&record, id, &keys, digest)?;
-        if order.insert(at, record.change_set).is_some() {
+        if order.insert(at, (id, record)).is_some() {
             return Err(1237);
         }
     }
     let mut cursor = selection_id(&current.blocks).map_err(|_| 1237u32)?;
-    for change in order.values().rev() {
+    for (_, record) in order.values().rev() {
+        let change = &record.change_set;
         if change.successor != cursor {
             return Err(1237);
         }
         cursor = change.predecessor;
     }
-    order.pop_last().map(|(_, change)| change).ok_or(1237)
+    Ok(Verified {
+        by_activation: order,
+        services: current.blocks.services_profile,
+    })
 }
 
-// No convertible result is exposed to the state producer. The reader may
-// identify authentic historical rows but must leave them in the signed donor.
-pub(in super::super) fn verify(
+fn pinned(
     raw: &str,
     selection: &str,
     height: u64,
     snapshot: [u8; 32],
     committee: &[PublicKey],
-) -> Checked<()> {
+) -> Checked<Verified> {
     if !CUTS.contains(&(height, hex::encode(snapshot).as_str())) {
         return Err(1230);
     }
-    let terminal = checked_history(raw, selection, height, committee)?;
-    if terminal.effective_height != 17_201
+    verify_schedules(raw, selection, height, committee)
+}
+
+fn verify_schedules(
+    raw: &str,
+    selection: &str,
+    height: u64,
+    committee: &[PublicKey],
+) -> Checked<Verified> {
+    let history = checked_history(raw, selection, height, committee)?;
+    for (approved, activated, expected) in SCHEDULES {
+        let (id, record) = history.by_activation.get(&activated).ok_or(1238u32)?;
+        if record.approved_height != approved || hex::encode(id.0) != expected {
+            return Err(1238);
+        }
+    }
+    let mut records = history.by_activation.values().map(|(_, r)| &r.change_set);
+    let first = records.next().ok_or(1238u32)?;
+    let terminal = records.next_back().ok_or(1238u32)?;
+    if hex::encode(first.predecessor.0) != REPAIRED
+        || terminal.effective_height != 17_201
         || hex::encode(terminal.predecessor.0) != PREDECESSOR
         || hex::encode(terminal.successor.0) != SUCCESSOR
         || terminal.publish.len() != 8
@@ -230,7 +293,86 @@ pub(in super::super) fn verify(
     {
         return Err(1238);
     }
-    Ok(())
+    Ok(history)
+}
+
+/// A later source is acceptable for the one-time conversion only when its
+/// separately authenticated snapshot retains both exact fields and the same
+/// committee. Reconstruct from the signed original, never a supplied journal.
+pub(in super::super) fn retained_journal(
+    raw: &str,
+    selection: &str,
+    height: u64,
+    committee: &[PublicKey],
+) -> Checked<String> {
+    if height < CUTS[1].0 {
+        return Err(1260);
+    }
+    closed::check_fields(raw, selection, committee)?;
+    let history = verify_schedules(raw, selection, height, committee)?;
+    let original = closed::seal(raw, &history)?;
+    Ok(original.journal)
+}
+
+pub(in super::super) fn verify(
+    raw: &str,
+    selection: &str,
+    height: u64,
+    snapshot: [u8; 32],
+    committee: &[PublicKey],
+) -> Checked<()> {
+    pinned(raw, selection, height, snapshot, committee).map(drop)
+}
+
+/// Original donor storage, non-executable index and the terminal native
+/// journal derived from them. These are inseparable during migration.
+pub(in super::super) struct ClosedHistory<'a> {
+    evidence: &'a str,
+    index: String,
+    commitment: [u8; 32],
+    journal: String,
+}
+
+impl ClosedHistory<'_> {
+    /// Current storage codec, closed rows only. Never use the journal by
+    /// itself as support evidence or publish it as a checkpoint.
+    pub(in super::super) fn journal(&self) -> &str {
+        &self.journal
+    }
+
+    /// The exact storage bytes, including the original undo map and signatures.
+    pub(in super::super) fn evidence(&self) -> &str {
+        self.evidence
+    }
+
+    /// Canonical JSON facts in ascending activation order, with no State codec.
+    pub(in super::super) fn index(&self) -> &str {
+        &self.index
+    }
+
+    /// Number of consumed decisions in both representations. Undo is empty.
+    pub(in super::super) fn len(&self) -> usize {
+        SCHEDULES.len()
+    }
+
+    /// Domain-separated SHA-256 over the length-framed evidence and index.
+    pub(in super::super) fn commitment(&self) -> [u8; 32] {
+        self.commitment
+    }
+}
+
+/// The caller authenticates the complete source snapshot before extracting
+/// these fields. Only the cut with independently pinned field bytes is indexed.
+pub(in super::super) fn project<'a>(
+    raw: &'a str,
+    selection: &str,
+    height: u64,
+    snapshot: [u8; 32],
+    committee: &[PublicKey],
+) -> Checked<ClosedHistory<'a>> {
+    closed::check_source(raw, selection, height, snapshot, committee)?;
+    let history = pinned(raw, selection, height, snapshot, committee)?;
+    closed::seal(raw, &history)
 }
 
 #[cfg(test)]
@@ -340,11 +482,44 @@ mod tests {
     }
 
     #[test]
+    fn terminal_journal_retains_the_decisions_but_cannot_authorize_a_proposal() {
+        let (rows, selection, committee) = fixture();
+        let original = json::to_json(&rows).unwrap();
+        let mut verified = checked_history(&original, &selection, 60, &committee).unwrap();
+        let native = closed::terminal_journal(&verified).unwrap();
+        let restored: super::super::History = json::from_str(&native).unwrap();
+        assert_eq!(restored.blocks.len(), 5);
+        assert!(restored.revert.is_empty());
+        for (key, record) in &restored.blocks {
+            let original = &rows.blocks[key];
+            assert_eq!(record.change_set, original.change_set);
+            assert_eq!(record.status, original.status);
+            assert_eq!(record.approved_height, original.approved_height);
+            assert_eq!(record.approved_ms, original.approved_ms);
+            assert_eq!(record.proposed_ms, original.proposed_ms);
+            assert_eq!(record.notice, original.notice);
+            assert_eq!(record.support_window_blocks.get(), 1);
+            assert!(record.attestations.is_empty());
+        }
+        assert_eq!(
+            super::super::verify(&native, &selection, 60, &committee),
+            Err(1216)
+        );
+        verified.by_activation.get_mut(&10).unwrap().1.status = ChangeSetStatusV1::Scheduled;
+        assert_eq!(closed::terminal_journal(&verified), Err(1268));
+        verified.by_activation.remove(&10);
+        assert_eq!(closed::terminal_journal(&verified), Err(1268));
+    }
+
+    #[test]
     fn signed_predecessor_rows_do_not_become_current_records() {
         let (rows, selection, committee) = fixture();
         let raw = json::to_json(&rows).unwrap();
         let verified = checked_history(&raw, &selection, 60, &committee).unwrap();
-        assert_eq!(verified.effective_height, 50);
+        assert_eq!(
+            verified.by_activation[&50].1.change_set.effective_height,
+            50
+        );
         assert!(super::super::verify(&raw, &selection, 60, &committee).is_err());
         assert_eq!(
             verify(&raw, &selection, 22_436, [0; 32], &committee),
@@ -382,7 +557,9 @@ mod tests {
     fn signed_committee_identity_and_original_frame_are_required() {
         let (mut rows, selection, committee) = fixture();
         let bad = |set: &History| {
-            checked_history(&json::to_json(set).unwrap(), &selection, 60, &committee).unwrap_err()
+            checked_history(&json::to_json(set).unwrap(), &selection, 60, &committee)
+                .err()
+                .unwrap()
         };
         rows.revert.insert("injected".to_owned(), json::Value::Null);
         assert_eq!(bad(&rows), 1233);
@@ -393,6 +570,12 @@ mod tests {
         first(&mut rows).attestations.swap(0, 1);
         assert_eq!(bad(&rows), 1235);
         first(&mut rows).attestations.swap(0, 1);
+        first(&mut rows).attestations[0].attestation.valid_until += 1;
+        assert_eq!(bad(&rows), 1235);
+        first(&mut rows).attestations[0].attestation.valid_until -= 1;
+        first(&mut rows).attestations[0].attestation.valid_from -= 1;
+        assert_eq!(bad(&rows), 1235);
+        first(&mut rows).attestations[0].attestation.valid_from += 1;
         first(&mut rows).attestations[0].attestation.committee[0] ^= 1;
         assert_eq!(bad(&rows), 1235);
         first(&mut rows).attestations[0].attestation.committee[0] ^= 1;

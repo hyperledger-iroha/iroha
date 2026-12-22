@@ -26,6 +26,7 @@ def parser():
     actions = p.add_subparsers(dest="phase", required=True)
     for name, purpose in [
         ("stage", "verify the original history and write a source inventory"),
+        ("consensus", "reconstruct the source NPoS schedule and obligations"),
         ("prepare", "reproduce the unsigned local statement on one validator"),
         ("assemble", "authenticate four committee signatures and emit a certificate"),
         ("verify", "verify the certificate against the local state and two decisions"),
@@ -39,7 +40,7 @@ def parser():
         sub.add_argument("--block", required=True, type=digest)
         sub.add_argument("--result", required=True, type=digest)
         sub.add_argument("--receipts", type=Path, required=True)
-        if name != "stage":
+        if name not in ("stage", "consensus"):
             sub.add_argument("--current", type=Path, required=True,
                              help="separate original A+1 and A+2 proof directory")
             sub.add_argument("--first", type=digest, nargs=2, metavar=("BLOCK", "RESULT"), required=True)
@@ -47,7 +48,7 @@ def parser():
             sub.add_argument("--evidence", type=Path, required=True)
             sub.add_argument("--evidence-sha256", type=digest, required=True)
             sub.add_argument("--target-history", type=Path, required=True,
-                             help="independent readback from restored state")
+                             help="absolute LOCAL/target-history.norito beside independent restored state exports")
         if name == "assemble":
             sub.add_argument("--signatures", type=Path, nargs=4, required=True,
                              help="original 96-byte signatures in A's finalizing committee order")
@@ -63,8 +64,9 @@ def arguments(a):
         raise ValueError("invalid Taira height")
     archive = retry.direct(a.archive)
     cmd = ["--migration", archive, str(a.height), a.block, a.result, retry.direct(a.receipts)]
-    if a.phase == "stage":
-        cmd.append("stage-history")
+    staging = a.phase in ("stage", "consensus")
+    if staging:
+        cmd.append("stage-history" if a.phase == "stage" else "stage-consensus")
     else:
         current = retry.direct(a.current)
         cmd.extend([a.phase + "-handoff", current, *a.first, *a.second,
@@ -78,7 +80,7 @@ def arguments(a):
     output = retry.direct(a.output)
     if os.path.lexists(output) or not output.parent.is_dir():
         raise ValueError("a new output file with an existing parent is required")
-    if output.is_relative_to(archive) or (a.phase != "stage" and output.is_relative_to(current)):
+    if output.is_relative_to(archive) or (not staging and output.is_relative_to(current)):
         raise ValueError("write outside both proof directories")
     return [*cmd, output]
 

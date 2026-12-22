@@ -8,6 +8,8 @@ use iroha_data_model::account::address::ChainDiscriminantGuard;
 use norito::json::{self, JsonDeserialize, JsonKeyCodec, JsonSerialize};
 use std::collections::BTreeMap;
 
+#[path = "contracts/custody.rs"]
+pub(super) mod custody;
 #[path = "contracts/manifest.rs"]
 mod manifest;
 pub(super) use manifest::Review;
@@ -171,7 +173,7 @@ mod tests {
         let mut row = ContractManifest {
             seiyaku_name: Some("fixture".into()),
             code_hash: Some(hash),
-            abi_hash: Some(Hash::new(b"abi")),
+            abi_hash: Some(Hash::prehashed(iroha_adoption_import::TAIRA_DRAFT_HOST_ABI)),
             compiler_fingerprint: None,
             features_bitmap: Some(0),
             access_set_hints: None,
@@ -203,6 +205,26 @@ mod tests {
         };
         let text = encode(hash, &row);
         assert_eq!(verify(&text).unwrap(), text);
+        let key = ContractArtifactId::new(DataSpaceId::new(8), hash);
+        let signed_raw = json::to_json_bounded(&row, LIMIT).unwrap();
+        assert_eq!(
+            manifest::inspect_metadata(&signed_raw, key, row.abi_hash.unwrap(), &Addresses::new())
+                .unwrap(),
+            (signed_raw.clone(), false)
+        );
+        assert_eq!(
+            manifest::inspect_metadata(&signed_raw, key, Hash::new(b"wrong"), &Addresses::new()),
+            Err(1274)
+        );
+        assert_eq!(
+            manifest::inspect_metadata(
+                &signed_raw.replace("fixture", "tampered"),
+                key,
+                row.abi_hash.unwrap(),
+                &Addresses::new()
+            ),
+            Err(918)
+        );
         assert!(verify(&encode(Hash::new(b"different"), &row)).is_err());
         assert!(verify(&text.replacen("fixture", "changed", 1)).is_err());
         let signed = row.provenance.take().unwrap();
@@ -212,7 +234,15 @@ mod tests {
         assert!(verify(&encode(hash, &row)).is_err());
         row.provenance = Some(signed);
         row.abi_hash = Some(Hash::new(b"other"));
-        assert!(verify(&encode(hash, &row)).is_err());
+        assert_eq!(verify(&encode(hash, &row)), Err(918));
+        // A valid signature for an incompatible ABI cannot request approval.
+        // Still check the signature of the later image before reporting 1198.
+        row.provenance = None;
+        row = row.try_signed(&context, LIMIT, &pair).unwrap();
+        let incompatible = encode(hash, &row);
+        assert_eq!(verify(&incompatible), Err(1198));
+        let (first, last) = incompatible.rsplit_once("fixture").unwrap();
+        assert_eq!(verify(&format!("{first}changed{last}")), Err(918));
     }
 
     #[test]
