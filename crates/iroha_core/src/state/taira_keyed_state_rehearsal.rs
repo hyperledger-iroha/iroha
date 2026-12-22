@@ -210,6 +210,7 @@ fn step_name(step: KeyedStateStep) -> &'static str {
         KeyedStateStep::ProfileCutover => "profile_cutover",
         KeyedStateStep::HostProfileCutover => "host_profile_cutover",
         KeyedStateStep::ParliamentActivation => "parliament_activation",
+        KeyedStateStep::BaselineHostProfileRestoration => "baseline_host_profile_restoration",
     }
 }
 
@@ -320,9 +321,8 @@ impl State {
             .id()
             .map_err(|error| error.to_string())?;
         let predecessor_kernel = view.world().runtime_selection().kernel.to_string();
-        // Refuse a State that stands at neither predecessor before opening an overlay. The host
-        // profile cutover and the Parliament activation that follow the keyed selection are no
-        // keyed State steps.
+        // Refuse a State that stands at neither predecessor before opening an overlay. The steps
+        // that follow the keyed selection are no keyed State steps.
         let (first, _) = taira_next_change_set(
             network,
             view.world().runtime_selection(),

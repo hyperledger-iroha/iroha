@@ -1,12 +1,12 @@
-//! Explicit owner-authorized scheduling of Taira's four certified runtime steps; not a general
-//! grant.
+//! Explicit owner-authorized scheduling of Taira's certified runtime steps; not a general grant.
 //!
 //! Taira adopts the keyed State commitment through the two ordinary governed change sets, the
 //! kernel adoption then the profile cutover, moves its keyed selection off its retired original
 //! host profile onto the one this release executes (the host profile cutover,
 //! [`super::retired_host_profile`]), and then activates the anonymous Parliament family
-//! (`iroha.governance.parliament.anonymous.v1`) on the keyed selection. No account on Taira can
-//! propose a change set, so each step is scheduled by its own certificate, which takes the place
+//! (`iroha.governance.parliament.anonymous.v1`) on the keyed selection. A last step can restore the
+//! original host profile beside that one (`specs/runtime/taira_dual_host_profile.md`). No account on
+//! Taira can propose a change set, so each step is scheduled by its own certificate, which takes the place
 //! of Parliament's approval and of nothing else. One direct transaction carrying it records the
 //! exact compiled change set as `Scheduled` through the path Parliament enactment uses. Every
 //! validator still attests, and `change_set::activate_due` still applies the change set at the
@@ -42,11 +42,12 @@ use crate::{
 };
 
 /// Every step, in the order the root takes them.
-const STEPS: [KeyedStateStep; 4] = [
+const STEPS: [KeyedStateStep; 5] = [
     KeyedStateStep::KernelAdoption,
     KeyedStateStep::ProfileCutover,
     KeyedStateStep::HostProfileCutover,
     KeyedStateStep::ParliamentActivation,
+    KeyedStateStep::BaselineHostProfileRestoration,
 ];
 
 fn rejected(reason: impl std::fmt::Display) -> ValidationFail {
@@ -64,6 +65,9 @@ fn certificate_path(step: KeyedStateStep) -> StatePath {
         }
         KeyedStateStep::ParliamentActivation => {
             "runtime/taira_keyed_state/parliament_activation/certificate"
+        }
+        KeyedStateStep::BaselineHostProfileRestoration => {
+            "runtime/taira_keyed_state/baseline_host_profile_restoration/certificate"
         }
     }
     .parse()
@@ -238,8 +242,9 @@ fn validate_context(
     // The committed selection alone names the step: the exact Time and Ironwood selection takes
     // the kernel adoption, its successor takes the profile cutover, a keyed selection of Taira's
     // retired host profile takes the host profile cutover, a keyed selection of the profile this
-    // release executes takes the Parliament activation, and nothing else takes any of them. A
-    // fifth change set therefore has no predecessor here.
+    // release executes takes the Parliament activation, that selection with the family installed
+    // takes the restoration of the original host profile, and nothing else takes any of them. A
+    // sixth change set therefore has no predecessor here.
     let published = PublishedDefinitions(world.runtime_definitions());
     let (step, exact) = super::keyed_state::taira_next_change_set(
         network,

@@ -5900,6 +5900,7 @@ seiyaku GuardedOverlayRebound { permission CanInvokeContractEntrypoint;
                 "runtime/taira_time_ironwood/certificate",
                 "runtime/taira_keyed_state/kernel_adoption/certificate",
                 "runtime/taira_keyed_state/profile_cutover/certificate",
+                "runtime/taira_keyed_state/baseline_host_profile_restoration/certificate",
                 "sorafs/repair/certificate",
             ] {
                 let receipt: StatePath = receipt.parse().unwrap();

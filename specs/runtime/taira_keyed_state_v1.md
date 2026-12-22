@@ -63,7 +63,10 @@ unconsumed bootstrap record. Every other selection with an unknown kernel is ref
 refuses every other selection. A keyed selection of the retired profile drafts only the host profile
 cutover, and its successor only the Parliament activation, so neither the activation before the
 cutover nor a second cutover is ever drafted. A selection that installs the family is no
-predecessor, so there is no fifth step.
+predecessor of these four, and nothing here authorizes a fifth. The release also implements one
+further step from exactly that selection, the restoration of the original host profile beside this
+release's own (`specs/runtime/taira_dual_host_profile.md`), which needs its own authorization from the
+owner and is otherwise scheduled and attested as described here.
 
 ## The retired host profile
 
@@ -86,7 +89,9 @@ call (`tx::validate_ivm` and the prepared-execution policy every program passes)
 deployment, code registration and artifact verification, executor upgrades, VM trigger
 registration and every trigger or callback execution, nested calls and read-only views, and the
 dynamic access prepass. Native instructions, the certified steps and attestations are unaffected.
-There is no compatibility execution of old bytecode and no alias of the old profile to this VM.
+There is no compatibility execution of old bytecode and no alias of the old profile to this VM. The
+frozen baseline engine of `specs/runtime/taira_dual_host_profile.md` runs only while a selection
+activates both host profiles, which none of these steps selects.
 
 The cutover does not revive old artefacts. Stored code admitted under the retired profile carries
 its ABI hash `7531b45d…` in its header, for which this VM has no syscall policy, so after the cutover

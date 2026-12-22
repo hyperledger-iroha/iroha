@@ -1,7 +1,8 @@
 # Taira dual host profile: the original VM beside C10
 
-Status: implemented and dormant. No root selects this state, no certified step leads to it, and
-nothing in this document authorizes one.
+Status: implemented and dormant. No root selects this state. The certified step that leads to it is
+implemented and has never been authorized, signed or submitted; nothing in this document authorizes
+it.
 
 ## Purpose
 
@@ -55,14 +56,33 @@ cache warmth does not change an answer.
 
 ## Activation
 
-`runtime::keyed_state::draft_baseline_host_profile_restoration` composes the change set: it activates
-`d50c38a8…` and changes nothing else. It is a draft. `taira_next_change_set` names no such step, and
-every validator refuses to schedule it. Activation would need, in this order:
+The state is reached by one certified step, `baseline_host_profile_restoration`, scheduled and
+attested exactly as the four steps of `taira_keyed_state_v1.md` ("Certificate and boundary",
+"Activation"): the same plan and certificate types, signature domain, boundary, handler, lane rule and
+activation path. There is no other route and no new trust.
 
-1. the network owner's own authorization for a further change set, which
-   `taira_keyed_state_v1.md` does not give;
-2. a release that accepts that exact step, running on all four validators;
-3. the certificate signed by all four committee seats, and all four support attestations.
+- **Predecessor.** A keyed selection this release supports that installs the anonymous Parliament
+  family and whose host profiles are exactly the ones this release founds roots with. Taira's current
+  selection, `1699284d…`, is the one its lineage reaches.
+- **Change set.** Activate `d50c38a8…`. Its descriptor has been published since genesis, so nothing is
+  published. No kernel, commitment or services profile, storage, binding, restriction or other
+  definition changes.
+- **Receipt.** `runtime/taira_keyed_state/baseline_host_profile_restoration/certificate`, once only.
+- **Successor.** No certified step follows it, so no certified step undoes it either.
 
-A validator still running a release without this engine would diverge at the first baseline call after
-the activation, so step 2 must be complete before step 3.
+The step needs, in this order:
+
+1. The network owner's own written authorization for this change set. `taira_keyed_state_v1.md` does not
+   give it, and implementing the step does not either. The plan carries the record's SHA-256 in
+   `authorization_digest`, which all four seats sign. As for the earlier steps the release pins no
+   digest: it rejects a missing one and cannot judge what the record says, so the signers must read it.
+2. This release on all four validators and on every observer that follows the chain, before the
+   certificate is submitted. A release without the step rejects the schedule this one applies, and a
+   release without the baseline engine refuses all VM code under the successor. An attestation does not
+   show this: such a release retains the original descriptor and would attest support for the
+   successor. Compare each seat's reported build and binary digest instead.
+3. One certificate signed by all four committee seats in roster order, prepared offline with
+   `iroha taira keyed-state`, before its expiry.
+4. All four support attestations, recorded before the effective height. With fewer, or with an
+   obligation that blocks it, the change set lapses, selects nothing, and a new certificate needs all
+   four signatures again.

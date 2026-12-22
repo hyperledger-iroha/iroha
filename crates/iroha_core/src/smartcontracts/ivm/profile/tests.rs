@@ -34,7 +34,7 @@ fn lifecycle_world() -> crate::state::World {
 }
 
 /// The smallest self-describing contract of `profile`.
-pub(in crate::smartcontracts::ivm) fn contract(profile: IvmProfileId) -> Vec<u8> {
+pub(crate) fn contract(profile: IvmProfileId) -> Vec<u8> {
     let source = gates::cache::tests::minimal_program();
     let parsed = ivm::ProgramMetadata::parse(&source).expect("minimal contract");
     let mut interface = parsed.contract_interface.expect("contract interface");

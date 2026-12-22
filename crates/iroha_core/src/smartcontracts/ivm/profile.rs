@@ -178,4 +178,4 @@ pub(crate) fn resolve_abi_hash(
 }
 
 #[cfg(test)]
-pub(in crate::smartcontracts::ivm) mod tests;
+pub(crate) mod tests;

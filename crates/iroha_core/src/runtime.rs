@@ -698,7 +698,7 @@ fn blocking_restriction(
 /// # Errors
 /// As [`uninstalled_world_members`]: the release catalog cannot be built, or the selection
 /// installs storage this release does not implement.
-pub(crate) fn parliament_anonymous_installed(selection: &RootSelectionV1) -> Result<bool, String> {
+pub fn parliament_anonymous_installed(selection: &RootSelectionV1) -> Result<bool, String> {
     Ok(!uninstalled_world_members(selection)?
         .members
         .contains(&"parliament_anonymous_attempts"))

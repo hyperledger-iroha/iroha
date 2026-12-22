@@ -44,6 +44,10 @@ mod rehearsal;
 const LIVE_TIME_IRONWOOD_SELECTION: &str =
     "fa2c12731914ae7b6de6f7cd8440aa174db2daf8eb2bb3336af2feeffae729d3";
 
+/// Taira's selection since its Parliament activation, as its banks authenticated it at H22356.
+const LIVE_PARLIAMENT_SELECTION: &str =
+    "1699284d27115267a5171f2ae2ec7b9718378c1b780a0b0d8925d192dc329a2b";
+
 /// The selection the host profile cutover leaves from the keyed selection this release's Taira
 /// lineage reaches: the keyed selection with this release's host profile in place of the
 /// retired one.
@@ -257,7 +261,7 @@ fn the_two_steps_are_the_exact_kernel_adoption_then_the_exact_profile_cutover() 
     );
 
     // The executed keyed selection takes the fourth step, the anonymous Parliament activation,
-    // composed with the native bundle it binds, and nothing follows it.
+    // composed with the native bundle it binds.
     assert!(
         keyed_state::next_change_set(network(), &executed, &published, 400, [0x64; 32]).is_err()
     );
@@ -285,33 +289,34 @@ fn the_two_steps_are_the_exact_kernel_adoption_then_the_exact_profile_cutover() 
     parliament
         .check_closure(&published)
         .expect("closed successor");
-    assert!(
-        keyed_state::taira_next_change_set(network(), &parliament, &published, 500, [0x65; 32])
-            .is_err()
+    assert_eq!(
+        hex::encode(parliament.id().expect("selection id").0),
+        LIVE_PARLIAMENT_SELECTION,
+        "this release reconstructs the selection Taira runs now",
     );
 
-    // The restoration of the original host profile is a draft for its owner: it composes from
-    // Taira's last certified selection, adds that one definition and is no certified step.
+    // The selection with the family installed takes the last step, the restoration of the original
+    // host profile beside this release's own, and nothing follows it.
     use crate::runtime::retired_host_profile::{restored, selected as original_selected};
-    let draft = keyed_state::draft_baseline_host_profile_restoration(
-        network(),
-        &parliament,
-        &published,
-        500,
-        [0x65; 32],
-    )
-    .expect("restoration draft");
-    assert_eq!(draft.transitions, [SelectionTransitionV1::Activate(retired)]);
-    assert!(draft.publish.is_empty(), "Taira published it at genesis");
-    let dual = draft
+    let (step, restoration) =
+        keyed_state::taira_next_change_set(network(), &parliament, &published, 500, [0x65; 32])
+            .expect("restoration");
+    assert_eq!(step, KeyedStateStep::BaselineHostProfileRestoration);
+    assert_eq!(restoration.predecessor, activation.successor);
+    assert_eq!(
+        restoration.transitions,
+        [SelectionTransitionV1::Activate(retired)]
+    );
+    assert!(restoration.publish.is_empty(), "Taira published it at genesis");
+    let dual = restoration
         .apply(&parliament, &published)
         .expect("applies")
         .selection;
     let mut expected = parliament.clone();
     expected.active.push(retired);
     expected.active.sort_unstable();
-    assert_eq!(dual, expected, "the draft adds the original profile alone");
-    assert!(restored(&dual) && !restored(&parliament));
+    assert_eq!(dual, expected, "the step adds the original profile alone");
+    assert!(restored(&dual) && !restored(&parliament) && !original_selected(&parliament));
     assert_eq!(catalog.unsupported(&dual), None);
     dual.check_closure(&published).expect("closed successor");
     keyed_state::validate_transition(&parliament, &dual).expect("supported");
@@ -319,23 +324,62 @@ fn the_two_steps_are_the_exact_kernel_adoption_then_the_exact_profile_cutover() 
         crate::runtime::obligations::stranded(&parliament, &dual, &published, &escrow),
         None
     );
-    for predecessor in [&parliament, &dual] {
+    assert!(
+        keyed_state::taira_next_change_set(network(), &dual, &published, 600, [0x66; 32]).is_err(),
+        "no certified step follows the restoration"
+    );
+
+    // No other selection takes it: none of the earlier ones, not the restoration's own successor,
+    // and not the family on any other set of host profiles.
+    let mut other_profile = parliament.clone();
+    other_profile.active.retain(|id| *id != own);
+    other_profile.active.push(other);
+    other_profile.active.sort_unstable();
+    let mut wider_profile = parliament.clone();
+    wider_profile.active.push(other);
+    wider_profile.active.sort_unstable();
+    let mut original_alone = parliament.clone();
+    original_alone.active.retain(|id| *id != own);
+    original_alone.active.push(retired);
+    original_alone.active.sort_unstable();
+    let mut with_other = published.clone();
+    with_other.insert(other, catalog.definitions[&other].clone());
+    for (name, previous) in [
+        ("Time and Ironwood", &selection),
+        ("kernel adoption", &adopted),
+        ("keyed", &keyed),
+        ("already restored", &dual),
+        ("another host profile", &other_profile),
+        ("a further host profile", &wider_profile),
+        ("the original profile alone", &original_alone),
+    ] {
         assert!(
-            keyed_state::taira_next_change_set(network(), predecessor, &published, 500, [0x65; 32])
-                .is_err(),
-            "no certified step leads to or from the restoration"
-        );
-    }
-    // It is drafted neither before the cutover nor twice.
-    assert!(!original_selected(&parliament));
-    for previous in [&selection, &adopted, &dual] {
-        assert!(
-            keyed_state::draft_baseline_host_profile_restoration(
+            keyed_state::baseline_host_profile_restoration(
                 network(),
                 previous,
+                &with_other,
+                600,
+                [0x66; 32],
+            )
+            .is_err(),
+            "{name}"
+        );
+        let next =
+            keyed_state::taira_next_change_set(network(), previous, &with_other, 600, [0x66; 32]);
+        assert!(
+            !matches!(next, Ok((KeyedStateStep::BaselineHostProfileRestoration, _))),
+            "{name}"
+        );
+    }
+    // A height or qualification is required, as for every step.
+    for (height, qualification) in [(1, [0x66; 32]), (600, [0; 32])] {
+        assert!(
+            keyed_state::taira_next_change_set(
+                network(),
+                &parliament,
                 &published,
-                500,
-                [0x65; 32],
+                height,
+                qualification
             )
             .is_err()
         );
@@ -658,7 +702,7 @@ fn the_handler_refuses_without_the_certified_boundary() {
 }
 
 #[test]
-fn the_four_certified_steps_activate_in_order_and_a_spent_certificate_is_refused() {
+fn the_five_certified_steps_activate_in_order_and_a_spent_certificate_is_refused() {
     let mut fixture = time_ironwood_chain();
     let network = fixture.chain.network_id();
     let predecessor = selected(&fixture);
@@ -886,27 +930,280 @@ fn the_four_certified_steps_activate_in_order_and_a_spent_certificate_is_refused
         );
     }
 
-    // Nothing follows the activation: no spent certificate and no fifth change set.
+    // Of the spent certificates none is the step that follows, whatever its height.
     for spent in [&adoption, &cutover, &host, &activation] {
         assert!(validate(&fixture, spent).is_err());
+        let mut later = spent.plan.clone();
+        later.change_set.effective_height = fixture.chain.height() + 5;
+        assert!(validate(&fixture, &sign(later)).is_err());
     }
-    let view = fixture.chain.state().view();
+    {
+        let view = fixture.chain.state().view();
+        assert_eq!(
+            retained_certificate(view.world(), KeyedStateStep::ParliamentActivation)
+                .unwrap()
+                .as_ref(),
+            Some(&activation),
+        );
+    }
+    the_restoration_takes_its_own_certificate_and_refuses_every_other_one(
+        &mut fixture,
+        [adoption, cutover, host, activation],
+    );
+}
+
+/// The last step, from the chain that took the four before it: it needs its own certificate, signed
+/// by all four seats, and all four attestations, and nothing less schedules or activates it.
+fn the_restoration_takes_its_own_certificate_and_refuses_every_other_one(
+    fixture: &mut Fixture,
+    spent: [TairaKeyedStateCertificateV1; 4],
+) {
+    use crate::{
+        runtime::retired_host_profile,
+        smartcontracts::ivm::{artifact_profile, baseline_host_profile_restored},
+    };
+    let network = fixture.chain.network_id();
+    let chain_id = fixture.chain.state().view().chain_id.clone();
+    let parliament = selected(fixture);
+    let authority = {
+        let view = fixture.chain.state().view();
+        taira_testnet_parliament_authority(view.world(), &chain_id, network).unwrap()
+    };
+    assert!(authority.is_some());
+    let baseline_artifact = crate::smartcontracts::ivm::profile::tests::contract(
+        ivm::IvmProfileId::BASELINE_ABI_V1,
+    );
+    let runs_baseline = |fixture: &Fixture| {
+        let view = fixture.chain.state().view();
+        let restored = baseline_host_profile_restored(view.world());
+        assert_eq!(
+            artifact_profile(view.world(), &baseline_artifact).engine()
+                == ivm::IvmEngine::Baseline,
+            restored,
+        );
+        assert!(
+            !crate::smartcontracts::ivm::retired_host_profile_selected(view.world()),
+            "this release's own contracts are admitted throughout",
+        );
+        restored
+    };
+    assert!(!runs_baseline(fixture));
+
+    let good = plan(fixture, 5);
     assert_eq!(
-        retained_certificate(view.world(), KeyedStateStep::ParliamentActivation)
-            .unwrap()
-            .as_ref(),
-        Some(&activation),
+        validate(fixture, &sign(good.clone())).expect("the exact plan").0,
+        KeyedStateStep::BaselineHostProfileRestoration,
     );
-    assert!(
-        keyed_state::taira_next_change_set(
-            network,
-            view.world().runtime_selection(),
-            &PublishedDefinitions(view.world().runtime_definitions()),
-            fixture.chain.height() + 5,
-            [0x42; 32],
-        )
-        .is_err()
+    assert_eq!(good.change_set.predecessor, parliament.id().unwrap());
+
+    // Under-signed: every seat's own signature is needed. One seat short, another seat's or a
+    // stranger's signature, or a signature over another plan is no certificate.
+    let certificate = sign(good.clone());
+    let elsewhere = sign(TairaKeyedStatePlanV1 {
+        operation_id: [0x99; 32],
+        ..good.clone()
+    });
+    let stranger = iroha_crypto::KeyPair::from_seed(
+        vec![0xE7; 32],
+        good.committee[0].algorithm(),
     );
+    let frame = norito::encode_canonical(&good).expect("plan frame");
+    let message = [TAIRA_KEYED_STATE_SIGNATURE_DOMAIN_V1, frame.as_slice()].concat();
+    for seat in 0..4 {
+        for signature in [
+            certificate.signatures[(seat + 1) % 4].clone(),
+            elsewhere.signatures[seat].clone(),
+            Signature::new(stranger.private_key(), &message),
+            // The right key without the domain separator.
+            Signature::new(
+                fixture_keys()
+                    .into_iter()
+                    .find(|key| key.public_key() == &good.committee[seat])
+                    .expect("fixture validator")
+                    .private_key(),
+                &frame,
+            ),
+        ] {
+            let mut forged = certificate.clone();
+            forged.signatures[seat] = signature;
+            assert!(validate(fixture, &forged).is_err(), "seat {seat}");
+        }
+    }
+    // Nor does a committee that is not the scheduled one, even when all of it signed.
+    let mut foreign = good.clone();
+    foreign.committee[3] = stranger.public_key().clone();
+    let foreign_message = foreign.signing_bytes().expect("canonical plan");
+    let foreign = TairaKeyedStateCertificateV1 {
+        signatures: std::array::from_fn(|index| {
+            let signer = fixture_keys()
+                .into_iter()
+                .find(|key| key.public_key() == &foreign.committee[index])
+                .unwrap_or_else(|| stranger.clone());
+            Signature::new(signer.private_key(), &foreign_message)
+        }),
+        plan: foreign,
+    };
+    foreign.verify().expect("four valid signatures of another committee");
+    assert!(validate(fixture, &foreign).is_err());
+
+    // Malformed: any other context, change set or missing commitment, signed by all four seats.
+    let own = retired_host_profile::executable(crate::runtime::release_catalog().unwrap()).unwrap();
+    let original = retired_host_profile::ID;
+    let changed: Vec<(&str, Box<dyn Fn(&mut TairaKeyedStatePlanV1)>)> = vec![
+        ("version", Box::new(|plan| plan.version += 1)),
+        ("chain", Box::new(|plan| plan.chain_id = ChainId::from("another-chain"))),
+        ("network", Box::new(|plan| plan.network_id = self::network())),
+        ("operation", Box::new(|plan| plan.operation_id = [0; 32])),
+        ("owner authorization", Box::new(|plan| plan.authorization_digest = [0; 32])),
+        ("release", Box::new(|plan| plan.release_digest = [0; 32])),
+        ("source closure", Box::new(|plan| plan.source_closure_digest = [0; 32])),
+        ("qualification", Box::new(|plan| plan.change_set.qualification = [0; 32])),
+        ("expiry", Box::new(|plan| plan.expires_at_unix_ms = 0)),
+        ("roster order", Box::new(|plan| plan.committee.swap(0, 1))),
+        ("no notice", Box::new(|plan| plan.notice.blocks = 0)),
+        ("short notice", Box::new(|plan| plan.notice.blocks = 100)),
+        ("past height", Box::new(|plan| plan.change_set.effective_height = 2)),
+        ("predecessor", Box::new(|plan| plan.change_set.predecessor.0[0] ^= 1)),
+        ("successor", Box::new(|plan| plan.change_set.successor.0[0] ^= 1)),
+        (
+            "published definition",
+            Box::new(|plan| plan.change_set.publish.push(retired_host_profile::descriptor())),
+        ),
+        ("no transition", Box::new(|plan| plan.change_set.transitions.clear())),
+        (
+            "another definition",
+            Box::new(move |plan| {
+                plan.change_set.transitions = vec![SelectionTransitionV1::Activate(own)];
+            }),
+        ),
+        (
+            "the original profile alone",
+            Box::new(move |plan| {
+                plan.change_set
+                    .transitions
+                    .push(SelectionTransitionV1::Deactivate(own));
+            }),
+        ),
+        (
+            "a restriction",
+            Box::new(move |plan| {
+                plan.change_set.transitions.push(SelectionTransitionV1::Restrict {
+                    definition: original,
+                    restriction: iroha_data_model::runtime::lifecycle::RestrictionKindV1::Disabled,
+                });
+            }),
+        ),
+    ];
+    for (name, change) in &changed {
+        let mut plan = good.clone();
+        change(&mut plan);
+        assert!(validate(fixture, &sign(plan)).is_err(), "{name}");
+    }
+
+    // Replayed: no earlier step's certificate schedules this one, through the real boundary.
+    for certificate in &spent {
+        let (time, signed) = schedule_transaction(fixture, certificate.clone());
+        assert!(!queue_admits(&fixture.chain.state().view(), &signed));
+        assert_eq!(fixture.chain.commit_at(time, vec![signed]), [false]);
+    }
+    let mut unsigned = sign(plan(fixture, 5));
+    unsigned.signatures.swap(2, 3);
+    let (time, signed) = schedule_transaction(fixture, unsigned);
+    assert!(!queue_admits(&fixture.chain.state().view(), &signed));
+    assert_eq!(fixture.chain.commit_at(time, vec![signed]), [false]);
+    assert_eq!(selected(fixture), parliament);
+
+    // Scheduled but attested by three of the four validators, it lapses and selects nothing.
+    let first = sign(plan(fixture, 6));
+    let first_change = first.plan.change_set.clone();
+    let (time, signed) = schedule_transaction(fixture, first.clone());
+    assert!(queue_admits(&fixture.chain.state().view(), &signed));
+    assert_eq!(fixture.chain.commit_at(time, vec![signed]), [true]);
+    assert_eq!(status(fixture, &first_change), ChangeSetStatusV1::Scheduled);
+    assert_eq!(selected(fixture), parliament, "scheduling selects nothing");
+    assert!(!runs_baseline(fixture));
+    for again in [first.clone(), sign(plan(fixture, 9))] {
+        let error = validate(fixture, &again).expect_err("a scheduled step");
+        assert!(format!("{error:?}").contains("already scheduled"));
+    }
+    assert_eq!(
+        attest_by_first_validators(fixture, &first_change, 3),
+        [true, true, true]
+    );
+    advance_to(fixture, first_change.effective_height);
+    assert_eq!(
+        status(fixture, &first_change),
+        ChangeSetStatusV1::Lapsed(first_change.effective_height),
+    );
+    assert_eq!(selected(fixture), parliament);
+    assert!(!runs_baseline(fixture));
+    assert!(validate(fixture, &first).is_err(), "its height has passed");
+
+    // A new certificate, signed again by all four seats and attested by all four validators,
+    // activates at the start of its height and not before.
+    let second = sign(plan(fixture, 5));
+    let change = second.plan.change_set.clone();
+    let (time, signed) = schedule_transaction(fixture, second.clone());
+    assert_eq!(fixture.chain.commit_at(time, vec![signed]), [true]);
+    assert_eq!(
+        attest_by_transactions(fixture, &change),
+        [true, true, true, true]
+    );
+    advance_to(fixture, change.effective_height - 1);
+    assert!(!runs_baseline(fixture));
+    advance_to(fixture, change.effective_height);
+    assert_eq!(
+        status(fixture, &change),
+        ChangeSetStatusV1::Activated(change.effective_height),
+    );
+    let dual = selected(fixture);
+    assert_eq!(dual.id().unwrap(), change.successor);
+    assert!(retired_host_profile::restored(&dual));
+    assert!(runs_baseline(fixture));
+
+    // It granted nothing else, its receipt is retained, the lineage reads back, and no certificate,
+    // this one included, is a further step.
+    {
+        let view = fixture.chain.state().view();
+        assert_eq!(
+            taira_testnet_parliament_authority(view.world(), &chain_id, network).unwrap(),
+            authority,
+        );
+        assert_eq!(
+            retained_certificate(view.world(), KeyedStateStep::BaselineHostProfileRestoration)
+                .unwrap()
+                .as_ref(),
+            Some(&second),
+        );
+        let policy =
+            lifecycle_activation::committed_policy(view.world(), network, fixture.chain.height())
+                .expect("complete lineage through every step");
+        assert_eq!(policy.selection, change.successor);
+        assert!(
+            keyed_state::taira_next_change_set(
+                network,
+                view.world().runtime_selection(),
+                &PublishedDefinitions(view.world().runtime_definitions()),
+                fixture.chain.height() + 5,
+                [0x42; 32],
+            )
+            .is_err()
+        );
+    }
+    for certificate in spent.iter().chain([&first, &second]) {
+        assert!(validate(fixture, certificate).is_err());
+        let mut later = certificate.plan.clone();
+        later.change_set.effective_height = fixture.chain.height() + 5;
+        assert!(validate(fixture, &sign(later)).is_err());
+    }
+    // The chain keeps executing and its State reproduces.
+    fixture
+        .chain
+        .state()
+        .verify_replayed_state_commitment()
+        .expect("keyed State reproduces");
+    let time = fixture.next_time_ms();
+    fixture.chain.commit_at(time, Vec::new());
 }
 
 #[test]
@@ -1055,12 +1352,21 @@ fn forged_attestation(
 
 /// Commit every validator's own attestation of `change` as ordinary transactions.
 fn attest_by_transactions(fixture: &mut Fixture, change: &ChangeSetV1) -> Vec<bool> {
+    attest_by_first_validators(fixture, change, fixture_keys().len())
+}
+
+/// As [`attest_by_transactions`], by the first `validators` alone.
+fn attest_by_first_validators(
+    fixture: &mut Fixture,
+    change: &ChangeSetV1,
+    validators: usize,
+) -> Vec<bool> {
     let id = change.id().unwrap();
     let committee = committee(fixture);
     let height = fixture.chain.height();
     let time = fixture.next_time_ms();
     let mut attestations = Vec::new();
-    for validator in fixture_keys() {
+    for validator in fixture_keys().into_iter().take(validators) {
         let signed = {
             let view = fixture.chain.state().view();
             sign_support(view.world(), &committee, height, id, &validator, [0x46; 32])

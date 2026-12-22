@@ -247,6 +247,9 @@ impl Command {
                         KeyedStateStep::ProfileCutover => "profile_cutover",
                         KeyedStateStep::HostProfileCutover => "host_profile_cutover",
                         KeyedStateStep::ParliamentActivation => "parliament_activation",
+                        KeyedStateStep::BaselineHostProfileRestoration => {
+                            "baseline_host_profile_restoration"
+                        }
                     }
                 )?;
                 writeln!(out, "predecessor={}", change_set.predecessor)?;
@@ -341,10 +344,11 @@ impl DraftChangeSetArgs {
         if iroha_core::runtime::keyed_state::selected(&selection) {
             // A keyed selection: on Taira's retired host profile the third step moves it onto
             // the profile this release executes; on that profile the fourth activates the
-            // anonymous Parliament family. The two keyed steps published what this release's
-            // lineage publishes, the host profile cutover publishes only this release's host
-            // profile, and the activation only the family's definitions, none of which an
-            // earlier step published.
+            // anonymous Parliament family, and with the family installed the last restores the
+            // original host profile. The two keyed steps published what this release's lineage
+            // publishes, the host profile cutover publishes only this release's host profile, and
+            // the activation only the family's definitions, none of which an earlier step
+            // published.
             ensure!(
                 !self.after_kernel_adoption,
                 "the pinned selection is already keyed; draft its next step directly"
@@ -372,11 +376,32 @@ impl DraftChangeSetArgs {
                 lineage_step == KeyedStateStep::HostProfileCutover,
                 "this release's Taira lineage does not reach the host profile cutover"
             );
-            published.extend(
-                host.apply(&keyed.selection, &published)
-                    .map_err(|error| eyre!("{error}"))?
-                    .published,
-            );
+            let executed = host
+                .apply(&keyed.selection, &published)
+                .map_err(|error| eyre!("{error}"))?;
+            published.extend(executed.published);
+            if iroha_core::runtime::parliament_anonymous_installed(&selection)
+                .map_err(|error| eyre!("{error}"))?
+            {
+                let (lineage_step, activation) = draft(&executed.selection, &published)?;
+                ensure!(
+                    lineage_step == KeyedStateStep::ParliamentActivation,
+                    "this release's Taira lineage does not reach the Parliament activation"
+                );
+                published.extend(
+                    activation
+                        .apply(&executed.selection, &published)
+                        .map_err(|error| eyre!("{error}"))?
+                        .published,
+                );
+                let (step, restoration) = draft(&selection, &published)?;
+                ensure!(
+                    step == KeyedStateStep::BaselineHostProfileRestoration,
+                    "the selection with the anonymous Parliament family did not lead to the \
+                     restoration of the original host profile"
+                );
+                return Ok((step, restoration));
+            }
             let (step, activation) = draft(&selection, &published)?;
             ensure!(
                 step == KeyedStateStep::ParliamentActivation,

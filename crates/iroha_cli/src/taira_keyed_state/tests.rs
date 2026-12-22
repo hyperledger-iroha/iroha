@@ -503,4 +503,37 @@ fn a_keyed_selection_drafts_the_host_profile_cutover_then_the_parliament_activat
         .expect("Parliament activation");
     assert_eq!(step, KeyedStateStep::ParliamentActivation);
     assert_eq!(activation.predecessor, cutover.successor);
+
+    // With the family installed the tool drafts the restoration of the original host profile, and
+    // nothing after it.
+    published.extend(cut.published);
+    let installed = activation
+        .apply(&cut.selection, &published)
+        .expect("applies");
+    published.extend(installed.published);
+    let args = draft_change_set_args(&directory, "installed", &installed.selection, false);
+    let output = args.output.clone();
+    let mut printed = Vec::new();
+    Command::DraftChangeSet(args)
+        .execute(0, &mut printed)
+        .expect("restoration");
+    assert!(
+        String::from_utf8(printed)
+            .expect("text")
+            .starts_with("step=baseline_host_profile_restoration\n")
+    );
+    let restoration: ChangeSetV1 = norito::json::from_slice(&fs_read(&output)).expect("change set");
+    assert_eq!(restoration.predecessor, activation.successor);
+    let restored = restoration
+        .apply(&installed.selection, &published)
+        .expect("applies")
+        .selection;
+    assert!(iroha_core::runtime::retired_host_profile::restored(
+        &restored
+    ));
+    assert!(
+        draft_change_set_args(&directory, "restored", &restored, false)
+            .change_set()
+            .is_err()
+    );
 }

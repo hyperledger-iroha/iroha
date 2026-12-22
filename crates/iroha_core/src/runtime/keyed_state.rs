@@ -71,9 +71,10 @@ pub fn schema_digest(selection: &RootSelectionV1) -> Result<[u8; 32], String> {
     crate::state::keyed_state::schema_for(selection).map(|schema| schema.digest)
 }
 
-/// One of Taira's four certified runtime steps, in the order a root takes them: the two keyed
-/// State steps, the host profile cutover off Taira's retired ABI, then the activation of the
-/// anonymous Parliament family on the keyed selection.
+/// One of Taira's certified runtime steps, in the order a root takes them: the two keyed State
+/// steps, the host profile cutover off Taira's retired ABI, the activation of the anonymous
+/// Parliament family on the keyed selection, then the restoration of the original host profile
+/// beside the one this release executes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KeyedStateStep {
     /// Select the kernel whose descriptor names the complete set of State storage owners.
@@ -89,6 +90,12 @@ pub enum KeyedStateStep {
     /// certificate is the Taira testnet Parliament authority
     /// ([`super::taira_keyed_state::taira_testnet_parliament_authority`]).
     ParliamentActivation,
+    /// Activate Taira's original host profile again, beside the one this release executes, so
+    /// that the contracts admitted under it run on the frozen baseline engine
+    /// (`specs/runtime/taira_dual_host_profile.md`; [`super::retired_host_profile::restored`]).
+    /// Implementing it authorizes nothing: like every step it needs the owner's own
+    /// authorization, all four seat signatures and all four support attestations.
+    BaselineHostProfileRestoration,
 }
 
 /// Whether `selection` is exactly what the certified Time and Ironwood activation left on Taira:
@@ -101,17 +108,19 @@ fn is_taira_time_ironwood(network: NetworkId, selection: &RootSelectionV1) -> bo
 /// The only certified step Taira's owner authorizations cover from `previous`: the kernel
 /// adoption from the exact certified Time and Ironwood selection, the profile cutover from
 /// exactly that adoption's successor, the host profile cutover from a keyed selection this
-/// release supports that activates Taira's retired host profile, or the anonymous Parliament
+/// release supports that activates Taira's retired host profile, the anonymous Parliament
 /// activation from a keyed selection this release supports, whose host profiles are exactly the
 /// ones this release founds roots with, and that does not install the family yet
-/// (`specs/runtime/taira_keyed_state_v1.md`). The keyed steps' change sets are the ones
-/// [`next_change_set`] drafts, the host profile cutover's is [`host_profile_cutover`]'s, and the
-/// activation's is the release catalog's activation of `iroha.governance.parliament.anonymous.v1`,
-/// composed with the native bundle the keyed selection binds; this adds the exact-predecessor rule
-/// and names the step.
+/// (`specs/runtime/taira_keyed_state_v1.md`), or the restoration of the original host profile from
+/// such a selection that does install it (`specs/runtime/taira_dual_host_profile.md`). The keyed
+/// steps' change sets are the ones [`next_change_set`] drafts, the host profile cutover's is
+/// [`host_profile_cutover`]'s, the activation's is the release catalog's activation of
+/// `iroha.governance.parliament.anonymous.v1`, composed with the native bundle the keyed selection
+/// binds, and the restoration's is [`baseline_host_profile_restoration`]'s; this adds the
+/// exact-predecessor rule and names the step.
 ///
 /// # Errors
-/// `previous` is none of the four exact predecessors, or the step cannot be drafted.
+/// `previous` is none of the five exact predecessors, or the step cannot be drafted.
 pub fn taira_next_change_set(
     network: NetworkId,
     previous: &RootSelectionV1,
@@ -130,17 +139,25 @@ pub fn taira_next_change_set(
             .map_err(|e| e.to_string())?;
         if previous != &adopted {
             // The keyed selection the cutover left, as the release that took the two keyed
-            // steps composed it: keyed, supported by this release, without the family.
-            if !selected(previous)
-                || catalog.unsupported(previous).is_some()
-                || super::parliament_anonymous_installed(previous)?
-            {
+            // steps composed it: keyed and supported by this release.
+            if !selected(previous) || catalog.unsupported(previous).is_some() {
                 return Err(
                     "Taira's certified steps require the exact Time and Ironwood selection, its \
-                     kernel adoption, or a supported keyed selection without the anonymous \
-                     Parliament family"
+                     kernel adoption, or a supported keyed selection"
                         .into(),
                 );
+            }
+            // With the anonymous Parliament family installed, the restoration of the original
+            // host profile is the only step left, and it leaves none.
+            if super::parliament_anonymous_installed(previous)? {
+                return baseline_host_profile_restoration(
+                    network,
+                    previous,
+                    published,
+                    effective_height,
+                    qualification,
+                )
+                .map(|change| (KeyedStateStep::BaselineHostProfileRestoration, change));
             }
             // A host profile this release only retains (Taira's original ABI) is moved off by its
             // own certified cutover first: the family activates on the profile it executes.
@@ -253,23 +270,18 @@ pub fn host_profile_cutover(
     Ok(change)
 }
 
-/// Draft the restoration of Taira's original host profile beside the one this release executes:
-/// publish its descriptor unless it is published, and activate it. Nothing else changes: no kernel,
-/// commitment profile, services profile, storage, binding, restriction or other definition. In
-/// the successor the contracts admitted under the original profile execute again, on the frozen
-/// baseline engine ([`super::retired_host_profile::restored`]).
-///
-/// This only composes a change set for its owner to review. It is **not** one of Taira's certified
-/// steps: [`taira_next_change_set`] names no such step and every validator refuses to schedule it
-/// (`specs/runtime/taira_keyed_state_v1.md` authorizes no fifth change set). Accepting it needs the
-/// network owner's own authorization and a release that carries it
-/// (`specs/runtime/taira_dual_host_profile.md`).
+/// Draft the restoration of Taira's original host profile beside the one this release executes,
+/// from `previous`, a keyed selection whose host profiles are exactly the ones this release founds
+/// roots with and that installs the anonymous Parliament family: publish the original descriptor
+/// unless it is published, and activate it. Nothing else changes: no kernel, commitment profile,
+/// services profile, storage, binding, restriction or other definition. In the successor the
+/// contracts admitted under the original profile execute again, on the frozen baseline engine
+/// ([`super::retired_host_profile::restored`]).
 ///
 /// # Errors
-/// `previous` is not a keyed selection this release supports, does not activate the profile this
-/// release executes or already activates the original one, qualification or height is missing, or
-/// the change does not apply.
-pub fn draft_baseline_host_profile_restoration(
+/// `previous` is no such selection, qualification or height is missing, or the change does not
+/// apply.
+pub fn baseline_host_profile_restoration(
     network: NetworkId,
     previous: &RootSelectionV1,
     published: &impl DefinitionLookup,
@@ -281,14 +293,16 @@ pub fn draft_baseline_host_profile_restoration(
     }
     let original = super::retired_host_profile::ID;
     let catalog = super::release_catalog().map_err(|e| e.to_string())?;
-    let own = super::retired_host_profile::executable(catalog).map_err(|e| e.to_string())?;
     if !selected(previous)
         || catalog.unsupported(previous).is_some()
-        || !previous.active.contains(&own)
-        || super::retired_host_profile::selected(previous)
+        || !super::parliament_anonymous_installed(previous)?
+        || super::attestation::active_host_profiles(previous, published)
+            != super::attestation::active_host_profiles(&catalog.baseline, &catalog.definitions)
     {
         return Err(
-            "the restoration requires a supported keyed selection after the host profile cutover"
+            "the restoration of Taira's original host profile requires a supported keyed \
+             selection that installs the anonymous Parliament family, on exactly the host profile \
+             this release executes"
                 .into(),
         );
     }
