@@ -452,6 +452,14 @@ mod tests {
             "af5a27f5fc57ebfb9eae3c4f8a25091ce78d97ff7797dbc3b304a0091069731f"
         );
         assert_ne!(schedule_hash(), super::super::c10_schedule_hash());
-        assert_eq!(schedule_hash(), super::super::schedule_hash());
+        assert_eq!(
+            schedule_hash(),
+            super::super::schedule_hash_for(crate::IvmEngine::Baseline)
+        );
+        // Interfaces without a resolved profile keep the deployed C10 schedule.
+        assert_eq!(
+            super::super::schedule_hash(),
+            super::super::c10_schedule_hash()
+        );
     }
 }

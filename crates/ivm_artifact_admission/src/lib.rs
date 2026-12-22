@@ -1118,15 +1118,15 @@ mod declared_profile_tests {
                     .to_string()
             );
         }
-        // The default Kotodama target is the interface profile: the frozen baseline.
-        let baseline = Compiler::new().compile_source(source).unwrap();
-        let verified = verify_contract_artifact_with_declared_profile(&baseline).unwrap();
-        assert_eq!(verified.profile, ivm_abi::IvmProfileId::BASELINE_ABI_V1);
+        // The default Kotodama target is the interface profile, this release's own C10.
+        let interface = Compiler::new().compile_source(source).unwrap();
+        let verified = verify_contract_artifact_with_declared_profile(&interface).unwrap();
+        assert_eq!(verified.profile, ivm_abi::IvmProfileId::C10_ABI_V1);
         assert_eq!(
             verified.abi_hash,
             Hash::prehashed(ivm_abi::syscalls::compute_abi_hash(SyscallPolicy::AbiV1))
         );
-        assert!(verify_contract_artifact_for_policy(&baseline, SyscallPolicy::AbiV1).is_ok());
+        assert!(verify_contract_artifact_for_policy(&interface, SyscallPolicy::AbiV1).is_ok());
     }
 }
 
@@ -1158,15 +1158,17 @@ mod baseline_profile_tests {
             .expect("baseline admission");
         forged.profile = ivm_abi::IvmProfileId::C10_ABI_V1;
         assert!(forged.borrow_admitted_program(BASELINE_CONTRACT).is_err());
-        // The interface policy admits the baseline artifact; the C10 convenience reads the C10
-        // layout and refuses the baseline header.
-        assert_eq!(
-            verify_contract_artifact_for_policy(BASELINE_CONTRACT, SyscallPolicy::AbiV1)
-                .expect("the interface profile is the baseline")
-                .profile,
-            profile
-        );
-        assert!(verify_contract_artifact(BASELINE_CONTRACT).is_err());
+        // Every entry point that names no engine keeps the deployed refusal, word for word.
+        for refused in [
+            verify_contract_artifact(BASELINE_CONTRACT),
+            verify_contract_artifact_for_policy(BASELINE_CONTRACT, SyscallPolicy::AbiV1),
+        ] {
+            assert_eq!(
+                refused.expect_err("C10 is the interface").to_string(),
+                "invalid contract artifact: metadata parse failed: \
+                 unsupported IVM program ABI version 0"
+            );
+        }
         let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
         let budgeted = verify_contract_artifact_with_memory_budget_for_profile(
             BASELINE_CONTRACT,
