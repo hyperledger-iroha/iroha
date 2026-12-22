@@ -8557,6 +8557,9 @@ fn run_main_with_config_guard(
                 args.startup.rehearse_taira_sponsor_stage.as_deref(),
             );
         }
+        if let Some(plan) = std::env::var_os("BOI_CONTRACT_REHEARSAL_PLAN") {
+            return replay_check::run_boi_contract_rehearsal(&config, Path::new(&plan));
+        }
         if args.startup.rehearse_taira_keyed_state {
             return replay_check::run_check_keyed_state_rehearsal(&config);
         }

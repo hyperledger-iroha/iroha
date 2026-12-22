@@ -468,6 +468,10 @@ mod network;
 mod repair_rehearsal;
 pub use repair_rehearsal::{SorafsRepairRehearsalReport, SorafsRepairWorldChange};
 
+#[path = "boi_contract_rehearsal.rs"]
+mod boi_contract_rehearsal;
+pub use boi_contract_rehearsal::{boi_activation, boi_execute_trigger, boi_multisig};
+
 #[path = "taira_activation_rehearsal.rs"]
 mod taira_activation_rehearsal;
 pub use taira_activation_rehearsal::TairaActivationRehearsalReport;

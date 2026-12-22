@@ -1242,6 +1242,23 @@ mod private_settlement;
 mod private_settlement_route_control;
 mod router;
 pub(crate) mod routing;
+/// DIAGNOSTIC ONLY: run one contract view exactly as `POST /v1/contracts/view` evaluates it.
+#[cfg(feature = "app_api")]
+#[must_use]
+pub fn boi_rehearsal_view(
+    state: &std::sync::Arc<iroha_core::state::State>,
+    request: &str,
+) -> (u16, String) {
+    let request: routing::ContractViewDto = match norito::json::from_str(request) {
+        Ok(request) => request,
+        Err(error) => return (400, error.to_string()),
+    };
+    match routing::handle_post_contract_view(state, NoritoJson(request)) {
+        Ok((status, body)) => (status.as_u16(), String::from_utf8_lossy(&body).into_owned()),
+        Err(error) => (500, format!("{error:?}")),
+    }
+}
+
 mod runtime;
 mod runtime_boundaries;
 mod runtime_checkpoint;

@@ -382,6 +382,7 @@ pub(crate) use fastpq_source_inventory::native_capture_fixture;
 pub(crate) mod governance_start;
 pub(crate) mod network_policy_routes;
 mod output_capacity;
+pub use output_capacity::{boi_activation, boi_execute_trigger, boi_multisig};
 pub use output_capacity::{
     SorafsRepairRehearsalReport, SorafsRepairWorldChange, TairaActivationRehearsalReport,
     TairaKeyedStateCaptureReport, TairaKeyedStateCellDigest, TairaKeyedStatePoolReport,
@@ -2219,7 +2220,6 @@ impl<'a> BlockHashesBlock<'a> {
     }
 }
 impl BlockHashesBlock<'_> {
-    #[cfg(any(test, feature = "iroha-core-tests", feature = "bench"))]
     fn has_pending(&self) -> bool {
         self.len() != self.visible_len
     }
@@ -40616,6 +40616,62 @@ impl<'state> StateBlock<'state> {
         this.world
             .advance_state_accumulator(genesis)
             .map_err(|_| TransactionsBlockError::WorldCommitPreparation)?;
+        let _state_commit_lock = commit_fence.lock();
+        let _state_write_lock = write_fence.lock();
+        this.world.prepare_publication();
+        let _view_generation = publication_notice.begin();
+        this.world.publish_prepared();
+        Ok(())
+    }
+    /// DIAGNOSTIC ONLY: publish a rehearsal overlay to a temporary in-memory State.
+    ///
+    /// Production state transitions must use [`Self::commit`] and carry canonical
+    /// transaction membership. This helper exists only for fixture setup that needs
+    /// an isolated committed-world mutation without pretending that a block was
+    /// finalized.
+    ///
+    /// # Errors
+    /// Returns an error for a latched storage refusal, staged block-level effects,
+    /// failed AXT incarnation or counter finalization, or failed World accumulator
+    /// preparation.
+    pub(crate) fn boi_commit_world_overlay(self) -> Result<(), TransactionsBlockError> {
+        self.require_storage_admission()
+            .map_err(TransactionsBlockError::LocalStateStorage)?;
+        let mut publication_notice = self.state_ref.state_view_publication();
+        let mut commit_fence = self.state_ref.state_commit_lock.defer_notifications();
+        let mut write_fence = self.state_ref.state_write_lock.defer_notifications();
+        let mut this = self;
+        if this.transactions.has_staged_block()
+            || this.block_hashes.has_pending()
+            || this.commit_topology.is_dirty()
+            || this.prev_commit_topology.is_dirty()
+            || this.pending_da_commitments.is_some()
+            || this.pending_da_pin_intents.is_some()
+            || this.pending_autoscale_lifecycle.is_some()
+            || this.autoscale_sample_history_dirty
+            || this.canonical_runtime.is_dirty()
+        {
+            return Err(TransactionsBlockError::MergeAdmission);
+        }
+        this.finalize_axt_asset_incarnations()
+            .map_err(|_| TransactionsBlockError::AxtAssetIncarnation)?;
+        this.finalize_axt_policy_transition_ratchets()
+            .map_err(|_| TransactionsBlockError::AxtCounterRatchet)?;
+        let current_axt_slot =
+            current_axt_slot_from_block(&this._curr_block, this.nexus.axt.slot_length_ms);
+        this.prune_axt_replay_ledger(
+            current_axt_slot,
+            this.nexus.axt.replay_retention_slots.get(),
+        );
+        // Fixture World edits stay inside the complete World state commitment.
+        let genesis = this._curr_block.is_genesis();
+        // The production publication makes the same distinction: a keyed-state chain has no
+        // accumulator to advance.
+        if !crate::runtime::keyed_state::selected(this.world.runtime_selection.get()) {
+            this.world
+                .advance_state_accumulator(genesis)
+                .map_err(|_| TransactionsBlockError::WorldCommitPreparation)?;
+        }
         let _state_commit_lock = commit_fence.lock();
         let _state_write_lock = write_fence.lock();
         this.world.prepare_publication();

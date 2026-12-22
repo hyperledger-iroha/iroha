@@ -664,8 +664,6 @@ mod frame_identity_tests;
 #[cfg(test)]
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub(crate) mod ivm_test_support;
-#[cfg(any(test, feature = "iroha-core-tests"))]
-#[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub(crate) mod manifest_signing_test_support;
 #[cfg(test)]
 #[path = "../tests/common/native_validation.rs"]

@@ -711,6 +711,233 @@ pub fn run_check_keyed_state_rehearsal(config: &Config) -> ReportResult<(), Main
     }
 }
 
+/// DIAGNOSTIC ONLY: replay a private store copy, then run the steps of a contract plan on the
+/// temporary State. Every result is one JSON line on standard output.
+///
+/// # Errors
+/// Refuses incomplete replay or a malformed plan. A refused step is a result, not an error.
+#[allow(clippy::too_many_lines)]
+pub fn run_boi_contract_rehearsal(config: &Config, plan_path: &Path) -> ReportResult<(), MainError> {
+    use iroha_data_model::{
+        account::AccountId, asset::AssetId, isi::Transfer, smart_contract::ContractAddress,
+        transaction::Executable,
+    };
+    use iroha_primitives::json::Json;
+    use norito::json::Value;
+    let bytes = std::fs::read(plan_path).map_err(|error| failure(error.to_string()))?;
+    let plan: Value = norito::json::from_slice(&bytes).map_err(|e| failure(e.to_string()))?;
+    let mut steps = plan
+        .get("steps")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| failure("plan has no steps"))?;
+    // Further step files `next-<n>.json` beside the plan are awaited, so one replay serves
+    // several rounds; `{"steps": []}` ends the run.
+    let follow = plan.get("follow").and_then(Value::as_u64) == Some(1);
+    let report = check_replay_with_owner(config, |_matched, state| {
+      let mut round = 0_u64;
+      loop {
+        for step in &steps {
+            let text = |name: &str| -> Result<String, String> {
+                step.get(name)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("step lacks `{name}`"))
+            };
+            let number = |name: &str| step.get(name).and_then(Value::as_u64);
+            let account = |name: &str| -> Result<AccountId, String> {
+                AccountId::parse_encoded(&text(name)?).map_err(|e| e.to_string())
+            };
+            let address = || -> Result<ContractAddress, String> {
+                text("address")?.parse::<ContractAddress>().map_err(|e| e.to_string())
+            };
+            let started = Instant::now();
+            let result: Result<Value, String> = (|| match text("op")?.as_str() {
+                "root" => Ok(Value::from(state.boi_world_root()?)),
+                "observe" => {
+                    let addresses = step
+                        .get("addresses")
+                        .and_then(Value::as_array)
+                        .ok_or("step lacks `addresses`")?
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .ok_or_else(|| "address is not text".to_owned())?
+                                .parse::<ContractAddress>()
+                                .map_err(|e| e.to_string())
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    state.boi_observe(&addresses, step.get("rows").is_some())
+                }
+                // Exactly the JSON that `iroha --emit-instructions contract code rebind` prints.
+                "instructions" => {
+                    let bytes = std::fs::read(text("file")?).map_err(|e| e.to_string())?;
+                    let all: Vec<iroha_data_model::isi::InstructionBox> =
+                        norito::json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                    let range = |name: &str, default: usize| {
+                        number(name).map_or(default, |v| usize::try_from(v).unwrap_or(usize::MAX))
+                    };
+                    let part = all
+                        .get(range("from", 0)..range("to", all.len()))
+                        .ok_or("instruction range is outside the file")?
+                        .to_vec();
+                    state.boi_transaction(&account("authority")?, Executable::from(part), None)
+                }
+                "world" => state.boi_world_digest(&text("feeAsset")?),
+                "adopt" => state.boi_adopt(&address()?, &account("account")?),
+                "register" => {
+                    let code = std::fs::read(text("file")?).map_err(|e| e.to_string())?;
+                    state.boi_register_artifact(&address()?, code)
+                }
+                "activate" => {
+                    let hash = text("codeHash")?
+                        .parse::<iroha_crypto::Hash>()
+                        .map_err(|e| e.to_string())?;
+                    let instruction = iroha_core::state::boi_activation(
+                        address()?,
+                        number("revision").ok_or("step lacks `revision`")?,
+                        hash,
+                    );
+                    state.boi_transaction(
+                        &account("authority")?,
+                        Executable::from(vec![instruction]),
+                        None,
+                    )
+                }
+                "call" => {
+                    let payload = step.get("payload").map(|v| Json::from(v.clone()));
+                    let executable =
+                        state.boi_call(&address()?, &text("entrypoint")?, payload.as_ref())?;
+                    state.boi_transaction(&account("authority")?, executable, number("gas"))
+                }
+                "transfer" => {
+                    let asset = text("asset")?.parse::<AssetId>().map_err(|e| e.to_string())?;
+                    let amount = text("amount")?
+                        .parse::<iroha_primitives::numeric::Quantity>()
+                        .map_err(|e| e.to_string())?;
+                    state.boi_transaction(
+                        &account("authority")?,
+                        Executable::from(vec![
+                            iroha_data_model::isi::InstructionBox::from(
+                                Transfer::asset_quantity(asset, amount, account("to")?),
+                            ),
+                        ]),
+                        number("gas"),
+                    )
+                }
+                "trigger" => {
+                    let id = text("id")?
+                        .parse::<iroha_data_model::trigger::TriggerId>()
+                        .map_err(|e| e.to_string())?;
+                    let args = Json::from(step.get("args").cloned().unwrap_or(Value::Null));
+                    state.boi_transaction(
+                        &account("authority")?,
+                        Executable::from(vec![iroha_core::state::boi_execute_trigger(id, args)]),
+                        number("gas"),
+                    )
+                }
+                "rows" => state.boi_rows(&address()?, &text("prefix")?),
+                "grants" => state.boi_grants(&account("account")?),
+                op @ ("multisig-trigger" | "multisig-transfer") => {
+                    let inner = if op == "multisig-trigger" {
+                        let id = text("id")?
+                            .parse::<iroha_data_model::trigger::TriggerId>()
+                            .map_err(|e| e.to_string())?;
+                        let args = Json::from(step.get("args").cloned().unwrap_or(Value::Null));
+                        iroha_core::state::boi_execute_trigger(id, args)
+                    } else {
+                        let asset = text("asset")?.parse::<AssetId>().map_err(|e| e.to_string())?;
+                        let amount = text("amount")?
+                            .parse::<iroha_primitives::numeric::Quantity>()
+                            .map_err(|e| e.to_string())?;
+                        iroha_data_model::isi::InstructionBox::from(Transfer::asset_quantity(
+                            asset,
+                            amount,
+                            account("to")?,
+                        ))
+                    };
+                    let (propose, approve) = iroha_core::state::boi_multisig(
+                        &state.view().network_id,
+                        account("multisig")?,
+                        number("nonce").unwrap_or(1),
+                        vec![inner],
+                    )?;
+                    let first = state.boi_transaction(
+                        &account("first")?,
+                        Executable::from(vec![propose]),
+                        number("gas"),
+                    )?;
+                    let second = state.boi_transaction(
+                        &account("second")?,
+                        Executable::from(vec![approve]),
+                        number("gas"),
+                    )?;
+                    Ok(norito::json!({"propose": first, "approve": second}))
+                }
+                "balance" => {
+                    let asset = text("asset")?.parse::<AssetId>().map_err(|e| e.to_string())?;
+                    Ok(Value::from(state.boi_balance(&asset)?))
+                }
+                "view" => {
+                    let request = step.get("request").ok_or("step lacks `request`")?;
+                    let request = norito::json::to_json(request).map_err(|e| e.to_string())?;
+                    let (status, body) = iroha_torii::boi_rehearsal_view(state, &request);
+                    let body = norito::json::from_str::<Value>(&body)
+                        .unwrap_or_else(|_| Value::from(body));
+                    Ok(norito::json!({"status": (u64::from(status)), "body": body}))
+                }
+                other => Err(format!("unknown op `{other}`")),
+            })();
+            let (ok, value) = match result {
+                Ok(value) => (true, value),
+                Err(error) => (false, Value::from(error)),
+            };
+            let line = norito::json!({"step": (step.clone()), "ok": ok, "result": value,
+                "ms": (u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))});
+            println!(
+                "{}",
+                norito::json::to_json(&line).map_err(|error| failure(error.to_string()))?
+            );
+        }
+        if !follow {
+            return Ok(());
+        }
+        round += 1;
+        let next = plan_path.with_file_name(format!("next-{round}.json"));
+        println!("{{\"awaiting\":{round}}}");
+        let waited = Instant::now();
+        let bytes = loop {
+            if let Ok(bytes) = std::fs::read(&next) {
+                break bytes;
+            }
+            if waited.elapsed().as_secs() > 5_400 {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        };
+        match norito::json::from_slice::<Value>(&bytes) {
+            Ok(value) => {
+                steps = value.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
+            }
+            Err(error) => {
+                println!("{{\"malformed\":{round}}}");
+                eprintln!("{error}");
+                steps.clear();
+                continue;
+            }
+        }
+        if steps.is_empty() {
+            return Ok(());
+        }
+      }
+    })?;
+    println!(
+        "{}",
+        norito::json::to_json(&report).map_err(|error| failure(error.to_string()))?
+    );
+    if report.is_ok() { Ok(()) } else { Err(failure(report.failure_summary())) }
+}
+
 fn read_sponsor_stage_input(path: &Path) -> ReportResult<Vec<u8>, MainError> {
     use std::io::Read as _;
     const MAX_BYTES: u64 = 65_536;

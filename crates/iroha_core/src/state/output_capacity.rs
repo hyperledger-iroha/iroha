@@ -134,6 +134,7 @@ mod attempt;
 mod producer;
 pub use attempt::ExecutionOutputAttemptError;
 pub use producer::{ExecutionOutputSealError, ExecutionOutputSealMetadata};
+pub use producer::{boi_activation, boi_execute_trigger, boi_multisig};
 pub use producer::{
     SorafsRepairRehearsalReport, SorafsRepairWorldChange, TairaActivationRehearsalReport,
     TairaKeyedStateCaptureReport, TairaKeyedStateCellDigest, TairaKeyedStatePoolReport,
