@@ -78,12 +78,6 @@ def test_offline_committee_round_trip(tmp_path: Path, faults: int) -> None:
         {"fault_tolerance": 1},
         {"hooks": {"admission": {"allow": True}}},
         {"hooks": {"runtime_upgrade": {"admission": True}}},
-        {"validators": ["account"]},
-        {"validators": [{"validator": "account"}]},
-        {"validators": [{"validator": "account", "peer_id": "peer", "weight": 3}]},
-        {"validators": [{"validator": "account", "peer_id": "peer", "torii_url": "relative"}]},
-        {"validators": [{"validator": "a", "peer_id": "p"}, {"validator": "b", "peer_id": "p"}]},
-        {"validators": [{"validator": "a", "peer_id": "p"}, {"validator": "a", "peer_id": "q"}]},
         {"quorum": 0},
         {"quorum": True},
         {"quorum": 5},
@@ -94,6 +88,30 @@ def test_invalid_native_source_rejected_before_copy(tmp_path: Path, invalid: dic
     source.write_text(json.dumps({**json.loads(FIXTURE.read_bytes()), **invalid}), encoding="utf-8")
     output = tmp_path / "manifests"
     with pytest.raises(ValueError):
+        bundle.write_manifest(source, output, False)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("invalid", "reason"),
+    [
+        (["account"], "must be a validator and peer_id mapping"),
+        ([{"validator": "account"}], r"validators\[0\]\.peer_id must be non-empty"),
+        ([{"validator": "account", "peer_id": "peer", "weight": 3}], "must be a validator and peer_id mapping"),
+        ([{"validator": "account", "peer_id": "peer", "torii_url": "relative"}], "torii_url must be an absolute"),
+        ([{"validator": "a", "peer_id": "p"}, {"validator": "b", "peer_id": "p"}], "duplicate peer_id"),
+        ([{"validator": "a", "peer_id": "p"}, {"validator": "a", "peer_id": "q"}], "duplicate validator"),
+    ],
+)
+def test_invalid_validator_bindings_rejected_before_copy(tmp_path: Path, invalid: list, reason: str) -> None:
+    manifest = json.loads(FIXTURE.read_bytes())
+    # Keep the quorum valid so only the malformed binding can cause rejection.
+    manifest["validators"][: len(invalid)] = invalid
+    assert len(manifest["validators"]) == 4 and manifest["quorum"] == 3
+    source = tmp_path / "source.json"
+    source.write_text(json.dumps(manifest), encoding="utf-8")
+    output = tmp_path / "manifests"
+    with pytest.raises(ValueError, match=reason):
         bundle.write_manifest(source, output, False)
     assert not output.exists()
 

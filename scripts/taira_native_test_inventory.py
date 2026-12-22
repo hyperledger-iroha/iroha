@@ -207,6 +207,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'initial_successor_reserves_batch_identity_and_cursor_before_work',
         'capacity_retry_keeps_original_batch_identity_and_private_predecessor',
         'frozen_reader_clone_keeps_earlier_values_after_duplicate_promotions',
+        'ingress_admission_misses_use_the_pinned_membership_until_it_changes',
         'replacement_preserves_original_history_and_old_readers',
         'original_reader_and_journal_credits_refund_only_after_last_custody',
         'restored_equal_bytes_are_a_foreign_original_family_and_identity',

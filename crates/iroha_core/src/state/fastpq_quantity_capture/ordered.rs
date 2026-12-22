@@ -765,6 +765,46 @@ mod tests {
     }
 
     #[test]
+    fn prediction_stops_at_the_first_non_inline_recipient_credit() {
+        use iroha_data_model::{
+            asset::AssetId,
+            isi,
+            transaction::{FeePaymentIntent, TransactionBuilder},
+        };
+        use iroha_test_samples::ALICE_KEYPAIR;
+
+        let mut seed = pair();
+        let FastpqExecutionEffectKindV1::Transfer(t) = &mut seed.effects[0].kind else {
+            unreachable!()
+        };
+        let limit = usize::MAX as u128;
+        t.destination_before = (limit - 2).into();
+        t.destination_after = (limit - 1).into();
+        let signed = TransactionBuilder::new(
+            seed.context.source.network_id,
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(vec![], None),
+        )
+        .with_instructions([isi::Transfer::asset_quantity(
+            AssetId::of(t.source.asset.definition.clone(), ALICE_ID.clone()),
+            1_u64,
+            BOB_ID.clone(),
+        )])
+        .sign(ALICE_KEYPAIR.private_key());
+        let mut scan = Scan::new(1).unwrap();
+        scan.observe_tape(&seed).unwrap();
+        let mut projection = scan.resolve(&SCRATCH).unwrap();
+        let last = projection.next(&signed, seed.context).unwrap();
+        assert_eq!(last.destination, ((limit - 1).into(), limit.into()));
+        // Only the prediction runs out of room. The next ordinary credit
+        // is representable and must not be rejected, truncated or wrapped.
+        let ordinary = last.destination.1.checked_add(&1_u32.into()).unwrap();
+        assert_eq!(ordinary, Quantity::from(limit + 1));
+        assert!(units(&ordinary).is_none());
+        assert!(projection.next(&signed, seed.context).is_none());
+    }
+
+    #[test]
     fn resolved_slots_follow_late_fee_insertions_and_share_one_charge() {
         let mut seed = pair();
         let (first, last) = if *ALICE_ID < *BOB_ID {

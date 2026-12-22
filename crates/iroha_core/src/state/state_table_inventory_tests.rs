@@ -2155,7 +2155,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/fastpq/source_statement.rs",
-        uses: &[("MerkleTree", 15)],
+        uses: &[("MerkleTree", 16)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle root of the block's source-statement leaves (the D7 manifest); each leaf carries perm_root, which is listed as fastpq_permission_table_root",

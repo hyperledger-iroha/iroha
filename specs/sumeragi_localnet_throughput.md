@@ -204,6 +204,28 @@ The precheck grants no capacity. Enqueue initializes or checks the ledger
 and admits the exact resident charge under one writer lock, then unlocks
 before publishing the watch. Ballot capacity remains separate.
 
+The inbound worker borrows each routing plan from the retained message.
+The queue can reuse a peer frame digest only for the same immutable byte
+allocation. A different allocation requires hashing the accepted frame
+again, even when the bytes compare equal. Admission, signature verification,
+replay and routing checks use their original inputs.
+
+When retiring a committed batch, the queue retains at most one unmetered
+Norito JSON encoding of a lane headroom warning. Every removal updates the
+indexes, reservations, gauges and counters in order. Each warning still reads
+the current snapshot and dispatches separately. All fields must match for
+reuse. A changed snapshot or a metered call encodes the complete payload.
+Failed encodings are reported and never retained.
+
+Transaction gossip stores a single peer ID and expiry on the first changed
+key of each target batch. Every marker, including a replaced one awaiting
+its turn, still occupies one ring position against the receive budget.
+Expiry looks up the peer once per group and checks the latest expiry of
+each key independently. An extended frame keeps the surviving keys in
+order, placing the group header on the first survivor. The same frame
+sizes and ticks govern resends and the same peer and hash pairs remain
+suppressed.
+
 Transaction gossip can select 500 queue entries per poll. Kagami and the
 payment harness take both transfer profiles' settings from
 `benchmark_paid_transfer_gossip`. It fits the five batches of a short block
@@ -485,6 +507,14 @@ scale. Each use appends the actual call hash and delimiter. The original
 packer handles other layouts, metered or nested calls and different fields.
 The prefix contains no balance, authorization, transaction result or receipt.
 
+The executing World block lends one empty packing buffer to each
+transaction in turn. Singleton transfer preparation rebuilds the entire
+live preimage including the call and delimiter before the existing exact
+lookup. A miss uses the same scalar digest. The buffer returns empty,
+retaining at most 40 words (320 bytes). An oversized allocation or an
+unwinding packer leaves the block with an empty, unallocated slot. Apply
+and rollback preserve the original source, quota and witness boundaries.
+
 Preparation covers up to 32,768 eligible inputs within a separate 16 MiB
 process-wide scratch pool. A plan requests at most the available number of
 complete rows. Its backing still needs an exact allocation charge. Under
@@ -599,7 +629,11 @@ validation checks each recorded read in order, including absences. Custody
 checks skip iterator construction only for empty live escrow, lease or
 route tables. Even a closed escrow still blocks an ordinary debit.
 For one movement, UID accounting keeps temporary rows inline after
-reserving both original layouts. Additional legs use the charged buffers.
+reserving both original layouts. Comparing the two live asset keys once
+gives their sorted slots for both the debit and credit. An exact self-transfer
+uses the same slot twice, in that order. Both policy reads, holding limits,
+calendar updates and the consumption check still run. Multiple legs use
+the charged buffers and resolve each port in the shared sorted key set.
 
 The quantity journal reserves physical parent backing before applying each
 child. With sufficient headroom it doubles capacity, so 2,048 distinct payments
@@ -624,11 +658,24 @@ of allocation size. The optional tape counts the standalone frames
 of newly appended effects and retains the measured byte total of its immutable
 prefix. It measures the full statement separately.
 
-Fee admission and fee charging each read the committed root scope once during
-their respective fee calculations. Each reuses that scope while borrowing the
-same World. The fee calculation checks the typed currency against the signed
-NPoS XOR identity, or the protocol default on a global root without NPoS.
-Only the parameter key is constant. Every call reads the current parameters.
+During one signed execution, unmetered fee reads can share a validated
+global scope while the exact current parameter version owns the captured
+rate schedule. A whole fee representable as `u64` can be reused for the
+same billed bytes, instruction count and gas. A changed parameter owner,
+a private root or scoped accounting requires the full lookup. Each admission
+checks funding. Each currency lookup checks the current NPoS XOR identity
+or the protocol default on a global root without NPoS.
+
+For a fresh batch, Torii can check for absence in the membership view
+already held under the queue admission fence. Its publication sequence
+must still match the even sequence captured with that view. An unexpired
+hit, an in-progress publication or a changed sequence moves the input out
+of the batch for a separate current replay check after releasing the fence.
+An input containing any explicit threshold-key lifecycle instruction also
+leaves the shared admission during preflight and dispatch. Its separate
+checks authenticate the certificate and reject malformed or mixed envelopes.
+This avoids waiting for a second reader while a writer needs that fence.
+
 Torii can transfer the completed preflight worker's single compute permit to
 the first local dispatch on that same limiter. A separate entry, remote
 await or subsequent run receives no such permit. The original admission
@@ -698,6 +745,13 @@ that inverse by the other factors gives each individual reciprocal.
 Padding contributes Z = 1 and has no output. Only the matching canonical
 encoding of an individual point can create its evidence.
 
+For a Torii batch the latest ordinary queue watch can suppress insertion of
+new local signature records while saturated. A hit still requires the
+same node, policy and exact signed identities. A miss still requires the
+same individual equation and batch checks. This snapshot never determines
+a verdict, a route or queue admission. If pressure clears before dispatch,
+a newly accepted input may require another verification at block time.
+
 The individual Ed25519 verifier keeps 64 public keys per thread. A key
 becomes eligible for a table after eight valid equations. In a full cache,
 the least recently used key normally stays for 512 successful equations
@@ -718,7 +772,10 @@ The output attachment may borrow the bare payload field of the funded
 proposal wire. This requires a complete canonical comparison against the live
 unmerged proposal. The outer lengths, checksum, signatures, execution results
 and executed identity are still computed from the candidate. A mismatch or
-active codec accounting uses the typed payload.
+active codec accounting uses the typed payload. Output attachment and
+separate wire measurement can use the same bounded parallel payload
+comparison as ordinary reads. All original frame bytes, including the
+certificate when present, remain subject to the canonical comparison.
 
 A quantity tape can extend an immutable prefix using the measured context and
 the appended standalone effect frames. Its compact sequence length follows by
@@ -769,6 +826,13 @@ exclusive checked proposal with at least 256 plain external transfers and
 an unmetered root. Only the original proposal can use the result after the
 finalizer. A different instruction registry, chain discriminant, active
 codec scope or incomplete job uses the ordinary traversal at that point.
+For single asset transfers the job can also compare the complete resultless
+proposal against its pinned original frame. This requires an unmerged
+proposal and an unmetered compact encoding. After building the output tree,
+installation rechecks the codec profile, registry, chain and original slice
+including its length. A miss compares the live proposal at installation.
+Only the compared bare payload can be forwarded. Installation still validates
+the rows, encodes the actual result and measures the complete executed frame.
 
 Before sealing outputs, State independently remeasures the retained rows
 against the producer's byte counter. At an unmetered root with at least 256
@@ -792,7 +856,11 @@ transcript and statement lengths and a canonical zero quantity at maximum
 scale. Each sizer still reserves its own exact frame. The empty fee evidence
 proof also has a fixed length because the snapshot contains only fixed-width
 values. The executor reads the current head before checking that length
-and sizes every nonempty proof from its actual records.
+and sizes every nonempty proof from its actual records. An absent protected
+registry and an empty set of changed contract paths across this child and
+its applied siblings prove there are no candidate records. The check still
+reads the live receipt head at the validated fixed path. Any registry or
+touch runs the complete ordered collector.
 
 For a bare single transfer, signature receipt verification can encode the
 complete signed envelope in 2 KiB of local scratch after the preceding
@@ -853,15 +921,21 @@ The release flag, execution phase and map admission fields are grouped
 near the start of each parent to reduce cache traffic on wide traversals.
 Only the in-memory layout changes. Publication and cleanup owners still
 drop in their original order.
-An untouched pair of attached writers can reuse its successful cursor
-and generation checks across siblings. Any mutable loan clears that
-result before use. Releasing, suspending or publishing the pair also
-discards it. Each child checks the parent failure flag and retains
+The attached writer pair records successful cursor and generation checks
+in its state. An untouched sibling reads that state and the failure flag
+without loading the writer payloads. Lending a mutable writer clears
+that state before access. A closed loop may still apply buffered value
+replacements directly to the checked pair. These untracked edits preserve
+both generations and the first block preimage. An unwind poisons the parent
+before another sibling can open. Materializing the journal, releasing,
+suspending or publishing the pair always discards the check. Each child checks the parent failure flag and retains
 exclusive use of its block. Shared reads, views and history iterators borrow
 the original parent until the first mutable access opens the ordinary
 journal with its cleanup and rollback guards. An unopened child has no
 private touches. Applying it advances the checked parent counter exactly
-once, including after read-only accesses. The ten ordinary trigger stores
+once, including after read-only accesses. Failure of the parent takes
+precedence over counter exhaustion at the original apply position.
+The ten ordinary trigger stores
 use the same slots. They retain independent preimages, the existing lifecycle
 journal and reverse apply order.
 
@@ -945,7 +1019,14 @@ Routing a direct top-level asset transfer can use a single live definition
 and both account lookups for the concrete targets and coordinator decision.
 Even a global asset must resolve both accounts and preserve any deferral.
 A caller-owned codec meter retains individual reads. Multisig proposals
-and native AMX reconciliation keep their own checks.
+and native AMX reconciliation keep their own checks. The digest of a
+single route depends solely on the fixed domain and the full lane and
+data space IDs. A thread can reuse the last such digest after resolving
+the current route. Native AMX plans retain their distinct encoding.
+
+For a transactional moderation liability read, an empty current contract
+map or a greatest key below the challenge prefix proves the inclusive scan
+is empty. Every other case uses the complete range and existing decoders.
 
 An authority-paid ordinary burn can reuse one digest per payer when its
 resolved asset, scope, authority, amount and scale match the empty-binding
@@ -994,9 +1075,10 @@ calculation. Each child keeps its own apply, rollback, fee and event boundary.
 Within an authorized transfer, the two balance projections share a lookup
 of their identical definition and incarnation. Account and scope stay
 separate. UID accounting checks each debit and credit, including a credit
-back to the debited bucket. It retains temporary balances only for a later
-movement or a post-credit holdings check. Membership and daily activity
-reads still occur in their original order.
+back to the debited bucket. Movement preparation reserves space for up to
+two balances and one activity row per leg. It sorts the balance keys and
+retains one running balance per distinct key through the last movement.
+Membership and daily activity reads still occur in their original order.
 The executor drops the window on success or error. A separate 16 MiB
 process budget covers window backing and position indexes. Failure to
 reserve that scratch leaves the original State admission path available.
@@ -1007,9 +1089,10 @@ an asset definition and incarnation can share a post-state lifecycle check.
 Retirement lookup uses the sorted port index. Each physical write still
 has its own post-state check.
 
-On commit, the block and the execution witness each take ownership of
-their own first transcript vector for a call. Later fragments append in
-order. Source capture checks the full context of a repeated call before
+A transaction reserves one transcript slot for its first occurrence under
+its own call hash. Further occurrences grow the vector geometrically.
+An applied child moves the vector into a vacant block entry. Later
+fragments append in call order. The recorder keeps an independent copy. Source capture checks the full context of a repeated call before
 retaining its earliest fragment. A conflict still invalidates the capture.
 
 The FASTPQ source ledger stores the first occurrence slot inside the
@@ -1051,9 +1134,22 @@ made of allowed printable ASCII take one syntax pass before the NFC check.
 
 A single transfer resolves its borrowed balance inputs once for all journal
 and tape passes over the same pre-state. The borrow ends before applying
-the movement. The raw recorder and the resulting ordered witness bundles
-each undergo full public transcript verification. Later checks on the
-same immutable witness and inventory can reuse that result. A different
+the movement. Each of the commitment and tape journals sizes its two
+rollback levels from the same key observations used to validate the update.
+Only the current key can contribute to growth when the pending map is empty
+or contains just that key. The callback still has to satisfy the original
+permits and post-state checks. Within that immutable post-state, a verified
+live definition and incarnation can serve another effect on the same asset.
+Arithmetic, retirement and per-key balance checks still run independently.
+
+The recorder retains one speculative transfer inline per overlay and appends
+later transfers in call order. Commit moves those appends to the parent.
+Rollback drops them. A complete synchronization replaces the whole sequence,
+including any preceding materialized bundles. Before a checked drain the
+owner groups any remaining appends by call under the recorder lock, preserving
+each occurrence, digest and witness path. Validation precedes any digest
+repair. The ordinary bundles then move unchanged into the witness.
+Later checks on the same immutable witness and inventory can reuse that result. A different
 inventory, reconstructed wire or active codec budget causes a fresh check.
 Current State, allocation ownership, write order and the D7 manifest remain
 independently checked.
@@ -1066,6 +1162,15 @@ the source census and manifest in order. Sparse inventories, active codec
 accounting and smaller blocks use the serial passes. A failed worker check
 repeats the ordered pass to preserve the first error.
 
+After the full ordered manifest check, at least 2,048 nonempty statement
+leaves can use the pipeline pool for the statement root while State hashes
+every execution entry in order. Each split has a perfect left subtree
+and preserves promotion on the ragged right edge. Ranges of up to 512
+leaves use the ordinary streaming frontier and the 2 KiB canonical leaf
+cap. No second leaf vector or tree is retained. Missing jobs, incompatible
+codec scopes or a changed archive limit discard both results and repeat
+the serial traversal. Coverage still comes from the original journal.
+
 After transcript shape and digest checks, the public seal for at least
 128 keys can stream on a worker while the State owner checks call identity,
 context and order. Both threads must be at unmetered codec roots. They
@@ -1073,9 +1178,10 @@ join even on failure and the ordered census retains first error priority.
 Quota reconciliation and capture still follow both checks.
 
 An unmetered public transcript seal collects complete canonical field
-frames in 2 KiB of scratch. The last batch hash, recipient, asset and
-amount and the singleton count can reuse exact frames of up to 128 bytes
-within that pass. Each occurrence still contributes its complete frame in
+frames in 2 KiB of scratch. The last batch hash, recipient, asset,
+amount, singleton count and each of the four balance positions can reuse
+exact frames of up to 128 bytes within that pass. Each balance must match
+its own previous value, including the canonical scale. Each occurrence still contributes its complete frame in
 order. A simple successful network output can hash its full bare encoding
 in 512 bytes of scratch, including the actual fee receipt. Larger values
 and active codec budgets retain ordinary serialization.
@@ -1117,6 +1223,23 @@ directly against every byte of its canonical frame. A complete match
 also proves the length. A mismatch keeps the original sizing error
 precedence. Metered reads retain both the count and the comparison.
 Prepared native reads still use their original funded decoder.
+
+On a first unmetered prepared proposal or parent read, one spare parent
+worker slot can decode the final routing context while the caller decodes
+the entrypoints. The worker only follows the five intervening length
+prefixes. The generated walk still frames every field. At the original
+context position, adoption requires the same immutable slice, profile,
+depth and sufficient remaining quotas for every element and byte charge.
+A miss runs the ordinary owning leaf. Retries remain serial for this field.
+No additional slots, instruction dispatch or new custody claims are involved.
+
+During append, an unmerged signed transfer proposal can use the same
+single process-wide comparison worker for its entrypoint suffix. The caller
+compares signatures, the prefix, all remaining payload fields, both absent
+options and the complete canonical frame. A suffix miss uses the original
+typed entries. A lane merge or metered call keeps the ordinary proposal
+projection. The worker joins before Kura acquires any publication locks.
+The stored frame still includes the current execution result and certificate.
 
 For a capped store, Kura can pass the canonical frame used for disk quota
 accounting directly to append. Reuse requires the same immutable block and
@@ -1257,10 +1380,15 @@ frame, execution commitments and candidate certificate. The observer admits
 each height in order against the independently selected root, parent, schedule
 and payload availability. A gap, failed check or expired original request
 leaves that height unpublished. Later candidates in the batch are discarded.
+When the SDK reports its typed activation evidence timeout and the original
+read deadline has elapsed, the observer can fetch the same height again
+within the remaining observation period. It never extends the deadline of
+the discarded response. Verification errors still terminate the run even if
+the clock has crossed the deadline.
 
 The observer emits aggregate `proof_observer` counters and at most 64
 numeric `proof_retry` records after observation. They distinguish status
-polls from proof attempts, fetch failures from preparation failures, and
+polls from proof attempts, fetch, preparation and ordered admission retries, and
 candidates consumed in order from discarded work. A typed timeout and
 finishing after the shared deadline are distinct observations. Concurrent
 attempt durations overlap and cannot be summed as elapsed block time.
@@ -1307,12 +1435,18 @@ keeps its admitted keys and scratch. Manifest verification precedes row
 work. Each window of up to 32 rows joins before its verdicts are consumed
 in index order. A nested Rayon job, a missing pool or a single worker
 leaves the work on the caller. ML-DSA verification stays sequential.
+When serving a restored body, dissemination also checks the complete
+funded codeword against the verified manifest using the existing ordered
+row worker windows. The source, shape, allocation owner and signatures
+are checked first. No row can be sent until the last digest passes.
 
 For a large parent (at least 1 MiB), one process-wide worker may compute
 provisional identities during ordinary or prepared strict decoding. These
 identities are discarded unless the exact frame and registry pass their
-original checks. An ordinary projection also computes the digest of the
-entire source. A fresh prepared reader can use that digest only when the
+original checks. A native history read at the same threshold can use
+the same nonblocking slot while independently decoding its original
+frame. It keeps no resident graph or cached frame from that projection.
+An ordinary parent projection also computes the digest of the entire source. A fresh prepared reader can use that digest only when the
 same registry is installed and every input byte matches the saved complete
 ordinary frame. The digest belongs to one immutable input borrow. A retry
 still authenticates its original bytes and retains its prepared children.
@@ -1329,12 +1463,15 @@ a prior ordinary read also permits the prepared result to run alongside
 the payload. Both paths use the generated record walk, original field
 decoder and final canonical frame comparison.
 
-For an admitted prepared result of at least 512 KiB containing only simple
-successful network rows and no AXT envelopes, the reader can compare its
-canonical compact encoding with the entire original result slice while
-the caller compares signatures and payload. Only a successful match whose
-charges fit at the original field position can substitute those exact bytes.
-A miss uses the original writer there. Earlier field errors take precedence.
+For a result of at least 512 KiB containing only simple successful network
+rows and no AXT envelopes, the reader can compare its canonical compact
+encoding with the entire original result slice while the caller compares
+signatures and payload. Prepared reads admit the full codec charges at the
+original field position. An ordinary read requires an unmetered root.
+Both paths reserve a process slot for the comparison. An exact match
+retains the reservation through the join and can supply those bytes.
+On a miss the worker releases the slot as it returns and the caller uses
+the original writer at the field. Earlier field errors take precedence.
 
 Two process-wide slots each allow 64 MiB
 of speculative codec charges. When more than 8 MiB follows the payload and

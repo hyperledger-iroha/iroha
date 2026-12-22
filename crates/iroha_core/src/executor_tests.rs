@@ -8773,8 +8773,8 @@ fn fee_sponsor_vault_allocation_is_charged_like_any_transaction() {
     let state = state_for_testing(world);
     let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 0, 0));
     let tx = block.transaction();
-    let (exemption, sccp_class) =
-        transaction_fee_exemption(&tx, &signed).expect("classified fee exemption");
+    let (exemption, sccp_class) = transaction_fee_exemption(&tx, &ExecutionFeeInput::new(&signed))
+        .expect("classified fee exemption");
     assert_eq!(exemption, ExecutionFeeExemption::Charged);
     assert!(sccp_class.is_none());
 }

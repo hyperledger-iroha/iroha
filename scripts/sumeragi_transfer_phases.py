@@ -21,7 +21,7 @@ def candidate_events(log: Path, packing: list[dict[str, Any]]) -> list[dict[str,
             candidates[key] = {
                 "peer": log.parent.name, "boot": log.name,
                 "instance": instance, "height": height, "block": block,
-                "custody": [], "worker": [], "votes": [], "queued": [], "applied": [],
+                "custody": [], "worker": [], "proposals": [], "votes": [], "queued": [], "applied": [],
             }
         return candidates[key]
 
@@ -55,6 +55,11 @@ def candidate_events(log: Path, packing: list[dict[str, Any]]) -> list[dict[str,
             instance, height = fields["instance"], int(fields["height"])
             if name == "sumeragi record durable":
                 signed = parse_signed(fields["signed"])
+                # The proposal can be a reservation. The record does not
+                # establish a signature, dispatch, or any execution result.
+                if signed.proposal is not None:
+                    view, block = signed.proposal
+                    entry(instance, height, block)["proposals"].append({"view": view, "at_ms": when})
                 for kind, vote in (("prepare", signed.prepare), ("lock", signed.lock)):
                     if vote:
                         view, block, result = vote
@@ -93,6 +98,9 @@ def applied_intervals(candidate: dict, applied: dict) -> dict:
         return round(end - start, 3)
 
     custody = min((e["at_ms"] for e in candidate["custody"]), default=None)
+    proposal = min((
+        e["at_ms"] for e in candidate["proposals"] if e["view"] == applied["view"]
+    ), default=None)
     queued = min((e["at_ms"] for e in candidate["queued"] if same_certificate(e)), default=None)
     votes = [e for e in candidate["votes"] if same_certificate(e)]
     prepare = min((e["at_ms"] for e in votes if e["kind"] == "prepare"), default=None)
@@ -108,6 +116,9 @@ def applied_intervals(candidate: dict, applied: dict) -> dict:
         "custody_to_apply_ms": difference(applied["at_ms"], custody),
         "custody_to_commit_queued_ms": difference(queued, custody),
         "custody_to_execution_end_ms": difference(executed, custody),
+        "custody_to_durable_proposal_record_ms": difference(proposal, custody),
+        "execution_end_to_durable_proposal_record_ms": difference(proposal, executed),
+        "durable_proposal_record_to_durable_prepare_vote_ms": difference(prepare, proposal),
         "execution_end_to_durable_prepare_vote_ms": difference(prepare, executed),
         "durable_prepare_vote_to_durable_lock_ms": difference(lock, prepare),
         "durable_lock_to_commit_queued_ms": difference(queued, lock),
@@ -131,7 +142,9 @@ def report(directory: Path) -> dict:
             "Worker and custody observations identify a block. Votes and certificates also "
             "identify their view and result. The execution endpoint is the last successful "
             "local execution of that block before the matching durable prepare vote. "
-            "Packing attempts are local and may be superseded before signing."
+            "The first durable proposal record for the applied view may be a reservation. "
+            "It has no result or proof of dispatch. Packing attempts are local and may be "
+            "superseded before signing."
         ),
         "packing": packing,
         "candidates": rows,

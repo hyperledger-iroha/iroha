@@ -5,7 +5,9 @@
 //! key set. Prepaid maps always use their admitted journals.
 
 use super::*;
-use crate::storage::{OriginalWriters, admitted_transaction::ParentFailure};
+use crate::storage::{
+    OriginalWriters, StorageWriters, Untracked, admitted_transaction::ParentFailure,
+};
 
 // A transfer and a distinct fee debit fit without opening a checkpoint.
 const INITIAL: usize = 3;
@@ -189,7 +191,24 @@ impl<'block, 'store, K: Key, V: Value> ValueTransaction<'block, 'store, K, V> {
             .applied_transactions
             .checked_add(1)
             .expect("applied transaction count exceeds the finite block domain");
-        let OriginalWriters { blocks, revert } = parent.writers.as_mut();
+        parent.writers.replace_buffered_values(edits);
+        parent.dirty = true;
+        parent.applied_transactions = next;
+        parent.failed = false;
+    }
+}
+
+impl<K: Key, V: Value> StorageWriters<'_, K, V, Untracked> {
+    // Keep this operation closed over the two direct cursor edits. Neither
+    // get_mut nor insert on an untracked writer advances its generation or
+    // opens a checkpoint. The parent remains poisoned through every drop on
+    // unwind, so only a successful handoff can reuse the admission checks.
+    fn replace_buffered_values(&mut self, edits: std::vec::Drain<'_, (K, V)>) {
+        let Some(StorageWriterState::Checked(OriginalWriters { blocks, revert })) =
+            self.state.as_mut()
+        else {
+            unreachable!("a buffered child holds its checked pair exclusively");
+        };
         for (key, value) in edits {
             let slot = blocks
                 .get_mut(&key)
@@ -199,9 +218,6 @@ impl<'block, 'store, K: Key, V: Value> ValueTransaction<'block, 'store, K, V> {
                 revert.insert(key, Some(before));
             }
         }
-        parent.dirty = true;
-        parent.applied_transactions = next;
-        parent.failed = false;
     }
 }
 
@@ -302,6 +318,75 @@ mod tests {
     use super::*;
     use crate::storage::Storage;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn replacements_retain_both_checks_until_a_journal_opens() {
+        let storage = Storage::from_iter([(1u64, 10u64)]);
+        let mut block = storage.block();
+        let mut applied = 0;
+        for i in 0..96 {
+            let mut child = block.value_transaction();
+            assert_eq!(child.get_before_block(&1), Some(&10));
+            assert_eq!(child.get_before_transaction(&1), Some(&(10 + applied)));
+            *child.get_mut(&1).unwrap() += 1;
+            if i % 3 == 0 {
+                drop(child);
+            } else {
+                child.apply();
+                applied += 1;
+            }
+            assert!(block.has_checked_deferred_pair());
+            assert_eq!(block.write_observation(), (false, applied));
+        }
+        assert_eq!(block.revert_map().get(&1), Some(&Some(10)));
+        for apply in [false, true] {
+            let mut child = block.value_transaction();
+            *child.get_mut(&1).unwrap() += 1;
+            child.insert(2, 42);
+            if apply {
+                child.apply();
+            } else {
+                drop(child);
+            }
+            assert!(!block.has_checked_deferred_pair());
+            assert_eq!(block.get(&1), Some(&(10 + applied + u64::from(apply))));
+            assert_eq!(block.get_before_block(&1), Some(&10));
+        }
+        block.commit();
+        assert_eq!(storage.view().get(&1), Some(&75));
+        let prior = storage.block_and_revert();
+        assert_eq!(prior.get(&1), Some(&10));
+        assert_eq!(prior.get(&2), None);
+    }
+
+    #[test]
+    fn caught_comparison_failure_cannot_reuse_checked_value_writers() {
+        thread_local! { static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Fallible(u64);
+        impl Ord for Fallible {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                assert!(!FAIL.replace(false), "injected comparison failure");
+                self.0.cmp(&other.0)
+            }
+        }
+        impl PartialOrd for Fallible {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let storage = Storage::from_iter([(Fallible(1), 4)]);
+        let mut parent = storage.block();
+        let mut child = parent.value_transaction();
+        *child.get_mut(&Fallible(1)).unwrap() = 5;
+        FAIL.set(true);
+        assert!(catch_unwind(AssertUnwindSafe(|| child.apply())).is_err());
+        assert!(parent.failed && parent.has_checked_deferred_pair());
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(parent.value_transaction()))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| parent.commit())).is_err());
+        assert_eq!(storage.view().get(&Fallible(1)), Some(&4));
+    }
 
     #[test]
     fn buffered_values_match_checkpoints_across_conflicts_and_rollback() {

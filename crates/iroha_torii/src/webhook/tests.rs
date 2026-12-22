@@ -1077,6 +1077,7 @@ fn delivery_worker_times_out_and_continues() {
     }
     super::init_persistence().expect("initialize webhook persistence");
     let rt = Runtime::new().expect("tokio runtime");
+    let _policy_guard = WebhookPolicyGuard::new(super::WebhookPolicy::default());
     let _timeout_guard = TimeoutOverride::new(super::HttpTimeoutConfig {
         connect: Duration::from_millis(200),
         write: Duration::from_millis(200),
@@ -1160,30 +1161,13 @@ fn delivery_worker_times_out_and_continues() {
         let success_payload =
             norito::json::to_json_pretty(&success_payload).expect("serialize success payload");
         write_private_test_file(&success_file, success_payload.as_bytes());
-        let mut success_delivered = false;
-        for _ in 0..50 {
-            let _ = super::process_queue_once().await;
-            if !success_file.exists() {
-                success_delivered = true;
-                break;
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-        assert!(success_delivered, "successful delivery should be removed");
-        let mut timeout_recorded = false;
-        for _ in 0..50 {
-            let _ = super::process_queue_once().await;
-            if let Ok(contents) = std::fs::read_to_string(&hung_file)
-                && contents.contains("\"attempts\": 1")
-            {
-                timeout_recorded = true;
-                break;
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
+        // Both due files fit in one sorted batch. The worker awaits the
+        // durable retry and successful removal before returning. A second
+        // sweep can already be due if the first write took over a second.
+        super::process_queue_once().await;
         assert!(
-            timeout_recorded,
-            "timeout job should record a failed attempt"
+            !success_file.try_exists().expect("inspect success payload"),
+            "successful delivery should be removed"
         );
         let hung_contents =
             std::fs::read_to_string(&hung_file).expect("read timeout payload after retry");
@@ -1201,14 +1185,8 @@ fn delivery_worker_times_out_and_continues() {
             .and_then(norito::json::Value::as_u64)
             .unwrap_or(0);
         assert!(next_attempt > 0);
-        assert!(
-            hung_attempts.load(Ordering::SeqCst) >= 1,
-            "expected at least one timeout attempt",
-        );
-        assert!(
-            success_hits.load(Ordering::SeqCst) >= 1,
-            "expected success webhook to be attempted",
-        );
+        assert_eq!(hung_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(success_hits.load(Ordering::SeqCst), 1);
         std::fs::remove_file(&hung_file).expect("cleanup timeout payload");
         let mut g = registry().lock().unwrap();
         g.next_id = 0;

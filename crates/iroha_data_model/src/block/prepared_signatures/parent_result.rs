@@ -1,4 +1,4 @@
-//! Overlap the two large owning leaves of a native parent.
+//! Overlap large independent owning leaves of a native proposal or parent.
 //!
 //! On a first read, a resident simple transfer result can prove the precise
 //! bytes safe for speculative decoding. No graph or validation is borrowed.
@@ -18,6 +18,8 @@ use norito::core::{
     self, CanonicalField, DecodeBudgetContext, DecodeField, DecodeFlagsGuard, DecodeIntoError,
     DecodeLimits, DecodeRecordFields, FieldDestination,
 };
+
+pub(super) mod context;
 
 #[derive(Clone, Copy)]
 #[allow(
@@ -274,32 +276,65 @@ fn schedule<'a, R>(
     payload: impl FnOnce() -> R,
     workers: &AllocationBudget,
 ) -> (R, Option<Candidate<'a>>) {
+    with_credit(tail.len(), workers, payload, |credit, discriminant| {
+        Candidate::decode(tail, credit, discriminant, overlap)
+    })
+}
+
+// The enclosing parent result reserves first. A context can only use a
+// spare slot and neither caller ever waits for a credit.
+fn with_credit<R, T: Send>(
+    tail_len: usize,
+    workers: &AllocationBudget,
+    caller: impl FnOnce() -> R,
+    decode: impl FnOnce(ResultCredit, u16) -> Option<T> + Send,
+) -> (R, Option<T>) {
     let Some(limits) = core::active_decode_limits_remaining() else {
-        return (payload(), None);
+        return (caller(), None);
     };
-    let Some(credit) = ResultCredit::reserve(tail.len(), limits, workers) else {
-        return (payload(), None);
+    let Some(credit) = ResultCredit::reserve(tail_len, limits, workers) else {
+        return (caller(), None);
     };
     let discriminant = chain_discriminant();
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
-            .spawn_scoped(scope, move || {
-                Candidate::decode(tail, credit, discriminant, overlap)
-            });
-        let value = payload();
+            .spawn_scoped(scope, move || decode(credit, discriminant));
+        let value = caller();
         let candidate = handle.ok().and_then(|worker| worker.join().ok()).flatten();
         (value, candidate)
     })
 }
 
-// This short-lived adapter belongs only to the generated prepared Wire.
+// A prepared comparison has private counters to debit. The ordinary
+// comparison has no enclosing limits and must not introduce new ones.
+// Both reserve the slot for the comparison. A match retains the credit
+// through the join. A miss releases it when the worker returns.
+#[allow(
+    variant_size_differences,
+    reason = "return the original credit through the join without an uncharged allocation"
+)]
+enum ComparisonCredit {
+    Prepared(ResultCredit),
+    Ordinary(AllocationReservation),
+}
+
+impl ComparisonCredit {
+    fn admit(self) -> bool {
+        match self {
+            Self::Prepared(credit) => credit.admit().is_some(),
+            Self::Ordinary(_slot) => !core::decode_limits_active(),
+        }
+    }
+}
+
+// This short-lived adapter belongs only to the generated Wire.
 // The generated serializer still compares all four field prefixes and
 // all field bytes, and the frame owner checks the header and checksum.
 struct ResultProbe<'a> {
     bytes: &'a [u8],
     result: &'a Option<BlockResult>,
-    pending: std::cell::Cell<Option<std::thread::ScopedJoinHandle<'a, Option<ResultCredit>>>>,
+    pending: std::cell::Cell<Option<std::thread::ScopedJoinHandle<'a, Option<ComparisonCredit>>>>,
 }
 
 impl norito::SerializePayload for ResultProbe<'_> {
@@ -311,7 +346,7 @@ impl norito::SerializePayload for ResultProbe<'_> {
             && let Ok(Some(credit)) = job.join()
             && core::effective_decode_flags() == Some(core::header_flags::COMPACT_LEN)
             && !core::encode_work_accounting_active()
-            && credit.admit().is_some()
+            && credit.admit()
         {
             #[cfg(test)]
             EXACT_COMPARISONS.set(EXACT_COMPARISONS.get() + 1);
@@ -324,7 +359,8 @@ impl norito::SerializePayload for ResultProbe<'_> {
 
 #[cfg(test)]
 thread_local! {
-    static EXACT_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static EXACT_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static COMPARISON_WORKER: std::cell::Cell<Option<AllocationBudget>> = const { std::cell::Cell::new(None) };
 }
 
 /// Compare the exact decoded result against its own original field while
@@ -347,6 +383,10 @@ pub(super) fn compare_with_payload<R>(
     }) {
         return write(result);
     }
+    #[cfg(test)]
+    if let Some(pool) = COMPARISON_WORKER.take() {
+        return compare_in_slot(bytes, result, &pool, write);
+    }
     compare_in_slot(bytes, result, &WORKERS, write)
 }
 
@@ -356,15 +396,27 @@ fn compare_in_slot<R>(
     workers: &AllocationBudget,
     write: impl FnOnce(&dyn norito::SerializePayload) -> R,
 ) -> R {
-    let Some(credit) = core::active_decode_limits_remaining()
-        .filter(|_| {
-            core::at_encode_value_root()
-                && !core::encode_work_accounting_active()
-                && core::effective_decode_flags() == Some(core::header_flags::COMPACT_LEN)
-        })
-        .and_then(|limits| ResultCredit::reserve(bytes.len(), limits, workers))
-    else {
+    if !core::at_encode_value_root() || core::encode_work_accounting_active() {
         return write(result);
+    }
+    let credit = match (
+        core::active_decode_limits_remaining(),
+        core::effective_decode_flags(),
+    ) {
+        (Some(limits), Some(core::header_flags::COMPACT_LEN)) => {
+            let Some(credit) = ResultCredit::reserve(bytes.len(), limits, workers) else {
+                return write(result);
+            };
+            ComparisonCredit::Prepared(credit)
+        }
+        // An ordinary frame enters its compact layout inside the verifier.
+        (None, None) if core::default_encode_flags() == core::header_flags::COMPACT_LEN => {
+            let Ok(slot) = workers.try_reserve(DecodeBudgetContext::allocation_layout()) else {
+                return write(result);
+            };
+            ComparisonCredit::Ordinary(slot)
+        }
+        _ => return write(result),
     };
     let discriminant = chain_discriminant();
     std::thread::scope(|scope| {
@@ -372,11 +424,15 @@ fn compare_in_slot<R>(
             .stack_size(16 * 1024 * 1024)
             .spawn_scoped(scope, move || {
                 let _profile = ChainDiscriminantGuard::enter(discriminant);
-                credit.charges.with(|| {
+                let compare = || {
                     // Mirror the generated Wire's outer encode depth.
                     let _wire = core::EncodeValueDepthGuard::enter().ok()?;
                     norito::codec::verify_exact_payload(result, bytes).ok()
-                })?;
+                };
+                match &credit {
+                    ComparisonCredit::Prepared(credit) => credit.charges.with(compare),
+                    ComparisonCredit::Ordinary(_) => compare(),
+                }?;
                 Some(credit)
             });
         let Ok(job) = job else {

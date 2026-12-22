@@ -525,22 +525,42 @@ pub mod multisig {
             | MultisigCancel
             | MultisigInvalidateOutstanding
     );
+    enum MultisigCarrier<'a> {
+        Typed(&'a MultisigInstructionBox),
+        Custom(&'a CustomInstruction),
+    }
+
+    impl MultisigInstructionBox {
+        #[inline]
+        fn carrier(instruction: &InstructionBox) -> Option<MultisigCarrier<'_>> {
+            let any = instruction.as_any();
+            if let Some(value) = any.downcast_ref::<Self>() {
+                return Some(MultisigCarrier::Typed(value));
+            }
+            any.downcast_ref::<CustomInstruction>()
+                .map(MultisigCarrier::Custom)
+        }
+
+        /// Whether this instruction has a concrete type accepted by the multisig
+        /// converter. Every custom instruction is a candidate, including malformed
+        /// JSON. Callers must still decode candidates under their selected grammar.
+        #[inline]
+        #[must_use]
+        pub fn is_instruction_candidate(instruction: &InstructionBox) -> bool {
+            Self::carrier(instruction).is_some()
+        }
+    }
+
     impl TryFrom<&InstructionBox> for MultisigInstructionBox {
         type Error = norito::Error;
         fn try_from(instruction: &InstructionBox) -> Result<Self, norito::Error> {
-            if let Some(multisig) = instruction
-                .as_any()
-                .downcast_ref::<MultisigInstructionBox>()
-            {
-                return Ok(multisig.clone());
+            match Self::carrier(instruction) {
+                Some(MultisigCarrier::Typed(value)) => Ok(value.clone()),
+                Some(MultisigCarrier::Custom(custom)) => Self::try_from(custom.payload()),
+                None => Err(norito::Error::Message(
+                    "instruction is not CustomInstruction".into(),
+                )),
             }
-            let custom = instruction
-                .as_any()
-                .downcast_ref::<CustomInstruction>()
-                .ok_or_else(|| {
-                    norito::Error::Message("instruction is not CustomInstruction".into())
-                })?;
-            Self::try_from(custom.payload())
         }
     }
     /// Native ledger value for a multisig account state entry.
@@ -1415,12 +1435,42 @@ pub mod multisig {
             }
         }
         #[test]
+        fn multisig_candidates_preserve_conversion_and_unrelated_errors() {
+            let unrelated: InstructionBox =
+                iroha_data_model::isi::Log::new(iroha_data_model::Level::INFO, "ordinary".into())
+                    .into();
+            assert!(!MultisigInstructionBox::is_instruction_candidate(
+                &unrelated
+            ));
+            assert!(matches!(
+                MultisigInstructionBox::try_from(&unrelated),
+                Err(norito::Error::Message(message)) if message == "instruction is not CustomInstruction"
+            ));
+
+            for item in [
+                sample_instruction_box(),
+                InstructionBox::from(CustomInstruction::new(Json::new(()))),
+            ] {
+                assert!(MultisigInstructionBox::is_instruction_candidate(&item));
+                let custom = item.as_any().downcast_ref::<CustomInstruction>().unwrap();
+                let expected = MultisigInstructionBox::try_from(custom.payload());
+                assert_eq!(
+                    MultisigInstructionBox::try_from(&item).map_err(|e| e.to_string()),
+                    expected.map_err(|e| e.to_string()),
+                );
+            }
+        }
+
+        #[test]
         fn custom_multisig_conversion_preserves_decode_resource_identity() {
             let instruction = sample_instruction_box();
             let expected = MultisigInstructionBox::try_from(&instruction).unwrap();
             norito::with_decode_limits_scope(
                 norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
                 || {
+                    assert!(MultisigInstructionBox::is_instruction_candidate(
+                        &instruction
+                    ));
                     let error = MultisigInstructionBox::try_from(&instruction)
                         .expect_err("the actual JSON decoder must honor its zero-allocation scope");
                     assert!(

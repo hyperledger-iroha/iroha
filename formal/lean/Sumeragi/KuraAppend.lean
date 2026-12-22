@@ -736,6 +736,13 @@ discharged in Rust:
   can only run the supplied job. Each indexed leaf uses its original row, and each
   parent reads the same ordered pair after both children have joined. Declined jobs
   rebuild serially. The identity is measured before any other change.
+  A worker may compare the entire original proposal frame during execution of
+  plain transfers. Both the immutable wire slice and the exclusive proposal
+  borrow remain live through installation. Reuse requires the same slice
+  including its length, instruction registry, chain and unmetered compact
+  profile after scheduling. Otherwise installation compares the wire itself.
+  Only the compared bare payload enters the new frame. All output checks,
+  framing, checksum and identity measurement remain at installation.
 * `structure_canonical`, `rows_canonical`, `leaves_canonical`: those checks read only
   values that the canonical certificate-free wire carries. The cached internal nodes
   are not on the wire; `parentsOk` checks them.

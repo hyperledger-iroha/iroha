@@ -183,7 +183,13 @@ class NativeInventoryTests(unittest.TestCase):
     def test_real_checkout_matches_every_reviewed_owner(self):
         names = inventory.validate_native_source_inventory(ROOT)
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
+<<<<<<< ours
         self.assertEqual(len(names), 717)
+||||||| base
+        self.assertEqual(len(names), 715)
+=======
+        self.assertEqual(len(names), 718)
+>>>>>>> theirs
         self.assertIn(
             "sumeragi::epoch_beacon::producer::tests::every_partial_requires_the_exact_sender_in_the_original_epoch",
             names,
@@ -613,7 +619,8 @@ class NativeInventoryTests(unittest.TestCase):
             "tests",
             "state::storage_transactions::history::tests",
         ))
-        self.assertEqual(len(owner[-1]), 22)
+        self.assertEqual(len(owner[-1]), 23)
+        self.assertEqual(owner[-1].count("ingress_admission_misses_use_the_pinned_membership_until_it_changes"), 1)
         self.assertEqual(owner[-1][:4], (
             "initial_native_tree_and_identity_have_one_exact_finite_admission",
             "independent_history_release_controls_stay_funded_through_last_observation",

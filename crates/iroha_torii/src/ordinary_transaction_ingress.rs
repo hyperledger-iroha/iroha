@@ -74,22 +74,6 @@ pub fn contains_exact_committed_input(
     Ok(exact)
 }
 
-/// Whether the ingress committed-replay check of `transaction` reads committed history.
-///
-/// That check is `!expired && contains_exact_committed_input(..)`. When this returns
-/// `false` it is `Ok(false)` without any history read, so a shared admission may take that
-/// observation under its lifecycle fence. Otherwise the input is admitted separately, where
-/// the history read takes no fence.
-pub(crate) fn may_replay_committed_input(
-    app: &AppState,
-    transaction: &iroha_core::tx::AcceptedTransaction<'static>,
-) -> bool {
-    !app.queue.is_expired(transaction)
-        && app
-            .state
-            .has_committed_entrypoint(transaction.hash_as_entrypoint())
-}
-
 /// Recheck routing after authenticating a retry's original pending or committed custody.
 pub fn validate_retry_route(
     app: &SharedAppState,
@@ -150,6 +134,38 @@ fn certificate(transaction: &SignedTransaction) -> Option<&ThresholdKeyLifecycle
         .map(|instruction| &instruction.certificate)
 }
 
+/// Detect even a malformed or mixed lifecycle envelope before any roster read.
+fn lifecycle_input(transaction: &TransactionEntrypoint) -> Option<&SignedTransaction> {
+    let signed = match transaction {
+        TransactionEntrypoint::External(signed) => signed,
+        TransactionEntrypoint::SealedReveal(reveal) => reveal.signed_transaction(),
+        TransactionEntrypoint::SealedCommitment(_) | TransactionEntrypoint::AnonymousBallot(_) => {
+            return None;
+        }
+    };
+    signed
+        .instructions()
+        .explicit_instructions()
+        .any(|instruction| {
+            instruction
+                .as_any()
+                .downcast_ref::<ApplyThresholdKeyLifecycleCertificateV1>()
+                .is_some()
+        })
+        .then_some(signed)
+}
+
+/// Replay authentication and lifecycle verification can each acquire fresh State
+/// readers. Publication can hold the membership writer while waiting for this
+/// admission's fence to retire fees. Resume those entries outside the fence.
+pub(super) fn requires_separate_batch_admission(
+    admission: &queue::IngressAdmission<'_, '_>,
+    transaction: &iroha_core::tx::AcceptedTransaction<'static>,
+) -> bool {
+    admission.requires_separate_replay_check(transaction)
+        || lifecycle_input(transaction.entrypoint()).is_some()
+}
+
 /// Enforce single-route ingress and authenticate any signed lifecycle certificate.
 ///
 /// Inputs without signed instructions have no lifecycle certificate to check here.
@@ -166,25 +182,9 @@ pub fn authenticate_lifecycle_certificate(
                 .to_owned(),
         );
     }
-    let signed = match transaction {
-        TransactionEntrypoint::External(signed) => signed,
-        TransactionEntrypoint::SealedReveal(reveal) => reveal.signed_transaction(),
-        TransactionEntrypoint::SealedCommitment(_) | TransactionEntrypoint::AnonymousBallot(_) => {
-            return Ok(());
-        }
-    };
-    if !signed
-        .instructions()
-        .explicit_instructions()
-        .any(|instruction| {
-            instruction
-                .as_any()
-                .downcast_ref::<ApplyThresholdKeyLifecycleCertificateV1>()
-                .is_some()
-        })
-    {
+    let Some(signed) = lifecycle_input(transaction) else {
         return Ok(());
-    }
+    };
     let certificate = certificate(signed)
         .ok_or_else(|| "lifecycle instruction must be one exact certificate".to_owned())?;
     let global_route = resolve_torii_route_for_dataspace_id(app, DataSpaceId::UNIVERSAL)
@@ -225,10 +225,9 @@ pub fn authenticate_lifecycle_certificate(
 
 /// The physical admission of [`submit`] for one input of a shared admission.
 ///
-/// The caller observed `!`[`may_replay_committed_input`] for `accepted` in this admission,
-/// so the committed-replay branch of [`submit`] is not taken. The other checks run in the
-/// same order; the push evaluates against the admission's committed view under its
-/// lifecycle fence.
+/// [`requires_separate_batch_admission`] ruled out both lifecycle instructions
+/// and committed replay on this immutable entrypoint. The push evaluates against the
+/// admission's committed view under its lifecycle fence.
 pub(crate) fn admit_in_admission(
     app: &SharedAppState,
     admission: &mut iroha_core::queue::IngressAdmission<'_, '_>,

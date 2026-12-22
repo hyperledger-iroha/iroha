@@ -40,8 +40,16 @@ fn same_prefix(actual: &Prefix, expected: &Prefix) {
 
 #[test]
 fn prefix_import_preserves_native_tip_successor_and_member_witness_checks() {
+<<<<<<< ours
     let chain = Chain::rotating(8);
     for height in 1..=6 {
+||||||| base
+    let chain = Chain::new(&[(0..4, 3), (0..7, 7)], 5);
+    for height in [1, 2, 3] {
+=======
+    let chain = Chain::rotating(8);
+    for height in 1..=7 {
+>>>>>>> theirs
         let checkpoint = chain.verifier_at(height).checkpoint().clone();
         let original_bytes = checkpoint.encode_canonical().unwrap();
         let mut actual = Prefix::new(&checkpoint).unwrap();

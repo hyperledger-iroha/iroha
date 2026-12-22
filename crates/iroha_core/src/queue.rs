@@ -23,7 +23,7 @@ use resident_owner::{QueueResidentLedger, ResidentCounters, ResidentPartition};
 mod router;
 use crate::state::LaneLifecycleError;
 #[cfg(feature = "telemetry")]
-use crate::telemetry::{DataspaceTeuGaugeUpdate, LaneTeuGaugeUpdate};
+use crate::telemetry::{DataspaceTeuGaugeUpdate, LaneHeadroomCache, LaneTeuGaugeUpdate};
 use crate::{
     EventsSender,
     compliance::{LaneComplianceContext, LaneComplianceEngine, LaneComplianceEvaluation},
@@ -1193,6 +1193,12 @@ enum GossipEntryState {
     Committed,
     Other,
 }
+/// Batch-local encoder state. All gauges, counters and events still publish in removal order.
+#[cfg(feature = "telemetry")]
+struct DequeueTelemetry<'a> {
+    telemetry: &'a StateTelemetry,
+    headroom: LaneHeadroomCache,
+}
 #[cfg(feature = "telemetry")]
 #[derive(Clone, Copy, Debug)]
 struct TxTeuInfo {
@@ -1375,6 +1381,7 @@ enum TeuBacklogPublication {
 /// Privacy retirements are unique per operation. Shared reads live no
 /// longer than the one committed view acquired for the ordered batch.
 struct AdmissionResources<'a> {
+    gossip_frame: Option<&'a crate::gossiper::GossipFrame<'a>>,
     retired: &'a mut QueuePrivacyRetirements,
     reads: &'a mut AdmissionReads,
 }
@@ -1448,6 +1455,10 @@ impl PreparedQueueManifestDiagnostics {
     }
 }
 trait QueueAdmissionStateAccess {
+    /// A gossip admission can lend the exact original transport measurement.
+    fn gossip_frame(&self) -> Option<&crate::gossiper::GossipFrame<'_>> {
+        None
+    }
     /// Committed selection shared by every admission classification.
     fn runtime_selection(&self) -> &iroha_data_model::runtime::definition::RootSelectionV1;
     /// Check the committed payload grammar before any input can enter the queue.
@@ -1513,6 +1524,7 @@ trait QueueAdmissionStateAccess {
     ) -> Result<Vec<iroha_model_base::domain::DomainId>, Error>;
 }
 struct EagerAdmissionStateAccess<'view, 'state> {
+    gossip_frame: Option<&'view crate::gossiper::GossipFrame<'view>>,
     /// The actual committed observation shared by ordinary and native admission.
     view: &'view StateView<'state>,
     reads: Option<&'view mut AdmissionReads>,
@@ -1529,6 +1541,7 @@ impl EagerAdmissionStateAccess<'_, '_> {
         ledger_time_ms: u64,
     ) -> EagerAdmissionStateAccess<'view, 'state> {
         EagerAdmissionStateAccess {
+            gossip_frame: None,
             view,
             reads: None,
             local_manifest: None,
@@ -1554,6 +1567,9 @@ fn exemption_needs_committed_time(
 }
 
 impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
+    fn gossip_frame(&self) -> Option<&crate::gossiper::GossipFrame<'_>> {
+        self.gossip_frame
+    }
     fn runtime_selection(&self) -> &iroha_data_model::runtime::definition::RootSelectionV1 {
         self.view.world().runtime_selection()
     }
@@ -2090,7 +2106,8 @@ impl Queue {
     fn remove_pending_hash_locked(
         &self,
         hash: EntrypointHash,
-        telemetry: Option<&StateTelemetry>,
+        #[cfg(feature = "telemetry")] telemetry: Option<&mut DequeueTelemetry<'_>>,
+        #[cfg(not(feature = "telemetry"))] _telemetry: Option<&StateTelemetry>,
     ) -> Option<QueuedTransaction> {
         let removed = self.txs.remove(&hash).map(|(_, tx)| tx);
         if let Some(tx) = removed.as_ref() {
@@ -2183,7 +2200,14 @@ impl Queue {
         self.with_resident_refunds(
             || {
                 let mut removed = 0;
+                #[cfg(feature = "telemetry")]
+                let mut batch = telemetry.map(|telemetry| DequeueTelemetry {
+                    telemetry,
+                    headroom: LaneHeadroomCache::default(),
+                });
                 for hash in hashes {
+                    #[cfg(feature = "telemetry")]
+                    let telemetry = batch.as_mut();
                     removed +=
                         usize::from(self.remove_pending_hash_locked(hash, telemetry).is_some());
                 }
@@ -2288,6 +2312,7 @@ impl Queue {
                             plan,
                             view,
                             AdmissionResources {
+                                gossip_frame: None,
                                 retired,
                                 reads: &mut reads,
                             },
@@ -4323,6 +4348,15 @@ impl Queue {
         self.gossip_batch_from(&GossipList::ALL, n, state_view)
     }
 
+    /// Give the due FIFO first use of the same bounded routing window on alternate ticks.
+    pub(crate) fn due_first_gossip_batch(
+        &self,
+        n: u32,
+        state_view: &StateView,
+    ) -> Vec<GossipBatchEntry> {
+        self.gossip_batch_from(&[GossipList::Due, GossipList::Fresh], n, state_view)
+    }
+
     /// Sample up to `n` admissions not yet offered to any peer, leaving due resends to the
     /// periodic tick.
     pub(crate) fn fresh_gossip_batch(
@@ -4754,6 +4788,7 @@ impl Queue {
                         view,
                         Some(local),
                         AdmissionResources {
+                            gossip_frame: None,
                             retired: &mut retired,
                             reads: &mut AdmissionReads::default(),
                         },
@@ -4950,6 +4985,7 @@ impl Queue {
             plan,
             state_view,
             AdmissionResources {
+                gossip_frame: None,
                 retired: &mut retired,
                 reads: &mut AdmissionReads::default(),
             },
@@ -4978,6 +5014,7 @@ impl Queue {
                         view,
                         routing_plan,
                         AdmissionResources {
+                            gossip_frame: None,
                             retired: &mut retired,
                             reads: &mut AdmissionReads::default(),
                         },
@@ -5089,6 +5126,7 @@ impl Queue {
         };
         let mut access = EagerAdmissionStateAccess::new(view, height, view.query_ledger_time_ms())
             .with_origin(origin);
+        access.gossip_frame = resources.gossip_frame;
         access.reads = Some(resources.reads);
         let prepared = self.prepare_checked_for_enqueue(
             checked,
@@ -5584,7 +5622,12 @@ impl Queue {
         let enqueued_at_ms = self.validation_timestamp_ms(checked.as_accepted());
         let expires_at = self
             .expiry_deadline_with_enqueue_timestamp(checked.as_accepted(), Some(enqueued_at_ms));
-        let frame_digest = Self::entrypoint_frame_digest(checked.as_accepted());
+        // Both paths measure the same canonical bytes. No digest is consulted for
+        // validation, replay, routing, fees or the identity of this checked input.
+        let frame_digest = state_access
+            .gossip_frame()
+            .and_then(|original| original.digest_for(&checked.as_accepted().entrypoint_bytes()))
+            .unwrap_or_else(|| Self::entrypoint_frame_digest(checked.as_accepted()));
         #[cfg(feature = "telemetry")]
         let pending_teu = proposal_gas_cost;
         Ok(PreparedQueueAdmission {
@@ -6361,7 +6404,7 @@ impl Queue {
     fn record_teu_dequeue(
         &self,
         hash: &EntrypointHash,
-        telemetry: Option<&crate::telemetry::StateTelemetry>,
+        telemetry: Option<&mut DequeueTelemetry<'_>>,
     ) {
         let Some((_, info)) = self.tx_teu.remove(hash) else {
             return;
@@ -6443,13 +6486,14 @@ impl Queue {
     #[cfg(feature = "telemetry")]
     fn publish_teu_backlog_metric_keys(
         &self,
-        telemetry: Option<&crate::telemetry::StateTelemetry>,
+        batch: Option<&mut DequeueTelemetry<'_>>,
         lanes: impl IntoIterator<Item = LaneId>,
         dataspaces: impl IntoIterator<Item = (LaneId, DataSpaceId)>,
     ) {
-        let Some(telemetry) = telemetry else {
+        let Some(batch) = batch else {
             return;
         };
+        let telemetry = batch.telemetry;
         for lane_id in lanes {
             let aggregate = self
                 .lane_teu_pending
@@ -6459,7 +6503,7 @@ impl Queue {
             let limits = self.nexus_limits.read().for_lane(lane_id);
             let committed = aggregate.teu.min(limits.teu_capacity);
             let headroom = limits.teu_capacity.saturating_sub(committed);
-            telemetry.record_nexus_scheduler_lane_teu(
+            telemetry.record_nexus_scheduler_lane_teu_cached(
                 lane_id,
                 LaneTeuGaugeUpdate {
                     capacity: limits.teu_capacity,
@@ -6473,6 +6517,7 @@ impl Queue {
                     trigger_level: 0,
                     starvation_bound_slots: limits.starvation_bound_slots,
                 },
+                &mut batch.headroom,
             );
         }
         for (lane_id, dataspace_id) in dataspaces {

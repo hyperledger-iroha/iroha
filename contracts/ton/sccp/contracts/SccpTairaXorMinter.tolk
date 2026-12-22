@@ -861,10 +861,10 @@ fun handleCheckpoint(
 // ---------------------------------------------------------------------------
 // Message dispatch.
 
-/// A refused message that can bounce goes back with its value: the step
-/// throws. One that cannot bounce is refused all the same, with its exit
-/// code, but with the data the step found and with one action, the return of
-/// its value above the prior balance to its sender (`sccp-refusal.tolk`).
+/// A refused bounceable message throws. For a non-bounceable refusal during
+/// dispatch, restore the prior data and return the excess to the sender,
+/// except for an incoming `excesses` message. An underfunded `burn_notification`
+/// fails before dispatch and can only return value by bouncing.
 fun onInternalMessage(in: InMessage) {
     // §5.3.5: prices can rise between a wallet's burn step and this one. A
     // burn notification is checked against this step at this transaction's

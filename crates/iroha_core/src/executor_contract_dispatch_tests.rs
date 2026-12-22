@@ -2187,31 +2187,7 @@ fn initial_executor_rejects_malformed_dpn_payloads_even_at_genesis() {
 // Cache residency is process-global. Run only the selected test in a fresh copy of
 // this same harness so unrelated parallel tests cannot change its original budget.
 fn executor_cache_test_in_child(name: &str) -> bool {
-    const CHILD: &str = "IROHA_CORE_EXECUTOR_CACHE_TEST_CHILD";
-    let exact_name = format!("executor::tests::{name}");
-    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(&exact_name)) {
-        return false;
-    }
-    let output = std::process::Command::new(
-        std::env::current_exe().expect("resolve Core cache-test executable"),
-    )
-    .arg(&exact_name)
-    .args(["--exact", "--nocapture", "--test-threads=1"])
-    .env(CHILD, &exact_name)
-    .output()
-    .expect("execute exact cache-test child");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "{exact_name} failed in its isolated harness\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-        stdout.contains(&format!("test {exact_name} ... ok"))
-            && stdout.contains("test result: ok. 1 passed; 0 failed;"),
-        "{exact_name} did not complete exactly once\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    true
+    crate::unit_test_support::run_in_isolated_harness(&format!("executor::tests::{name}"))
 }
 
 #[test]

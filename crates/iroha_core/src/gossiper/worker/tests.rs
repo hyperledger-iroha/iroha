@@ -696,10 +696,16 @@ async fn assert_periodic_retry_keeps_original_source(with_attachment: bool, lazy
     impl Handler for RetryOriginal {
         fn tick(&mut self) {}
         fn forward(&mut self) -> FreshBacklog {
-            FreshBacklog::Idle
+            self.fresh_backlog()
         }
         fn fresh_backlog(&self) -> FreshBacklog {
-            FreshBacklog::Idle
+            // Even continuously ready forwards must yield to the periodic retry
+            // before the waiting envelope can enter the inbound slot.
+            if self.calls.load(Ordering::SeqCst) == 1 {
+                FreshBacklog::Ready
+            } else {
+                FreshBacklog::Idle
+            }
         }
         fn incoming(
             &mut self,
@@ -1002,6 +1008,58 @@ fn a_stream_of_admissions_cannot_postpone_an_armed_forward() {
         forward_deadline(armed, FreshBacklog::Idle, later, linger),
         None
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn full_forward_batches_and_queued_messages_both_advance() {
+    struct Busy {
+        sender: mpsc::Sender<RetainedGossip<Arc<TransactionGossip>>>,
+        stop: ShutdownSignal,
+        turn: usize,
+    }
+    impl Handler for Busy {
+        fn tick(&mut self) {}
+        fn forward(&mut self) -> FreshBacklog {
+            assert!(matches!(self.turn, 0 | 2), "skipped a waiting message");
+            if self.turn == 0 {
+                self.sender.try_send(message()).unwrap();
+                self.sender.try_send(message()).unwrap();
+            }
+            self.turn += 1;
+            FreshBacklog::Ready
+        }
+        fn fresh_backlog(&self) -> FreshBacklog {
+            FreshBacklog::Ready
+        }
+        fn incoming(
+            &mut self,
+            _message: &RetainedGossip<Arc<TransactionGossip>>,
+        ) -> Result<(), ExecutionDeferred> {
+            assert!(matches!(self.turn, 1 | 3), "skipped a ready forward");
+            self.turn += 1;
+            if self.turn == 4 {
+                self.stop.send();
+            }
+            Ok(())
+        }
+    }
+    // Run the production loop on the test thread so the exact failing turn
+    // remains visible to the mutation gate. The timeout only guards against a hang.
+    let stop = ShutdownSignal::new();
+    let (sender, receiver) = mpsc::channel(2);
+    let worker = super::run(
+        schedule(Duration::from_secs(60)),
+        receiver,
+        stop.clone(),
+        Busy {
+            sender,
+            stop,
+            turn: 0,
+        },
+    );
+    timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("worker stopped after two forwards and two incoming messages");
 }
 
 /// Admissions whose backlog the test sets; every forward clears it and reports its time.

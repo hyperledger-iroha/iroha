@@ -28,11 +28,12 @@ struct Branch {
     left: NodeRef,
     right: NodeRef,
 }
-fn root_key() -> StatePath {
+// Share the validated path only. Read and decode the current root on every loan.
+static ROOT_KEY: std::sync::LazyLock<StatePath> = std::sync::LazyLock::new(|| {
     format!("{PREFIX}/Root")
         .parse()
         .expect("fixed native head root key")
-}
+});
 fn node_key(node: NodeRef) -> Result<StatePath, ExecutionAttemptError<String>> {
     format!("{PREFIX}/Node/{:03}/{}", node.depth, hex::encode(node.path))
         .parse()
@@ -67,7 +68,7 @@ fn expand(node: NodeRef, depth: u16) -> Result<Hash, ExecutionAttemptError<Strin
 fn read_root(world: &impl WorldReadOnly) -> Result<Option<NodeRef>, ExecutionAttemptError<String>> {
     world
         .smart_contract_state()
-        .get(&root_key())
+        .get(&*ROOT_KEY)
         .map(|b| {
             norito::decode_canonical(b)
                 .map_err(|error| norito_decode_attempt_error(error, |error| error.to_string()))
@@ -186,7 +187,7 @@ pub fn update_receipt_head_tree(
         None => leaf,
     };
     world.smart_contract_state.insert(
-        root_key(),
+        (*ROOT_KEY).clone(),
         norito::to_bytes(&root)
             .map_err(|error| norito_decode_attempt_error(error, |error| error.to_string()))?,
     );
@@ -199,7 +200,7 @@ pub fn receipt_head_root(
     read_root(world)?
         .map(|root| expand(root, 0))
         .transpose()
-        .map(|root| root.unwrap_or_else(|| Hash::new([])))
+        .map(|root| root.unwrap_or_else(|| *super::EMPTY_HASH))
 }
 /// Build a private current-state head membership proof in at most 256 branches.
 /// The caller must match the returned root to immutable finality before responding.
@@ -243,6 +244,11 @@ pub fn receipt_head_membership(
     Err(ExecutionAttemptError::Rejected(
         "native head-tree traversal exceeded depth".into(),
     ))
+}
+
+#[cfg(test)]
+pub(super) fn root_key_for_testing() -> StatePath {
+    (*ROOT_KEY).clone()
 }
 
 #[cfg(test)]

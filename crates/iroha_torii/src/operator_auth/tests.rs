@@ -1835,6 +1835,31 @@ fn credential_store_rejects_a_second_live_owner() {
 }
 #[cfg(any(target_vendor = "apple", target_os = "linux"))]
 #[test]
+fn credential_store_lock_release_does_not_wait_for_a_duplicate_descriptor() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let path = operator_credentials_path(tempdir.path());
+    let acquire = || {
+        acquire_credential_store_lock(&path)
+            .expect("lock credential store")
+            .expect("supported platform")
+    };
+    let owner = acquire();
+    // Model a descriptor inherited between fork and exec without spawning.
+    let duplicate = owner.file.try_clone().expect("duplicate lock descriptor");
+    drop(CredentialStoreLock {
+        file: duplicate.try_clone().expect("duplicate for non-owner"),
+        owner_pid: owner.owner_pid.wrapping_add(1),
+    });
+    assert!(acquire_credential_store_lock(&path).is_err());
+    drop(owner);
+    let successor = acquire();
+    drop(duplicate);
+    assert!(acquire_credential_store_lock(&path).is_err());
+    drop(successor);
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
 fn credential_no_clobber_publication_preserves_racing_destination() {
     use std::os::unix::fs::PermissionsExt as _;
 

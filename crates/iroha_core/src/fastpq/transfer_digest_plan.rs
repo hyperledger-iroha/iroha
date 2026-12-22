@@ -284,6 +284,28 @@ impl PreparedTransferDigests {
         (Self(Some(runs), accounts), tail.map(PendingPaymentHashes))
     }
 
+    /// Borrow only empty backing from this block. Both packing paths rebuild
+    /// all words, including the delimiter, before lookup. Taking the vector
+    /// leaves an empty slot even if a serializer unwinds during preparation.
+    pub(crate) fn digest_occurrence(
+        &self,
+        delta: &TransferDeltaTranscript,
+        call: &Hash,
+        scratch: &mut PoseidonDigestScratch,
+    ) -> Hash {
+        let mut work = std::mem::take(scratch);
+        if work.words.capacity() == 0 {
+            // A missed reservation still uses the ordinary growing packer.
+            let _ = work.words.try_reserve_exact(MAX_WORDS);
+        }
+        let digest = self.digest(delta, call, &mut work);
+        if work.words.capacity() <= MAX_WORDS {
+            work.words.clear();
+            *scratch = work;
+        }
+        digest
+    }
+
     /// Check every packed word of the actual occurrence, including the call and
     /// padding delimiter. A different fee, callback, or changed input hashes inline.
     pub(crate) fn digest(
@@ -411,6 +433,51 @@ mod tests {
                 );
             }
         }
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn occurrence_scratch_reuses_empty_backing_and_drops_oversized_storage() {
+        let (transfer, delta) = payment();
+        let first = Hash::new(b"prepared payment");
+        let second = Hash::new(b"another call");
+        let budget = AllocationBudget::new(1 << 20);
+        let (plan, _) = PreparedTransferDigests::pack(
+            std::iter::once((first, &transfer)),
+            None,
+            &budget,
+            1,
+            Accounts::new(8, &budget),
+        );
+        assert!(plan.1.delta_prefix(&delta).is_some());
+        let mut scratch = PoseidonDigestScratch::default();
+        let expected = poseidon_preimage_digest(&delta, &first);
+        assert_eq!(
+            plan.digest_occurrence(&delta, &first, &mut scratch),
+            expected
+        );
+        assert!(scratch.words.is_empty());
+        assert_eq!(scratch.words.capacity(), MAX_WORDS);
+        let allocation = scratch.words.as_ptr();
+        let mut changed = delta.clone();
+        changed.amount = 2_u32.into();
+        for (actual, call) in [(&changed, first), (&delta, second), (&delta, first)] {
+            assert_eq!(
+                plan.digest_occurrence(actual, &call, &mut scratch),
+                poseidon_preimage_digest(actual, &call)
+            );
+            assert!(scratch.words.is_empty());
+            assert_eq!(scratch.words.as_ptr(), allocation);
+        }
+        // Even if the scalar path needed a larger packing allocation, the
+        // next transaction cannot retain it or use any of its previous words.
+        scratch.words = vec![u64::MAX; MAX_WORDS + 1];
+        assert_eq!(
+            plan.digest_occurrence(&delta, &first, &mut scratch),
+            expected
+        );
+        assert_eq!(scratch.words.capacity(), 0);
+        drop(plan);
         assert_eq!(budget.reserved_bytes(), 0);
     }
 

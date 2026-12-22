@@ -2902,6 +2902,21 @@ CORE_MUTATIONS = [
       causes=(ExpectedFailure("a forward pass leaves due resends to the periodic tick",
           "crates/iroha_core/src/gossiper/fresh_forward_tests.rs"),)),
 
+    m("HC1039", "Periodic gossip: give fresh admissions every tick ahead of due resends",
+      ["gossiper::tests::full_fresh_batches_cannot_starve_due_resends"],
+      causes=(ExpectedFailure("a due resend must advance despite continuous fresh admissions",
+          "crates/iroha_core/src/gossiper/fresh_forward_tests.rs"),)),
+
+    m("HC1040", "Gossip worker: let consecutive full forwards skip waiting messages",
+      ["gossiper::worker::tests::full_forward_batches_and_queued_messages_both_advance"],
+      causes=(ExpectedFailure("skipped a waiting message",
+          "crates/iroha_core/src/gossiper/worker/tests.rs"),)),
+
+    m("HC1041", "Gossip worker: let consecutive messages skip a ready forward",
+      ["gossiper::worker::tests::full_forward_batches_and_queued_messages_both_advance"],
+      causes=(ExpectedFailure("skipped a ready forward",
+          "crates/iroha_core/src/gossiper/worker/tests.rs"),)),
+
     m("HC843", "Restricted gossip: accept a valid prefix of a frame spanning multiple routes",
       ["gossiper::tests::gossip_accepts_restricted_route_match"],
       causes=(ExpectedFailure("restricted batches must reject a foreign or incomplete route before admitting any prefix",

@@ -52,6 +52,7 @@ pub(crate) use settlement::process_reward_entitlements;
 use std::collections::{BTreeMap, BTreeSet};
 
 const PREFIX: &str = "ValidationFeeRewards";
+static EMPTY_HASH: std::sync::LazyLock<Hash> = std::sync::LazyLock::new(|| Hash::new([]));
 const HONIARA_OFFSET_MS: u64 = 11 * 60 * 60 * 1000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 fn conversion_projection_map_key(index: i128) -> Result<Vec<u8>, Error> {
@@ -608,7 +609,27 @@ fn pending_fee_evidence_fits(
     stx: &StateTransaction<'_, '_>,
 ) -> Result<bool, ExecutionAttemptError<String>> {
     use iroha_data_model::fee_evidence::{FeeEvidenceSnapshotV1, MAX_FEE_EVIDENCE_BLOCK_BYTES_V1};
-    let records = collect_pending_fee_evidence_records(stx)?;
+    let height = stx.block_height();
+    // Both payout bindings require the protected registry. All other records
+    // derive from keys touched by this child or an applied sibling. Only prove
+    // absence on this loan. A present registry still pays for every original
+    // decode in order, and even an empty corpus must check the live head below.
+    let records = if !stx
+        .world
+        .parameters()
+        .custom()
+        .contains_key(&crate::validation_fee::POLICY_REGISTRY_ID)
+        && stx
+            .world
+            .smart_contract_state
+            .changed_keys_in_block()
+            .next()
+            .is_none()
+    {
+        Vec::new()
+    } else {
+        collect_pending_fee_evidence_records(stx)?
+    };
     if records.len() > iroha_data_model::fee_evidence::MAX_FEE_EVIDENCE_RECORDS_V1 as usize {
         return Ok(false);
     }
@@ -616,8 +637,8 @@ fn pending_fee_evidence_fits(
     // Merkle tree for every candidate; the real root is computed once at capture.
     let snapshot = FeeEvidenceSnapshotV1 {
         version: 1,
-        evaluated_height: stx.block_height(),
-        root: Hash::new([]),
+        evaluated_height: height,
+        root: *EMPTY_HASH,
         account_heads_root: head_tree::receipt_head_root(&stx.world)?,
         count: u32::try_from(records.len()).map_err(|_| "fee corpus count overflow".to_owned())?,
     };
@@ -2270,6 +2291,82 @@ mod tests {
     }
 
     #[test]
+    fn pending_fee_evidence_empty_corpus_checks_the_head_proof_and_live_registry() {
+        use crate::execution_attempt::expect_completed_rejection;
+        use iroha_data_model::parameter::{CustomParameter, Parameter};
+        use iroha_primitives::json::Json;
+
+        for corrupt_head in [false, true] {
+            let mut world = crate::state::World::with([], [], []);
+            if corrupt_head {
+                // A malformed committed root need not appear in the block's undo map.
+                world
+                    .smart_contract_state_mut_for_testing()
+                    .insert(head_tree::root_key_for_testing(), Vec::new());
+            }
+            let state = crate::state::State::new_for_testing(
+                world,
+                crate::kura::Kura::blank_kura_for_testing(),
+                crate::query::store::LiveQueryStore::start_test(),
+            );
+            let mut block = state.block(BlockHeader::new(
+                std::num::NonZeroU64::new(10).unwrap(),
+                None,
+                None,
+                1_793_451_600_000,
+                0,
+            ));
+            let mut stx = block.transaction();
+            assert!(
+                stx.world
+                    .smart_contract_state
+                    .changed_keys_in_block()
+                    .next()
+                    .is_none()
+            );
+            assert!(
+                collect_pending_fee_evidence_records(&stx)
+                    .unwrap()
+                    .is_empty()
+            );
+            if corrupt_head {
+                let head_error = head_tree::receipt_head_root(&stx.world).unwrap_err();
+                assert_eq!(
+                    expect_completed_rejection(pending_fee_evidence_fits(&stx).unwrap_err()),
+                    expect_completed_rejection(head_error),
+                );
+            } else {
+                assert_eq!(
+                    head_tree::receipt_head_root(&stx.world).unwrap(),
+                    Hash::new([])
+                );
+                assert!(pending_fee_evidence_fits(&stx).unwrap());
+                {
+                    let mut depth: Vec<_> = (1..norito::core::MAX_VALUE_NESTING_DEPTH)
+                        .map(|_| norito::core::EncodeValueDepthGuard::enter().unwrap())
+                        .collect();
+                    depth.reverse();
+                    assert!(pending_fee_evidence_fits(&stx).is_err());
+                }
+                assert!(pending_fee_evidence_fits(&stx).unwrap());
+            }
+            // The same loan now has a malformed policy. Its original rejection
+            // precedes even a malformed committed head.
+            stx.world
+                .set_parameter_for_testing(Parameter::Custom(CustomParameter::new(
+                    (*crate::validation_fee::POLICY_REGISTRY_ID).clone(),
+                    Json::new(()),
+                )))
+                .unwrap();
+            let registry_error = collect_pending_fee_evidence_records(&stx).unwrap_err();
+            assert_eq!(
+                expect_completed_rejection(pending_fee_evidence_fits(&stx).unwrap_err()),
+                expect_completed_rejection(registry_error),
+            );
+        }
+    }
+
+    #[test]
     fn pending_fee_evidence_retains_its_original_registry_decode_after_custody_reads() {
         crate::retail_fee_tests::fixture(1_793_451_600_000, |stx, _| {
             let registry_id =
@@ -2313,6 +2410,14 @@ mod tests {
                 .decode_refusal()
                 .expect("the original JSON observer survives the collector's return")
                 .clone();
+            let refusal = norito::with_decode_limits_scope(limits(prefix_bytes), || {
+                pending_fee_evidence_fits(stx)
+            })
+            .unwrap_err();
+            let ExecutionAttemptError::Deferred(refusal) = refusal else {
+                panic!("budgeting must retain the registry reader's local refusal");
+            };
+            assert!(refusal.decode_refusal().is_some());
             assert_eq!(
                 original.reason(),
                 ivm::error::ExecutionDeferral::ActiveMemoryCapacity
@@ -2447,6 +2552,15 @@ mod tests {
                 assessment: None,
             }
         };
+        let require_receipt_read = |stx: &StateTransaction<'_, '_>| {
+            let error =
+                norito::with_decode_limits_scope(limits(0), || pending_fee_evidence_fits(stx))
+                    .unwrap_err();
+            let ExecutionAttemptError::Deferred(refusal) = error else {
+                panic!("budgeting must retain the receipt reader's local refusal");
+            };
+            assert!(refusal.decode_refusal().is_some());
+        };
         {
             let mut applied = block.transaction();
             let r = receipt(0);
@@ -2513,9 +2627,11 @@ mod tests {
             assert!(matches!(&retry[0].payload,
                 iroha_data_model::fee_evidence::FeeEvidencePayloadV1::RetailReceipt(actual)
                 if actual == &r));
+            require_receipt_read(&applied);
             validate_pending_fee_evidence_budget(&applied).unwrap();
             applied.apply();
         }
+        require_receipt_read(&block.transaction());
         {
             let mut aborted = block.transaction();
             let r = receipt(1);

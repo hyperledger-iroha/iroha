@@ -2114,6 +2114,9 @@ impl Default for WorldData {
 // borrow their parent directly until first mutable use. Cells, trigger sets,
 // quantity wrappers and explicitly prepaid maps keep their original journals.
 impl<'world, K: MvKey, V: MvValue> StorageField<'world, K, V> {
+    // Keep the unchanged-pair probe in the aggregate. The first probe after
+    // an edit still goes through the out-of-line MV checkpoint checks.
+    #[inline(always)]
     fn world_transaction(&mut self) -> WorldMap<'_, 'world, K, V> {
         self.deferred_transaction()
     }
@@ -2212,6 +2215,7 @@ macro_rules! build_world_transaction_from_fields {
             ),
             quantity_mutation_observation: fastpq_quantity_capture::QuantityMutationObservation::default(),
             payment_keys: None,
+            transfer_digest_scratch: &mut scratch.transfer_digest,
             axt_last_authorization_identities: authorization_identities,
             axt_authorization_transitioned: BTreeSet::new(),
             $($prefix: world_field_transaction!(scratch, fields.$prefix, $prefix),)*
@@ -5643,12 +5647,13 @@ pub struct WorldData {
     /// Included for formal correctness, although used only below the block level.
     external_event_buf: Cell<Vec<EventBox>>,
 }
-/// Reuse storage for private row replacements only inside this executing block.
+/// Reuse storage for private row replacements and transfer packing inside this executing block.
 /// Neither the immutable World nor a captured or published block owns this workspace.
 #[derive(Default)]
 struct QuantityJournalScratch {
     balances: mv::storage::ValueScratch<AssetId, AssetValue>,
     definitions: mv::storage::ValueScratch<AssetDefinitionId, AssetDefinition>,
+    transfer_digest: crate::fastpq::PoseidonDigestScratch,
 }
 
 /// One World execution owner, including joint release of every field writer.
@@ -7638,6 +7643,8 @@ pub struct WorldTransaction<'block, 'world> {
     /// Immutable preimages shared by the original State child. Standalone World
     /// checkpoints keep the scalar derivation. No cached value comes from World.
     pub(crate) payment_keys: Option<&'block crate::fastpq::PreparedTransferDigests>,
+    /// Exclusive loan of empty packing storage. No digest or source fact passes between children.
+    transfer_digest_scratch: &'block mut crate::fastpq::PoseidonDigestScratch,
     /// Consensus block clock for lazy calendar accounting.
     pub(crate) retail_fee_now_ms: u64,
     /// Consensus block height retaining immutable collection receipts.
@@ -27114,6 +27121,7 @@ impl WorldTransaction<'_, '_> {
             dataspace_catalog: _,
             quantity_mutation_observation: _,
             payment_keys: _,
+            transfer_digest_scratch: _,
             retail_fee_now_ms: _,
             retail_fee_height: _,
             retail_fee_source_transaction_hash: _,

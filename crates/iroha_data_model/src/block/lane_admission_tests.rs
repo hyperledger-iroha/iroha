@@ -407,3 +407,26 @@ fn lane_admission_routing_digest_vectors_use_current_domains() {
         ])
     );
 }
+
+#[test]
+fn single_route_digest_keys_both_full_width_ids_across_replacements() {
+    for (lane, space) in [
+        (0_u32, 0_u64),
+        (1, 0),
+        (1, 1),
+        (1, 1 + (1_u64 << 32)),
+        (u32::MAX, u64::MAX),
+        (0, 0),
+    ] {
+        let plan = RoutingPlan::single(RoutingDecision::new(
+            LaneId::new(lane),
+            DataSpaceId::new(space),
+        ));
+        let mut preimage = b"iroha:routing-plan:v1".to_vec();
+        preimage.extend_from_slice(&lane.to_le_bytes());
+        preimage.extend_from_slice(&space.to_le_bytes());
+        let expected = Hash::new(preimage);
+        assert_eq!(plan.digest(), expected);
+        assert_eq!(plan.digest(), expected);
+    }
+}

@@ -2508,7 +2508,10 @@ transaction starts from; a queue-time quote is only a pre-filter.
   reserves only then. Execution reserves the same writes, so the charge equals
   the quote when every instruction succeeds, and a failure charges the work and
   the reservations made before it. `L` bounds the instruction gas only; record
-  gas is on top of it.
+  gas is on top of it. The quote uses the converter's concrete type check
+  before attempting multisig conversion. Both typed multisig instructions
+  and every `CustomInstruction` still pass through the selected grammar
+  at their original position, including inside approved proposals.
 - Contract code (`Ivm`, `IvmProved`, `ContractCall`, a `Batch` with a contract
   call, and a generic carrier, whose quote also prices `L`): the quote is
   `L + w`. `L` bounds the recorded work and the instruction-level record gas

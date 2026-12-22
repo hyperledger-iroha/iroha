@@ -800,31 +800,39 @@ impl StateBlock<'_> {
         ) -> Result<ExecutionOutputSealMetadata, E>,
         mut amx_legs: Option<&mut crate::sumeragi::amx::NativeAmxLegPreparations>,
     ) -> Result<Option<(u64, Hash)>, ExecutionOutputSealError<E>> {
+        // The worker borrows this exact backing alongside execution. The
+        // bank lends its current source again at the attachment boundary.
+        let wire = amx_legs
+            .as_ref()
+            .and_then(|bank| bank.proposal_wire_owner());
         let mut proposal = proposal;
         self.reserve_proposal_outputs(ProposalRef::Exclusive(&proposal))?;
         let pool = self.state_ref.pipeline_parallelism().pool();
         // The exact proposal owner retains the result. The worker can only
         // complete an immutable traversal. Join even on an early refusal and
         // keep error selection and all mutable work on the calling thread.
-        let execution = proposal.prepare_ordered_digest_during(|original, job| {
-            let mut execute = || {
-                self.execute_ordinary_output_plan_with_amx(
-                    ProposalRef::Exclusive(original),
-                    genesis,
-                    amx_legs.as_deref_mut(),
-                )
-            };
-            if let Some(job) = job
-                && let Some(pool) = pool.as_deref().filter(|p| p.current_num_threads() > 1)
-            {
-                pool.in_place_scope(|scope| {
-                    scope.spawn(move |_| job());
+        let execution = proposal.prepare_ordered_digest_during(
+            wire.as_ref().map(|pin| pin.as_slice()),
+            |original, job| {
+                let mut execute = || {
+                    self.execute_ordinary_output_plan_with_amx(
+                        ProposalRef::Exclusive(original),
+                        genesis,
+                        amx_legs.as_deref_mut(),
+                    )
+                };
+                if let Some(job) = job
+                    && let Some(pool) = pool.as_deref().filter(|p| p.current_num_threads() > 1)
+                {
+                    pool.in_place_scope(|scope| {
+                        scope.spawn(move |_| job());
+                        execute()
+                    })
+                } else {
                     execute()
-                })
-            } else {
-                execute()
-            }
-        });
+                }
+            },
+        );
         self.require_storage_admission()
             .map_err(ExecutionOutputSealError::Storage)?;
         execution?;

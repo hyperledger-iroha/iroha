@@ -757,7 +757,7 @@ pub mod isi {
             authority,
             EmbeddedNumericAssetMovementPurpose::SocialSend(binding),
         )
-        .resolve_transcript_identity(state_transaction, legs)
+        .resolve_transcript_identity(state_transaction, || legs.to_vec())
     }
     /// Validate the user transfer route without exposing the internal policy enum.
     #[cfg(test)]
@@ -3375,10 +3375,12 @@ pub mod isi {
                 apply,
             )
         }
+        // A signed call supplies the transcript identity directly. Only a
+        // typed movement outside that call needs owned canonical bindings.
         fn resolve_transcript_identity(
             &self,
             state_transaction: &StateTransaction<'_, '_>,
-            legs: &[(AssetId, AssetId, Quantity)],
+            legs: impl FnOnce() -> Vec<(AssetId, AssetId, Quantity)>,
         ) -> Result<iroha_crypto::Hash, Error> {
             if matches!(
                 &self.transcript,
@@ -3416,7 +3418,7 @@ pub mod isi {
                         format!("failed to encode numeric movement authority: {error}").into(),
                     )
                 })?;
-            let legs = norito::encode_canonical(&legs.to_vec()).map_err(|error| {
+            let legs = norito::encode_canonical(&legs()).map_err(|error| {
                 InstructionExecutionError::InvariantViolation(
                     format!("failed to encode numeric movement binding: {error}").into(),
                 )
@@ -3498,14 +3500,13 @@ pub mod isi {
             &self,
             state: &StateTransaction<'_, '_>,
         ) -> Result<iroha_crypto::Hash, Error> {
-            self.authorization.resolve_transcript_identity(
-                state,
-                &[(
+            self.authorization.resolve_transcript_identity(state, || {
+                vec![(
                     self.plan.source_id.clone(),
                     self.plan.destination_id.clone(),
                     self.plan.amount.clone(),
-                )],
-            )
+                )]
+            })
         }
         /// Apply the prepared movement, transcript and canonical events as one consumed action.
         fn apply(self, state_transaction: &mut StateTransaction<'_, '_>) -> Result<(), Error> {
@@ -7832,18 +7833,29 @@ pub mod isi {
             )?;
             let (control_before, control_update) = match control_policy {
                 NumericAssetTransferControlPolicy::Enforce
-                | NumericAssetTransferControlPolicy::RetainedPayerReturn => (
-                    PreparedTransferControl::Required(active_control_record(
+                | NumericAssetTransferControlPolicy::RetainedPayerReturn => {
+                    let store = load_asset_transfer_control_store(
                         state_transaction,
                         event_source_id.account(),
-                        event_source_id.definition(),
-                    )?),
-                    prepare_outbound_asset_transfer_control_update(
-                        state_transaction,
-                        &event_source_id,
-                        &amount,
-                    )?,
-                ),
+                    )?;
+                    // Only absent metadata can yield an empty store. No write
+                    // separates these two reads. Retain both metered decodes
+                    // for a persisted store, even for an unrelated asset.
+                    // Required(None) still checks for changes at apply time.
+                    let persisted = !store.controls.is_empty();
+                    let before = store.find(event_source_id.definition()).cloned();
+                    drop(store);
+                    let update = if persisted {
+                        prepare_outbound_asset_transfer_control_update(
+                            state_transaction,
+                            &event_source_id,
+                            &amount,
+                        )?
+                    } else {
+                        None
+                    };
+                    (PreparedTransferControl::Required(before), update)
+                }
                 NumericAssetTransferControlPolicy::OraclePenalty
                 | NumericAssetTransferControlPolicy::OracleDisputeResolution
                 | NumericAssetTransferControlPolicy::StakingUnbond
@@ -8053,13 +8065,13 @@ pub mod isi {
             &self,
             state_transaction: &StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
-            let source_balance = state_transaction
+            let source_balance: &Quantity = state_transaction
                 .world
                 .assets
                 .get(&self.source_id)
-                .map(|value| value.as_ref().clone())
+                .map(|value| value.as_ref())
                 .ok_or_else(|| FindError::Asset(self.source_id.clone().into()))?;
-            if source_balance != self.prechecked_delta.from_balance_before {
+            if source_balance != &self.prechecked_delta.from_balance_before {
                 return Err(InstructionExecutionError::InvariantViolation(
                     format!(
                         "prepared numeric movement source balance changed before apply: {}",
@@ -8069,12 +8081,16 @@ pub mod isi {
                 ));
             }
             if self.source_id != self.destination_id {
-                let destination_balance = state_transaction
+                let expected = &self.prechecked_delta.to_balance_before;
+                let destination_matches = state_transaction
                     .world
                     .assets
                     .get(&self.destination_id)
-                    .map_or_else(Quantity::zero, |value| value.as_ref().clone());
-                if destination_balance != self.prechecked_delta.to_balance_before {
+                    .map_or_else(
+                        || *expected == Quantity::zero(),
+                        |value| value.as_ref() == expected,
+                    );
+                if !destination_matches {
                     return Err(InstructionExecutionError::InvariantViolation(
                         format!(
                             "prepared numeric movement destination balance changed before apply: {}",
@@ -8486,20 +8502,20 @@ pub mod isi {
             mut self,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<Vec<AppliedNumericTransfer>, Error> {
-            let bindings = self
-                .plans
-                .iter()
-                .map(|plan| {
-                    (
-                        plan.source_id.clone(),
-                        plan.destination_id.clone(),
-                        plan.amount.clone(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let transcript_identity = self
-                .authorization
-                .resolve_transcript_identity(state_transaction, &bindings)?;
+            let transcript_identity =
+                self.authorization
+                    .resolve_transcript_identity(state_transaction, || {
+                        self.plans
+                            .iter()
+                            .map(|plan| {
+                                (
+                                    plan.source_id.clone(),
+                                    plan.destination_id.clone(),
+                                    plan.amount.clone(),
+                                )
+                            })
+                            .collect()
+                    })?;
             for (id, expected) in &self.initial_balances {
                 let actual = state_transaction
                     .world
@@ -10662,10 +10678,9 @@ pub mod isi {
             &owner,
             EmbeddedNumericAssetMovementPurpose::SnsAutoRenewal(binding),
         );
-        let identity = authorization.resolve_transcript_identity(
-            state_transaction,
-            &[(source_id.clone(), destination_id.clone(), amount.clone())],
-        )?;
+        let identity = authorization.resolve_transcript_identity(state_transaction, || {
+            vec![(source_id.clone(), destination_id.clone(), amount.clone())]
+        })?;
         state_transaction
             .authorize_sns_native_source(permit, identity)
             .map_err(|error| error.retain_in_instruction(state_transaction))?;
@@ -11411,6 +11426,27 @@ pub mod isi {
             assert_eq!(short, measured + 7);
         }
         #[test]
+        fn signed_transcript_skips_leg_materialization_after_purpose_validation() {
+            let (state, _, _) = build_asset_transfer_control_test_state(10);
+            let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+            let mut tx = block.transaction();
+            let call = Hash::new(b"signed movement");
+            let user =
+                NumericAssetMovementAuthorization::transaction_user(&ALICE_ID, "asset transfer");
+            let empty = NumericAssetMovementAuthorization::retained(
+                &ALICE_ID,
+                RetainedNumericAssetMovementPurpose::GovernanceSlash(Vec::new()),
+            );
+            let unused = || -> Vec<(AssetId, AssetId, Quantity)> {
+                panic!("call identity does not encode legs")
+            };
+            assert!(user.resolve_transcript_identity(&tx, unused).is_err());
+            tx.tx_call_hash = Some(call);
+            assert_eq!(user.resolve_transcript_identity(&tx, unused).unwrap(), call);
+            assert!(empty.resolve_transcript_identity(&tx, unused).is_err());
+        }
+
+        #[test]
         fn quantity_context_retains_protocol_purpose_inside_same_transaction() {
             let (state, definition, source) = build_asset_transfer_control_test_state(10);
             let destination = AssetId::new(definition, BOB_ID.clone());
@@ -11432,10 +11468,10 @@ pub mod isi {
             );
             assert_eq!(
                 first
-                    .resolve_transcript_identity(&transaction, &legs)
+                    .resolve_transcript_identity(&transaction, || legs.to_vec())
                     .unwrap(),
                 second
-                    .resolve_transcript_identity(&transaction, &legs)
+                    .resolve_transcript_identity(&transaction, || legs.to_vec())
                     .unwrap()
             );
             assert_ne!(
@@ -11580,7 +11616,7 @@ pub mod isi {
                     &ALICE_ID,
                     EmbeddedNumericAssetMovementPurpose::OracleDisputeBond(binding),
                 )
-                .resolve_transcript_identity(&stx, &legs)
+                .resolve_transcript_identity(&stx, || legs.clone())
                 .unwrap()
             };
             let identity = dispute_identity(dispute_binding.clone());
@@ -11617,7 +11653,7 @@ pub mod isi {
                     &ALICE_ID,
                     RetainedNumericAssetMovementPurpose::OracleReward(binding),
                 )
-                .resolve_transcript_identity(&stx, &legs)
+                .resolve_transcript_identity(&stx, || legs.clone())
                 .unwrap()
             };
             let reward_hash = reward_identity(reward_binding.clone());
@@ -11655,7 +11691,7 @@ pub mod isi {
                 &ALICE_ID,
                 RetainedNumericAssetMovementPurpose::OraclePenalty(reward_binding),
             )
-            .resolve_transcript_identity(&stx, &legs)
+            .resolve_transcript_identity(&stx, || legs.clone())
             .unwrap();
             assert_ne!(
                 reward_hash, penalty_hash,

@@ -1765,9 +1765,16 @@ class BasicReleaseQualificationTests(unittest.TestCase):
         ordinary = admission_source[:module_start] + admission_source[module_end:]
         checkpoint = names((root / "vendor/concread/src/internals/bptree/checkpoint_tests.rs").read_text())
         for leaf in (
+<<<<<<< ours
             "prepaid_reserved_apply_keeps_only_untouched_generation_advances",
             "prepaid_deferred_root_matches_eager_generations_and_nested_buffer_ownership",
             "prepaid_deferred_root_refuses_at_the_same_generation_before_and_after_a_nested_loan",
+||||||| base
+=======
+            "prepaid_deferred_root_matches_eager_generations_and_nested_buffer_ownership",
+            "prepaid_reserved_apply_keeps_only_untouched_generation_advances",
+            "prepaid_deferred_root_refuses_at_the_same_generation_before_and_after_a_nested_loan",
+>>>>>>> theirs
             "deferred_checkpoint_refuses_the_same_final_generation_and_opens_at_first_edit",
             "untouched_deferred_checkpoint_applies_and_aborts_without_changing_the_writer",
             "deferred_checkpoint_edits_nesting_apply_and_abort_match_an_eager_checkpoint",
@@ -2096,7 +2103,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
     def test_original_history_custody_is_required_and_focused_in_both_scopes(self):
         stages = gate.native_owner_stages("native original transaction history custody")
         self.assertEqual(len(stages), 1)
-        self.assertEqual(len(stages[0][1]), 22)
+        self.assertEqual(len(stages[0][1]), 23)
         for scope in gate.QUALIFICATION_SCOPES:
             selected = gate.qualification_stages(scope)["core"]
             names = [name for _, tests in selected for name in tests]

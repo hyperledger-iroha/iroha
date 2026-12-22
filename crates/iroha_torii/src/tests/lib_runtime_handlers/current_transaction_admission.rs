@@ -1023,7 +1023,7 @@ mod committed_crypto_policy_admission {
             .map(|candidate| decode(candidate))
             .collect();
         let verdicts =
-            precheck_transaction_batch_ed25519(&decoded, 8, Some(admission), Some(state));
+            precheck_transaction_batch_ed25519(&decoded, 8, Some(admission), Some(state), false);
         decoded.into_iter().zip(verdicts).collect()
     }
 
@@ -1076,7 +1076,7 @@ mod committed_crypto_policy_admission {
         );
         let mut decoded = vec![decode(transaction)];
         let verdict =
-            precheck_transaction_batch_ed25519(&decoded, 8, admission.as_ref(), Some(state))
+            precheck_transaction_batch_ed25519(&decoded, 8, admission.as_ref(), Some(state), false)
                 .remove(0);
         // Without a committed policy no batch forms, and under one that denies Ed25519 the
         // checks refuse the input before it joins a batch: its admission refuses it itself.
