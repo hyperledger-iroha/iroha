@@ -91,6 +91,9 @@ There is no compatibility execution of old bytecode and no alias of the old prof
 The cutover does not revive old artefacts. Stored code admitted under the retired profile carries
 its ABI hash `7531b45d…` in its header, for which this VM has no syscall policy, so after the cutover
 it still neither verifies, prepares nor executes; its owners redeploy it under the new profile.
+The owner of a bound contract does that in place with `ActivateContractInstance`: the replacement is
+verified in full under the new profile, while the old artefact is only identified, by the exact stamp
+in its 49-byte header (ABI version 1 at offset 16, ABI hash at 17..49), and never compared or run.
 Triggers that run such code fail as they fire.
 
 A node that replays a certified block in which an earlier release executed VM code under the

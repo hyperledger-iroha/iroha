@@ -566,6 +566,10 @@ fn stored_artifact_has_retired_abi(
     let Some(bytes) = world.contract_code().get(&artifact_id) else {
         return Ok(false);
     };
+    // Taira's original release wrote a longer header, with its ABI stamp at other offsets.
+    if crate::runtime::retired_host_profile::stamped_on(bytes) {
+        return Ok(true);
+    }
     let current = ivm_abi::syscalls::compute_abi_hash(super::ivm::artifact_policy(world, bytes));
     Ok(bytes.len() >= ivm_abi::metadata::HEADER_SIZE
         && bytes[0..4] == ivm_abi::metadata::MAGIC[..]
@@ -2123,6 +2127,344 @@ seiyaku LifecycleTwo { permission CanRunLifecycleTwo;
             EntryPointKind::Kotoage,
         )
         .expect("ordinary calls run on the replacement at once");
+    }
+    /// `program` under the 49-byte header of Taira's original release, as its World stores it.
+    fn with_taira_header(program: &[u8]) -> Vec<u8> {
+        let mut retired = program[..7].to_vec();
+        retired.push(0);
+        retired.extend_from_slice(&1_000_000_u64.to_le_bytes());
+        retired.push(1);
+        retired.extend_from_slice(&crate::runtime::retired_host_profile::ABI_HASH);
+        retired.extend_from_slice(&program[ivm::HEADER_SIZE..]);
+        retired
+    }
+    /// Bind `address` to `code` as Taira's original release left it: active, owned by `owner`,
+    /// with a manifest that names the retired ABI. Nothing here verifies `code`.
+    fn bind_retired_code(
+        transaction: &mut StateTransaction<'_, '_>,
+        address: &ContractAddress,
+        owner: &AccountId,
+        code: Vec<u8>,
+        mut manifest: ContractManifest,
+    ) -> Hash {
+        let code_hash = ivm::contract_code_hash(&code);
+        manifest.code_hash = Some(code_hash);
+        manifest.abi_hash = Some(Hash::prehashed(
+            crate::runtime::retired_host_profile::ABI_HASH,
+        ));
+        let id = ContractArtifactId::for_address(address, code_hash).unwrap();
+        let world = &mut transaction.world;
+        world.contract_code.insert(id, code);
+        world.contract_manifests.insert(id, manifest);
+        world.bind_active_contract_subject_for_testing(address.clone(), code_hash);
+        world
+            .contract_subject_bindings
+            .get_mut(address)
+            .unwrap()
+            .lifecycle
+            .owner = ContractLifecycleOwnerV1::Account(owner.clone());
+        code_hash
+    }
+    fn contract_state_path(address: &ContractAddress, name: &str) -> StatePath {
+        let digest = hex::encode(Hash::new(address.to_string().as_bytes()).as_ref());
+        format!("sc/{digest}/{name}").parse().unwrap()
+    }
+    #[test]
+    fn a_predecessor_with_tairas_original_header_is_replaced_in_place_and_keeps_its_state() {
+        use ivm_abi::state_value::{
+            StateValueAtomV1, StateValueRecordV1, state_value_schema_for_embedded_type_v1,
+            state_value_schema_hash_v1,
+        };
+        const UNVERIFIABLE: &str = "unsupported IVM program ABI version 0";
+
+        let (state, owner, _) = test_state();
+        let stranger = AccountId::of(checked_keypair().public_key().clone());
+        let address = ContractAddress::derive(
+            &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+                .parse()
+                .unwrap(),
+            &owner,
+            93,
+            DataSpaceId::UNIVERSAL,
+        )
+        .unwrap();
+        let (program, manifest) = lifecycle_contract(
+            "seiyaku Held { state bool enabled; hajimari() { enabled = false; } kotoage fn run() authorize(anyone) {} view fn read() authorize(anyone) -> bool { return enabled; } }",
+        );
+        let replacement = manifest.code_hash.unwrap();
+        let retired = with_taira_header(&program);
+        let schema =
+            state_value_schema_for_embedded_type_v1(&ivm_abi::metadata::EmbeddedStateType::Bool)
+                .unwrap();
+        let row = ivm_abi::codec::encode_canonical_norito(&StateValueRecordV1 {
+            schema_hash: state_value_schema_hash_v1(
+                &ivm_abi::codec::encode_canonical_norito(&schema).unwrap(),
+            ),
+            atoms: vec![StateValueAtomV1::Bool(true)],
+        })
+        .unwrap();
+        let path = contract_state_path(&address, "enabled");
+
+        let mut block = state.block(default_header(1));
+        let mut transaction = block.transaction();
+        let id = ContractArtifactId::for_address(&address, replacement).unwrap();
+        transaction.world.contract_code.insert(id, program.clone());
+        transaction
+            .world
+            .contract_manifests
+            .insert(id, manifest.clone());
+        transaction
+            .world
+            .smart_contract_state
+            .insert(path.clone(), row.clone());
+
+        // Anything but the exact retired stamp keeps today's refusal.
+        let unknown = |change: fn(&mut Vec<u8>)| {
+            let mut other = retired.clone();
+            change(&mut other);
+            other
+        };
+        for look_alike in [
+            unknown(|code| code[16] = 0),
+            unknown(|code| code[16] = 2),
+            unknown(|code| code[17] ^= 1),
+            unknown(|code| code[48] ^= 0x80),
+            unknown(|code| {
+                code[17..49]
+                    .copy_from_slice(&ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1))
+            }),
+        ] {
+            bind_retired_code(
+                &mut transaction,
+                &address,
+                &owner,
+                look_alike,
+                manifest.clone(),
+            );
+            let refused =
+                activate_instance(&owner, address.clone(), 1, replacement, &mut transaction)
+                    .unwrap_err();
+            assert!(refused.to_string().contains(UNVERIFIABLE), "{refused}");
+        }
+
+        let original = bind_retired_code(
+            &mut transaction,
+            &address,
+            &owner,
+            retired.clone(),
+            manifest.clone(),
+        );
+        let budget = transaction.execution_budget();
+        assert!(
+            crate::smartcontracts::ivm::verify_contract_in_world(
+                &transaction.world,
+                &retired,
+                &budget
+            )
+            .is_err(),
+            "the retired code never verifies"
+        );
+        for (authority, revision, code_hash, reason) in [
+            (&stranger, 1, replacement, "only the current account owner"),
+            (&owner, 0, replacement, "stale contract lifecycle revision"),
+            (&owner, 2, replacement, "stale contract lifecycle revision"),
+            (
+                &owner,
+                1,
+                Hash::new(b"absent"),
+                "manifest for code_hash not found",
+            ),
+        ] {
+            let refused = activate_instance(
+                authority,
+                address.clone(),
+                revision,
+                code_hash,
+                &mut transaction,
+            )
+            .unwrap_err();
+            assert!(refused.to_string().contains(reason), "{refused}");
+            assert_eq!(
+                transaction.world.contract_instances.get(&address),
+                Some(&original)
+            );
+        }
+
+        activate_instance(&owner, address.clone(), 1, replacement, &mut transaction)
+            .expect("the owner replaces the retired code in place");
+        let lifecycle = fetch_contract_lifecycle(&transaction.world, &address)
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(lifecycle.active_code_hash, Some(replacement));
+        assert_eq!(lifecycle.retained_code_hash, Some(replacement));
+        assert_eq!(lifecycle.revision, 2);
+        assert_eq!(
+            pending_contract_lifecycle(&transaction.world, &address).unwrap(),
+            None,
+            "the replacement is callable at once and does not initialize again"
+        );
+        let back =
+            activate_instance(&owner, address.clone(), 2, original, &mut transaction).unwrap_err();
+        assert!(back.to_string().contains(UNVERIFIABLE), "{back}");
+        transaction.apply();
+        block.commit().unwrap();
+
+        let view = state.view();
+        assert_eq!(view.world().smart_contract_state().get(&path), Some(&row));
+        let parsed = ivm::ProgramMetadata::parse(&program).unwrap();
+        let read = parsed
+            .contract_interface
+            .as_ref()
+            .unwrap()
+            .entrypoints
+            .iter()
+            .find(|entry| entry.name == "read")
+            .unwrap();
+        let mut host = crate::smartcontracts::ivm::host::CoreHostImpl::new(owner);
+        host.set_query_state(&view);
+        host.set_durable_state_snapshot_from_world(view.world());
+        host.set_contract_runtime_context(Some(crate::executor::ContractRuntimeExecutionContext {
+            contract_subject: address.subject_id(),
+            contract_address: address,
+            contract_alias: None,
+            entrypoint: "read".to_owned(),
+        }));
+        let mut vm = ivm::IVM::new(1_000_000);
+        vm.load_program(&program).unwrap();
+        vm.set_register(1, vm.memory.code_len());
+        vm.set_program_counter(parsed.prefix_len() as u64 + read.entry_pc)
+            .unwrap();
+        vm.run_with_host(&mut host).unwrap();
+        assert_eq!(
+            vm.public_call_result_word(0).unwrap(),
+            1,
+            "the replacement reads the value stored under the retired code"
+        );
+    }
+    /// The five Digital Shekel contracts, byte for byte as Taira stores them, replaced by their
+    /// builds for this release.
+    ///
+    /// They are not part of this repository. `TAIRA_BOI_RETIRED` and `TAIRA_BOI_CURRENT` name
+    /// directories holding the stored artifacts and the new builds under the same file names.
+    #[test]
+    #[ignore = "needs TAIRA_BOI_RETIRED and TAIRA_BOI_CURRENT, the stored and rebuilt artifacts"]
+    fn the_stored_boi_contracts_are_replaced_in_place_by_their_new_builds() {
+        let read = |variable: &str, name: &str| {
+            let directory = std::path::PathBuf::from(std::env::var_os(variable).expect(variable));
+            std::fs::read(directory.join(format!("{name}.to"))).expect(name)
+        };
+        // The artifacts embed account literals with Taira's address prefix.
+        let _discriminant = iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
+        for (nonce, name, stored_hash) in [
+            (0, "court-mandate", "FBD1833020F3EF4E"),
+            (1, "uid-policy", "99237632"),
+            (2, "fi-liquidity-hapoalim", "8AAE42E3"),
+            (3, "fi-liquidity-leumi", "6B7BCDB5"),
+            (4, "balance-reader", "C2F094B0"),
+        ] {
+            let (state, _, _) = test_state();
+            let mut block = state.block(default_header(1));
+            let mut transaction = block.transaction();
+            let budget = transaction.execution_budget();
+            let (retired, program) = (
+                read("TAIRA_BOI_RETIRED", name),
+                read("TAIRA_BOI_CURRENT", name),
+            );
+            assert!(
+                hex::encode_upper(ivm::contract_code_hash(&retired).as_ref())
+                    .starts_with(stored_hash),
+                "{name}: not the stored artifact"
+            );
+            let verify = |code: &[u8], world: &crate::state::WorldTransaction<'_, '_>| {
+                crate::smartcontracts::ivm::verify_contract_in_world(world, code, &budget)
+            };
+            assert!(verify(&retired, &transaction.world).is_err(), "{name}");
+            let verified = verify(&program, &transaction.world).expect(name);
+            let manifest = verified.manifest;
+            // Their triggers run under an explicit account; the owner here is that account.
+            let descriptors: Vec<_> = manifest
+                .entrypoints
+                .iter()
+                .flatten()
+                .flat_map(|entry| entry.triggers.clone())
+                .collect();
+            let owner = descriptors
+                .iter()
+                .find_map(|descriptor| descriptor.authority.clone())
+                .unwrap_or_else(|| AccountId::of(checked_keypair().public_key().clone()));
+            transaction.world.accounts.insert(
+                owner.clone(),
+                iroha_data_model::account::AccountValue::new(
+                    iroha_data_model::account::AccountDetails::default(),
+                ),
+            );
+            let address = ContractAddress::derive(
+                &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+                    .parse()
+                    .unwrap(),
+                &owner,
+                nonce,
+                DataSpaceId::UNIVERSAL,
+            )
+            .unwrap();
+            let original = bind_retired_code(
+                &mut transaction,
+                &address,
+                &owner,
+                retired,
+                manifest.clone(),
+            );
+            let id = ContractArtifactId::for_address(&address, verified.code_hash).unwrap();
+            transaction.world.contract_code.insert(id, program);
+            transaction.world.contract_manifests.insert(id, manifest);
+            let path = contract_state_path(&address, "row");
+            transaction
+                .world
+                .smart_contract_state
+                .insert(path.clone(), name.as_bytes().to_vec());
+            let rows = |world: &crate::state::WorldTransaction<'_, '_>| -> Vec<_> {
+                world
+                    .smart_contract_state
+                    .iter()
+                    .map(|(path, value)| (path.clone(), value.clone()))
+                    .collect()
+            };
+            let before = rows(&transaction.world);
+
+            activate_instance(
+                &owner,
+                address.clone(),
+                1,
+                verified.code_hash,
+                &mut transaction,
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(
+                rows(&transaction.world),
+                before,
+                "{name}: state is untouched"
+            );
+            let lifecycle = fetch_contract_lifecycle(&transaction.world, &address)
+                .unwrap()
+                .unwrap()
+                .1;
+            assert_eq!(lifecycle.active_code_hash, Some(verified.code_hash));
+            assert_eq!(lifecycle.revision, 2, "{name}");
+            assert_ne!(original, verified.code_hash);
+            for descriptor in descriptors {
+                let bound = transaction
+                    .world
+                    .triggers
+                    .inspect_by_id(&descriptor.id, |action| action.executable().clone())
+                    .unwrap_or_else(|| panic!("{name}: trigger {} is absent", descriptor.id));
+                assert!(
+                    format!("{bound:?}").contains(&verified.code_hash.to_string()),
+                    "{name}: trigger {} runs the new code",
+                    descriptor.id
+                );
+            }
+        }
     }
     #[test]
     fn upgrades_require_exact_storage_and_actual_new_scalar_initialization() {

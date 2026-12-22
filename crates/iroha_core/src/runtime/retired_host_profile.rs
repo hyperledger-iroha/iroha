@@ -38,6 +38,12 @@ pub const ID: DefinitionId = DefinitionId([
     0x55, 0x61, 0x77, 0x4c, 0xb5, 0x8f, 0x40, 0x66, 0x8e, 0xb7, 0x03, 0xae, 0x79, 0x61, 0x1b, 0x99,
 ]);
 
+/// Offset of the ABI version in the fixed 49-byte program header the retired profile's VM wrote;
+/// [`ABI_HASH`] follows it and ends the header. This release's header is one byte shorter.
+const HEADER_ABI_VERSION_OFFSET: usize = 16;
+const HEADER_ABI_HASH_OFFSET: usize = HEADER_ABI_VERSION_OFFSET + 1;
+const HEADER_SIZE: usize = HEADER_ABI_HASH_OFFSET + ABI_HASH.len();
+
 /// Why VM code is refused while a selection activates the retired profile. Every admission and
 /// execution path returns this same text, so every validator refuses identically.
 pub const REFUSAL: &str = "the root selects the retired Taira host profile abi.v1 \
@@ -67,6 +73,18 @@ pub fn descriptor() -> DefinitionDescriptorV1 {
         abi_hash: ABI_HASH,
         metering: METERING,
     })
+}
+
+/// Whether `program` carries the fixed header of code admitted under the retired profile: the
+/// program magic, ABI version 1 and exactly [`ABI_HASH`], at that header's own offsets.
+///
+/// It only identifies such code so that its owner can replace it; it admits nothing. A program of
+/// this release is never identified: its ABI hash starts where this header has the version byte.
+pub(crate) fn stamped_on(program: &[u8]) -> bool {
+    program.len() >= HEADER_SIZE
+        && program[..4] == ivm_abi::metadata::MAGIC[..]
+        && program[HEADER_ABI_VERSION_OFFSET] == 1
+        && program[HEADER_ABI_HASH_OFFSET..HEADER_SIZE] == ABI_HASH
 }
 
 /// Whether `selection` activates the retired profile.
@@ -314,6 +332,41 @@ mod tests {
         let taira = founded(catalog).unwrap();
         assert!(selected(&taira));
         assert_ne!(taira.id().unwrap(), catalog.baseline_id);
+    }
+
+    #[test]
+    fn the_retired_header_is_identified_exactly_and_never_in_a_program_of_this_release() {
+        // The first 49 bytes of a contract Taira's original release stored.
+        let mut retired = b"IVM\0\x01\x01\0\0".to_vec();
+        retired.extend_from_slice(&1_000_000_u64.to_le_bytes());
+        retired.push(1);
+        retired.extend_from_slice(&ABI_HASH);
+        assert_eq!(retired.len(), HEADER_SIZE);
+        assert!(stamped_on(&retired));
+        for len in 0..HEADER_SIZE {
+            assert!(!stamped_on(&retired[..len]), "{len} bytes are no header");
+        }
+        // Every bit of the magic, the version and the hash is significant.
+        for index in (0..4).chain(HEADER_ABI_VERSION_OFFSET..HEADER_SIZE) {
+            for bit in 0..8 {
+                let mut other = retired.clone();
+                other[index] ^= 1 << bit;
+                assert!(!stamped_on(&other), "byte {index} bit {bit}");
+            }
+        }
+        // Both headers share the magic and the program version, so the ABI hash of this release's
+        // programs decides: its first byte lies where the retired header has the version byte 1.
+        for policy in [
+            ivm::SyscallPolicy::AbiV1,
+            ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
+        ] {
+            let hash = ivm::syscalls::compute_abi_hash(policy);
+            assert_ne!((hash[0], &hash[1..]), (1, &ABI_HASH[..31]));
+            let mut own = ivm::ProgramMetadata::default().encode_for_policy(policy);
+            assert_eq!(own[HEADER_ABI_VERSION_OFFSET..ivm::HEADER_SIZE], hash);
+            own.extend_from_slice(&[0x61, 0xa7]);
+            assert!(!stamped_on(&own));
+        }
     }
 
     #[test]
