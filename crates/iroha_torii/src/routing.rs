@@ -11072,7 +11072,8 @@ fn collect_contract_state_schemas(
         let Some(code_bytes) = world.contract_code().get(&artifact_id) else {
             return Ok(());
         };
-        let Ok(parsed) = ivm::ProgramMetadata::parse(code_bytes.as_slice()) else {
+        let profile = iroha_core::smartcontracts::ivm::artifact_profile(world, code_bytes.as_slice());
+        let Ok(parsed) = ivm::ProgramMetadata::parse_for_profile(code_bytes.as_slice(), profile) else {
             return Ok(());
         };
         let Some(contract_interface) = parsed.contract_interface else {
@@ -18651,7 +18652,8 @@ fn exact_multisig_contract_call_target_with_world<W: iroha_core::state::WorldRea
     }
     let artifact_id = iroha_data_model::smart_contract::ContractArtifactId::for_address(&invocation.contract_address, *binding).ok()?;
     let code = world.contract_code().get(&artifact_id)?;
-    let prepared = ivm::prepare_contract(Arc::<[u8]>::from(code.as_ref())).ok()?;
+    let profile = iroha_core::smartcontracts::ivm::artifact_profile(world, code.as_ref());
+    let prepared = ivm::prepare_contract_for_profile(Arc::<[u8]>::from(code.as_ref()), profile).ok()?;
     let stored_manifest = world.contract_manifests().get(&artifact_id)?;
     if !stored_manifest.same_signed_content(prepared.manifest()) {
         return None;
@@ -18942,7 +18944,8 @@ fn strict_multisig_contract_call_intent_with_world<W: iroha_core::state::WorldRe
     let binding = world.contract_instances().get(&parsed.contract_address)?;
     let artifact_id = iroha_data_model::smart_contract::ContractArtifactId::for_address(&parsed.contract_address, *binding).ok()?;
     let code = world.contract_code().get(&artifact_id)?;
-    let prepared = ivm::prepare_contract(Arc::<[u8]>::from(code.as_ref())).ok()?;
+    let profile = iroha_core::smartcontracts::ivm::artifact_profile(world, code.as_ref());
+    let prepared = ivm::prepare_contract_for_profile(Arc::<[u8]>::from(code.as_ref()), profile).ok()?;
     let stored_manifest = world.contract_manifests().get(&artifact_id)?;
     if !stored_manifest.same_signed_content(prepared.manifest()) {
         return None;

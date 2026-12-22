@@ -1,5 +1,5 @@
-//! Taira's original ABI V1 host profile: implemented for selection, never executed
-//! (`specs/runtime/taira_keyed_state_v1.md`, "Host profile cutover").
+//! Taira's original ABI V1 host profile: implemented for selection, never executed while it is a
+//! root's only host profile (`specs/runtime/taira_keyed_state_v1.md`, "Host profile cutover").
 //!
 //! Taira's genesis founded its root on the ABI V1 host profile of the release it started on:
 //! ABI hash `7531b45d…` and that VM's metering schedule, identity `d50c38a8…`. This release's VM
@@ -11,6 +11,13 @@
 //! [`super::keyed_state::KeyedStateStep::HostProfileCutover`]. Stored code admitted under it
 //! carries the old ABI hash in its header, which this VM knows no policy for, so it stays
 //! refused after the cutover too; its owners redeploy.
+//!
+//! One further state is defined, and no root is in it unless its governance puts it there: a
+//! selection that activates this profile *beside* this release's own ([`restored`]). Only then
+//! does the frozen baseline engine (`ivm::IvmEngine::Baseline`), a separate implementation of
+//! exactly this ABI and schedule, execute the code admitted under it
+//! (`specs/runtime/taira_dual_host_profile.md`). Before the cutover the profile is selected
+//! alone and after it not at all, so no block certified under either state changes its result.
 
 use std::collections::BTreeMap;
 
@@ -73,6 +80,25 @@ pub fn descriptor() -> DefinitionDescriptorV1 {
 #[must_use]
 pub fn selected(selection: &RootSelectionV1) -> bool {
     selection.active.contains(&ID)
+}
+
+/// Whether `selection` activates the original profile beside this release's own: the governed
+/// restoration, the only state in which the frozen baseline engine runs.
+///
+/// Both identities are exact definitions, so the restored engine is bound to the ABI *and* the
+/// metering schedule Taira was founded with. A release whose own profile cannot be determined (a
+/// build defect) restores nothing.
+#[must_use]
+pub fn restored(selection: &RootSelectionV1) -> bool {
+    static OWN: std::sync::OnceLock<Option<DefinitionId>> = std::sync::OnceLock::new();
+    selected(selection)
+        && OWN
+            .get_or_init(|| {
+                super::release_catalog()
+                    .ok()
+                    .and_then(|catalog| executable(catalog).ok())
+            })
+            .is_some_and(|own| selection.active.contains(&own))
 }
 
 /// The host profile this release founds roots with and executes: its baseline's only one.
@@ -157,6 +183,19 @@ pub fn found_as_on_taira_for_test(world: &mut crate::state::World) {
     publish_as_on_taira(catalog, &mut published).expect("compiled baseline host profile");
     world.runtime_definitions = published.into_iter().collect();
     world.runtime_selection = Cell::new(selection);
+}
+
+/// Select the original profile beside this release's own in a test World: the governed restoration.
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub fn restore_for_test(world: &crate::state::World) {
+    let mut block = world.block();
+    block.runtime_definitions.insert(ID, descriptor());
+    let selection = block.runtime_selection.get_mut();
+    if !selection.active.contains(&ID) {
+        selection.active.push(ID);
+        selection.active.sort_unstable();
+    }
+    block.commit();
 }
 
 /// Select the retired profile in place of this release's own inside a test transaction, as on

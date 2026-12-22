@@ -3243,14 +3243,21 @@ enum PreparedIvmZkAvailability {
 }
 fn validate_prepared_ivm_execution_policy_with_availability<R: StateReadOnly>(
     state: &R,
+    profile: crate::smartcontracts::ivm::profile::ResolvedIvmProfile,
     metadata: &ivm::ProgramMetadata,
     zk_availability: PreparedIvmZkAvailability,
-) -> Result<(), ValidationFail> {
+) -> Result<Option<std::num::NonZeroU64>, ValidationFail> {
     // Every prepared program, proved or not, from a transaction or a trigger, passes here before
-    // it runs: under Taira's retired host profile none does.
+    // it runs: under Taira's original host profile alone none does.
     crate::smartcontracts::ivm::ensure_executable_host_profile(state.world())?;
-    crate::pipeline::overlay::validate_header_policy(metadata)
-        .map_err(ValidationFail::IvmAdmission)?;
+    // Each engine owns its header rules and their rejection order. The baseline parser already
+    // refused a vector length above the ABI maximum, so that rule cannot fire here.
+    match profile.engine() {
+        ivm::IvmEngine::C10 => crate::pipeline::overlay::validate_header_policy(metadata),
+        ivm::IvmEngine::Baseline => ivm_abi::baseline::validate_header_policy(metadata, 0)
+            .map_err(ivm_abi::baseline::wire::AdmissionErrorV1::into_deployed),
+    }
+    .map_err(ValidationFail::IvmAdmission)?;
     if zk_availability == PreparedIvmZkAvailability::RequireLocalBackend
         && metadata.mode & ivm::ivm_mode::ZK != 0
         && !(state.zk().pipa_r.enabled || state.zk().stark.enabled)
@@ -3261,38 +3268,71 @@ fn validate_prepared_ivm_execution_policy_with_availability<R: StateReadOnly>(
             ),
         ));
     }
-    crate::pipeline::overlay::enforce_pre_execution_policy(
-        state.pipeline().ivm_max_cycles_upper_bound,
-        metadata,
-    )
-    .map_err(overlay_build_error_to_validation_fail)
+    match profile.engine() {
+        ivm::IvmEngine::C10 => crate::pipeline::overlay::enforce_pre_execution_policy(
+            state.pipeline().ivm_max_cycles_upper_bound,
+            metadata,
+        )
+        .map_err(overlay_build_error_to_validation_fail)
+        .map(|()| None),
+        // Governance fuel and the committed ceiling both bound the declared cycles, which are
+        // then the run's budget.
+        ivm::IvmEngine::Baseline => crate::smartcontracts::ivm::baseline_cycle_budget(
+            metadata,
+            state.pipeline().ivm_max_cycles_upper_bound,
+            state.world().parameters().smart_contract().fuel(),
+        )
+        .map(Some)
+        .map_err(ValidationFail::IvmAdmission),
+    }
 }
-/// Apply the canonical first-release IVM admission policy to an already prepared program.
+/// Apply the admission policy of `profile` to a program already prepared under it.
 ///
-/// Preparation authenticates and predecodes the image, while this check binds a ZK artifact's
-/// trace bound to the committed ceiling and requires a locally enabled backend for ZK-mode
-/// execution. Gas, owned by the caller, is the only execution budget, so nothing here derives a
-/// limit from the artifact. The metadata-only interface prevents warm dispatch from rewalking
-/// authenticated opcode bytes.
+/// Preparation authenticates and predecodes the image, while this check applies the header and
+/// cycle rules of the profile's engine and requires a locally enabled backend for ZK-mode
+/// execution. The metadata-only interface prevents warm dispatch from rewalking authenticated
+/// opcode bytes.
+///
+/// Returns the header-derived cycle budget of a baseline program (the anchor's
+/// `validate_cycle_limits`): the caller sets it as the run's cycle limit and, where the anchor did,
+/// bounds the gas limit by [`crate::smartcontracts::ivm::gas_limit_for_cycles`]. A C10 program has
+/// no cycle budget; gas, owned by the caller, is its only budget.
+pub(crate) fn validate_prepared_ivm_execution_policy_for_profile<R: StateReadOnly>(
+    state: &R,
+    profile: crate::smartcontracts::ivm::profile::ResolvedIvmProfile,
+    metadata: &ivm::ProgramMetadata,
+) -> Result<Option<std::num::NonZeroU64>, ValidationFail> {
+    validate_prepared_ivm_execution_policy_with_availability(
+        state,
+        profile,
+        metadata,
+        PreparedIvmZkAvailability::RequireLocalBackend,
+    )
+}
+/// [`validate_prepared_ivm_execution_policy_for_profile`] under the interface profile.
+#[cfg(test)]
 pub(crate) fn validate_prepared_ivm_execution_policy<R: StateReadOnly>(
     state: &R,
     metadata: &ivm::ProgramMetadata,
 ) -> Result<(), ValidationFail> {
-    validate_prepared_ivm_execution_policy_with_availability(
+    validate_prepared_ivm_execution_policy_for_profile(
         state,
+        crate::smartcontracts::ivm::profile::ResolvedIvmProfile::interface_default(),
         metadata,
-        PreparedIvmZkAvailability::RequireLocalBackend,
     )
+    .map(drop)
 }
 // Proof-carrying execution uses the same deterministic header/resource limits, while native
 // verification is selected by the governed on-chain verifier record rather than local proving
 // availability toggles. `verify_ivm_proved_execution` performs that governed verification.
 fn validate_governed_ivm_proved_execution_policy<R: StateReadOnly>(
     state: &R,
+    profile: crate::smartcontracts::ivm::profile::ResolvedIvmProfile,
     metadata: &ivm::ProgramMetadata,
-) -> Result<(), ValidationFail> {
+) -> Result<Option<std::num::NonZeroU64>, ValidationFail> {
     validate_prepared_ivm_execution_policy_with_availability(
         state,
+        profile,
         metadata,
         PreparedIvmZkAvailability::GovernedProof,
     )
@@ -3862,13 +3902,13 @@ fn resolve_callable_contract_entrypoint(
         descriptor.argument_schema.clone(),
     ))
 }
-fn resolve_raw_contract_entrypoint_for_policy(
+fn resolve_raw_contract_entrypoint_for_profile(
     bytecode: &[u8],
     selector: &str,
     interface_required_message: &'static str,
-    policy: ivm::SyscallPolicy,
+    profile: ivm::IvmProfileId,
 ) -> Result<ResolvedContractEntrypoint, ValidationFail> {
-    let parsed = ivm::ProgramMetadata::parse_for_policy(bytecode, policy).map_err(|err| {
+    let parsed = ivm::ProgramMetadata::parse_for_profile(bytecode, profile).map_err(|err| {
         ValidationFail::NotPermitted(format!(
             "invalid contract artifact for contract call dispatch: {err}"
         ))
@@ -4034,7 +4074,7 @@ pub(crate) fn nested_contract_entrypoint_authorization(
 }
 #[derive(Clone, Copy)]
 enum ContractDispatchSource<'a> {
-    Bytecode(&'a [u8], ivm::SyscallPolicy),
+    Bytecode(&'a [u8], ivm::IvmProfileId),
     Prepared(&'a ivm::PreparedContract),
 }
 impl ContractDispatchSource<'_> {
@@ -4044,11 +4084,11 @@ impl ContractDispatchSource<'_> {
         interface_required_message: &'static str,
     ) -> Result<ResolvedContractEntrypoint, ValidationFail> {
         match self {
-            Self::Bytecode(bytecode, policy) => resolve_raw_contract_entrypoint_for_policy(
+            Self::Bytecode(bytecode, profile) => resolve_raw_contract_entrypoint_for_profile(
                 bytecode,
                 selector,
                 interface_required_message,
-                *policy,
+                *profile,
             ),
             Self::Prepared(contract) => {
                 resolve_prepared_raw_contract_entrypoint(contract, selector)
@@ -4057,8 +4097,8 @@ impl ContractDispatchSource<'_> {
     }
     fn is_self_describing(&self) -> bool {
         match self {
-            Self::Bytecode(bytecode, policy) => {
-                ivm::ProgramMetadata::parse_for_policy(bytecode, *policy)
+            Self::Bytecode(bytecode, profile) => {
+                ivm::ProgramMetadata::parse_for_profile(bytecode, *profile)
                     .ok()
                     .and_then(|parsed| parsed.contract_interface)
                     .is_some()
@@ -4077,7 +4117,7 @@ pub(crate) fn parse_contract_call_execution_context(
 > {
     parse_contract_call_execution_context_from_source(
         metadata,
-        ContractDispatchSource::Bytecode(bytecode, ivm::SyscallPolicy::AbiV1),
+        ContractDispatchSource::Bytecode(bytecode, ivm::SyscallPolicy::AbiV1.into()),
         ContractArgumentSource::Metadata,
         u64::MAX,
     )
@@ -4472,21 +4512,21 @@ pub(crate) fn validate_trigger_call_execution_context(
     metadata: &Metadata,
     bytecode: &[u8],
 ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
-    validate_trigger_call_execution_context_for_policy(
+    validate_trigger_call_execution_context_for_profile(
         metadata,
         bytecode,
-        ivm::SyscallPolicy::AbiV1,
+        crate::smartcontracts::ivm::profile::interface_profile_id(),
     )
 }
-/// Validate a callback under the exact named profile selected by the registration root.
-pub(crate) fn validate_trigger_call_execution_context_for_policy(
+/// Validate a callback under the exact profile resolved by the registration root.
+pub(crate) fn validate_trigger_call_execution_context_for_profile(
     metadata: &Metadata,
     bytecode: &[u8],
-    policy: ivm::SyscallPolicy,
+    profile: ivm::IvmProfileId,
 ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     parse_contract_call_execution_context_from_source(
         metadata,
-        ContractDispatchSource::Bytecode(bytecode, policy),
+        ContractDispatchSource::Bytecode(bytecode, profile),
         ContractArgumentSource::SchemaOnly,
         u64::MAX,
     )?
@@ -7224,9 +7264,18 @@ impl Executor {
         } = resolved;
         crate::smartcontracts::ivm::host_profile::ensure_in_transaction(
             state_transaction,
-            summary.prepared_contract().syscall_policy(),
+            summary.prepared_contract().profile_id(),
         )?;
-        validate_prepared_ivm_execution_policy(state_transaction, &summary.metadata)?;
+        let effective_cycles = validate_prepared_ivm_execution_policy_for_profile(
+            state_transaction,
+            summary.profile(),
+            &summary.metadata,
+        )?;
+        // A baseline contract's gas is bounded by its header cycle budget, as the anchor
+        // bounded it; a C10 contract has no cycle budget.
+        let effective_limit = effective_cycles.map_or(effective_limit, |cycles| {
+            effective_limit.min(crate::smartcontracts::ivm::gas_limit_for_cycles(cycles))
+        });
         let manifest = state_transaction
             .world
             .contract_manifests()
@@ -7285,6 +7334,9 @@ impl Executor {
                     ValidationFail::InternalError(error.to_string())
                 })
             })?;
+        if let Some(cycles) = effective_cycles {
+            runtime.set_max_cycles(cycles.get());
+        }
         runtime.set_gas_limit(effective_limit);
         if let Some(entrypoint_pc) = contract_call_context.entrypoint_pc {
             let code_len = runtime.memory.code_len();
@@ -7941,7 +7993,11 @@ impl Executor {
                 .summarize_program(proved.bytecode.as_ref())
                 .map_err(|e| ValidationFail::InternalError(e.to_string()))?;
             let meta = summary.metadata.clone();
-            validate_governed_ivm_proved_execution_policy(state_transaction, &meta)?;
+            validate_governed_ivm_proved_execution_policy(
+                state_transaction,
+                summary.profile(),
+                &meta,
+            )?;
             crate::pipeline::overlay::validate_contract_binding(
                 state_transaction,
                 transaction.payload(),
@@ -8442,7 +8498,11 @@ impl Executor {
                     md,
                     artifact,
                 )?;
-                validate_prepared_ivm_execution_policy(state_transaction, &summary.metadata)?;
+                let effective_cycles = validate_prepared_ivm_execution_policy_for_profile(
+                    state_transaction,
+                    summary.profile(),
+                    &summary.metadata,
+                )?;
                 let prepared_contract_cache = ivm_cache.prepared_contract_cache();
                 let amx_analysis =
                     ivm_cache
@@ -8471,6 +8531,9 @@ impl Executor {
                             ValidationFail::InternalError(error.to_string())
                         })
                     })?;
+                if let Some(cycles) = effective_cycles {
+                    runtime.set_max_cycles(cycles.get());
+                }
                 runtime.set_gas_limit(effective_limit);
                 let accounts = state_transaction.accounts_snapshot();
                 let mut host =
@@ -8581,9 +8644,13 @@ impl Executor {
         };
         crate::smartcontracts::ivm::host_profile::ensure_in_transaction(
             state_transaction,
-            summary.prepared_contract().syscall_policy(),
+            summary.prepared_contract().profile_id(),
         )?;
-        validate_prepared_ivm_execution_policy(state_transaction, &summary.metadata)?;
+        let effective_cycles = validate_prepared_ivm_execution_policy_for_profile(
+            state_transaction,
+            summary.profile(),
+            &summary.metadata,
+        )?;
         crate::pipeline::overlay::validate_contract_binding(
             state_transaction,
             transaction_for_fee.payload(),
@@ -8662,6 +8729,9 @@ impl Executor {
                     ValidationFail::InternalError(error.to_string())
                 })
             })?;
+        if let Some(cycles) = effective_cycles {
+            runtime.set_max_cycles(cycles.get());
+        }
         runtime.set_gas_limit(effective_limit);
         if let Some(context) = contract_call_context.as_ref()
             && let Some(entrypoint_pc) = context.entrypoint_pc

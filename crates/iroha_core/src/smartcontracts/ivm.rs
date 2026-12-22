@@ -7,6 +7,10 @@ pub mod cache;
 pub mod host;
 /// Effective restrictions for separately selected named contract host profiles.
 pub(crate) mod host_profile;
+/// Resolution of the execution profile of an artifact, contract or invocation.
+pub(crate) mod profile;
+/// Projection of internal VM failures onto the wire error types, keyed by engine.
+pub(crate) mod projection;
 /// Exact, privacy-safe public return decoding.
 pub mod return_value;
 use crate::state::WorldReadOnly;
@@ -22,7 +26,10 @@ use iroha_data_model::{
 use iroha_model_base::metadata::Metadata;
 use mv::storage::StorageReadOnly;
 use std::{collections::BTreeSet, num::NonZeroU64};
-/// Convert deterministic program preparation failures into public admission errors.
+/// Convert deterministic C10 program preparation failures into public admission errors.
+///
+/// The C10 engine is the one every interface without a resolved profile names.
+/// [`projection::admission_error`] is the engine-keyed entry point.
 #[must_use]
 pub(crate) fn admission_reason_from_vm_error(error: ivm::VMError) -> IvmAdmissionError {
     match error {
@@ -201,6 +208,57 @@ pub(crate) fn validate_zk_trace_bound(
     }
     Ok(())
 }
+/// Validate the cycle limit a header declares against the committed ceiling, under the rules of
+/// the engine that admitted it.
+///
+/// - C10: only a ZK artifact's trace bound is checked ([`validate_zk_trace_bound`]).
+/// - Baseline: every artifact declares a positive `max_cycles` within the ceiling (the original
+///   Core's `validate_cycle_ceiling`).
+///
+/// # Errors
+/// The first violated rule of that engine.
+pub(crate) fn validate_cycle_ceiling_for(
+    engine: ivm::IvmEngine,
+    meta: &ivm::ProgramMetadata,
+    upper_bound: NonZeroU64,
+) -> Result<(), IvmAdmissionError> {
+    match engine {
+        ivm::IvmEngine::C10 => validate_zk_trace_bound(meta, upper_bound),
+        ivm::IvmEngine::Baseline => ivm_abi::baseline::validate_cycle_ceiling(meta, upper_bound)
+            .map(drop)
+            .map_err(ivm_abi::baseline::wire::AdmissionErrorV1::into_deployed),
+    }
+}
+/// The cycle budget a baseline header declares: the original Core's `validate_cycle_limits`,
+/// governance `fuel` before the committed ceiling.
+///
+/// It bounds the run's cycles and, through [`gas_limit_for_cycles`], its gas where the original
+/// Core applied that bound. A C10 program has no cycle budget; gas, supplied by the caller, is its
+/// only one.
+///
+/// # Errors
+/// The first violated rule.
+pub(crate) fn baseline_cycle_budget(
+    meta: &ivm::ProgramMetadata,
+    upper_bound: NonZeroU64,
+    fuel: NonZeroU64,
+) -> Result<NonZeroU64, IvmAdmissionError> {
+    ivm_abi::baseline::validate_cycle_limits(meta, upper_bound, fuel)
+        .map_err(ivm_abi::baseline::wire::AdmissionErrorV1::into_deployed)
+}
+/// Gas limit a baseline cycle budget grants: the cycles times the baseline's worst-case
+/// instruction cost (the original Core's conversion).
+///
+/// The baseline interpreter pads traces to exactly `max_cycles` when cycle limits apply, charging
+/// one unit of gas per padded cycle beside the per-instruction schedule, so the worst-case
+/// instruction cost is the multiplier. A budget is a [`NonZeroU64`], so this never manufactures an
+/// unbounded limit.
+#[must_use]
+pub fn gas_limit_for_cycles(cycles: NonZeroU64) -> u64 {
+    cycles
+        .get()
+        .saturating_mul(ivm::gas::baseline::max_instruction_cost())
+}
 /// Classify an original VM failure before rendering completed semantic rejection context.
 ///
 /// Local refusals retain their original release owner and never enter diagnostic
@@ -210,11 +268,13 @@ pub fn map_vm_error_with_context_to_validation(
     vm: &ivm::IVM,
     error: ivm::VMError,
 ) -> crate::execution_attempt::ExecutionAttemptError<ValidationFail> {
+    // The engine of the VM that ran owns both projections of its failure.
+    let engine = vm.engine();
     let fault = vm.execution_fault(
         &error,
         iroha_data_model::executor::fault::IvmFaultPositionV1::ReturnValidation,
     );
-    if error.fault_kind().is_some() && fault.is_none() {
+    if engine.fault_kind(&error).is_some() && fault.is_none() {
         return crate::execution_attempt::ExecutionAttemptError::Deferred(
             ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
         );
@@ -248,7 +308,12 @@ pub fn map_vm_error_with_context_to_validation(
             });
         }
         fault.map_or_else(
-            || program_admission_error(error.into_unmetered()),
+            || {
+                ValidationFail::IvmAdmission(projection::admission_error(
+                    engine,
+                    error.into_unmetered(),
+                ))
+            },
             ValidationFail::IvmFault,
         )
     })
@@ -561,13 +626,24 @@ mod tests {
     }
 }
 
-/// Whether the root's selection activates Taira's retired host profile, under which this release
-/// admits and executes no VM code ([`crate::runtime::retired_host_profile`]). It is the one
+/// Whether the root's selection activates Taira's original host profile *alone*, under which this
+/// release admits and executes no VM code ([`crate::runtime::retired_host_profile`]). It is the one
 /// predicate every VM admission and execution path consults; a selection without that profile
 /// is unaffected.
+///
+/// A selection that activates it beside the profile this release executes is the governed
+/// restoration ([`baseline_host_profile_restored`]) and is not refused.
 #[must_use]
 pub fn retired_host_profile_selected(world: &impl WorldReadOnly) -> bool {
-    crate::runtime::retired_host_profile::selected(world.runtime_selection())
+    let selection = world.runtime_selection();
+    crate::runtime::retired_host_profile::selected(selection)
+        && !crate::runtime::retired_host_profile::restored(selection)
+}
+/// Whether the root's selection activates both this release's own host profile and Taira's
+/// original one: the only state in which the frozen baseline engine admits or executes anything.
+#[must_use]
+pub fn baseline_host_profile_restored(world: &impl WorldReadOnly) -> bool {
+    crate::runtime::retired_host_profile::restored(world.runtime_selection())
 }
 /// Whether `executable` runs VM code: a program, a proved program, a contract call, or a batch
 /// with a contract call.
@@ -597,50 +673,41 @@ pub(crate) fn ensure_executable_host_profile(
     }
     Ok(())
 }
-/// Select only the exact named profile advertised by the artifact and active in this root.
-/// This is a policy choice, not header admission: the explicit parser still authenticates every
-/// header field in its original order. Unselected/unknown hashes retain baseline rejection.
-pub(crate) fn artifact_policy(world: &impl WorldReadOnly, bytes: &[u8]) -> ivm::SyscallPolicy {
-    let named = ivm::SyscallPolicy::AbiV1RuntimeLifecycle;
-    if bytes.get(ivm::HEADER_ABI_HASH_OFFSET..ivm::HEADER_SIZE)
-        == Some(ivm::syscalls::compute_abi_hash(named).as_slice())
-        && named_policy_selected(world, named)
-    {
-        named
-    } else {
-        ivm::SyscallPolicy::AbiV1
-    }
+/// The exact execution profile this root resolves for artifact bytes, engine included
+/// ([`profile::resolve_artifact`]).
+///
+/// This is a profile choice, not header admission: the explicit parser still authenticates every
+/// header field in its original order. Readers outside Core (Torii) parse, verify and prepare
+/// stored artifacts under it. A policy name does not identify a profile: C10's ABI V1 surface and
+/// the frozen baseline share `SyscallPolicy::AbiV1`.
+#[must_use]
+pub fn artifact_profile(world: &impl WorldReadOnly, bytes: &[u8]) -> ivm::IvmProfileId {
+    profile::resolve_artifact(world, bytes).id()
 }
-/// Exact named-policy support in this execution selection; baseline consumers keep their
-/// existing admission boundary and rejection precedence. Under the retired Taira host profile no
-/// policy is selected.
+/// Named policy of [`artifact_profile`].
+#[cfg(test)]
+pub(crate) fn artifact_policy(world: &impl WorldReadOnly, bytes: &[u8]) -> ivm::SyscallPolicy {
+    artifact_profile(world, bytes).policy()
+}
+/// Exact named-policy support in this execution selection; interface consumers keep their
+/// existing admission boundary and rejection precedence. Under Taira's original host profile alone
+/// no policy is selected.
+#[cfg(test)]
 pub(crate) fn named_policy_selected(
     world: &impl WorldReadOnly,
     policy: ivm::SyscallPolicy,
 ) -> bool {
-    if retired_host_profile_selected(world) {
-        return false;
-    }
-    if policy == ivm::SyscallPolicy::AbiV1 {
-        return true;
-    }
-    let hash = ivm::syscalls::compute_abi_hash(policy);
-    world.runtime_selection().active.iter().any(|id| {
-        matches!(world.runtime_definitions().get(id),
-        Some(iroha_data_model::runtime::definition::DefinitionDescriptorV1::HostProfile(profile))
-            if profile.abi_version == 1 && profile.abi_hash == hash)
-    })
+    profile::is_selected(world, profile::ResolvedIvmProfile::of_policy(policy))
 }
 
-/// Preserve baseline hash acceptance and admit only an exact compiled named profile selected
-/// by this root. Runtime execution still enforces the effective restrictions at its block height.
+/// Accept the interface ABI hash and admit only an exact compiled profile selected by this root.
+/// Runtime execution still enforces the effective restrictions at its block height.
 #[must_use]
 pub fn known_selected_abi(world: &impl WorldReadOnly, hash: &[u8; 32]) -> bool {
-    ivm::syscalls::policy_for_abi_hash(hash)
-        .is_some_and(|policy| named_policy_selected(world, policy))
+    profile::resolve_abi_hash(world, hash).is_some()
 }
 /// Verify an original contract under its root's selection using the original State pool. Under
-/// the retired Taira host profile no artifact verifies.
+/// Taira's original host profile alone no artifact verifies.
 pub(crate) fn verify_contract_in_world(
     world: &impl WorldReadOnly,
     bytes: &[u8],
@@ -651,9 +718,9 @@ pub(crate) fn verify_contract_in_world(
             crate::runtime::retired_host_profile::REFUSAL,
         ));
     }
-    ivm::verify_contract_artifact_with_memory_budget_for_policy(
+    ivm::verify_contract_artifact_with_memory_budget_for_profile(
         bytes,
         budget,
-        artifact_policy(world, bytes),
+        artifact_profile(world, bytes),
     )
 }

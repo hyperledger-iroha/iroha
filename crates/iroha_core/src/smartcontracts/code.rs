@@ -566,12 +566,14 @@ fn stored_artifact_has_retired_abi(
     let Some(bytes) = world.contract_code().get(&artifact_id) else {
         return Ok(false);
     };
-    let current = ivm_abi::syscalls::compute_abi_hash(super::ivm::artifact_policy(world, bytes));
-    Ok(bytes.len() >= ivm_abi::metadata::HEADER_SIZE
+    // The fixed header is read in the layout of the profile resolved for these bytes in this
+    // root: C10's unless the root restored the original profile and the bytes name it.
+    let profile = super::ivm::profile::resolve_artifact(world, bytes);
+    let layout = profile.engine().header_layout();
+    Ok(bytes.len() >= layout.size
         && bytes[0..4] == ivm_abi::metadata::MAGIC[..]
-        && bytes[ivm_abi::metadata::HEADER_ABI_VERSION_OFFSET] == 1
-        && bytes[ivm_abi::metadata::HEADER_ABI_HASH_OFFSET..ivm_abi::metadata::HEADER_SIZE]
-            != current[..])
+        && bytes[layout.abi_version_offset] == 1
+        && bytes[layout.abi_hash_offset..layout.size] != profile.abi()[..])
 }
 /// Read immutable admitted artifacts and compute the exact new scalar initialization obligations.
 ///

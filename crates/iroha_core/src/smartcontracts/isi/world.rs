@@ -756,10 +756,10 @@ pub mod isi {
         metadata: &Metadata,
         code_bytes: &[u8],
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<Error>> {
-        crate::executor::validate_trigger_call_execution_context_for_policy(
+        crate::executor::validate_trigger_call_execution_context_for_profile(
             metadata,
             code_bytes,
-            crate::smartcontracts::ivm::artifact_policy(world, code_bytes),
+            crate::smartcontracts::ivm::artifact_profile(world, code_bytes),
         )
         .map_err(|error| {
             error.map_rejection(|err| {
@@ -5536,7 +5536,8 @@ pub mod isi {
             &state_transaction.execution_budget(),
         )
         .map_err(|error| artifact_admission_instruction_error(&state_transaction.world, error))?;
-        crate::smartcontracts::ivm::validate_zk_trace_bound(
+        crate::smartcontracts::ivm::validate_cycle_ceiling_for(
+            verified.profile.engine(),
             &verified.metadata,
             state_transaction.pipeline.ivm_max_cycles_upper_bound,
         )
@@ -7942,7 +7943,8 @@ pub mod isi {
             &state_transaction.execution_budget(),
         )
         .map_err(|error| artifact_admission_instruction_error(&state_transaction.world, error))?;
-        crate::smartcontracts::ivm::validate_zk_trace_bound(
+        crate::smartcontracts::ivm::validate_cycle_ceiling_for(
+            verified.profile.engine(),
             &verified.metadata,
             state_transaction.pipeline.ivm_max_cycles_upper_bound,
         )

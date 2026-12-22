@@ -108,6 +108,16 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         if prepared.artifact().len() != artifact_bytes {
             return Err(meter(boundary_gas, ivm::VMError::InvalidMetadata));
         }
+        // A nested call stays within the caller's engine. A mixed-engine call is refused here, at
+        // the authenticated callee-preparation boundary: before any argument is copied, a runtime
+        // is checked out, an attachment is opened or the host context changes. The charge above
+        // does not depend on cache warmth, and the caller's engine projects the refusal onto its
+        // own `PermissionDenied` fault. Permitting such calls needs a gas escrow and refund, cycle
+        // ownership across the two engines and engine-preserving fault propagation. Calls between
+        // the named policies of one engine are decided by the host-profile gate alone, as before.
+        if prepared.profile_id().engine() != vm.engine() {
+            return Err(meter(boundary_gas, ivm::VMError::PermissionDenied));
+        }
         let descriptor = prepared
             .contract_interface()
             .entrypoints
@@ -272,8 +282,10 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         self.nested_contract_ancestors[self.nested_contract_call_depth] =
             Some(caller.contract_address);
         self.nested_contract_call_depth += 1;
-        // The child draws only from the gas the parent granted it (`child_limit`).
-        let run_result = child.run_with_host(self);
+        // The child draws from the gas the parent granted it (`child_limit`) and, as the anchor
+        // did, from the parent's shared baseline cycle allowance when one is active. Without an
+        // active allowance this is an ordinary run.
+        let run_result = child.run_with_host_and_parent_cycle_budget(self, vm);
         self.nested_contract_call_depth -= 1;
         self.nested_contract_ancestors[self.nested_contract_call_depth] = None;
         let child_spent = child_limit.saturating_sub(child.remaining_gas());

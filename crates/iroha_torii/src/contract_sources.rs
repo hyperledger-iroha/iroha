@@ -483,7 +483,15 @@ pub(crate) fn verified_source_host_policy(
                 "retained source artifact or manifest identity disagrees",
             ));
         }
-        return Ok(verified.syscall_policy);
+        // This release compiles for its own engine alone: recompiling the source of a baseline
+        // artifact could only produce another artifact.
+        if verified.profile.engine() != ivm::IvmEngine::C10 {
+            return Err(conversion_error(
+                "the artifact runs on Taira's original VM, for which this release has no compiler; \
+                 its source cannot be reproduced here",
+            ));
+        }
+        return Ok(verified.profile.policy());
     }
     if let Some(manifest) = manifest {
         if manifest.code_hash != Some(artifact_id.code_hash) {
@@ -2197,7 +2205,8 @@ fn build_contract_view(mut input: ContractViewBuildInput) -> Result<ContractCode
     let byte_len = input.code_bytes.as_ref().map(|bytes| bytes.len() as u64);
     if let Some(code_bytes) = input.code_bytes.as_ref() {
         let canonical_hash = canonical_code_hash(code_bytes)?;
-        match ivm::verify_contract_artifact(code_bytes) {
+        // Inspection only: the profile the bytes declare, whether or not this root selects it.
+        match ivm::verify_contract_artifact_with_declared_profile(code_bytes) {
             Ok(verified) => {
                 let verified_hash = hash_hex(&canonical_hash);
                 if declared_code_hash.is_none() {
@@ -2227,7 +2236,7 @@ fn build_contract_view(mut input: ContractViewBuildInput) -> Result<ContractCode
                 }
                 abi_hash = Some(hash_hex(&verified.abi_hash));
                 compiler_fingerprint = Some(verified.contract_interface.compiler_fingerprint);
-                match ivm::analysis::analyze_program(code_bytes) {
+                match ivm::analysis::analyze_program_for_profile(code_bytes, verified.profile) {
                     Ok(value) => analysis = Some(value),
                     Err(err) => input
                         .warnings

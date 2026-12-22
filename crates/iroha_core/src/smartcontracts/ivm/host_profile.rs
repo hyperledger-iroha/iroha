@@ -2,42 +2,44 @@
 //!
 //! Prepared code and cache residency identify a profile; only the execution root authorizes
 //! using it. A captured obligation lends its original profile only inside its native scope.
+//! Which definitions activate a profile is decided by the resolver (`profile::activates`); this
+//! module applies the effective restrictions of those definitions on every invocation.
 
 use iroha_data_model::{
     ValidationFail,
     isi::error::InstructionExecutionError,
     runtime::{
-        definition::{DefinitionDescriptorV1, DefinitionId, RestrictionV1, RootSelectionV1},
+        definition::{DefinitionId, RestrictionV1, RootSelectionV1},
         lifecycle::RuntimeRejectionV1,
         obligation::CompletionCaptureV1,
     },
 };
-use mv::storage::StorageReadOnly as _;
 
+use super::profile::{self, ResolvedIvmProfile};
 use crate::{
     runtime::obligations::Step,
     state::{StateTransaction, WorldReadOnly},
 };
 
 /// Check new work or a read-only invocation at its authoritative height.
-/// Baseline ABI V1 retains its original admission rules.
+/// The interface profile, C10 ABI V1, retains its original admission rules.
 pub(crate) fn ensure_at_height(
     world: &impl WorldReadOnly,
-    policy: ivm::SyscallPolicy,
+    profile: impl Into<ivm::IvmProfileId>,
     height: u64,
 ) -> Result<(), ValidationFail> {
-    ensure(world, policy, height, |_| None)
+    ensure(world, profile.into(), height, |_| None)
 }
 
 /// Check one mutable invocation using only its actual scoped obligation custody.
 /// Deferred bodies cannot borrow an enclosing completion's restriction exemption.
 pub(crate) fn ensure_in_transaction(
     transaction: &StateTransaction<'_, '_>,
-    policy: ivm::SyscallPolicy,
+    profile: impl Into<ivm::IvmProfileId>,
 ) -> Result<(), ValidationFail> {
     ensure(
         transaction.world(),
-        policy,
+        profile.into(),
         transaction.block_height(),
         |profile| captured_step(transaction, profile),
     )
@@ -55,12 +57,15 @@ pub(crate) fn ensure_new_capture(
     capture: &CompletionCaptureV1,
     height: u64,
 ) -> Result<(), InstructionExecutionError> {
-    let hash = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1RuntimeLifecycle);
     for id in &capture.host_profiles {
-        if matches!(world.runtime_definitions().get(id),
-            Some(DefinitionDescriptorV1::HostProfile(profile))
-                if profile.abi_version == 1 && profile.abi_hash == hash)
-        {
+        // The interface profile keeps its original rule: only explicitly selected profiles are
+        // admitted as new work here.
+        let named = ivm::IvmProfileId::IMPLEMENTED
+            .into_iter()
+            .map(ResolvedIvmProfile::of_id)
+            .filter(|candidate| !candidate.is_implicit())
+            .any(|candidate| profile::activates(world, id, candidate));
+        if named {
             check_restriction(world.runtime_selection(), *id, height, None)?;
         }
     }
@@ -92,25 +97,32 @@ fn captured_step(transaction: &StateTransaction<'_, '_>, profile: DefinitionId) 
         })
 }
 
+/// Why an invocation of a profile this root does not select is refused.
+const NOT_SELECTED: &str = "contract host profile is not selected by this execution root";
+
+/// The profile is the exact compiled identity of the prepared object or VM, engine included: a
+/// named policy alone would let the frozen baseline pass as the interface profile.
 fn ensure(
     world: &impl WorldReadOnly,
-    policy: ivm::SyscallPolicy,
+    profile: ivm::IvmProfileId,
     height: u64,
     step: impl Fn(DefinitionId) -> Option<Step>,
 ) -> Result<(), ValidationFail> {
-    // Under Taira's retired host profile nothing executes, whatever profile the code names.
+    // Under Taira's original host profile alone nothing executes, whatever profile the code names.
     super::ensure_executable_host_profile(world)?;
-    if policy == ivm::SyscallPolicy::AbiV1 {
+    let resolved = ResolvedIvmProfile::of_id(profile);
+    if resolved.is_implicit() {
         return Ok(());
     }
-    let hash = ivm::syscalls::compute_abi_hash(policy);
+    // The baseline engine additionally requires the restoration as a whole: its definition beside
+    // this release's own. Restricting or deactivating either half refuses it here.
+    if !profile::is_selected(world, resolved) {
+        return Err(ValidationFail::NotPermitted(NOT_SELECTED.into()));
+    }
     let selection = world.runtime_selection();
     let mut selected = false;
     for id in &selection.active {
-        if !matches!(world.runtime_definitions().get(id),
-            Some(DefinitionDescriptorV1::HostProfile(profile))
-                if profile.abi_version == 1 && profile.abi_hash == hash)
-        {
+        if !profile::activates(world, id, resolved) {
             continue;
         }
         selected = true;
@@ -118,9 +130,7 @@ fn ensure(
             .map_err(ValidationFail::InstructionFailed)?;
     }
     if !selected {
-        return Err(ValidationFail::NotPermitted(
-            "contract host profile is not selected by this execution root".into(),
-        ));
+        return Err(ValidationFail::NotPermitted(NOT_SELECTED.into()));
     }
     Ok(())
 }
