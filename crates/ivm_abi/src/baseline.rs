@@ -27,9 +27,7 @@ use iroha_crypto::Hash;
 use iroha_data_model::executor::{
     ArtifactAbiHashMismatchInfo, MaxCyclesExceedsUpperBoundInfo, UnsupportedVersionInfo,
 };
-use wire::{
-    AdmissionErrorV1, FaultKindV1, MaxCyclesExceedsFuelInfo, VectorLengthTooLargeInfo,
-};
+use wire::{AdmissionErrorV1, FaultKindV1, MaxCyclesExceedsFuelInfo, VectorLengthTooLargeInfo};
 
 use crate::{
     VMError,
@@ -316,9 +314,7 @@ mod tests {
             "0a0000000403000000"
         );
         assert_eq!(
-            bare(&FaultKindV1::PointerAbi(
-                PointerAbiFaultV1::InvalidAddress
-            )),
+            bare(&FaultKindV1::PointerAbi(PointerAbiFaultV1::InvalidAddress)),
             "0b0000000401000000"
         );
         for kind in [
@@ -341,10 +337,7 @@ mod tests {
     #[test]
     fn fault_projection_is_the_anchor_table() {
         let cases = [
-            (
-                VMError::AssertionFailed,
-                Some(FaultKindV1::AssertionFailed),
-            ),
+            (VMError::AssertionFailed, Some(FaultKindV1::AssertionFailed)),
             (
                 VMError::InvalidVectorLength { vector_length: 65 },
                 Some(FaultKindV1::InvalidVectorLength),

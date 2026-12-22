@@ -746,7 +746,10 @@ mod tests {
             None,
             "no policy name means the baseline"
         );
-        assert_eq!(IvmProfileId::of_abi_hash(&baseline.abi_hash()), Some(baseline));
+        assert_eq!(
+            IvmProfileId::of_abi_hash(&baseline.abi_hash()),
+            Some(baseline)
+        );
         assert_eq!(IvmProfileId::for_abi_hash(IvmEngine::C10, &[0; 32]), None);
         assert_eq!(
             IvmProfileId::of_engine_policy(IvmEngine::Baseline, SyscallPolicy::AbiV1),
@@ -778,7 +781,11 @@ mod tests {
         let baseline = IvmProfileId::BASELINE_ABI_V1.abi_hash();
         for &c10 in IvmProfileId::of_engine(IvmEngine::C10) {
             let hash = c10.abi_hash();
-            assert_ne!(hash[1..32], baseline[0..31], "{c10:?} overlaps the baseline");
+            assert_ne!(
+                hash[1..32],
+                baseline[0..31],
+                "{c10:?} overlaps the baseline"
+            );
             // Already the first shared byte differs, so one byte decides.
             assert_ne!(hash[1], baseline[0]);
             // The C10 parser requires hash byte 0 where an admitted baseline header has ABI
@@ -928,7 +935,11 @@ mod tests {
             (VMError::ControlFlowViolation, None),
             (VMError::HostUnavailable, None),
         ] {
-            assert_eq!(IvmEngine::Baseline.fault_kind(&error), expected, "{error:?}");
+            assert_eq!(
+                IvmEngine::Baseline.fault_kind(&error),
+                expected,
+                "{error:?}"
+            );
         }
         assert_eq!(
             IvmEngine::C10.fault_kind(&VMError::ZkExtensionDisabled),

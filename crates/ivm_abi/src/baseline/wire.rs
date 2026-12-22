@@ -7,6 +7,10 @@
 //! compared with them byte for byte. They are never written to a block, an event or State: Core
 //! records [`FaultKindV1::deployed`] and [`AdmissionErrorV1::into_deployed`].
 
+use core::fmt;
+
+use norito::codec::{Decode, Encode};
+
 use iroha_data_model::executor::{
     ArtifactAbiHashMismatchInfo, DecodedCodeSizeLimitInfo, DecodedInstructionLimitInfo,
     IvmAdmissionError, ManifestAbiHashMismatchInfo, ManifestCodeHashMismatchInfo,
@@ -17,7 +21,6 @@ use iroha_data_model::executor::{
 /// Structured reasons for IVM admission/static validation failure.
 #[derive(
     Debug,
-    displaydoc::Display,
     Clone,
     PartialEq,
     Eq,
@@ -25,7 +28,6 @@ use iroha_data_model::executor::{
     Ord,
     Decode,
     Encode,
-    IntoSchema,
     norito::derive::JsonSerialize,
     norito::derive::JsonDeserialize,
 )]
@@ -87,6 +89,41 @@ pub enum AdmissionErrorV1 {
     #[codec(index = 17)]
     GenericSyscallNotAllowed(u32),
 }
+/// The anchor's texts, which it derived from the member documentation.
+impl fmt::Display for AdmissionErrorV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingMaxCycles => "IVM bytecode omits a non-zero `max_cycles` header field",
+            Self::UnsupportedVersion(_) => "Unsupported IVM version",
+            Self::UnsupportedFeatureBits(_) => "Unsupported IVM feature bits",
+            Self::UnsupportedAbiVersion(_) => "Unsupported IVM ABI version",
+            Self::AbiVersionNotActive(_) => {
+                "Program targets an ABI version that is not active under runtime governance"
+            }
+            Self::VectorLengthTooLarge(_) => "Vector length too large",
+            Self::MaxCyclesExceedsUpperBound(_) => "`max_cycles` exceeds upper bound",
+            Self::MaxCyclesExceedsFuel(_) => "`max_cycles` exceeds configured fuel limit",
+            Self::DecodedInstructionCountExceeded(_) => {
+                "Decoded instruction count exceeds admission limit"
+            }
+            Self::DecodedCodeSizeExceeded(_) => "Decoded byte length exceeds admission limit",
+            Self::BytecodeDecodingFailed(reason) => {
+                return write!(f, "Kotodama bytecode decode failed: {reason}");
+            }
+            Self::ManifestCodeHashMismatch(_) => "Manifest `code_hash` mismatch",
+            Self::ManifestAbiHashMismatch(_) => "Manifest `abi_hash` mismatch with node policy",
+            Self::ManifestCodeHashMissing => "Contract manifest omits the required `code_hash`",
+            Self::ManifestAbiHashMissing => "Contract manifest omits the required `abi_hash`",
+            Self::ManifestMalformed => "Transaction `contract_manifest` metadata is malformed",
+            Self::ArtifactAbiHashMismatch(_) => {
+                "Artifact-carried ABI hash does not match the runtime descriptor"
+            }
+            Self::GenericSyscallNotAllowed(_) => {
+                "Generic IVM program invokes a contract-bound syscall"
+            }
+        })
+    }
+}
 /// Vector length limit violation details
 #[derive(
     Debug,
@@ -97,7 +134,6 @@ pub enum AdmissionErrorV1 {
     Ord,
     Decode,
     Encode,
-    IntoSchema,
     norito::derive::JsonSerialize,
     norito::derive::JsonDeserialize,
 )]
@@ -117,7 +153,6 @@ pub struct VectorLengthTooLargeInfo {
     Ord,
     Decode,
     Encode,
-    IntoSchema,
     norito::derive::JsonSerialize,
     norito::derive::JsonDeserialize,
 )]
@@ -135,9 +170,8 @@ pub struct MaxCyclesExceedsFuelInfo {
     Eq,
     PartialOrd,
     Ord,
-    norito::Encode,
-    norito::Decode,
-    iroha_schema::IntoSchema,
+    Encode,
+    Decode,
     norito::derive::JsonSerialize,
     norito::derive::JsonDeserialize,
 )]
@@ -245,9 +279,8 @@ pub enum FaultKindV1 {
     Eq,
     PartialOrd,
     Ord,
-    norito::Encode,
-    norito::Decode,
-    iroha_schema::IntoSchema,
+    Encode,
+    Decode,
     norito::derive::JsonSerialize,
     norito::derive::JsonDeserialize,
 )]
@@ -261,8 +294,8 @@ pub struct FaultV1 {
     /// Origin retained before nested execution is unwound.
     pub site: IvmFaultSiteV1,
 }
-impl core::fmt::Display for FaultV1 {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for FaultV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "{:?} in {} {:?} at {:?}",
@@ -270,7 +303,6 @@ impl core::fmt::Display for FaultV1 {
         )
     }
 }
-
 
 impl FaultKindV1 {
     /// The deployed wire value that carries this fault.
