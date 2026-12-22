@@ -307,7 +307,10 @@ fn the_two_steps_are_the_exact_kernel_adoption_then_the_exact_profile_cutover() 
         restoration.transitions,
         [SelectionTransitionV1::Activate(retired)]
     );
-    assert!(restoration.publish.is_empty(), "Taira published it at genesis");
+    assert!(
+        restoration.publish.is_empty(),
+        "Taira published it at genesis"
+    );
     let dual = restoration
         .apply(&parliament, &published)
         .expect("applies")
@@ -367,7 +370,10 @@ fn the_two_steps_are_the_exact_kernel_adoption_then_the_exact_profile_cutover() 
         let next =
             keyed_state::taira_next_change_set(network(), previous, &with_other, 600, [0x66; 32]);
         assert!(
-            !matches!(next, Ok((KeyedStateStep::BaselineHostProfileRestoration, _))),
+            !matches!(
+                next,
+                Ok((KeyedStateStep::BaselineHostProfileRestoration, _))
+            ),
             "{name}"
         );
     }
@@ -970,15 +976,13 @@ fn the_restoration_takes_its_own_certificate_and_refuses_every_other_one(
         taira_testnet_parliament_authority(view.world(), &chain_id, network).unwrap()
     };
     assert!(authority.is_some());
-    let baseline_artifact = crate::smartcontracts::ivm::profile::tests::contract(
-        ivm::IvmProfileId::BASELINE_ABI_V1,
-    );
+    let baseline_artifact =
+        crate::smartcontracts::ivm::profile::tests::contract(ivm::IvmProfileId::BASELINE_ABI_V1);
     let runs_baseline = |fixture: &Fixture| {
         let view = fixture.chain.state().view();
         let restored = baseline_host_profile_restored(view.world());
         assert_eq!(
-            artifact_profile(view.world(), &baseline_artifact).engine()
-                == ivm::IvmEngine::Baseline,
+            artifact_profile(view.world(), &baseline_artifact).engine() == ivm::IvmEngine::Baseline,
             restored,
         );
         assert!(
@@ -991,7 +995,9 @@ fn the_restoration_takes_its_own_certificate_and_refuses_every_other_one(
 
     let good = plan(fixture, 5);
     assert_eq!(
-        validate(fixture, &sign(good.clone())).expect("the exact plan").0,
+        validate(fixture, &sign(good.clone()))
+            .expect("the exact plan")
+            .0,
         KeyedStateStep::BaselineHostProfileRestoration,
     );
     assert_eq!(good.change_set.predecessor, parliament.id().unwrap());
@@ -1003,10 +1009,7 @@ fn the_restoration_takes_its_own_certificate_and_refuses_every_other_one(
         operation_id: [0x99; 32],
         ..good.clone()
     });
-    let stranger = iroha_crypto::KeyPair::from_seed(
-        vec![0xE7; 32],
-        good.committee[0].algorithm(),
-    );
+    let stranger = iroha_crypto::KeyPair::from_seed(vec![0xE7; 32], good.committee[0].algorithm());
     let frame = norito::encode_canonical(&good).expect("plan frame");
     let message = [TAIRA_KEYED_STATE_SIGNATURE_DOMAIN_V1, frame.as_slice()].concat();
     for seat in 0..4 {
@@ -1043,7 +1046,9 @@ fn the_restoration_takes_its_own_certificate_and_refuses_every_other_one(
         }),
         plan: foreign,
     };
-    foreign.verify().expect("four valid signatures of another committee");
+    foreign
+        .verify()
+        .expect("four valid signatures of another committee");
     assert!(validate(fixture, &foreign).is_err());
 
     // Malformed: any other context, change set or missing commitment, signed by all four seats.
@@ -1051,25 +1056,56 @@ fn the_restoration_takes_its_own_certificate_and_refuses_every_other_one(
     let original = retired_host_profile::ID;
     let changed: Vec<(&str, Box<dyn Fn(&mut TairaKeyedStatePlanV1)>)> = vec![
         ("version", Box::new(|plan| plan.version += 1)),
-        ("chain", Box::new(|plan| plan.chain_id = ChainId::from("another-chain"))),
-        ("network", Box::new(|plan| plan.network_id = self::network())),
+        (
+            "chain",
+            Box::new(|plan| plan.chain_id = ChainId::from("another-chain")),
+        ),
+        (
+            "network",
+            Box::new(|plan| plan.network_id = self::network()),
+        ),
         ("operation", Box::new(|plan| plan.operation_id = [0; 32])),
-        ("owner authorization", Box::new(|plan| plan.authorization_digest = [0; 32])),
+        (
+            "owner authorization",
+            Box::new(|plan| plan.authorization_digest = [0; 32]),
+        ),
         ("release", Box::new(|plan| plan.release_digest = [0; 32])),
-        ("source closure", Box::new(|plan| plan.source_closure_digest = [0; 32])),
-        ("qualification", Box::new(|plan| plan.change_set.qualification = [0; 32])),
+        (
+            "source closure",
+            Box::new(|plan| plan.source_closure_digest = [0; 32]),
+        ),
+        (
+            "qualification",
+            Box::new(|plan| plan.change_set.qualification = [0; 32]),
+        ),
         ("expiry", Box::new(|plan| plan.expires_at_unix_ms = 0)),
         ("roster order", Box::new(|plan| plan.committee.swap(0, 1))),
         ("no notice", Box::new(|plan| plan.notice.blocks = 0)),
         ("short notice", Box::new(|plan| plan.notice.blocks = 100)),
-        ("past height", Box::new(|plan| plan.change_set.effective_height = 2)),
-        ("predecessor", Box::new(|plan| plan.change_set.predecessor.0[0] ^= 1)),
-        ("successor", Box::new(|plan| plan.change_set.successor.0[0] ^= 1)),
+        (
+            "past height",
+            Box::new(|plan| plan.change_set.effective_height = 2),
+        ),
+        (
+            "predecessor",
+            Box::new(|plan| plan.change_set.predecessor.0[0] ^= 1),
+        ),
+        (
+            "successor",
+            Box::new(|plan| plan.change_set.successor.0[0] ^= 1),
+        ),
         (
             "published definition",
-            Box::new(|plan| plan.change_set.publish.push(retired_host_profile::descriptor())),
+            Box::new(|plan| {
+                plan.change_set
+                    .publish
+                    .push(retired_host_profile::descriptor())
+            }),
         ),
-        ("no transition", Box::new(|plan| plan.change_set.transitions.clear())),
+        (
+            "no transition",
+            Box::new(|plan| plan.change_set.transitions.clear()),
+        ),
         (
             "another definition",
             Box::new(move |plan| {
@@ -1087,10 +1123,13 @@ fn the_restoration_takes_its_own_certificate_and_refuses_every_other_one(
         (
             "a restriction",
             Box::new(move |plan| {
-                plan.change_set.transitions.push(SelectionTransitionV1::Restrict {
-                    definition: original,
-                    restriction: iroha_data_model::runtime::lifecycle::RestrictionKindV1::Disabled,
-                });
+                plan.change_set
+                    .transitions
+                    .push(SelectionTransitionV1::Restrict {
+                        definition: original,
+                        restriction:
+                            iroha_data_model::runtime::lifecycle::RestrictionKindV1::Disabled,
+                    });
             }),
         ),
     ];

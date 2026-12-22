@@ -119,9 +119,7 @@ fn fault_kind_json(kind: FaultKindV1) -> Value {
         .to_owned();
     let inner = match kind {
         FaultKindV1::Numeric(code) => norito::json::to_value(&code).expect("numeric fault JSON"),
-        FaultKindV1::PointerAbi(code) => {
-            norito::json::to_value(&code).expect("pointer fault JSON")
-        }
+        FaultKindV1::PointerAbi(code) => norito::json::to_value(&code).expect("pointer fault JSON"),
         _ => Value::Null,
     };
     obj([
@@ -183,11 +181,7 @@ fn vm_error_json(error: &VMError) -> Value {
 }
 
 /// The baseline header policy of the anchor Core, in its admission order.
-fn core_admit(
-    program: &[u8],
-    upper_bound: u64,
-    fuel: u64,
-) -> Result<NonZeroU64, AdmissionErrorV1> {
+fn core_admit(program: &[u8], upper_bound: u64, fuel: u64) -> Result<NonZeroU64, AdmissionErrorV1> {
     if let Err(error) = IVM::validate_program_for_profile(program, PROFILE) {
         return Err(base::admission_reason(error));
     }

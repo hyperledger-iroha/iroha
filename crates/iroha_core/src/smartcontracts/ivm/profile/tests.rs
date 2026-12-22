@@ -80,7 +80,9 @@ fn the_baseline_engine_is_exactly_tairas_original_definition() {
         "ABI and metering schedule of the restored engine"
     );
     assert_eq!(
-        DefinitionDescriptorV1::HostProfile(descriptor).id().unwrap(),
+        DefinitionDescriptorV1::HostProfile(descriptor)
+            .id()
+            .unwrap(),
         retired_host_profile::ID
     );
     // The interface stays this release's own profile.
@@ -269,7 +271,11 @@ fn malformed_and_foreign_headers_are_refused_under_the_restoration() {
         .copy_from_slice(&IvmProfileId::BASELINE_ABI_V1.abi_hash());
     for (name, bytes, resolved) in [
         ("unknown hash", wrong_hash, interface),
-        ("one byte short", good[..layout.size - 1].to_vec(), interface),
+        (
+            "one byte short",
+            good[..layout.size - 1].to_vec(),
+            interface,
+        ),
         ("empty", Vec::new(), interface),
         ("baseline hash in the C10 layout", swapped, interface),
     ] {
@@ -282,7 +288,10 @@ fn malformed_and_foreign_headers_are_refused_under_the_restoration() {
     // These name the baseline and are refused by its own parser or Core's cycle policy; none is
     // retried as C10.
     for (name, bytes) in [("magic", wrong_magic), ("ABI version", wrong_version)] {
-        assert_eq!(resolve_artifact(&view, &bytes).engine(), IvmEngine::Baseline);
+        assert_eq!(
+            resolve_artifact(&view, &bytes).engine(),
+            IvmEngine::Baseline
+        );
         assert!(
             gates::verify_contract_in_world(&view, &bytes, &budget()).is_err(),
             "{name}"

@@ -999,8 +999,8 @@ fn rebind_test_contract_program(
     caller: &ContractAddress,
     program: Vec<u8>,
 ) {
-    let verified =
-        ivm::verify_contract_artifact_with_declared_profile(&program).expect("admit exact typed dispatch fixture");
+    let verified = ivm::verify_contract_artifact_with_declared_profile(&program)
+        .expect("admit exact typed dispatch fixture");
     let view = state.view();
     if view.world().contract_instances().get(caller) == Some(&verified.code_hash) {
         return;
@@ -5567,17 +5567,18 @@ seiyaku Placeholder {
             address
         })
     });
-    let call = |caller: &ContractAddress, callee: &ContractAddress, cache: &PreparedContractCache| {
-        call_contract_syscall_with_prepared_cache(
-            &state,
-            &authority,
-            caller,
-            callee,
-            "inspect",
-            &Json::new(()),
-            cache.clone(),
-        )
-    };
+    let call =
+        |caller: &ContractAddress, callee: &ContractAddress, cache: &PreparedContractCache| {
+            call_contract_syscall_with_prepared_cache(
+                &state,
+                &authority,
+                caller,
+                callee,
+                "inspect",
+                &Json::new(()),
+                cache.clone(),
+            )
+        };
     for [caller, callee] in [&c10, &baseline] {
         let cache = PreparedContractCache::with_capacity(4);
         call(caller, callee, &cache).0.expect("same engine");
@@ -5596,7 +5597,11 @@ seiyaku Placeholder {
             format!("{error:?}")
         });
         assert_eq!(cold, warm);
-        assert_eq!(cache.stats().runtime_misses, 0, "no callee runtime was used");
+        assert_eq!(
+            cache.stats().runtime_misses,
+            0,
+            "no callee runtime was used"
+        );
     }
 }
 #[test]
