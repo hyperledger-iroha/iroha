@@ -331,13 +331,18 @@ fn opaque_finality_response_keeps_original_deadline_before_native_decode() {
     };
     // Changing another client cannot renew the transport owner's original absolute deadline.
     client.http_transport = DefaultHttpTransport::default();
+    let error = response.decode_checked().unwrap_err();
     assert!(
-        response
-            .decode_checked()
-            .unwrap_err()
+        error
             .to_string()
             .contains("activation evidence deadline elapsed")
     );
+    assert!(matches!(
+        error.downcast_ref::<crate::Error>(),
+        Some(crate::Error::Timeout {
+            operation: "activation evidence"
+        })
+    ));
 }
 
 #[tokio::test(flavor = "current_thread")]

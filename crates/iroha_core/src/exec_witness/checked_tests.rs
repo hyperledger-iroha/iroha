@@ -50,6 +50,8 @@ fn assert_inactive_empty() {
     assert!(g.reads.is_empty());
     assert!(g.writes.is_empty());
     assert!(g.fastpq_transcripts.is_empty());
+    assert!(g.pending_transcripts.first.is_none());
+    assert!(g.pending_transcripts.rest.is_empty());
 }
 
 #[test]
@@ -280,7 +282,7 @@ fn cached_finish_accepts_only_inactive_empty_recorder() {
     let _guard = exec_witness_guard();
     clear_block();
     finish_cached_exec_witness_capture().unwrap();
-    for mutation in 0..5 {
+    for mutation in 0..6 {
         {
             let mut g = lock_slot();
             match mutation {
@@ -295,6 +297,7 @@ fn cached_finish_accepts_only_inactive_empty_recorder() {
                     g.fastpq_transcripts
                         .insert(Hash::new(b"unexpected empty bundle"), Vec::new());
                 }
+                5 => g.pending_transcripts.push(transcript(Hash::new([10]), 9)),
                 4 => {
                     g.active = true;
                     let hash = Hash::new(b"unexpected cached source");
@@ -385,4 +388,102 @@ fn caught_validator_panic_discards_capture_before_the_exclusive_guard_is_dropped
     // proving recovery, while the original exclusive recorder guard is still held.
     slot().clear_poison();
     assert!(!slot().is_poisoned());
+}
+
+#[test]
+fn ordered_transcript_suffix_matches_eager_grouping_after_nested_commit_and_reset() {
+    let _guard = exec_witness_guard();
+    let a = Hash::new([1]);
+    let b = Hash::new([2]);
+    for replacement in [
+        None,
+        Some(BTreeMap::new()),
+        Some(BTreeMap::from([(a, vec![transcript(a, 8)])])),
+    ] {
+        for checked in [true, false] {
+            start_block();
+            let mut expected = BTreeMap::from([(a, vec![transcript(a, 1)])]);
+            record_fastpq_transcript(&expected[&a][0]);
+            let outer = begin_exec_witness_overlay();
+            record_fastpq_transcript(&transcript(b, 2));
+            expected.insert(b, vec![transcript(b, 2)]);
+            {
+                let _discard = begin_exec_witness_overlay();
+                synchronize_fastpq_transcripts(&BTreeMap::new());
+                record_fastpq_transcript(&transcript(a, 7));
+            }
+            let nested = begin_exec_witness_overlay();
+            if let Some(map) = &replacement {
+                synchronize_fastpq_transcripts(map);
+                expected.clone_from(map);
+            }
+            for (hash, seed) in [(a, 3), (b, 4), (a, 5)] {
+                record_fastpq_transcript(&transcript(hash, seed));
+                expected
+                    .entry(hash)
+                    .or_default()
+                    .push(transcript(hash, seed));
+            }
+            nested.commit();
+            record_fastpq_transcript(&transcript(b, 6));
+            expected.entry(b).or_default().push(transcript(b, 6));
+            assert_eq!(
+                snapshot_exec_witness().fastpq_transcripts,
+                map_to_bundles(BTreeMap::from([(a, vec![transcript(a, 1)])]))
+            );
+            outer.commit();
+            let snapshot = snapshot_exec_witness();
+            assert_eq!(
+                snapshot.fastpq_transcripts,
+                map_to_bundles(expected.clone())
+            );
+            assert!(lock_slot().pending_transcripts.first.is_some());
+            let drained = if checked {
+                drain_exec_witness_checked(|map| {
+                    assert_eq!(map, &expected);
+                    Ok(())
+                })
+                .unwrap()
+            } else {
+                drain_exec_witness()
+            };
+            assert_eq!(drained.fastpq_transcripts, snapshot.fastpq_transcripts);
+            assert_inactive_empty();
+        }
+    }
+}
+
+#[test]
+fn ordinary_transcript_overlay_uses_no_group_backing_until_observed() {
+    let _guard = exec_witness_guard();
+    start_block();
+    let hash = Hash::new([3]);
+    for seed in 1..=32 {
+        let overlay = begin_exec_witness_overlay();
+        record_fastpq_transcript(&transcript(hash, seed));
+        EXEC_WITNESS_OVERLAYS.with(|stack| {
+            let stack = stack.borrow();
+            let frame = &stack.last().unwrap().witness;
+            assert!(frame.fastpq_transcripts.is_empty());
+            assert!(frame.pending_transcripts.first.is_some());
+            assert_eq!(frame.pending_transcripts.rest.capacity(), 0);
+        });
+        overlay.commit();
+    }
+    {
+        let slot = lock_slot();
+        assert!(slot.fastpq_transcripts.is_empty());
+        assert_eq!(slot.pending_transcripts.rest.len(), 31);
+    }
+    synchronize_fastpq_transcripts(&BTreeMap::new());
+    assert!(
+        drain_exec_witness_checked(|map| {
+            assert!(map.is_empty());
+            Ok(())
+        })
+        .unwrap()
+        .fastpq_transcripts
+        .is_empty()
+    );
+    assert_inactive_empty();
 }

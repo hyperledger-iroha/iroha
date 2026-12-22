@@ -10,6 +10,7 @@ use iroha_allocation::{AllocationBudget, ChargedShared, PrepaidBufferError, Prep
 use iroha_data_model::fastpq::{
     FastpqOrdinarySourceStatementLeafV1, FastpqOrdinarySourceStatementManifestV1,
     FastpqSourceEffectCoverageV1, FastpqSourceStatementContextV1,
+    build_fastpq_ordinary_source_statement_manifest_scheduled_v1,
     build_fastpq_ordinary_source_statement_manifest_v1,
 };
 use std::{alloc::Layout, io, sync::Arc};
@@ -199,6 +200,42 @@ impl StatementProjection<'_> {
         Ok(())
     }
 
+    fn manifest(
+        &self,
+        leaves: &[FastpqOrdinarySourceStatementLeafV1],
+        source_count: u32,
+        workers: Option<&rayon::ThreadPool>,
+    ) -> Option<FastpqOrdinarySourceStatementManifestV1> {
+        let Some(pool) = workers.filter(|pool| pool.current_num_threads() > 1) else {
+            return build_fastpq_ordinary_source_statement_manifest_v1(
+                self.source,
+                self.entries,
+                leaves,
+                source_count,
+                source_count,
+            );
+        };
+        build_fastpq_ordinary_source_statement_manifest_scheduled_v1(
+            self.source,
+            self.entries,
+            leaves,
+            source_count,
+            source_count,
+            |left, right| {
+                if pool.current_thread_index().is_some() {
+                    rayon::join(left, right);
+                } else {
+                    // Keep the ordered entry digest on State while a scoped
+                    // worker builds the root. Every nested split stays in this pool.
+                    pool.in_place_scope(|scope| {
+                        scope.spawn(move |_| right());
+                        left();
+                    });
+                }
+            },
+        )
+    }
+
     fn verify_leaves(
         &self,
         leaves: &[FastpqOrdinarySourceStatementLeafV1],
@@ -357,28 +394,23 @@ impl FinalizedQuantitySource {
             return Err(owner("mandatory source left unaccounted prepaid backing"));
         }
         let creation_time_ms = block._curr_block.creation_time_ms;
-        StatementProjection {
+        let workers = block.state_ref.pipeline_parallelism().pool();
+        let projection = StatementProjection {
             journal,
             source: inventory.source(),
             entries: inventory.entries(),
             slot: creation_time_ms.saturating_mul(1_000_000),
             permission_root,
             tx_set_hash: inventory.tx_set_hash(),
-        }
-        .prepare_leaves(
-            &mut leaves,
-            block.state_ref.pipeline_parallelism().pool().as_deref(),
-        )?;
-        let mut manifest = build_fastpq_ordinary_source_statement_manifest_v1(
-            inventory.source(),
-            inventory.entries(),
-            leaves.as_slice(),
-            source_count,
-            source_count,
-        )
-        .ok_or_else(|| {
-            owner("mandatory quantity source manifest differs from the complete original census")
-        })?;
+        };
+        projection.prepare_leaves(&mut leaves, workers.as_deref())?;
+        let mut manifest = projection
+            .manifest(leaves.as_slice(), source_count, workers.as_deref())
+            .ok_or_else(|| {
+                owner(
+                    "mandatory quantity source manifest differs from the complete original census",
+                )
+            })?;
         manifest.coverage = if journal.unsupported.is_some() {
             FastpqSourceEffectCoverageV1::Unsupported
         } else {
@@ -605,6 +637,14 @@ mod tests {
             );
         }
 
+        let count = u32::try_from(entries.len()).unwrap();
+        let serial_manifest = projection.manifest(&expected, count, None).unwrap();
+        assert_eq!(
+            projection.manifest(leaves.as_slice(), count, Some(&pool)),
+            Some(serial_manifest)
+        );
+        assert_eq!(budget.reserved_bytes(), reserved);
+
         // A conflicting context and a mismatching digest in different chunks
         // must report the earliest source error independent of worker scheduling.
         leaves.as_mut_slice()[129].effects_digest[0] ^= 1;
@@ -670,6 +710,11 @@ mod tests {
         sparse
             .verify_leaves(leaves.as_slice(), Some(&pool))
             .unwrap();
+        let serial_manifest = sparse.manifest(leaves.as_slice(), count, None).unwrap();
+        assert_eq!(
+            sparse.manifest(leaves.as_slice(), count, Some(&pool)),
+            Some(serial_manifest)
+        );
         assert_eq!(budget.reserved_bytes(), reserved);
         drop((leaves, journal));
         assert_eq!(budget.reserved_bytes(), 0);

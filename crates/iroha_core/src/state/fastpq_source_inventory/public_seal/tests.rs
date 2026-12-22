@@ -95,6 +95,27 @@ fn reference_stream(archive: &BTreeMap<Hash, Vec<TransferTranscript>>) -> Vec<u8
 }
 
 #[test]
+fn repeated_balance_frames_match_independent_stream_across_changes_and_flushes() {
+    let mut original = archive();
+    let row = &mut original.values_mut().next().unwrap()[0];
+    row.deltas = (0..64).map(|i| delta(1, 100 + i / 8, i / 2)).collect();
+    // No arithmetic inference is valid here. Change each public fact
+    // independently, even when that would invalidate a real transfer.
+    row.deltas[5].from_balance_before = Quantity::zero();
+    row.deltas[12].from_balance_after = Quantity::from(27_u32);
+    row.deltas[32].to_balance_before = Quantity::from(800_u32);
+    row.deltas[33].to_balance_after = Quantity::from(42_u32);
+    let expected = reference_stream(&original);
+    let mut actual = Vec::new();
+    write_public_transcript_stream(&original, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        seal_public_transcripts(&original).unwrap().digest,
+        Hash::new(expected)
+    );
+}
+
+#[test]
 fn streamed_seal_matches_complete_canonical_frame_reference() {
     let original = archive();
     let seal = seal_public_transcripts(&original).unwrap();

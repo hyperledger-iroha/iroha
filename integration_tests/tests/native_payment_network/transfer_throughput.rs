@@ -390,7 +390,7 @@ fn prepare_height(
             if matches!(
                 error.downcast_ref::<iroha::Error>(),
                 Some(iroha::Error::Decode { .. })
-            ) =>
+            ) || retries::activation_expired(&error, deadline) =>
         {
             let failure =
                 retries::Failure::new(retries::Stage::Prepare, &error, fetch_start, deadline);
@@ -453,7 +453,8 @@ fn observe(
         }
         let first = height;
         let scope = verifier.root_scope();
-        let batch = retries::Batch::default();
+        let mut batch = retries::Batch::default();
+        let mut expired_admission = None;
         let mut consumed = 0;
         ordered::visit(
             first,
@@ -481,9 +482,26 @@ fn observe(
                     } => (candidate, fetch, preparation, ready),
                 };
                 let admit_start = Instant::now();
-                let (proof, verified) = candidate
-                    .verify_next(verifier)
-                    .wrap_err("invalid certified transfer successor")?;
+                let (proof, verified) = match candidate.verify_next(verifier) {
+                    Ok(pair) => pair,
+                    // Both SDK deadline checks precede publication of the
+                    // verifier prefix. Drop this candidate and its suffix.
+                    // Only the outer loop can fetch the same height again,
+                    // within the original observation limit.
+                    Err(error) if retries::activation_expired(&error, read_deadline) => {
+                        expired_admission = Some(retries::Failure::new(
+                            retries::Stage::Admit,
+                            &error,
+                            admit_start,
+                            read_deadline,
+                        ));
+                        last_error = Some(error.to_string());
+                        return Ok(false);
+                    }
+                    Err(error) => {
+                        return Err(error).wrap_err("invalid certified transfer successor");
+                    }
+                };
                 let match_start = Instant::now();
                 let before = remaining;
                 let block = verified.block();
@@ -556,6 +574,10 @@ fn observe(
                 Ok(remaining > 0 && Instant::now() < deadline)
             },
         )?;
+        if let Some(failure) = expired_admission {
+            let offset = consumed - 1;
+            batch.expired_admission(offset, height, (peer + offset) % clients.len(), failure);
+        }
         diagnostics.complete(batch, consumed, known_height);
     }
     let _ = diagnostics.write_to(&mut std::io::stderr().lock(), start, height, remaining);

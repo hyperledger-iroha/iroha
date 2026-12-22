@@ -44,7 +44,7 @@ use norito::{
 
 pub(crate) mod parent_result;
 pub(super) mod payload_comparison;
-use parent_result::ResultOverlap;
+use parent_result::{ResultOverlap, context};
 
 /// Original prepared scope, complete-frame, source or signature-custody failure.
 #[derive(Debug, thiserror::Error)]
@@ -576,6 +576,7 @@ impl PreparedSignedBlockSignaturesDecode {
         limits: norito::DecodeLimits,
         overlap_result: ResultOverlap<'_>,
     ) -> Result<SignedBlock, PreparedSignatureBlockError> {
+        let first_attempt = self.source.is_none();
         if let Some(source) = &self.source {
             if !source.matches(input.as_slice(), span) {
                 return Err(PreparedSignatureBlockError::SourceChanged);
@@ -607,14 +608,16 @@ impl PreparedSignedBlockSignaturesDecode {
             self.parent_pending = None;
             self.parent_completed = None;
         }
+        // Only private prepared workspace counters can receive speculative
+        // charges. Never share an enclosing budget or metered writer.
+        let private = norito::core::unmetered_encode_root()
+            && norito::core::effective_decode_flags().is_none();
         let mut destination = Fields {
             overlap_result,
             early_result: None,
             result_input: None,
-            // Only the private prepared workspace counters can receive
-            // the exact suffix charges. Never share an enclosing budget.
-            compare_entries: norito::core::unmetered_encode_root()
-                && norito::core::effective_decode_flags().is_none(),
+            compare_entries: private,
+            overlap_context: private && first_attempt,
             entrypoint_input: None,
             parent_absent: &mut self.parent_absent,
             parent_pending: &mut self.parent_pending,
@@ -674,6 +677,7 @@ struct Fields<'a> {
     early_result: Option<parent_result::Candidate<'a>>,
     result_input: Option<&'a [u8]>,
     compare_entries: bool,
+    overlap_context: bool,
     entrypoint_input: Option<SequenceSpan>,
     parent_absent: &'a mut bool,
     parent_pending: &'a mut Option<PreparedParentServiceCommitQc>,
@@ -784,6 +788,8 @@ impl Fields<'_> {
     ) -> Result<(), DecodeIntoError<FieldFailure>> {
         field.with_payload(|bytes| {
             let mut payload = PayloadFields {
+                context_input: self.overlap_context.then_some(bytes),
+                early_context: None,
                 parent_absent: self.parent_absent,
                 parent_pending: self.parent_pending,
                 parent_completed: self.parent_completed,
@@ -820,6 +826,8 @@ impl Fields<'_> {
 }
 // TODO: fund the remaining transaction, NPoS evidence and execution-context children.
 struct PayloadFields<'a> {
+    context_input: Option<&'a [u8]>,
+    early_context: Option<context::Candidate<'a>>,
     parent_absent: &'a mut bool,
     parent_pending: &'a mut Option<PreparedParentServiceCommitQc>,
     parent_completed: &'a mut Option<NposParentServiceCommitQc>,
@@ -847,20 +855,6 @@ struct PayloadFields<'a> {
 }
 impl FieldDestination for PayloadFields<'_> {
     type Error = FieldFailure;
-}
-macro_rules! payload_owned_field {
-    ($index:literal,$ty:ty,$field:ident) => {
-        impl DecodeField<$index, $ty> for PayloadFields<'_> {
-            type Value = ();
-            fn decode_field(
-                &mut self,
-                field: CanonicalField<'_, $ty>,
-            ) -> Result<(), DecodeIntoError<Self::Error>> {
-                self.$field = DecodedField::Decoded(field.decode_owned()?);
-                Ok(())
-            }
-        }
-    };
 }
 impl DecodeField<0, super::BlockHeader> for PayloadFields<'_> {
     type Value = ();
@@ -893,7 +887,10 @@ impl DecodeField<1, Vec<crate::transaction::signed::TransactionEntrypoint>> for 
                     end: start.checked_add(bytes.len())?,
                 })
             });
-        self.external_entrypoints = DecodedField::Decoded(field.decode_owned()?);
+        let tail = context::after_entries(self.context_input, bytes);
+        let (entries, context) = context::alongside_entries(tail, || field.decode_owned());
+        self.external_entrypoints = DecodedField::Decoded(entries?);
+        self.early_context = context;
         self.entrypoint_input = span;
         Ok(())
     }
@@ -1117,11 +1114,26 @@ impl DecodeField<6, Option<crate::consensus::FinalizedGlobalThresholdBeaconPulse
         Ok(())
     }
 }
-payload_owned_field!(
-    7,
-    Option<super::execution_context::BlockExecutionContextBundle>,
-    execution_context
-);
+impl DecodeField<7, Option<super::execution_context::BlockExecutionContextBundle>>
+    for PayloadFields<'_>
+{
+    type Value = ();
+    fn decode_field(
+        &mut self,
+        field: CanonicalField<'_, Option<super::execution_context::BlockExecutionContextBundle>>,
+    ) -> Result<(), DecodeIntoError<Self::Error>> {
+        let value = match self
+            .early_context
+            .take()
+            .and_then(|c| c.admit(field.bytes()))
+        {
+            Some(bundle) => Some(bundle),
+            None => field.decode_owned()?,
+        };
+        self.execution_context = DecodedField::Decoded(value);
+        Ok(())
+    }
+}
 fn policy_failure(error: DaProofPolicyCustodyError) -> DecodeIntoError<FieldFailure> {
     match error {
         DaProofPolicyCustodyError::Decode(original) => {

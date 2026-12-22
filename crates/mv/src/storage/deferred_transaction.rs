@@ -1,15 +1,16 @@
 //! Compact, exclusively borrowed slots for sparse journals of ordinary maps.
 //!
 //! Each slot requires a checked writer pair with available generations. Siblings
-//! can share that check while the same attached pair stays untouched. First mutable access
-//! constructs the ordinary journal, including its existing rollback guards.
+//! can share that check until a mutable writer loan or ownership change.
+//! Mutable access here opens the ordinary journal with its rollback guards.
+//! ValueTransaction can also apply buffered replacements without a writer loan.
 //! Prepaid maps keep their own eager admission and never use these slots.
 
 use std::{borrow::Borrow, ops::RangeBounds};
 
 use super::{
     Block, Key, StorageReadOnly, StorageWriterState, TouchedEntry, Transaction, Value, View,
-    advance_unopened,
+    advance_unopened_checked,
 };
 
 #[path = "value_transaction.rs"]
@@ -46,27 +47,20 @@ impl<'store, K: Key, V: Value> Block<'store, K, V> {
 
     #[inline]
     fn has_checked_deferred_pair(&self) -> bool {
-        matches!(
-            self.writers.state,
-            Some(StorageWriterState::Attached {
-                deferred_checked: true,
-                ..
-            })
-        )
+        matches!(self.writers.state, Some(StorageWriterState::Checked(_)))
     }
 
     // Keep the full admission path out of each of the hundreds of inlined
     // slots. Neither checkpoint advances a generation until the first edit.
+    #[cold]
     #[inline(never)]
     fn check_deferred_pair(&mut self) {
         self.transaction().finish_unopened(false);
-        let Some(StorageWriterState::Attached {
-            deferred_checked, ..
-        }) = self.writers.state.as_mut()
-        else {
-            unreachable!("checked transaction requires the original attached pair")
-        };
-        *deferred_checked = true;
+        let original = self
+            .writers
+            .take_attached()
+            .expect("checked transaction requires the original attached pair");
+        self.writers.state = Some(StorageWriterState::Checked(original));
     }
 }
 
@@ -176,8 +170,11 @@ impl<'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>
             return Self::apply_initialized(journal);
         }
         let parent = self.parent.expect("original deferred map parent");
-        assert!(!parent.failed, "parent block is unusable");
-        advance_unopened(&mut parent.failed, &mut parent.applied_transactions);
+        advance_unopened_checked(
+            parent.failed,
+            &mut parent.failed,
+            &mut parent.applied_transactions,
+        );
     }
 
     #[inline(never)]
@@ -309,6 +306,42 @@ mod tests {
         assert_eq!(block.get_before_block(&1), Some(&10));
         assert_eq!(block.get(&1), Some(&13));
         assert_eq!(block.write_observation(), (true, 1));
+    }
+
+    #[test]
+    fn checked_attached_pair_publishes_the_original_edits_and_undo() {
+        for edit in [false, true] {
+            let storage = Storage::from_iter([(1_u64, 10_u64)]);
+            let mut block = storage.block();
+            let first = block.deferred_transaction();
+            assert_eq!(first.get(&1), Some(&10));
+            first.apply();
+            if edit {
+                let mut child = block.deferred_transaction();
+                child.insert(1, 11);
+                child.apply();
+                assert!(!block.has_checked_deferred_pair());
+            }
+            let expected = if edit { 11 } else { 10 };
+            for _ in 0..64 {
+                let reader = block.deferred_transaction();
+                assert_eq!(reader.get(&1), Some(&expected));
+                assert_eq!(reader.get_before_block(&1), Some(&10));
+                reader.apply();
+            }
+            assert_eq!(block.write_observation(), (false, 65 + u64::from(edit)));
+            assert!(block.has_checked_deferred_pair());
+            block.prepare_attached_publication();
+            assert!(!block.has_checked_deferred_pair());
+            assert!(block.writers.take_attached().is_none());
+            block.publish_attached_prepared();
+            assert!(!block.has_checked_deferred_pair());
+            drop(block);
+            assert_eq!(storage.view().get(&1), Some(&expected));
+            let replacement = storage.block_and_revert();
+            assert!(!replacement.has_checked_deferred_pair());
+            assert_eq!(replacement.get(&1), Some(&10));
+        }
     }
 
     #[test]
@@ -462,6 +495,38 @@ mod tests {
             assert_eq!(last.get(&1), Some(&10));
             assert!(last.revert_map().is_empty());
         }
+    }
+
+    #[test]
+    fn unopened_handoff_distinguishes_failed_parents_from_armed_checkpoints() {
+        for mut applied in [0_u64, u64::MAX] {
+            let before = applied;
+            let mut failed = true;
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                advance_unopened_checked(failed, &mut failed, &mut applied);
+            }))
+            .expect_err("failure takes precedence even at count exhaustion");
+            assert_eq!(
+                panic.downcast_ref::<&str>().copied(),
+                Some("parent block is unusable")
+            );
+            assert!(failed);
+            assert_eq!(applied, before);
+        }
+
+        let mut applied = u64::MAX - 1;
+        let mut armed = true;
+        super::super::advance_unopened(&mut armed, &mut applied);
+        assert_eq!(applied, u64::MAX);
+        assert!(armed);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                super::super::advance_unopened(&mut armed, &mut applied);
+            }))
+            .is_err()
+        );
+        assert!(armed);
+        assert_eq!(applied, u64::MAX);
     }
 
     #[test]

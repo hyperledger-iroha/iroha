@@ -391,8 +391,6 @@ pub fn external_entrypoint_hash_from_signed_hash(
 /// Stateful admission facts that must be committed only if transaction execution succeeds.
 #[derive(Debug, Clone)]
 pub(crate) struct StatefulAdmission {
-    /// Transaction authority.
-    pub(crate) authority: AccountId,
     /// Whether this transaction may run before its authority account is materialized.
     pub(crate) allow_unregistered_authority: bool,
     /// Monotonic sequence value to store after successful execution.
@@ -4950,8 +4948,8 @@ impl StateBlock<'_> {
                 .validate(tx, state_transaction)
                 .map_err(reject_not_permitted)?;
         }
-        let authority = tx.authority().clone();
-        if code::is_historical_contract_subject(&state_transaction.world, &authority) {
+        let authority = tx.authority();
+        if code::is_historical_contract_subject(&state_transaction.world, authority) {
             warn!(
                 authority = %authority,
                 "deployed contract subjects cannot sign transactions directly"
@@ -4960,9 +4958,9 @@ impl StateBlock<'_> {
                 ValidationFail::NotPermitted(CONTRACT_SUBJECT_DIRECT_SIGN_REJECTION.into()),
             ));
         }
-        let authority_exists = state_transaction.world.accounts.get(&authority).is_some();
+        let authority_exists = state_transaction.world.accounts.get(authority).is_some();
         let allow_unregistered_authority =
-            !authority_exists && absent_authority_admitted(state_transaction, tx, &authority)?;
+            !authority_exists && absent_authority_admitted(state_transaction, tx, authority)?;
         // Multisig propose/approve envelopes may use an unmaterialized authority because
         // authorization is derived from multisig membership rather than account storage. All
         // other transactions must originate from an existing account.
@@ -5016,11 +5014,7 @@ impl StateBlock<'_> {
         }
         let mut sequence_to_commit = None;
         if let Some(seq) = tx_sequence_value {
-            let previous = state_transaction
-                .world
-                .tx_sequences
-                .get(&authority)
-                .copied();
+            let previous = state_transaction.world.tx_sequences.get(authority).copied();
             if let Some(prev) = previous {
                 if seq <= prev {
                     if require_sequence {
@@ -5047,17 +5041,18 @@ impl StateBlock<'_> {
         let telemetry_handle: Option<&StateTelemetry> = Some(state_transaction.telemetry);
         #[cfg(not(feature = "telemetry"))]
         let telemetry_handle: Option<&StateTelemetry> = None;
-        if state_transaction.world.account(&authority).is_ok() {
+        // No account mutation intervenes between the original lookup and
+        // this gate. Keep the multisig state and controller checks live.
+        if authority_exists {
             let local_key;
             let key = match state_transaction
                 .prepared_transfer_digests
-                .multisig_path(&authority)
+                .multisig_path(authority)
             {
                 Some(path) => path,
                 None => {
-                    local_key = crate::smartcontracts::isi::multisig::multisig_account_state_key(
-                        &authority,
-                    );
+                    local_key =
+                        crate::smartcontracts::isi::multisig::multisig_account_state_key(authority);
                     local_key.as_ref()
                 }
             };
@@ -5153,7 +5148,6 @@ impl StateBlock<'_> {
         let faucet_claim_to_commit = staged_faucet_claim_consumption(tx, state_transaction)
             .map_err(TransactionRejectionReason::Validation)?;
         Ok(StatefulAdmission {
-            authority,
             allow_unregistered_authority,
             sequence_to_commit,
             faucet_claim_to_commit,
@@ -5287,7 +5281,7 @@ impl StateBlock<'_> {
         let tx = signed.transaction();
         state_transaction.genesis_execution_scope =
             policy_route.genesis_execution_scope(tx, state_transaction, genesis)?;
-        let authority = admission.authority.clone();
+        let authority = tx.authority().clone();
         let allow_unregistered_authority = admission.allow_unregistered_authority;
         match tx.instructions() {
             Executable::ContractCall(call) => {
@@ -5709,12 +5703,12 @@ impl StateBlock<'_> {
         state_transaction: &mut StateTransaction<'_, '_>,
         ivm_cache: &mut IvmCache,
     ) -> Result<(), ExecutionAttemptError<TransactionRejectionReason>> {
-        let authority = input.transaction().authority().clone();
+        let authority = input.transaction().authority();
         state_transaction
             .world
             .executor
             .clone()
-            .execute_transaction_with_fee_input(state_transaction, &authority, input, ivm_cache)
+            .execute_transaction_with_fee_input(state_transaction, authority, input, ivm_cache)
             .map_err(|error| {
                 error.map_rejection(|error| {
                     if let ValidationFail::InternalError(msg) = &error {
@@ -9250,6 +9244,39 @@ pub mod tests {
             0,
             usize::MAX,
         ))
+    }
+
+    #[test]
+    fn stateful_admission_rereads_multisig_state_for_each_signed_authority() {
+        let (world, authority, keypair) = world_with_authority("wonderland");
+        let mut metadata = Metadata::default();
+        metadata.insert("expires_at_height".parse().unwrap(), Json::new(5_u64));
+        metadata.insert("tx_sequence".parse().unwrap(), Json::new(1_u64));
+        let tx = TransactionBuilder::new(
+            test_network_id(),
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_metadata(metadata)
+        .with_instructions([Log::new(Level::INFO, "direct signature".into())])
+        .sign(keypair.private_key());
+        let state = State::new(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+        let direct = |result: &Result<(), TransactionRejectionReason>| {
+            matches!(result, Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)))
+                if reason == MULTISIG_DIRECT_SIGN_REJECTION)
+        };
+        let key = crate::smartcontracts::isi::multisig::multisig_account_state_key(&authority);
+        assert!(!direct(&stateful_admission_within(&mut block, &tx, None).0));
+        let mut update = block.transaction();
+        update.world.smart_contract_state.insert(key, vec![1]);
+        update.apply();
+        let (result, deferred) = stateful_admission_within(&mut block, &tx, None);
+        assert!(!deferred && direct(&result), "{result:?}");
     }
 
     // B15: a local refusal while stateful admission recognizes the multisig envelope that exempts

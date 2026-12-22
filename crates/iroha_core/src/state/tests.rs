@@ -1731,12 +1731,19 @@ fn native_state_view_keeps_tip_and_canonical_hashes_in_one_generation() {
     }
 }
 
+// A top-level declaration ends at its unindented closing brace. The next
+// item may be a helper, a comment or a feature-specific implementation.
+fn world_struct_body(declaration: &str) -> &'static str {
+    include_str!("../state.rs")
+        .split_once(declaration)
+        .and_then(|(_, tail)| tail.split_once("\n}\n"))
+        .map(|(body, _)| body)
+        .unwrap_or_else(|| panic!("missing declaration or closing brace for {declaration}"))
+}
+
 state_test! { sync merge_write_set_encoder_mentions_every_persisted_world_block_field
     let source = include_str!("../state.rs");
-    let_row! { struct_start = source .find("pub struct WorldBlockFields<'world> {") .expect("WorldBlock declaration must remain discoverable") };
-    let struct_tail = &source[struct_start..];
-    let_row! { struct_end = struct_tail .find("\n}\nimpl WorldBlock<'_>") .expect("WorldBlock declaration terminator must remain discoverable") };
-    let struct_body = &struct_tail[..struct_end];
+    let struct_body = world_struct_body("pub struct WorldBlockFields<'world> {");
     let_row! { encoder_start = source .find("fn merge_execution_write_set_bytes(&self)") .expect("merge write-set encoder must exist") };
     let encoder_tail = &source[encoder_start..];
     let_row! { encoder_end = encoder_tail .find("pub struct WorldTransaction") .expect("merge write-set encoder terminator must remain discoverable") };
@@ -1776,11 +1783,17 @@ state_test! { sync world_and_world_block_keep_snapshot_skip_annotations_in_sync
         }
         annotations
     }
-    let source = include_str!("../state.rs");
-    let_row! { world = source .split_once("pub struct WorldData {") .and_then(|(_, tail)| tail.split_once("\n}\n/// One World execution owner")) .map(|(body, _)| body) .expect("World declaration must remain discoverable") };
-    let_row! { world_block = source .split_once("pub struct WorldBlockFields<'world> {") .and_then(|(_, tail)| tail.split_once("\n}\nimpl WorldBlock<'_>")) .map(|(body, _)| body) .expect("WorldBlock declaration must remain discoverable") };
+    let world = world_struct_body("pub struct WorldData {");
+    let world_block = world_struct_body("pub struct WorldBlockFields<'world> {");
     let world_annotations = snapshot_skip_annotations(world);
     let block_annotations = snapshot_skip_annotations(world_block);
+    let fields = crate::state::authority_registry::WORLD_FIELDS;
+    assert_eq!(world_annotations.len(), fields.len());
+    for field in fields {
+        let name = field.member;
+        assert!(world_annotations.contains_key(name), "missing World field `{name}`");
+        assert!(block_annotations.contains_key(name), "missing WorldBlock field `{name}`");
+    }
     assert_eq!(
         world_annotations.get("axt_policies"),
         Some(&false),
@@ -1855,9 +1868,8 @@ state_test! { sync world_and_world_block_keep_snapshot_skip_annotations_in_sync
             // already-committed external event buffer for this block-local buffer.
             continue;
         }
-        let_row! { Some(block_skips) = block_annotations.get(field) else { continue; } };
         assert_eq!(
-            block_skips, world_skips,
+            block_annotations.get(field), Some(world_skips),
             "WorldBlock field `{field}` must match World's snapshot skip annotation"
         );
     }

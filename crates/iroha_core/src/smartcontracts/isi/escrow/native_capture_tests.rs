@@ -6,7 +6,6 @@ fn native_capture_funded_escrow_completes_through_executor_after_compiled_rebind
         activate_additions_for_testing,
         catalog::additions::{NATIVE_ESCROW_CAPTURE, RESTRICTED_DATASPACE_READ},
     };
-    use iroha_data_model::runtime::definition::{DefinitionDescriptorV1, ImplementationCodeV1};
     let seller = fixture_account("captured-seller");
     let buyer = fixture_account("captured-buyer");
     let court = fixture_account("captured-court");
@@ -27,13 +26,28 @@ fn native_capture_funded_escrow_completes_through_executor_after_compiled_rebind
         .unwrap();
     assert_eq!(balance(&tx, &seller, &asset), Quantity::from(60_u32));
     let capture = tx.world.runtime_escrow_captures.get(&id).unwrap().clone();
-    let profile = tx.world.runtime_selection.canonical().services_profile;
     let catalog = crate::runtime::release_catalog().unwrap();
-    let (replacement, descriptor) = catalog.definitions.iter().find(|(_, descriptor)| matches!(descriptor,
-        DefinitionDescriptorV1::Implementation(implementation)
-            if implementation.services_profile == profile
-                && matches!(&implementation.code, ImplementationCodeV1::Native { module, .. } if module == RESTRICTED_DATASPACE_READ.module)))
+    // A module and services profile can belong to multiple compiled permission bundles.
+    // Require a unique successor whose dependencies the funded root already retains.
+    let current = tx.world.runtime_selection.canonical();
+    let mut candidates = catalog.definitions.iter().filter(|(id, descriptor)| {
+        catalog.native_module(id) == Some(RESTRICTED_DATASPACE_READ.module)
+            && descriptor
+                .typed_dependencies()
+                .iter()
+                .all(|(_, dependency)| {
+                    *dependency == current.services_profile
+                        || current.installed_storage.binary_search(dependency).is_ok()
+                        || current.active.binary_search(dependency).is_ok()
+                })
+    });
+    let (replacement, descriptor) = candidates
+        .next()
         .expect("compiled permission successor for the native escrow family");
+    assert!(
+        candidates.next().is_none(),
+        "ambiguous permission successor for the funded root"
+    );
     tx.world
         .runtime_definitions
         .insert(*replacement, descriptor.clone());

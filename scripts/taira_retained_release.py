@@ -311,6 +311,20 @@ def deployment_config_filename(deployment):
     return filename
 
 
+def deployment_daemon(deployment):
+    """Require the one active daemon shared by all four bound validator units."""
+    current = deployment.get("current")
+    schema = deployment.get("schema")
+    need(isinstance(current, dict) and "daemons" not in current
+         and isinstance(current.get("daemon"), str)
+         and ((schema == "taira.runtime-deployment.v1" and "kind" not in current)
+              or (schema == "taira.runtime-deployment.v2" and current.get("kind") == "completed-update")),
+         "retained custody requires one current daemon and a completed update for v2")
+    daemon = direct(current["daemon"])
+    need(direct(deployment["runtime_root"]) in daemon.parents, "current daemon outside the runtime root")
+    return daemon
+
+
 def deployment_projection(plan):
     value = pin_json(plan["deployment"])
     need(value.get("provider") == plan["provider"] == "ovh"
@@ -318,6 +332,7 @@ def deployment_projection(plan):
          and value["guest_ssh"] == plan["guest_ssh"] and value["edge_ssh"] == plan["edge_ssh"],
          "deployment route binding differs")
     filename = deployment_config_filename(value)
+    deployment_daemon(value)
     projected = {key: value[key] for key in ("schema", "runtime_root", "state_root", "config_root", "current", "roles")}
     if "config_filename" in value:
         projected["config_filename"] = filename
@@ -354,9 +369,10 @@ def current_bindings(plan, deployment):
          and re.fullmatch(r"assembly[1-9][0-9]*", current_path.parent.name)
          and current_path.name == "inventory.json", "current public inventory namespace required")
     filename = deployment_config_filename(deployment)
+    daemon = deployment_daemon(deployment)
     inventory = pin_json(plan["current_inventory"])
     protected = {deployment["state_root"], deployment["config_root"],
-                 str(Path(deployment["current"]["daemon"]).parent), inventory["revision"]["source_root"],
+                 str(daemon.parent), inventory["revision"]["source_root"],
                  str(Path(deployment["runtime_root"]) / "journal-v1"), str(DEPLOYMENT_STATE_ROOT)}
     for host in inventory["validators"] + [inventory["edge"]]:
         protected.update(host[key] for key in ("service_root", "state_root", "reset_guard"))
@@ -364,7 +380,7 @@ def current_bindings(plan, deployment):
     need(deployment["roles"] == [f"taira-validator-{i}" for i in range(1, 5)], "current role set differs")
     for index, ref in enumerate(plan["units"], 1):
         raw = read(ref["path"], ref["sha256"])
-        expected = [deployment["current"]["daemon"], "--config",
+        expected = [str(daemon), "--config",
                     str(Path(deployment["config_root"]) / f"taira-validator-{index}/current/config" / filename), "--sora"]
         need(unit_command(raw) == expected, "current daemon binding differs")
         fields = systemd_fields(Path(ref["path"]).name, ("FragmentPath", "DropInPaths", "Job"))

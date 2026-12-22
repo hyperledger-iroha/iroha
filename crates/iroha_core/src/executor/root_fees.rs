@@ -76,11 +76,79 @@ fn scope(
         .ok_or_else(|| invalid("fee admission requires immutable root scope").into())
 }
 
+/// One positive global scope read for the lifetime of a signed execution.
+/// The retained graph also owns the exact captured policy. A private scope
+/// depends on live asset and domain records and can never populate this slot.
+pub(super) struct GlobalFeeRead {
+    owner: crate::pipeline_gas_policy::RetainedStateParameters,
+    // Whole fees only. Keep no decimal backing or debit/eligibility decision.
+    amount: std::cell::Cell<Option<(usize, usize, u64, u64)>>,
+}
+
+impl ExecutionFeeInput<'_> {
+    fn global_read(&self, world: &impl WorldReadOnly) -> Option<&GlobalFeeRead> {
+        self.global_fees.get().filter(|read| {
+            norito::core::unmetered_encode_root() && read.owner.same_version(world.parameters())
+        })
+    }
+
+    pub(super) fn permits_public_exemption(
+        &self,
+        world: &impl WorldReadOnly,
+    ) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
+        if self.global_read(world).is_some() {
+            return Ok(true);
+        }
+        permits_public_exemption(world)
+    }
+}
+
 /// Fee policy and scope checked against the same borrowed World.
 pub(super) struct EffectiveRootFees<'a, W> {
     world: &'a W,
     policy: &'a RootFeePolicy,
     scope: SumeragiRootScope,
+    global: Option<&'a GlobalFeeRead>,
+}
+
+/// Share only the immutable global projection between repeated reads. Even
+/// equal replacement parameters, scoped codec work and a different predecessor
+/// must go through the original reader. Currency and funding stay live.
+pub(super) fn effective_for_input<'a, W: WorldReadOnly>(
+    world: &'a W,
+    captured: &'a RootFeePolicy,
+    input: Option<&'a ExecutionFeeInput<'_>>,
+) -> Result<EffectiveRootFees<'a, W>, ExecutionAttemptError<NexusFeeAdmissionError>> {
+    let Some(input) = input else {
+        return effective(world, captured);
+    };
+    let current = world.parameters();
+    if !current
+        .root_fees()
+        .is_some_and(|policy| core::ptr::eq(policy, captured))
+        || !norito::core::unmetered_encode_root()
+    {
+        return effective(world, captured);
+    }
+    if let Some(read) = input.global_fees.get() {
+        if !read.owner.same_version(current) {
+            return effective(world, captured);
+        }
+        return Ok(EffectiveRootFees {
+            world,
+            policy: captured,
+            scope: SumeragiRootScope::Global,
+            global: Some(read),
+        });
+    }
+    let mut fees = effective(world, captured)?;
+    if fees.scope == SumeragiRootScope::Global {
+        fees.global = Some(input.global_fees.get_or_init(|| GlobalFeeRead {
+            owner: current.clone(),
+            amount: std::cell::Cell::new(None),
+        }));
+    }
+    Ok(fees)
 }
 
 /// Validate the captured predecessor policy without reading a later parameter value.
@@ -122,6 +190,7 @@ pub(super) fn effective<'a, W: WorldReadOnly>(
         world,
         policy: captured,
         scope,
+        global: None,
     })
 }
 
@@ -224,6 +293,30 @@ pub(super) fn quote_policy(
 }
 
 impl<W: WorldReadOnly> EffectiveRootFees<'_, W> {
+    /// The same schedule may be priced at different gas totals during
+    /// admission and settlement, particularly for controller record writes.
+    pub(super) fn amount(
+        &self,
+        bytes: usize,
+        instructions: usize,
+        gas: u64,
+    ) -> Result<Quantity, ValidationFail> {
+        if let Some(read) = self.global
+            && let Some((length, count, used, amount)) = read.amount.get()
+            && (length, count, used) == (bytes, instructions, gas)
+        {
+            return Ok(Quantity::from(amount));
+        }
+        let amount = compute_nexus_fee_amount(self.policy, bytes, instructions, gas)?;
+        if let Some(read) = self.global
+            && amount.scale() == 0
+            && let Some(units) = amount.mantissa().try_to_u64()
+        {
+            read.amount.set(Some((bytes, instructions, gas, units)));
+        }
+        Ok(amount)
+    }
+
     pub(super) fn currency(
         &self,
     ) -> Result<AssetDefinitionId, ExecutionAttemptError<NexusFeeAdmissionError>> {
@@ -367,6 +460,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn global_fee_calculation_requires_exact_version_and_all_meter_inputs() {
+        let world = World::new();
+        let mut policy = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+        policy.base_fee = 1_u32.into();
+        policy.per_byte_fee = "0.5".parse().unwrap();
+        policy.per_instruction_fee = 3_u32.into();
+        policy.per_gas_unit_fee = 4_u32.into();
+        let mut parameters = crate::state::parameter_cell_block_for_testing(&world).unwrap();
+        for parameter in [
+            crate::sumeragi::lanes::routing::test_support::metadata(SumeragiRootScope::Global),
+            Parameter::Custom(policy.clone().into_custom_parameter().unwrap()),
+        ] {
+            crate::state::set_parameter_cell_for_testing(
+                &mut parameters,
+                parameter,
+                world.sccp_committee_generations.allocation_budget(),
+            )
+            .unwrap();
+        }
+        parameters.commit();
+        let transaction = TransactionBuilder::new(
+            iroha_data_model::NetworkId::from_genesis_hash(
+                iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"fee inputs")),
+            ),
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([iroha_data_model::isi::Transfer::asset_quantity(
+            AssetId::new(policy.fee_asset_id.clone(), ALICE_ID.clone()),
+            1_u32,
+            iroha_test_samples::BOB_ID.clone(),
+        )])
+        .sign(ALICE_KEYPAIR.private_key());
+        let input = ExecutionFeeInput::new(&transaction);
+        let original = world.view();
+        let captured = original.parameters().root_fees().unwrap();
+        let fees = effective_for_input(&original, captured, Some(&input)).unwrap();
+        let read = fees.global.unwrap();
+        assert!(read.amount.get().is_none());
+        for (bytes, count, gas) in [
+            (400, 1, 42),
+            (400, 1, 42),
+            (401, 1, 42),
+            (400, 2, 42),
+            (400, 2, 41),
+            (400, 2, u64::MAX),
+        ] {
+            assert_eq!(
+                fees.amount(bytes, count, gas).unwrap().encode(),
+                compute_nexus_fee_amount(captured, bytes, count, gas)
+                    .unwrap()
+                    .encode(),
+            );
+        }
+        assert_eq!(read.amount.get(), Some((400, 2, 41, 371)));
+        // An equal, separately owned schedule cannot identify the captured graph.
+        assert!(
+            effective_for_input(&original, &policy, Some(&input))
+                .unwrap()
+                .global
+                .is_none()
+        );
+        let mut next = crate::state::parameter_cell_block_for_testing(&world).unwrap();
+        policy.base_fee = 7_u32.into();
+        crate::state::set_parameter_cell_for_testing(
+            &mut next,
+            Parameter::Custom(policy.into_custom_parameter().unwrap()),
+            world.sccp_committee_generations.allocation_budget(),
+        )
+        .unwrap();
+        next.commit();
+        let replacement = world.view();
+        assert!(input.global_read(&replacement).is_none());
+        let current = replacement.parameters().root_fees().unwrap();
+        let repriced = effective_for_input(&replacement, current, Some(&input)).unwrap();
+        assert!(repriced.global.is_none());
+        assert_eq!(
+            repriced.amount(400, 2, 41).unwrap(),
+            Quantity::from(377_u32)
+        );
+        let frozen = effective_for_input(&replacement, captured, Some(&input)).unwrap();
+        assert!(frozen.global.is_none());
+        assert_eq!(frozen.amount(400, 2, 41).unwrap(), Quantity::from(371_u32));
     }
 
     #[test]
@@ -745,7 +924,7 @@ mod tests {
                 next.clone().into_custom_parameter().unwrap(),
             ))
             .unwrap();
-        Executor::validate_root_fee_policy(&mut tx).unwrap();
+        Executor::validate_root_fee_policy(&mut tx, None).unwrap();
         assert_eq!(tx.world.parameters().root_fees(), Some(&next));
         assert_eq!(*execution_policy(&tx).unwrap(), before);
         assert_eq!(execution_policy(&tx).unwrap().fee_asset_id, asset);
@@ -1106,7 +1285,7 @@ mod tests {
             let context = original_fee_decode_context(&pool, root_bytes);
             assert!(
                 context
-                    .with(|| Executor::validate_root_fee_policy(&mut tx))
+                    .with(|| Executor::validate_root_fee_policy(&mut tx, None))
                     .is_err()
             );
             assert!(context.consumed_allocated_bytes() <= u64::try_from(root_bytes).unwrap());
@@ -1186,7 +1365,7 @@ mod tests {
         let mut block = state.block(BlockHeader::new(2.try_into().unwrap(), None, None, 1000, 0));
         let mut retry = block.transaction();
         let gas = retry.pipeline.gas.clone();
-        Executor::validate_root_fee_policy(&mut retry).unwrap();
+        Executor::validate_root_fee_policy(&mut retry, None).unwrap();
         assert!(!retry.is_execution_deferred());
         assert_eq!(
             execution_policy(&retry).unwrap().base_fee,
@@ -1372,6 +1551,7 @@ mod tests {
         let mut settle = |authority: &AccountId, bytes| {
             let result =
                 Executor::charge_nexus_fee_input(&mut tx, authority, &input, None, bytes, 1, 1);
+            assert!(input.global_fees.get().is_none());
             if result.is_err() {
                 assert!(tx.pending_nexus_fee_receipt.is_none());
                 assert_eq!(
@@ -1534,6 +1714,6 @@ mod tests {
                 .is_err()
         );
         assert_eq!(tx.world.parameters(), &original);
-        Executor::validate_root_fee_policy(&mut tx).unwrap();
+        Executor::validate_root_fee_policy(&mut tx, None).unwrap();
     }
 }

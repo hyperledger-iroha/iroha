@@ -107,6 +107,35 @@ fn world_sparse_map_children_retain_parent_application_counts() {
 }
 
 #[test]
+fn world_sparse_siblings_keep_one_counter_per_success_after_repeated_edits() {
+    let world = World::default();
+    let mut block = world.block();
+    let mut expected = None;
+    let mut applied = 0;
+    for value in 1..=128 {
+        let mut child = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+        assert_eq!(child.tx_sequences.get(&*ALICE_ID).copied(), expected);
+        assert_eq!(child.tx_sequences.get_before_block(&*ALICE_ID), None);
+        if value % 4 == 0 {
+            child.tx_sequences.insert(ALICE_ID.clone(), value);
+        }
+        if value % 3 == 0 {
+            drop(child);
+        } else {
+            child.apply();
+            if value % 4 == 0 {
+                expected = Some(value);
+            }
+            applied += 1;
+        }
+        assert_eq!(block.tx_sequences.write_observation(), (false, applied));
+        assert_eq!(block.account_aliases.write_observation(), (false, applied));
+    }
+    assert_eq!(block.tx_sequences.get(&*ALICE_ID).copied(), expected);
+    assert_eq!(block.tx_sequences.get_before_block(&*ALICE_ID), None);
+}
+
+#[test]
 fn state_child_uses_effective_catalog_without_publishing_on_discard() {
     let state = blank_test_state();
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));

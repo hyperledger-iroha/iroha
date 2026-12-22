@@ -324,7 +324,12 @@ impl Client {
             .deadline()
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
         {
-            return Err(eyre!("activation evidence deadline elapsed"));
+            // A reader must be able to distinguish expiry of this request from
+            // a malformed proof without interpreting the diagnostic text.
+            return Err(eyre!(crate::Error::Timeout {
+                operation: "activation evidence",
+            })
+            .wrap_err("activation evidence deadline elapsed"));
         }
         Ok(())
     }

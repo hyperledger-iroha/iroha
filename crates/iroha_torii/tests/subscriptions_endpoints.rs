@@ -988,10 +988,17 @@ async fn subscription_signed_keep_cannot_reopen_a_closed_period() {
                 .is_none()
         );
     }
-    assert_eq!(
-        post_action(&harness, "keep", None, None).await.status(),
-        StatusCode::BAD_REQUEST
-    );
+    for (action, mode) in [
+        ("keep", None),
+        ("cancel", Some(SubscriptionCancelMode::PeriodEnd)),
+    ] {
+        assert_eq!(
+            post_action(&harness, action, None, mode).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{action}"
+        );
+    }
+    assert_eq!(harness.queue.queued_len(), 0);
     harness.shutdown().await;
 }
 

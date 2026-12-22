@@ -492,6 +492,8 @@ impl TransactionsStorage {
         Ok(TransactionsView {
             latest_block,
             blocks,
+            publication_sequence: &self.publication_sequence,
+            observed_sequence: before,
         })
     }
     /// Synchronously retry the same reader kernel, retaining notices outside the caller.
@@ -748,6 +750,21 @@ mod view {
         /// Some transactions may be added to the map after `Self` is created,
         /// but for us exists only transactions with `height < latest_block.height`
         pub(super) blocks: HistoryReader<'storage>,
+        // Local provenance captured by the same successful read as both immutable owners.
+        pub(super) publication_sequence: &'storage AtomicU64,
+        pub(super) observed_sequence: u64,
+    }
+    impl TransactionsView<'_> {
+        /// Prove a live membership miss without reacquiring the index under lane admission.
+        ///
+        /// The reader observed an even, non-wrapping sequence. The original storage
+        /// advances it on every change, including same-height replacement. A writer
+        /// in its visibility interval or a published change therefore requires a
+        /// separate check. A hit never authorizes a replay.
+        pub(crate) fn excludes_current_entrypoint(&self, hash: &Key) -> bool {
+            self.publication_sequence.load(Ordering::Acquire) == self.observed_sequence
+                && self.get(hash).is_none()
+        }
     }
     impl TransactionsReadOnly for TransactionsView<'_> {
         fn get<Q>(&self, key: &Q) -> Option<Value>

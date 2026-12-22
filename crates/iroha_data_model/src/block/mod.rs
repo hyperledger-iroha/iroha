@@ -449,7 +449,7 @@ impl SignedBlock {
         if version != Self::WIRE_VERSION {
             return None;
         }
-        norito::verify_exact_canonical_frame(self, frame).ok()?;
+        verify_ordinary_frame(self, frame).ok()?;
         // The exact comparison checked the canonical header, all four fields
         // and end of frame. The second field alone is the bare BlockPayload.
         let mut at = norito::core::Header::SIZE;
@@ -518,6 +518,7 @@ impl SignedBlock {
         axt_transitioned_dataspaces: BTreeSet<iroha_model_base::topology::DataSpaceId>,
         limits: &output_budget::ExecutionOutputLimits,
         proposal_wire: Option<&[u8]>,
+        prepared: Option<&output_proposal::PreparedProposal<'_>>,
         schedule: impl FnOnce(&mut (dyn FnMut() + Send)),
     ) -> Result<Option<(u64, Hash)>, SetExecutionOutputsError> {
         self.validate_output_rows(&outputs, &fastpq_transcripts)
@@ -539,7 +540,13 @@ impl SignedBlock {
             axt_transitioned_dataspaces,
             lifecycle_custody: LifecycleOutputCustody::default(),
         };
-        let compared = proposal_wire.and_then(|wire| self.compared_proposal_payload(wire));
+        // A scheduler can change ambient state. Check eligibility after the
+        // last scheduling point, immediately before using the borrowed bytes.
+        let compared = proposal_wire.and_then(|wire| {
+            prepared
+                .and_then(|job| job.compared_payload(wire))
+                .or_else(|| self.compared_proposal_payload(wire))
+        });
         let payload: &dyn norito::core::SerializePayload = match &compared {
             Some(bytes) => bytes,
             None => &self.payload,

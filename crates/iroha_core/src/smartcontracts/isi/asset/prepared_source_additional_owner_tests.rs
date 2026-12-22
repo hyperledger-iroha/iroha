@@ -72,8 +72,8 @@ fn seed_prepared_test_orchard_reserve(
     id: &AssetId,
 ) -> PrivacyPublicReserveOwnerV1 {
     use iroha_data_model::privacy::{
-        PrivacyNamespaceScopeV1, PrivacyRuntimeNamespaceV1, PrivacyOrchardPoolBootstrapDigestV1,
-        PrivacyPoolIdV1, PrivacyPoolNamespaceV1, PrivacyRuntimeProtocolIdV1,
+        PrivacyNamespaceScopeV1, PrivacyOrchardPoolBootstrapDigestV1, PrivacyPoolIdV1,
+        PrivacyPoolNamespaceV1, PrivacyRuntimeNamespaceV1, PrivacyRuntimeProtocolIdV1,
     };
 
     let owner = PrivacyPublicReserveOwnerV1::Orchard {
@@ -275,6 +275,45 @@ fn privacy_public_reserve_apply_rejects_stale_destination_balance() {
 }
 
 #[test]
+fn prepared_user_transfer_rechecks_an_initially_absent_control_store() {
+    let (state, definition, source) = build_asset_transfer_control_test_state(10);
+    let destination = AssetId::new(definition.clone(), BOB_ID.clone());
+    let mut block = state.block(occurrence_header());
+    let mut tx = block.transaction();
+    let plan = PreparedNumericTransferPlan::prepare_user(
+        &mut tx,
+        &ALICE_ID,
+        source.clone(),
+        destination.clone(),
+        Quantity::one(),
+    )
+    .unwrap();
+    assert!(matches!(
+        &plan.control_before,
+        PreparedTransferControl::Required(None)
+    ));
+    assert!(plan.control_update.is_none());
+    SetAssetTransferAvailability::new(
+        ALICE_ID.clone(),
+        definition,
+        0,
+        AssetTransferAvailability::Enabled,
+        AssetTransferAvailability::Disabled,
+        None,
+    )
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap();
+    let error = plan.apply(&mut tx).err().expect("stale control snapshot");
+    assert!(
+        error
+            .to_string()
+            .contains("transfer controls changed before apply")
+    );
+    assert_eq!(asset_balance_or_zero(&tx, &source), Quantity::from(10_u32));
+    assert_eq!(asset_balance_or_zero(&tx, &destination), Quantity::zero());
+}
+
+#[test]
 fn prepared_user_transfer_rechecks_new_privacy_reserve_custody_at_apply() {
     let (state, definition_id, source_id) = build_asset_transfer_control_test_state(10);
     let destination_id = AssetId::new(definition_id, BOB_ID.clone());
@@ -425,7 +464,7 @@ fn native_batch_keeps_typed_purpose_and_finalizes_a_single_leg() {
     );
     let bindings = vec![(source, destination, Quantity::from(3_u32))];
     let hash = authorization
-        .resolve_transcript_identity(&tx, &bindings)
+        .resolve_transcript_identity(&tx, || bindings.clone())
         .unwrap();
     let batch = PreparedNumericAssetMovementBatch::prepare_with_authorization(
         &mut tx,

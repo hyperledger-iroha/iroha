@@ -1014,15 +1014,22 @@ fn strip_config_env_overrides(cmd: &mut impl CommandEnv) {
 }
 fn generate_and_keep_temp_dir() -> PathBuf {
     prune_stale_tempdirs();
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(TEMPDIR_PREFIX).disable_cleanup(true);
-    match tempdir_in() {
-        Some(create_within) => builder.tempdir_in(create_within),
-        None => builder.tempdir(),
-    }
-    .expect("tempdir creation should work")
-    .path()
-    .to_path_buf()
+    let base = tempdir_in()
+        .map(|p| p.as_ref().to_path_buf())
+        .unwrap_or_else(std::env::temp_dir);
+    create_network_dir_in(&base)
+}
+fn create_network_dir_in(base: &Path) -> PathBuf {
+    // Resolve host aliases such as macOS /var before allocating any peer paths.
+    // Offline replay rejects symlink ancestors even for absent, disabled stores.
+    let base = base.canonicalize().expect("resolve test network parent");
+    tempfile::Builder::new()
+        .prefix(TEMPDIR_PREFIX)
+        .disable_cleanup(true)
+        .tempdir_in(base)
+        .expect("tempdir creation should work")
+        .path()
+        .to_path_buf()
 }
 /// Environment of a specific test network.
 ///
@@ -10949,6 +10956,19 @@ mod tests {
         drop(_timeout_guard);
         let _timeout_guard = EnvVarRestore::set(NETWORK_PERMIT_WAIT_TIMEOUT_ENV, "0");
         assert_eq!(network_permit_wait_timeout(), None);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn network_dir_resolves_parent_alias_before_peer_paths_are_created() {
+        let root = tempdir().expect("temporary directory");
+        let alias = root.path().join("alias");
+        let physical = root.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(&physical, &alias).unwrap();
+        let dir = create_network_dir_in(&alias);
+        assert!(dir.is_dir());
+        assert_eq!(dir.parent(), Some(physical.as_path()));
+        assert_eq!(dir.canonicalize().unwrap(), dir);
+        assert!(!dir.join("peer/storage/snapshot").exists());
     }
     #[test]
     fn permit_dir_env_override_wins() {

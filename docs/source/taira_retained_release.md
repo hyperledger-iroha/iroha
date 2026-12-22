@@ -43,8 +43,11 @@ The UTF-8 JSON plan has exactly these fields:
 The four unit commands must use the configuration selected by the bound
 deployment. A v1 deployment specifies the fixed `config.toml` path. A v2
 deployment names `config.toml` or `beacon.toml` in `config_filename`.
-The archive checker compares these exact paths without reading private
-configuration contents.
+All four units must use the same current daemon under the runtime root.
+For v2, only a bound `completed-update` record supplies this daemon.
+An `observed-installation` record lists per-validator executables and
+cannot authorize retained binary or source custody. The archive checker
+compares exact unit paths without reading private configuration contents.
 Resume and retirement require this same binding in the archive admission.
 If it is missing, preserve the original evidence and perform a fresh
 inspection and archive before any retirement. Never edit a retained admission.

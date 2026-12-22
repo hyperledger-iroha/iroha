@@ -1071,6 +1071,54 @@ fn alias_registry_routing_does_not_bypass_id_owner_quote_or_catalog_guards() {
 
 #[test]
 fn alias_registry_routing_cold_replay_with_expanded_catalog_preserves_paid_bootstrap() {
+    fn acquire_once(fixture: &Fixture, lease: &EnsureAlias) {
+        use iroha_data_model::{alias_setup::ALIAS_LEASE_YEAR_MS, sns::NameStatus};
+
+        let selector =
+            selector_for_resolved_alias_target(&lease.intent.target()).expect("selector");
+        let record = || {
+            sns::record_by_selector(fixture.state.view().world(), &selector).expect("lease storage")
+        };
+        assert!(
+            record().is_none(),
+            "each replay starts with an absent lease"
+        );
+        // ensure() sets the cap to the exact one-year quote. Ordinary fees are zero here.
+        let price = &lease.quote_guard.max_amount;
+        assert!(price > &Quantity::zero());
+        assert_eq!(
+            lease.quote_guard.expected_payment_asset,
+            fixture.payment_asset
+        );
+        let payer = balance(fixture, &fixture.owner)
+            .checked_sub(price)
+            .expect("funded lease payer");
+        let collector = balance(fixture, &fixture.collector)
+            .checked_add(price)
+            .expect("lease collector credit");
+        assert_universal_queue_and_block(fixture, &accepted(fixture, vec![lease.clone().into()]));
+        apply(fixture, vec![lease.clone().into()]).expect("first paid acquisition");
+        let acquired = record().expect("paid acquisition must publish the lease");
+        assert_eq!(acquired.selector, selector);
+        assert_eq!(acquired.name_hash, selector.name_hash());
+        assert_eq!(acquired.owner, fixture.owner);
+        assert_eq!(acquired.ownership_generation, 1);
+        assert_eq!(acquired.status, NameStatus::Active);
+        assert_eq!(
+            acquired
+                .expires_at_ms
+                .checked_sub(acquired.registered_at_ms),
+            Some(ALIAS_LEASE_YEAR_MS)
+        );
+        assert_eq!(balance(fixture, &fixture.owner), payer);
+        assert_eq!(balance(fixture, &fixture.collector), collector);
+
+        apply(fixture, vec![lease.clone().into()]).expect("exact replay is idempotent");
+        assert_eq!(record(), Some(acquired));
+        assert_eq!(balance(fixture, &fixture.owner), payer);
+        assert_eq!(balance(fixture, &fixture.collector), collector);
+    }
+
     // Reconstruct the original pre-lease world, not a snapshot already containing the SNS name.
     // The second independent instance commits the additive catalog before paid replay starts.
     // Both retain the same signed genesis and replay the exact bootstrap grant and signed
@@ -1122,12 +1170,7 @@ fn alias_registry_routing_cold_replay_with_expanded_catalog_preserves_paid_boots
     }
     for fixture in [&original, &replay] {
         apply(fixture, vec![grant.clone()]).expect("replay the prior governed grant");
-        assert_universal_queue_and_block(
-            fixture,
-            &accepted(fixture, vec![dataspace.clone().into()]),
-        );
-        apply(fixture, vec![dataspace.clone().into()])
-            .expect("replay the first paid acquisition, not a no-op");
+        acquire_once(fixture, &dataspace);
     }
     let domain_id = DomainId::try_new("banka", "public").expect("domain");
     let domain = ensure(
@@ -1141,8 +1184,31 @@ fn alias_registry_routing_cold_replay_with_expanded_catalog_preserves_paid_boots
         accepted(&original, vec![domain.clone().into()]).entrypoint(),
         accepted(&replay, vec![domain.clone().into()]).entrypoint()
     );
+    let expected_grant = AliasDataspaceBootstrapGrantV1::try_new("public", original.owner.clone())
+        .expect("original owner grant");
+    let grant_id = expected_grant.parameter_id().expect("grant parameter ID");
     for fixture in [&original, &replay] {
-        apply(fixture, vec![domain.clone().into()]).expect("replay paid derived domain creation");
+        acquire_once(fixture, &domain);
+        let view = fixture.state.view();
+        let custom = view
+            .world()
+            .parameters()
+            .custom()
+            .get(&grant_id)
+            .expect("paid bootstrap must preserve the grant");
+        assert_eq!(
+            AliasDataspaceBootstrapGrantV1::from_custom_parameter(custom)
+                .expect("valid grant")
+                .as_ref(),
+            Some(&expected_grant)
+        );
+        assert_eq!(
+            view.world()
+                .domain(&domain_id)
+                .expect("paid domain")
+                .owned_by(),
+            &fixture.owner
+        );
     }
     assert_eq!(
         sns::record_by_selector(original.state.view().world(), &selector).expect("original lease"),

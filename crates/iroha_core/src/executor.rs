@@ -1870,7 +1870,7 @@ fn fee_exempt_transaction(
 /// and hold on success only: a failure is charged the ordinary fee (`specs/sccp.md` §4.19).
 fn transaction_fee_exemption(
     state_transaction: &StateTransaction<'_, '_>,
-    transaction: &SignedTransaction,
+    input: &ExecutionFeeInput<'_>,
 ) -> Result<
     (
         ExecutionFeeExemption,
@@ -1878,8 +1878,10 @@ fn transaction_fee_exemption(
     ),
     crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
 > {
+    let transaction = input.transaction;
     let world = &state_transaction.world;
-    if !root_fees::permits_public_exemption(world)
+    if !input
+        .permits_public_exemption(world)
         .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?
     {
         return Ok((ExecutionFeeExemption::Charged, None));
@@ -4722,12 +4724,13 @@ pub(crate) fn compute_nexus_fee_amount(
     Ok(fee)
 }
 /// One borrowed execution source, from stateful admission to the direct-body receipt.
-/// Only a successful canonical byte count can be retained. The signed owner stays
-/// borrowed for the entire lifetime of the count. No quote, policy or gas decision
-/// crosses an admission boundary, and a retry always starts with a fresh input.
+/// Retain a successful canonical byte count and an immutable global fee read
+/// with its exact calculation inputs. No admission verdict or funding decision
+/// crosses an admission boundary. A retry always starts with a fresh input.
 pub(crate) struct ExecutionFeeInput<'a> {
     transaction: &'a SignedTransaction,
     bytes: std::cell::Cell<Option<(&'static str, usize)>>,
+    global_fees: std::cell::OnceCell<root_fees::GlobalFeeRead>,
 }
 
 impl<'a> ExecutionFeeInput<'a> {
@@ -4736,6 +4739,7 @@ impl<'a> ExecutionFeeInput<'a> {
         Self {
             transaction,
             bytes: std::cell::Cell::new(None),
+            global_fees: std::cell::OnceCell::new(),
         }
     }
 
@@ -5144,7 +5148,14 @@ fn evaluate_nexus_fee_admission_payload(
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
     let payload = subject.payload();
-    let fees = root_fees::effective(world, captured_fees)?;
+    let fees = root_fees::effective_for_input(
+        world,
+        captured_fees,
+        match subject {
+            FeeQuoteSubject::Execution(input) => Some(input),
+            FeeQuoteSubject::Draft { .. } | FeeQuoteSubject::Signed(_) => None,
+        },
+    )?;
     let private_fee_scope = fees.private_scope(route_dataspace_id)?;
     // TODO: Private sponsorship needs vaults with exact dataspace custody. Public
     // sponsor-program identifiers alone cannot authorize a private monetary debit.
@@ -5163,7 +5174,8 @@ fn evaluate_nexus_fee_admission_payload(
             .map_err(|error| NexusFeeAdmissionError::ConfigInvalid(error.to_string()))?;
     let gas_used = gas_used.saturating_add(record_gas);
     let mut charges = FeeComponents::new();
-    let fee = compute_nexus_fee_amount(captured_fees, tx_bytes_len, instruction_count, gas_used)
+    let fee = fees
+        .amount(tx_bytes_len, instruction_count, gas_used)
         .map_err(validation_fail_to_nexus_fee_admission_error)?;
     let asset_definition_id = fees.currency()?;
     if !fee.is_zero() {
@@ -5657,12 +5669,11 @@ pub(crate) fn validate_transaction_fee_admission(
     state_transaction: &mut StateTransaction<'_, '_>,
     input: &ExecutionFeeInput<'_>,
 ) -> Result<(), ValidationFail> {
-    let transaction = input.transaction;
     if is_initial_genesis_context(state_transaction) {
         return Ok(());
     }
-    Executor::validate_root_fee_policy(state_transaction)?;
-    if transaction_fee_exemption(state_transaction, transaction)
+    Executor::validate_root_fee_policy(state_transaction, Some(input))?;
+    if transaction_fee_exemption(state_transaction, input)
         .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
         .0
         .skips_fee_on_success()
@@ -5774,10 +5785,11 @@ fn charge_fees_for_applied_overlay(
         .fee_payment_intent()
         .sponsor_program()
         .map(|(program_id, _)| program_id.clone());
-    let skip_nexus_fee = transaction_fee_exemption(state_transaction, transaction)
-        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
-        .0
-        .skips_fee_on_success();
+    let skip_nexus_fee =
+        transaction_fee_exemption(state_transaction, &ExecutionFeeInput::new(transaction))
+            .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
+            .0
+            .skips_fee_on_success();
     // Admission captured the governed gas policy before business effects were applied.
     // Keep that immutable snapshot for settlement so this transaction cannot alter its
     // own fee asset, rate, or destination account through the overlay.
@@ -6179,7 +6191,7 @@ impl Executor {
         // rejection settlement has taken the meter and passes that gas in `gas_used`.
         let gas_used =
             gas_used.saturating_add(state_transaction.execution_fee_controller_record_gas());
-        Self::validate_root_fee_policy(state_transaction)?;
+        Self::validate_root_fee_policy(state_transaction, None)?;
         let gas_rate = state_transaction
             .pipeline
             .gas
@@ -6340,7 +6352,8 @@ impl Executor {
             &state_transaction.nexus.fees,
         )
         .map_err(|reason| ValidationFail::InternalError(reason.into()))?;
-        let fees = match root_fees::effective(&state_transaction.world, cfg) {
+        let fees = match root_fees::effective_for_input(&state_transaction.world, cfg, Some(input))
+        {
             Ok(fees) => fees,
             Err(error) => {
                 return Err(match error {
@@ -6361,7 +6374,7 @@ impl Executor {
                 "private-root fee sponsors require a scoped vault owner".into(),
             ));
         }
-        let fee = compute_nexus_fee_amount(cfg, tx_bytes_len, instruction_count, gas_used)?;
+        let fee = fees.amount(tx_bytes_len, instruction_count, gas_used)?;
         if fee.is_zero() {
             return Ok(());
         }
@@ -6518,15 +6531,12 @@ impl Executor {
     /// Neither `SetParameter` nor other transaction-local changes refresh this snapshot.
     fn validate_root_fee_policy(
         state_transaction: &mut StateTransaction<'_, '_>,
+        input: Option<&ExecutionFeeInput<'_>>,
     ) -> Result<(), ValidationFail> {
         if !is_initial_genesis_context(state_transaction) {
-            let original_parameters = root_fees::execution_parameters(state_transaction).clone();
-            let original_fees = root_fees::captured_execution_policy(
-                &original_parameters,
-                &state_transaction.nexus.fees,
-            )
-            .map_err(|reason| ValidationFail::InternalError(reason.into()))?;
-            root_fees::effective(&state_transaction.world, original_fees)
+            let original_fees = root_fees::execution_policy(state_transaction)
+                .map_err(|reason| ValidationFail::InternalError(reason.into()))?;
+            root_fees::effective_for_input(&state_transaction.world, original_fees, input)
                 .map(|_| ())
                 .map_err(|error| match error {
                     crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
@@ -7930,11 +7940,11 @@ impl Executor {
             .fee_payment_intent()
             .sponsor_program()
             .map(|(program_id, _)| program_id.clone());
-        Self::validate_root_fee_policy(state_transaction)?;
+        Self::validate_root_fee_policy(state_transaction, Some(input))?;
         let (fee_exemption, sccp_class) = if is_initial_genesis_context(state_transaction) {
             (ExecutionFeeExemption::Exempt, None)
         } else {
-            transaction_fee_exemption(state_transaction, transaction)
+            transaction_fee_exemption(state_transaction, input)
                 .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
         };
         let skip_nexus_fee = fee_exemption.skips_fee_on_success();

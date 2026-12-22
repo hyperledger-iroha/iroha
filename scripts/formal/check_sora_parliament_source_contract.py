@@ -6075,7 +6075,10 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
         let enqueued_at_ms = self.validation_timestamp_ms(checked.as_accepted());
         let expires_at = self
             .expiry_deadline_with_enqueue_timestamp(checked.as_accepted(), Some(enqueued_at_ms));
-        let frame_digest = Self::entrypoint_frame_digest(checked.as_accepted());
+        let frame_digest = state_access
+            .gossip_frame()
+            .and_then(|original| original.digest_for(&checked.as_accepted().entrypoint_bytes()))
+            .unwrap_or_else(|| Self::entrypoint_frame_digest(checked.as_accepted()));
         #[cfg(feature = "telemetry")]
         let pending_teu = proposal_gas_cost;
         Ok(PreparedQueueAdmission {

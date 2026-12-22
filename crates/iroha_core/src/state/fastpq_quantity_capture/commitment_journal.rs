@@ -178,8 +178,9 @@ impl PreparedQuantityJournal {
         let hash = context.entry.entry_hash;
         let parent = &state.block_fastpq_quantity_candidate.commitments;
         let pending = &state.pending_fastpq_quantity_candidate.commitments;
-        let baseline = parent.get(&hash).copied();
-        let current = pending.entries.get(&hash);
+        let insert = parent.entries.prepare_insert(&pending.entries, &hash);
+        let baseline = insert.baseline.map(|row| row.commitment);
+        let current = insert.current;
         let before = current.map(|row| row.commitment).or(baseline);
         if let Some(row) = current
             && row.baseline != baseline
@@ -226,15 +227,11 @@ impl PreparedQuantityJournal {
             }
         }
         let budget: &AllocationBudget = state.pipeline_ivm_prepared_cache.execution_budget();
-        let pending_capacity = pending
-            .entries
-            .len()
-            .checked_add(usize::from(current.is_none()))
+        let pending_capacity = insert
+            .pending_capacity
             .ok_or_else(|| PrepareError::Deferred(AllocationRefusal::DemandOverflow.into()))?;
-        let parent_capacity = parent
-            .entries
-            .merged_len(&pending.entries)
-            .and_then(|size| size.checked_add(usize::from(before.is_none())))
+        let parent_capacity = insert
+            .parent_capacity
             .ok_or_else(|| PrepareError::Deferred(AllocationRefusal::DemandOverflow.into()))?;
         let max_ports = kinds
             .len()

@@ -231,6 +231,7 @@ fn fenced_push_rederives_a_view_plan_from_a_replaced_router() {
             view_router: Some(replaced),
         }),
         AdmissionResources {
+            gossip_frame: None,
             retired: &mut retired,
             reads: &mut AdmissionReads::default(),
         },

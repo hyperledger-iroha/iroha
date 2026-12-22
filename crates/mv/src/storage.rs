@@ -590,13 +590,12 @@ struct OriginalWriters<'target, K: Key, V: Value, M: StorageMode<K, V>> {
 }
 
 enum StorageWriterState<'a, K: Key, V: Value, M: StorageMode<K, V>> {
-    Attached {
-        original: OriginalWriters<'a, K, V, M>,
-        // Only for untracked deferred children. This exact pair passed both
-        // checkpoint checks and neither writer has been lent mutably since.
-        // Consuming the pair (including suspension) discards the observation.
-        deferred_checked: bool,
-    },
+    Attached(OriginalWriters<'a, K, V, M>),
+    // Both untracked writers passed checkpoint admission. Only the closed
+    // value replacement loop may edit them without invalidation. It never
+    // advances either generation or lends out a writer. Both attached states
+    // own exactly the same pair, in the same drop order.
+    Checked(OriginalWriters<'a, K, V, M>),
     Preparing(PreparedStorageWriters<'a, K, V, M>),
     Published {
         _retirement: PublicationRetirement<K, V, M>,
@@ -624,51 +623,64 @@ impl<'target, K: Key, V: Value, M: StorageMode<K, V>> StorageWriters<'target, K,
         blocks: MapWriter<'target, K, V, M>,
     ) -> Self {
         Self {
-            state: Some(StorageWriterState::Attached {
-                original: OriginalWriters { revert, blocks },
-                deferred_checked: false,
-            }),
+            state: Some(StorageWriterState::Attached(OriginalWriters {
+                revert,
+                blocks,
+            })),
             target,
         }
     }
 
     fn as_ref(&self) -> &OriginalWriters<'target, K, V, M> {
         match self.state.as_ref() {
-            Some(StorageWriterState::Attached { original, .. }) => original,
+            Some(
+                StorageWriterState::Attached(original) | StorageWriterState::Checked(original),
+            ) => original,
             _ => panic!("original storage pair was released"),
         }
     }
 
     fn as_mut(&mut self) -> &mut OriginalWriters<'target, K, V, M> {
+        // Invalidate before handing out a mutable loan, including for a
+        // checkpoint or callback that can refuse or unwind without an edit.
+        if matches!(&self.state, Some(StorageWriterState::Checked(_))) {
+            let Some(StorageWriterState::Checked(original)) = self.state.take() else {
+                unreachable!("checked pair was exclusively borrowed");
+            };
+            self.state = Some(StorageWriterState::Attached(original));
+        }
         match self.state.as_mut() {
-            Some(StorageWriterState::Attached {
-                original,
-                deferred_checked,
-            }) => {
-                // All mutable loans of the attached writers pass here. Clear
-                // before any edit, checkpoint or callback can fail or unwind.
-                *deferred_checked = false;
-                original
-            }
+            Some(StorageWriterState::Attached(original)) => original,
             _ => panic!("original storage pair was released"),
         }
     }
 
-    fn into_original(mut self) -> OriginalWriters<'target, K, V, M> {
+    // Transfer only the actual writers. A suspension or publication never
+    // transfers a prior observation to its next pair.
+    fn take_attached(&mut self) -> Option<OriginalWriters<'target, K, V, M>> {
+        if !matches!(
+            &self.state,
+            Some(StorageWriterState::Attached(_) | StorageWriterState::Checked(_))
+        ) {
+            return None;
+        }
         match self.state.take() {
-            Some(StorageWriterState::Attached { original, .. }) => original,
-            other => {
-                self.state = other;
-                panic!("original storage pair was released")
-            }
+            Some(
+                StorageWriterState::Attached(original) | StorageWriterState::Checked(original),
+            ) => Some(original),
+            _ => unreachable!("attached pair was exclusively borrowed"),
         }
     }
 
+    fn into_original(mut self) -> OriginalWriters<'target, K, V, M> {
+        self.take_attached()
+            .expect("original storage pair was released")
+    }
+
     fn prepare_publication(&mut self, predecessor: &CapturedPublication, dirty: bool) {
-        self.as_ref();
-        let Some(StorageWriterState::Attached { original, .. }) = self.state.take() else {
-            unreachable!("original attached pair checked above");
-        };
+        let original = self
+            .take_attached()
+            .expect("original storage pair was released");
         self.state = Some(StorageWriterState::Preparing(
             PreparedStorageWriters::from_original(self.target, original, None),
         ));
@@ -701,15 +713,8 @@ impl<'target, K: Key, V: Value, M: StorageMode<K, V>> StorageWriters<'target, K,
             writers.release();
             return;
         }
-        if !matches!(&self.state, Some(StorageWriterState::Attached { .. })) {
+        let Some(OriginalWriters { revert, blocks }) = self.take_attached() else {
             return;
-        }
-        let Some(StorageWriterState::Attached {
-            original: OriginalWriters { revert, blocks },
-            ..
-        }) = self.state.take()
-        else {
-            unreachable!()
         };
         // Unlike detach, cleanup-only native retirement also accepts an edit-failed
         // private cursor. It grants no read or publication authority afterward.
@@ -1522,15 +1527,30 @@ pub use block::{Block, Transaction};
 mod deferred_transaction;
 pub use deferred_transaction::{DeferredTransaction, ValueIter, ValueScratch, ValueTransaction};
 
-// Both forms of an untouched ordinary child advance exactly one generation
-// of the enclosing write observation. Exhaustion must poison the same owner.
+// Checkpoint owners have already checked the parent and may have armed its
+// failure flag for handoff. A deferred slot still needs the live parent check.
 #[inline(always)]
 fn advance_unopened(failed: &mut bool, applied: &mut u64) {
-    let Some(next) = applied.checked_add(1) else {
-        *failed = true;
-        panic!("applied transaction count exceeds the finite block domain");
-    };
+    advance_unopened_checked(false, failed, applied);
+}
+
+// Keep one hot branch across the hundreds of empty children. Neither
+// failure changes the count, and a failed parent still takes precedence.
+#[inline(always)]
+fn advance_unopened_checked(parent_failed: bool, failed: &mut bool, applied: &mut u64) {
+    let (next, exhausted) = applied.overflowing_add(1);
+    if parent_failed | exhausted {
+        reject_unopened(parent_failed, failed);
+    }
     *applied = next;
+}
+
+#[cold]
+#[inline(never)]
+fn reject_unopened(parent_failed: bool, failed: &mut bool) -> ! {
+    assert!(!parent_failed, "parent block is unusable");
+    *failed = true;
+    panic!("applied transaction count exceeds the finite block domain");
 }
 #[path = "storage/admitted_transaction.rs"]
 mod admitted_transaction;

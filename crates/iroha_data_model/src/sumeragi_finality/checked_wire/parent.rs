@@ -90,7 +90,7 @@ impl Registry {
     }
 }
 
-fn eligible_context(len: usize) -> bool {
+pub(super) fn eligible_context(len: usize) -> bool {
     core::unmetered_encode_root()
         && core::effective_decode_flags().is_none()
         && len as u64 <= core::max_archive_len()
@@ -100,7 +100,7 @@ fn eligible_context(len: usize) -> bool {
 /// original strict decoder. A cold ordinary read also computes the complete
 /// input digest required by a subsequent prepared reader. No registry callback,
 /// receipt or reader-pool operation runs on this worker.
-fn project_during<R>(
+pub(super) fn project_during<R>(
     wire: &[u8],
     digest: bool,
     strict: impl FnOnce() -> R,

@@ -521,10 +521,11 @@ class RetainedReleaseTests(unittest.TestCase):
         def systemd(name, fields):
             self.assertEqual(fields, ("FragmentPath", "DropInPaths", "Job"))
             return dict(FragmentPath="/etc/systemd/system/" + name, DropInPaths="", Job="")
+        completed = dict(deployment["current"], kind="completed-update")
         for fields, expected in (
             (dict(schema="taira.runtime-deployment.v1"), "config.toml"),
-            (dict(schema="taira.runtime-deployment.v2", config_filename="config.toml"), "config.toml"),
-            (dict(schema="taira.runtime-deployment.v2", config_filename="beacon.toml"), "beacon.toml"),
+            (dict(schema="taira.runtime-deployment.v2", current=completed, config_filename="config.toml"), "config.toml"),
+            (dict(schema="taira.runtime-deployment.v2", current=completed, config_filename="beacon.toml"), "beacon.toml"),
         ):
             with self.subTest(fields=fields), \
                  patch.object(owner, "pin_json", return_value={**deployment, **fields}) as pin, \
@@ -535,6 +536,7 @@ class RetainedReleaseTests(unittest.TestCase):
                 unit_filename = expected
                 protected = owner.current_bindings(self.plan, projected)
                 self.assertIn(str(owner.DEPLOYMENT_STATE_ROOT), protected)
+                self.assertIn(str(self.root / "current/bin"), protected)
                 self.assertIn("/retained/source", protected)
                 self.assertIn("/retained/binary", protected)
                 self.assertEqual(probe.call_count, 4)
@@ -542,6 +544,32 @@ class RetainedReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "current daemon binding differs"):
                     owner.current_bindings(self.plan, projected)
                 self.assertEqual(probe.call_count, 4)
+
+    def test_retention_requires_one_bound_daemon_before_inspection_and_revalidation(self):
+        self.stack.close()
+        daemon = str(self.root / "current/bin/iroha3d_taira")
+        roles = [f"taira-validator-{i}" for i in range(1, 5)]
+        observed = dict(kind="observed-installation", commit="a" * 40, daemons={
+            role: dict(command=f"/config/{role}/current/bin/iroha3d_taira",
+                       resolved=f"/config/{role}/releases/{'a' * 40}/bin/iroha3d_taira",
+                       sha256="b" * 64, size=2_000_000) for role in roles})
+        v1 = dict(self.deployment, provider="ovh", guest_ssh={}, edge_ssh={}, state_root="/state",
+                  config_root="/config", roles=roles, schema="taira.runtime-deployment.v1")
+        v2 = dict(v1, schema="taira.runtime-deployment.v2", config_filename="beacon.toml")
+        for record, current in (
+            (v2, observed), (v2, dict(observed, daemon=daemon)),
+            (v2, dict(observed, kind="completed-update", daemon=daemon)),
+            (v2, dict(daemon=daemon)), (v2, dict(kind="completed-update")),
+            (v2, dict(kind="completed-update", daemon="/elsewhere/iroha3d_taira")),
+            (v1, dict(kind="completed-update", daemon=daemon)), (v1, {}), (v1, None),
+        ):
+            value = dict(record, current=current)
+            with self.subTest(current=current), patch.object(owner, "pin_json", return_value=value) as pin:
+                with self.assertRaisesRegex(owner.RetainedReleaseError, "current daemon"):
+                    owner.deployment_projection(self.plan)
+                with self.assertRaisesRegex(owner.RetainedReleaseError, "current daemon"):
+                    owner.current_bindings(self.plan, value)
+                pin.assert_called_once_with(self.plan["deployment"])
 
     def test_deployment_projection_requires_the_schema_defined_config(self):
         value = dict(self.deployment, provider="ovh", guest_ssh={}, edge_ssh={},
@@ -568,7 +596,8 @@ class RetainedReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "closed approved plan"):
                 owner.validate_plan(dict(plan, **change))
         value = dict(self.deployment, schema="taira.runtime-deployment.v1", provider="ovh", guest_ssh={}, edge_ssh={},
-                     state_root="/state", config_root="/config", current={}, roles=[])
+                     state_root="/state", config_root="/config",
+                     current=dict(daemon=str(self.root / "current/bin/iroha3d_taira")), roles=[])
         with patch.object(owner, "pin_json", return_value=value):
             owner.deployment_projection(plan)
         for change in ({"provider": "macstadium-dublin"}, {"backing_ssh": {}}, {"edge_ssh": {"other": 1}}):

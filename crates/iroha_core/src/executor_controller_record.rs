@@ -533,10 +533,19 @@ impl<'world, W: WorldReadOnly> QuotedRecords<'world, W> {
             self.rekey(&quorum.account, Rekey::Quorum(quorum.quorum.get()));
         } else if let Some(finalize) = any.downcast_ref::<FinalizeAccountRecovery>() {
             self.finalize_recovery(finalize);
-        } else if let Ok(multisig) = crate::runtime::ironwood::admission::multisig_instruction(
-            instruction,
-            self.world.runtime_selection(),
-        ) {
+        } else {
+            let selection = self.world.runtime_selection();
+            // A non-carrier cannot write a controller record here. Avoid building
+            // a discarded conversion error for every such instruction. All custom
+            // payloads still go through the selected decoder at this exact point.
+            if !MultisigInstructionBox::is_instruction_candidate(instruction) {
+                return;
+            }
+            let Ok(multisig) =
+                crate::runtime::ironwood::admission::multisig_instruction(instruction, selection)
+            else {
+                return;
+            };
             match multisig {
                 MultisigInstructionBox::Register(register) => {
                     self.charge(AccountController::multisig(register.spec.policy().clone()));
@@ -719,6 +728,57 @@ mod tests {
         };
         assert_eq!(simulate(2 * once, &repeated(2)).0, once);
         assert_eq!(simulate(2 * once, &repeated(3)).0, u64::MAX);
+    }
+
+    #[test]
+    fn unrelated_instructions_preserve_controller_quote_work_and_limits() {
+        use crate::{
+            kura::Kura,
+            query::store::LiveQueryStore,
+            state::{State, World},
+        };
+        use iroha_data_model::{
+            asset::AssetId,
+            isi::{CustomInstruction, Transfer},
+            sccp::escrow::sccp_taira_xor_asset_definition_id,
+        };
+        use iroha_executor_data_model::isi::multisig::{MultisigRegister, MultisigSpec};
+
+        let state = State::new_for_testing(
+            World::with([], [], []),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let view = state.view();
+        let authority = AccountId::new(key(9));
+        let transfer: InstructionBox = Transfer::asset_quantity(
+            AssetId::of(sccp_taira_xor_asset_definition_id(), authority.clone()),
+            1_u32,
+            AccountId::new(key(8)),
+        )
+        .into();
+        assert!(!MultisigInstructionBox::is_instruction_candidate(&transfer));
+        let spec = MultisigSpec::new(policy(&[1, 2]), core::num::NonZeroU64::MIN);
+        let registration: InstructionBox = MultisigRegister::from_spec(None, spec.clone()).into();
+        let mixed = [
+            transfer.clone(),
+            CustomInstruction::new("other custom instruction").into(),
+            registration.clone(),
+            transfer,
+            registration.clone(),
+        ];
+        let reference = [registration.clone(), registration];
+        let simulate = |limit: u64, rows: &[InstructionBox]| {
+            let mut records = QuotedRecords::new(view.world(), 0, None, limit);
+            records.instructions(rows.iter(), &authority, 0);
+            (records.quoted_gas(), records.work, records.records)
+        };
+        let (gas, work, records) = simulate(u64::MAX, &reference);
+        assert!(gas > 0 && work > gas);
+        assert!(records.contains_key(&spec.account_id()));
+        for limit in [0, gas, work - 1, work, u64::MAX] {
+            assert_eq!(simulate(limit, &mixed), simulate(limit, &reference));
+        }
     }
 
     #[test]

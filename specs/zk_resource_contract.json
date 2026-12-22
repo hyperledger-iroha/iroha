@@ -19162,7 +19162,7 @@
               "RESERVED_TRIGGER_METADATA_KEYS"
             ],
             "exprs": {
-              "RESERVED_TRIGGER_METADATA_KEYS": "[ TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY, \"__registered_at_ms\", DATA_TRIGGER_SCOPE_AUTHORIZATION_METADATA_KEY, DATA_TRIGGER_SCOPE_AUTHORIZATION_GRANTEE_METADATA_KEY, progress::REMAINING_KEY, ]"
+              "RESERVED_TRIGGER_METADATA_KEYS": "[ TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY, \"__registered_at_ms\", BILLING_DEFERRED_AT_MS, DATA_TRIGGER_SCOPE_AUTHORIZATION_METADATA_KEY, DATA_TRIGGER_SCOPE_AUTHORIZATION_GRANTEE_METADATA_KEY, progress::REMAINING_KEY, ]"
             }
           },
           {
@@ -19258,8 +19258,8 @@
               "MAX_CONTRACT_BYTES"
             ],
             "exprs": {
-              "MAX_PROOF_BYTES": "128 * 1024 * 1024",
-              "MAX_ANCHOR_BYTES": "iroha_data_model::sumeragi_finality::MAX_FINALITY_CHECKPOINT_BYTES as u64 + 64 * 1024",
+              "MAX_PROOF_BYTES": "iroha_core::query::native_receipts::MAX_FEE_EVIDENCE_WINDOW_BYTES as u64",
+              "MAX_ANCHOR_BYTES": "iroha_core::query::native_receipts::MAX_FEE_EVIDENCE_ANCHOR_BYTES as u64",
               "MAX_CONTRACT_BYTES": "16 * 1024 * 1024"
             }
           }
@@ -23271,7 +23271,7 @@
         ]
       },
       {
-        "reason": "Torii's data-availability ingest: cursor journal and snapshot records, receipt, manifest and pin artifacts, the RS16 chunk, shard, stripe and workspace geometry of the blob ingest and the Taikai anchor batches and frames; the resumable upload transport (1 MiB parts, the transmitted total, the JSON body of one part or of the final signed metadata, the sessions one node stores and the parts of one session); and the custody of retained source files (the rows and bytes of its reservation journal and the 4 KiB filesystem block its charges are rounded to). The source geometry (payload length, chunk width and chunk count) and the encoded-manifest ceiling are defined once in sorafs_manifest::da and DaManifestV1, and the SDK client checks the same geometry before an upload; the payload length is excluded with the SoraFS manifest terms, as a term of the transmitted upload total. They bound the DA blob service, which stores application data outside the block payload; the payload geometry of a block is the listed rs16.* bounds. The rent quote of a blob rounds its size up to whole GiB and its retention up to whole 30-day months. The two units are found by use, because each quotient is raised to at least 1, and bound nothing.",
+        "reason": "Torii's data-availability ingest: cursor journal and snapshot records, receipt, manifest and pin artifacts, the RS16 chunk, shard, stripe and workspace geometry of the blob ingest and the Taikai anchor batches and frames; the resumable upload transport (1 MiB parts, the transmitted total, the JSON body of one part or of the final signed metadata, the sessions one node stores and the parts of one session); and the custody of retained source files (the rows and bytes of its reservation journal and the 4 KiB filesystem block its charges are rounded to). The source geometry (payload length, chunk width and chunk count) and the encoded-manifest ceiling are defined once in sorafs_manifest::da and DaManifestV1, and the SDK client checks the same geometry before an upload. The 64 MiB limit is checked directly before committing or decompressing a source and also caps the transmitted upload total. They bound the DA blob service, which stores application data outside the block payload; the payload geometry of a block is the listed rs16.* bounds. The rent quote of a blob rounds its size up to whole GiB and its retention up to whole 30-day months. The two units are found by use, because each quotient is raised to at least 1, and bound nothing.",
         "files": [
           {
             "path": "crates/iroha_torii/src/da/persistence.rs",
@@ -23378,10 +23378,12 @@
           {
             "path": "crates/sorafs_manifest/src/da.rs",
             "symbols": [
+              "MAX_PAYLOAD_BYTES",
               "MAX_CHUNK_SIZE_BYTES",
               "MAX_DATA_CHUNKS"
             ],
             "exprs": {
+              "MAX_PAYLOAD_BYTES": "64 * 1024 * 1024",
               "MAX_CHUNK_SIZE_BYTES": "2 * 1024 * 1024",
               "MAX_DATA_CHUNKS": "1024"
             }
@@ -25022,6 +25024,22 @@
         ]
       },
       {
+        "reason": "Local scheduling thresholds for decoding the final execution context alongside the entrypoints. Both fields retain their original framing and charges. A small field, a busy worker or a refusal keeps the ordinary serial decode.",
+        "files": [
+          {
+            "path": "crates/iroha_data_model/src/block/prepared_signatures/parent_result/context.rs",
+            "symbols": [
+              "MIN_ENTRIES_BYTES",
+              "MIN_CONTEXT_BYTES"
+            ],
+            "exprs": {
+              "MIN_ENTRIES_BYTES": "128 * 1024",
+              "MIN_CONTEXT_BYTES": "32 * 1024"
+            }
+          }
+        ]
+      },
+      {
         "reason": "Local scheduling thresholds for comparing a transfer sequence against its canonical frame. The serial path uses the same typed entry writers. The shared worker slot grants no additional decode capacity or change in admissible inputs.",
         "files": [
           {
@@ -26495,7 +26513,7 @@
         ]
       },
       {
-        "reason": "Terms of excluded limits, defined in the SoraFS manifest, node and CAR crates and the configuration defaults: integer constants found only because the defining expressions of request, response and record ceilings of Torii's SoraFS and data-availability endpoints (excluded above) name them: the source payload ceiling of the governance DAG with the signed reputation snapshot ceiling it equals, the proof-of-retrievability proof, audit-verdict and status-page record ceilings, the wire and header ceilings of a stream token, the signed billing statement ceiling, the encrypted enrollment envelope ceiling, the publisher-source header ceiling, the runtime-state entry ceiling of the proof-of-retrievability projections and the DA source payload ceiling of sorafs_manifest::da, which the transmitted total of Torii's resumable DA upload equals. Each shares the reason of the limits `term_of` lists for it: a local serving limit.",
+        "reason": "Terms of excluded limits, defined in the SoraFS manifest, node and CAR crates and the configuration defaults: integer constants found only because the defining expressions of request, response and record ceilings of Torii's SoraFS endpoints (excluded above) name them: the source payload ceiling of the governance DAG with the signed reputation snapshot ceiling it equals, the proof-of-retrievability proof, audit-verdict and status-page record ceilings, the wire and header ceilings of a stream token, the signed billing statement ceiling, the encrypted enrollment envelope ceiling, the publisher-source header ceiling and the runtime-state entry ceiling of the proof-of-retrievability projections. Each shares the reason of the limits `term_of` lists for it: a local serving limit.",
         "files": [
           {
             "path": "crates/sorafs_manifest/src/governance.rs",
@@ -26621,20 +26639,6 @@
             "term_of": {
               "RUNTIME_STATE_ENTRY_LIMIT_MAX": [
                 "crates/iroha_torii/src/sorafs/por.rs: MAX_POR_COORDINATOR_RECORDS"
-              ]
-            }
-          },
-          {
-            "path": "crates/sorafs_manifest/src/da.rs",
-            "symbols": [
-              "MAX_PAYLOAD_BYTES"
-            ],
-            "exprs": {
-              "MAX_PAYLOAD_BYTES": "64 * 1024 * 1024"
-            },
-            "term_of": {
-              "MAX_PAYLOAD_BYTES": [
-                "crates/iroha_torii_shared/src/da/upload.rs: DA_UPLOAD_MAX_BYTES"
               ]
             }
           }
@@ -29887,6 +29891,91 @@
             "crates/iroha_crypto/src/ram_lfe/phone_control.rs: MAX_BYTES"
           ]
         }
+      },
+      {
+        "reason": "The fee rewards exporter and offline verifier share these ceilings for a historical accounting window and its independently authenticated checkpoint. An oversized evidence file prevents offline reconciliation. These limits do not control transaction admission, execution or block validity.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/query/native_receipts.rs",
+            "symbols": [
+              "MAX_FEE_EVIDENCE_WINDOW_BYTES",
+              "MAX_FEE_EVIDENCE_ANCHOR_BYTES"
+            ],
+            "exprs": {
+              "MAX_FEE_EVIDENCE_WINDOW_BYTES": "128 * 1024 * 1024",
+              "MAX_FEE_EVIDENCE_ANCHOR_BYTES": "iroha_data_model::sumeragi_finality::MAX_FINALITY_CHECKPOINT_BYTES + 64 * 1024"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "The original Taira ratification height identifies a fixed historical block. It cannot move with the migration stop and sets no resource budget.",
+        "files": [
+          {
+            "path": "crates/iroha_data_model/src/sumeragi_finality/taira_history/migration.rs",
+            "symbols": [
+              "FOUNDATION_HEIGHT"
+            ],
+            "exprs": {
+              "FOUNDATION_HEIGHT": "5527"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "These sizes bound offline Taira recovery. They cap export of the replay index, canonical re-encoding of rekeyed owner tables and World components, and readback of the consensus key registry. Exceeding one stops construction or verification of a migration package before installation. The live transaction and proof paths use their own budgets.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/state/taira_replay_membership.rs",
+            "symbols": [
+              "MAX_ENTRIES"
+            ],
+            "exprs": {
+              "MAX_ENTRIES": "262_144"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/state/taira_successor/encoding.rs",
+            "symbols": [
+              "LIMIT"
+            ],
+            "exprs": {
+              "LIMIT": "64 << 20"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/state/taira_successor/npos.rs",
+            "symbols": [
+              "MAX_REGISTRY_FIELD"
+            ],
+            "exprs": {
+              "MAX_REGISTRY_FIELD": "1 << 20"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/state/taira_successor.rs",
+            "symbols": [
+              "MAX_COMPONENT"
+            ],
+            "exprs": {
+              "MAX_COMPONENT": "64 << 20"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "RESERVES names the public lane stake reserves column used in offline Taira restoration. Its value is a field name.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/state/taira_successor/npos.rs",
+            "symbols": [
+              "RESERVES"
+            ],
+            "exprs": {
+              "RESERVES": "\"public_lane_stake_reserves\""
+            }
+          }
+        ]
       }
     ],
     "literals": {
@@ -29913,6 +30002,17 @@
               "sites": {
                 "tail_len > SLOT_BYTES / 8": 1,
                 "bytes.len() >= 512 * 1024": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Restrict the context probe to tails that can use one existing local decoder slot. A larger tail follows the same owning leaf on the original thread. This choice neither increases the total speculative budget nor changes the caller's field or cumulative quotas.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/block/prepared_signatures/parent_result/context.rs",
+              "sites": {
+                "(MIN_CONTEXT_BYTES..=SLOT_BYTES / 8).contains(&tail.len())": 1
               }
             }
           ]
@@ -33619,6 +33719,18 @@
           ]
         },
         {
+          "reason": "Local thresholds for splitting the checked FASTPQ source statement tree. Every leaf uses the same bounded canonical writer and ordered tree geometry. Neither threshold changes the accepted count or available credit.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/fastpq/source_statement.rs",
+              "sites": {
+                "leaves.len() < 2_048": 1,
+                "leaves.len() <= 512": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "The output tree and ordered transfer digest worker thresholds choose between equivalent traversals of the original checked inputs. No row or memory limit changes.",
           "files": [
             {
@@ -34697,6 +34809,74 @@
                 "*public_reads >= 4": 1,
                 "*count >= 12": 1,
                 "historical < 4": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The archived Taira transaction reader only recognizes an anonymous ballot after genesis. This comparison distinguishes historical input kinds by position.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/sumeragi_finality/taira_history/sccp.rs",
+              "sites": {
+                "(4, _) if height > 1": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The offline staking fee verifier reconstructs one bond and between one and one thousand payment legs. This comparison checks the shape of that receipt witness independently of transaction admission.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/bin/validation_fee_rewards_evidence_verify/staking_fees.rs",
+              "sites": {
+                "(2..=1001).contains(&instructions.len())": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Taira cold replay needs a current parent and its certified successor above the archive. The suffix and height checks enforce historical ordering and continuity. They do not specify transaction or proof capacity.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/state/native_execution_tip/taira.rs",
+              "sites": {
+                "height.saturating_sub(archived) < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/state/taira_replay_membership.rs",
+              "sites": {
+                "suffix < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/state/taira_successor/cold/reader.rs",
+              "sites": {
+                "height < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/state/taira_successor.rs",
+              "sites": {
+                "through < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/certified_chain/state_certificate.rs",
+              "sites": {
+                "count < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The offline Taira replay index writer bounds the combined prefix and tip rows it can reconstruct and reopen. A larger migration cut fails before any live State is published.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/state/taira_successor.rs",
+              "sites": {
+                "prefix.len().saturating_add(tip.len()) > 500_000": 1
               }
             }
           ]

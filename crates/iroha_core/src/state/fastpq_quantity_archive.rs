@@ -497,6 +497,15 @@ fn clone_kind(
     })
 }
 
+/// One immutable observation of both rollback levels, used only for preparation.
+/// Neither the original rows nor the required lengths are trusted after the callback.
+pub(super) struct QuantityInsert<'a, V> {
+    pub(super) baseline: Option<&'a V>,
+    pub(super) current: Option<&'a V>,
+    pub(super) pending_capacity: Option<usize>,
+    pub(super) parent_capacity: Option<usize>,
+}
+
 /// Keyed archive with exact admitted backing; absent maps allocate nothing.
 ///
 /// A large block can reserve a bounded position index before execution and
@@ -699,6 +708,13 @@ impl<V> QuantityArchiveMap<V> {
             .map_err(|index| self.middle_end + index)
     }
     pub(super) fn get(&self, hash: &Hash) -> Option<&V> {
+        // Rollback-local journals usually contain just the current entry. Avoid
+        // consulting any sorted-run boundaries or the append index in this case.
+        match self.rows() {
+            [] => return None,
+            [(key, value)] => return (key == hash).then_some(value),
+            _ => {}
+        }
         let pos = match &self.positions {
             Some(slots) => self.probe(slots.as_slice(), hash).ok(),
             None => self.position(hash).ok(),
@@ -734,6 +750,32 @@ impl<V> QuantityArchiveMap<V> {
             return Ok(Some(backing));
         }
         ChargedBuffer::new(required, budget).map(Some)
+    }
+
+    /// Size both levels for this replacement using the same lookups as validation.
+    /// A transfer followed by its fee updates the sole pending row. The parent
+    /// then grows exactly when this key had no baseline. Other pending entries
+    /// still have to be reconciled individually against the parent.
+    pub(super) fn prepare_insert<'a>(
+        &'a self,
+        pending: &'a Self,
+        hash: &Hash,
+    ) -> QuantityInsert<'a, V> {
+        let baseline = self.get(hash);
+        let current = pending.get(hash);
+        let pending_capacity = pending.len().checked_add(usize::from(current.is_none()));
+        let parent_capacity = if pending.len() == usize::from(current.is_some()) {
+            self.len().checked_add(usize::from(baseline.is_none()))
+        } else {
+            self.merged_len(pending)
+                .and_then(|n| n.checked_add(usize::from(baseline.is_none() && current.is_none())))
+        };
+        QuantityInsert {
+            baseline,
+            current,
+            pending_capacity,
+            parent_capacity,
+        }
     }
 
     /// Exact count after replacing overlapping keys and admitting every new key.
@@ -1131,6 +1173,50 @@ mod tests {
         assert_eq!(map.capacity_after(None), 3);
         assert_eq!(map.get(&Hash::new([2])), Some(&2));
         drop(map);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn prepared_insert_matches_union_for_every_rollback_overlap() {
+        use std::collections::BTreeMap;
+        let budget = AllocationBudget::new(1 << 20);
+        for indexed in [false, true] {
+            for mask in 0_u32..64 {
+                let mut parent = QuantityArchiveMap::default();
+                let mut pending = QuantityArchiveMap::default();
+                if indexed {
+                    parent.plan_appends(512, &budget);
+                    assert!(parent.positions.is_some());
+                }
+                let mut committed = BTreeMap::new();
+                let mut local = BTreeMap::new();
+                for (map, reference, shift) in [
+                    (&mut parent, &mut committed, 0),
+                    (&mut pending, &mut local, 3),
+                ] {
+                    map.grow(QuantityArchiveMap::reserve(3, &budget).unwrap());
+                    for i in 0..3_u8 {
+                        if mask & (1 << (shift + i)) != 0 {
+                            let hash = Hash::new([i]);
+                            map.insert_reserved(hash, shift + i);
+                            reference.insert(hash, shift + i);
+                        }
+                    }
+                }
+                for i in 0..4_u8 {
+                    let hash = Hash::new([i]);
+                    let prepared = parent.prepare_insert(&pending, &hash);
+                    assert_eq!(prepared.baseline, committed.get(&hash));
+                    assert_eq!(prepared.current, local.get(&hash));
+                    let mut child = local.clone();
+                    child.insert(hash, 9);
+                    assert_eq!(prepared.pending_capacity, Some(child.len()));
+                    let mut published = committed.clone();
+                    published.extend(child);
+                    assert_eq!(prepared.parent_capacity, Some(published.len()));
+                }
+            }
+        }
         assert_eq!(budget.reserved_bytes(), 0);
     }
 

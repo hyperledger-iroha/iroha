@@ -703,10 +703,41 @@ fn exact_capture_rejects_wrong_prestate_and_checks_actual_poststate_and_incarnat
         .increase_asset_total_amount(alice.definition(), &Quantity::from(2_u32))
         .unwrap();
     assert!(transaction.quantity_post_state_matches(&expected));
+    // Proving this plan's live lifecycle must not mask a malformed tape or
+    // another definition. Optional failure leaves the mandatory verdict intact.
+    let check = |transaction: &StateTransaction<'_, '_>, change| {
+        let effects = [FastpqExecutionEffectV1 {
+            ordinal: 0,
+            authority_digest: Hash::new([]),
+            authorization_context: Hash::new([]),
+            kind: FastpqExecutionEffectKindV1::Mint(change),
+        }];
+        let mut order = QuantityLifecycleOrder::prepare(
+            &effects,
+            transaction.pipeline_ivm_prepared_cache.execution_budget(),
+        )
+        .unwrap();
+        transaction.quantity_post_checks(&expected, Some((&effects, &mut order)))
+    };
+    assert_eq!(check(&transaction, change.clone()), (true, true));
+    assert_eq!(
+        transaction.quantity_post_checks(&expected, None),
+        (true, false)
+    );
+    let mut malformed = change.clone();
+    malformed.amount = Quantity::from(3_u32);
+    assert_eq!(check(&transaction, malformed), (true, false));
+    let mut other = change.clone();
+    other.balance.asset.definition = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("quantity-capture", "universal").unwrap(),
+        "other".parse().unwrap(),
+    );
+    assert_eq!(check(&transaction, other), (true, false));
     transaction
         .world
         .axt_asset_incarnations
         .remove(alice.definition().clone());
+    assert_eq!(check(&transaction, change), (false, false));
     assert!(!transaction.quantity_post_state_matches(&expected));
     assert_eq!(
         transaction.quantity_balance_identity(&alice),

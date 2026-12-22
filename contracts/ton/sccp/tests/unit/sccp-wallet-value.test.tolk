@@ -878,6 +878,8 @@ get fun `test the minter takes a burn notification from exactly its step's value
                 exitCode: SccpErrors.NotEnoughValue as int,
             });
             expect(event == null).toBeTrue();
+            // This check precedes dispatch. No excesses are sent.
+            expect(res.size()).toEqual(1);
         } else {
             expect(res).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
             expect(event != null).toBeTrue();
@@ -971,6 +973,36 @@ get fun `test the minter returns the value of a refused message that cannot boun
     expect(testing.getAccountBalance(env.minter.address) <= minterBefore).toBeTrue();
     expect(excessFrom(res, env.minter.address, stranger) > HUNDRED_TON - grams("0.01")).toBeTrue();
     expect(excessQueryId(res, env.minter.address, stranger)).toEqual(77);
+}
+
+get fun `test the minter and wallet refund a short non-bounceable body`() {
+    val env = setupEnv();
+    val alice = testing.treasury("alice").address;
+    finalizeOk(env, 0, 1000, alice);
+    val targets = [env.minter.address, walletOf(env, alice).address];
+    var i = 0;
+    repeat (2) {
+        val dest = targets.get(i);
+        val before = testing.getAccountBalance(dest);
+        val data = dataOf(dest);
+        val res = net.send(
+            alice,
+            createMessage({
+                bounce: BounceMode.NoBounce,
+                dest,
+                value: grams("1"),
+                // An incomplete excesses prefix cannot identify a return.
+                body: beginCell().storeUint(0xd53276db >> 1, 31).endCell(),
+            }),
+        );
+        expectRefusedWithoutBounce(res, dest, SccpErrors.InvalidMessage as int);
+        expect(dataOf(dest).hash()).toEqual(data.hash());
+        expect(testing.getAccountBalance(dest) <= before).toBeTrue();
+        expect(excessFrom(res, dest, alice) > grams("0.99")).toBeTrue();
+        expect(excessQueryId(res, dest, alice)).toEqual(0);
+        expect(excessCanBounce(res, dest, alice)).toBeFalse();
+        i += 1;
+    }
 }
 
 get fun `test a refused return is kept rather than returned again`() {

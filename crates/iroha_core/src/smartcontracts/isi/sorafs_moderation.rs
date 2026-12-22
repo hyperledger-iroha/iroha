@@ -1473,7 +1473,19 @@ fn unsettled_moderation_bond_liability_with_owner(
 ) -> Result<Quantity, InstructionExecutionError> {
     use std::ops::Bound;
     let mut liability = Quantity::zero();
-    for (key, payload) in world.smart_contract_state().range::<str>((
+    let state = world.smart_contract_state();
+    // A transaction can inspect its current maximum without building either
+    // range cursor. If the greatest path precedes the inclusive lower bound,
+    // even a malformed challenge key is impossible. Snapshots may implement
+    // endpoint reads with a full iterator, so scan those directly as before.
+    if owner.is_some()
+        && state
+            .last_key_value()
+            .is_none_or(|(last, _)| last.as_ref() < CHALLENGE_STATE_KEY_PREFIX)
+    {
+        return Ok(liability);
+    }
+    for (key, payload) in state.range::<str>((
         Bound::Included(CHALLENGE_STATE_KEY_PREFIX),
         Bound::Unbounded,
     )) {
@@ -6462,6 +6474,69 @@ mod tests {
     include!("sorafs_moderation_setup_and_commit_tests.rs");
     include!("sorafs_moderation_challenge_and_intake_tests.rs");
     include!("sorafs/moderation_schema_identity_tests.rs");
+
+    #[test]
+    fn moderation_liability_reads_the_live_upper_key_and_keeps_the_inclusive_scan() {
+        let state = State::new_for_testing(
+            World::with([], [], []),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(header(2, OPENED_AT));
+        let p = policy();
+        let asset = AssetId::new(p.challenge_voting_asset_id, p.challenge_escrow_account);
+        let check = |world: &WorldTransaction<'_, '_>| {
+            unsettled_moderation_bond_liability_with_owner(world, &asset, Some(world))
+        };
+        let lower: StatePath = CHALLENGE_STATE_KEY_PREFIX.parse().unwrap();
+        {
+            // State initialization installs native contract entries. Start the
+            // range test with an empty table so the lower-key case is exact.
+            let mut tx = block.transaction();
+            let seeded: Vec<_> = tx
+                .world
+                .smart_contract_state
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in seeded {
+                tx.world.smart_contract_state.remove(key);
+            }
+            tx.apply();
+        }
+        {
+            let mut tx = block.transaction();
+            assert!(tx.world.smart_contract_state.is_empty());
+            assert_eq!(check(tx.world()).unwrap(), Quantity::zero());
+            tx.world
+                .smart_contract_state
+                .insert("a".parse().unwrap(), vec![]);
+            assert_eq!(check(tx.world()).unwrap(), Quantity::zero());
+            // Equality at the inclusive bound is a candidate, even if neither
+            // the key nor the payload is a valid challenge.
+            tx.world.smart_contract_state.insert(lower.clone(), vec![0]);
+            assert!(check(tx.world()).is_err());
+            tx.world
+                .smart_contract_state
+                .insert("z".parse().unwrap(), vec![]);
+            assert!(check(tx.world()).is_err());
+            tx.world.smart_contract_state.remove(lower.clone());
+            assert_eq!(check(tx.world()).unwrap(), Quantity::zero());
+        }
+        {
+            let mut tx = block.transaction();
+            assert!(tx.world.smart_contract_state.is_empty());
+            tx.world.smart_contract_state.insert(lower.clone(), vec![0]);
+            tx.apply();
+        }
+        {
+            let mut tx = block.transaction();
+            assert!(check(tx.world()).is_err());
+            tx.world.smart_contract_state.remove(lower);
+            assert_eq!(check(tx.world()).unwrap(), Quantity::zero());
+        }
+        assert!(check(block.transaction().world()).is_err());
+    }
 
     #[test]
     fn moderation_pop_audit_reads_retain_decode_refusal() {

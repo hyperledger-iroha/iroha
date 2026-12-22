@@ -13,6 +13,7 @@ use iroha_data_model::{
     },
     isi::{InstructionBox, Log, RegisterPeerWithPop, SetParameter},
     level::Level,
+    nexus::{ValidatorCommitteePreparationV1, ValidatorElectionPolicyV1},
     parameter::{
         CustomParameter, Parameter,
         system::{
@@ -32,8 +33,8 @@ use iroha_data_model::{
         CertifiedResultV1, ChainParamsRecord, ExecutionCommitment, ExecutionResultCommitment,
         NativeLaneStateProof, SccpFinalityHeaderV1, ScheduleOutcome, ScheduledConfig,
         SumeragiFinalityAttestationBody, authenticated_genesis, chain_hash, core_epoch,
-        global_threshold_beacon_npos_successor_seed_v1, global_threshold_beacon_pulse_id_v1,
-        global_threshold_beacon_pulse_payload_v1,
+        election_seed, global_threshold_beacon_npos_successor_seed_v1,
+        global_threshold_beacon_pulse_id_v1, global_threshold_beacon_pulse_payload_v1,
         test_fixtures::{NativeFinalityFixture, author_payload},
     },
     transaction::{FeePaymentIntent, TransactionBuilder},
@@ -171,6 +172,11 @@ impl Chain {
     fn constant(size: usize, tip: u64) -> Self {
         Self::new(&[(0..size, tip + 3)], tip)
     }
+    // The first boundary freezes the election while retaining the incumbent.
+    // The next two boundaries activate the seven- and four-member committees.
+    fn rotating(tip: u64) -> Self {
+        Self::new(&[(0..4, 3), (0..4, 6), (0..7, 9), (3..7, 12)], tip)
+    }
     fn new(ranges: &[(Range<usize>, u64)], tip: u64) -> Self {
         let keys = ordered_keys(ranges[0].0.clone());
         let authority = KeyPair::from_seed(vec![41; 32], Algorithm::Ed25519);
@@ -202,6 +208,7 @@ impl Chain {
             slashing_delay_blocks: 1,
             ..Default::default()
         };
+        let eligibility = ValidatorElectionPolicyV1::from_npos_parameters(&npos).unwrap();
         instructions
             .push(SetParameter::new(Parameter::Custom(npos.into_custom_parameter())).into());
         let mut tx = TransactionBuilder::new_genesis(
@@ -218,56 +225,7 @@ impl Chain {
         let context = authenticated_genesis(&genesis)
             .map(|genesis| genesis.into_parts().0)
             .unwrap();
-        let mut epochs = vec![Epoch { keys, context }];
-        for (range, end) in &ranges[1..] {
-            let keys = ordered_keys(range.clone());
-            let previous = &epochs.last().unwrap().context;
-            let retained = validators(&keys)
-                .iter()
-                .map(|v| &v.public_key)
-                .eq(previous.committee.iter().map(|v| v.validator.public_key()));
-            let generation = previous.generation().generation + u64::from(!retained);
-            let committee = validators(&keys)
-                .into_iter()
-                .map(|v| ValidatorCommitteeMemberV1 {
-                    validator: PeerId::new(v.public_key),
-                    proof_of_possession: v.proof_of_possession,
-                })
-                .collect::<Vec<_>>();
-            let roster = ValidatorGenerationV1::from_committee(network, generation, &committee);
-            let authorization = ValidatorEpochAuthorizationV1 {
-                epoch: previous.authorization.epoch + 1,
-                first_height: previous.authorization.last_height + 1,
-                last_height: *end,
-                authority_generation: generation,
-                authority_id: roster.generation_id().unwrap(),
-                beacon: BeaconEpochBindingV1::Installed(InstalledBeaconEpochBindingV1 {
-                    session_id: [7; 32],
-                    transcript_hash: [8; 32],
-                }),
-                previous_authorization_id: previous.authorization.authorization_id().unwrap(),
-                transition_id: if retained {
-                    [0; 32]
-                } else {
-                    [u8::try_from(generation).unwrap(); 32]
-                },
-                decision: if retained {
-                    ValidatorEpochDecisionV1::Retain
-                } else {
-                    ValidatorEpochDecisionV1::Activate
-                },
-                ..previous.authorization
-            };
-            epochs.push(Epoch {
-                keys,
-                context: ValidatorEpochContextV1 {
-                    authorization,
-                    committee,
-                    leader_seed: [9; 32],
-                    ..previous.clone()
-                },
-            });
-        }
+        let epochs = vec![Epoch { keys, context }];
         let anchor = GenesisAnchor {
             network_id: network,
             chain_id: CHAIN.into(),
@@ -282,6 +240,7 @@ impl Chain {
             epochs,
             proofs: vec![],
         };
+        let mut frozen: Option<ValidatorCommitteePreparationV1> = None;
         for height in 1..=tip {
             let index = chain
                 .epochs
@@ -339,19 +298,75 @@ impl Chain {
                 let pulse = result(parent.as_ref().unwrap(), chain.root_scope())
                     .beacon
                     .unwrap();
-                chain.epochs[index + 1].context.leader_seed =
-                    global_threshold_beacon_npos_successor_seed_v1(
-                        &pulse,
-                        height,
-                        context.authorization.epoch + 1,
-                    );
+                let selection_anchor = parent.as_ref().unwrap().block_header.hash();
+                let (range, end) = &ranges[index + 1];
+                let keys = ordered_keys(range.clone());
+                let mut next = context.clone();
+                let auth = &mut next.authorization;
+                auth.epoch += 1;
+                auth.first_height = height + 1;
+                auth.last_height = *end;
+                auth.previous_authorization_id = context.authorization.authorization_id().unwrap();
+                // Only a selection certified one whole epoch earlier can activate here.
+                let session_id = if let Some(selection) = frozen.take() {
+                    assert_eq!(selection.committee, committee_members(&keys));
+                    auth.decision = ValidatorEpochDecisionV1::Activate;
+                    auth.transition_id = selection.transition_id().unwrap();
+                    auth.authority_generation = selection.authority_generation;
+                    auth.authority_id = ValidatorGenerationV1::from_committee(
+                        network,
+                        auth.authority_generation,
+                        &selection.committee,
+                    )
+                    .generation_id()
+                    .unwrap();
+                    let session_id = selection.beacon_session_id().unwrap();
+                    next.committee = selection.committee;
+                    session_id
+                } else {
+                    assert_eq!(range, &ranges[index].0);
+                    auth.decision = ValidatorEpochDecisionV1::Retain;
+                    auth.transition_id = [0; 32];
+                    pulse.session_id
+                };
+                auth.beacon = BeaconEpochBindingV1::Installed(InstalledBeaconEpochBindingV1 {
+                    session_id,
+                    transcript_hash: pulse.transcript_hash,
+                });
+                next.leader_seed =
+                    global_threshold_beacon_npos_successor_seed_v1(&pulse, height, auth.epoch);
+                // The same boundary can select the following replacement independently
+                // of the decision it just made about the previous election.
+                frozen = ranges
+                    .get(index + 2)
+                    .filter(|(target, _)| target != range)
+                    .map(|(target, last_height)| ValidatorCommitteePreparationV1 {
+                        version: 1,
+                        network_id: network,
+                        selection_epoch: context.authorization.epoch,
+                        selection_height: height,
+                        selection_anchor,
+                        target_epoch: auth.epoch + 1,
+                        first_height: auth.last_height + 1,
+                        last_height: *last_height,
+                        authority_generation: auth.authority_generation + 1,
+                        preparing_authorization_id: auth.authorization_id().unwrap(),
+                        election_seed: election_seed(network, context.authorization.epoch, &pulse)
+                            .unwrap(),
+                        eligibility: eligibility.clone(),
+                        committee: committee_members(&ordered_keys(target.clone())),
+                    });
+                chain.epochs.push(Epoch {
+                    keys,
+                    context: next.clone(),
+                });
                 Some(ValidatorEpochBoundaryV1 {
                     version: 1,
                     height,
                     predecessor_context_id: context.context_id().unwrap(),
-                    selection_anchor: parent.as_ref().unwrap().block_header.hash(),
-                    next: chain.epochs[index + 1].context.clone(),
-                    preparation: None,
+                    selection_anchor,
+                    next,
+                    preparation: frozen.clone(),
                 })
             } else {
                 None
@@ -408,6 +423,10 @@ impl Chain {
                     seed: [0; 32],
                     pulse_id: [0; 32],
                 };
+                if let BeaconEpochBindingV1::Installed(binding) = context.authorization.beacon {
+                    pulse.session_id = binding.session_id;
+                    pulse.transcript_hash = binding.transcript_hash;
+                }
                 pulse.signature = Signature::try_new(
                     beacon_key.private_key(),
                     &global_threshold_beacon_pulse_payload_v1(&pulse),
@@ -696,15 +715,18 @@ fn forge_qc(qc: &mut Qc, members: usize, named: &[u32], signers: &[&KeyPair], me
         .collect();
     qc.agg_sig = AggregateSignature(consensus::aggregate(&signatures).unwrap());
 }
-/// `context` with its equal-vote BLS signing generation replaced by `keys`.
-fn with_committee(context: &ValidatorEpochContextV1, keys: &[KeyPair]) -> ValidatorEpochContextV1 {
-    let committee = validators(keys)
+fn committee_members(keys: &[KeyPair]) -> Vec<ValidatorCommitteeMemberV1> {
+    validators(keys)
         .into_iter()
         .map(|v| ValidatorCommitteeMemberV1 {
             validator: PeerId::new(v.public_key),
             proof_of_possession: v.proof_of_possession,
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+/// `context` with its equal-vote BLS signing generation replaced by `keys`.
+fn with_committee(context: &ValidatorEpochContextV1, keys: &[KeyPair]) -> ValidatorEpochContextV1 {
+    let committee = committee_members(keys);
     let generation = ValidatorGenerationV1::from_committee(
         context.network_id,
         context.authorization.authority_generation,
@@ -832,14 +854,14 @@ fn advance_is_idempotent_and_never_moves_backward() {
 }
 #[test]
 fn advance_verifies_contiguous_four_seven_four_and_non_four_committees() {
-    let c = Chain::new(&[(0..4, 3), (0..7, 6), (3..7, 9)], 8);
+    let c = Chain::rotating(11);
     let s = Source::new(&c);
     let mut v = c.verifier();
-    assert_eq!(v.advance(&s, c.proof(8)).unwrap(), 6);
-    assert_eq!(*s.proof_calls.borrow(), [2, 3, 4, 5, 6, 7]);
+    assert_eq!(v.advance(&s, c.proof(11)).unwrap(), 9);
+    assert_eq!(*s.proof_calls.borrow(), [2, 3, 4, 5, 6, 7, 8, 9, 10]);
     assert_eq!(v.committee_size().members(), 4);
-    let c = Chain::new(&[(0..7, 3), (0..10, 6), (0..7, 9)], 8);
-    assert_eq!(c.verifier_at(8).committee_size().members(), 7);
+    let c = Chain::new(&[(0..7, 3), (0..7, 6), (0..10, 9), (0..7, 12)], 11);
+    assert_eq!(c.verifier_at(11).committee_size().members(), 7);
 }
 #[test]
 fn retained_generations_advance_scheduling_epoch_without_key_substitution() {
@@ -927,8 +949,8 @@ fn advance_rejects_mutated_proofs_and_keeps_original_checkpoint() {
 }
 #[test]
 fn epoch_boundaries_use_exact_native_quorums_without_application_seals() {
-    let chain = Chain::new(&[(0..4, 3), (0..7, 6), (3..7, 9)], 7);
-    for height in [3, 6] {
+    let chain = Chain::rotating(10);
+    for height in [3, 6, 9] {
         let proof = chain.proof(height);
         let header = core(proof);
         assert!(
@@ -964,16 +986,18 @@ fn epoch_boundaries_use_exact_native_quorums_without_application_seals() {
     }
     let mut verifier = chain.verifier();
     verifier
-        .advance(&Source::new(&chain), chain.proof(7))
+        .advance(&Source::new(&chain), chain.proof(10))
         .unwrap();
-    assert_eq!(verifier.checkpoint().height(), 7);
+    assert_eq!(verifier.checkpoint().height(), 10);
 }
 
 #[test]
 fn altered_boundary_cannot_select_a_foreign_committee_or_freshness_seed() {
-    let chain = Chain::new(&[(0..4, 3), (0..7, 6), (3..7, 9)], 5);
-    for mutation in 0..3 {
-        let mut p = chain.proof(3).clone();
+    // Activate the prior election without opening another one. A simultaneous
+    // preparation would also bind the anchor and the next authorization ID.
+    let chain = Chain::new(&[(0..4, 3), (0..4, 6), (0..7, 9)], 8);
+    for mutation in 0..4 {
+        let mut p = chain.proof(6).clone();
         let h = core(&p);
         let mut r = result(&p, chain.root_scope());
         let mut qc: Qc =
@@ -982,8 +1006,15 @@ fn altered_boundary_cannot_select_a_foreign_committee_or_freshness_seed() {
         match mutation {
             0 => b.next.leader_seed[0] ^= 1,
             1 => b.selection_anchor = HashOf::from_untyped_unchecked(Hash::new(b"wrong parent")),
-            _ => b.predecessor_context_id[0] ^= 1,
+            2 => b.predecessor_context_id[0] ^= 1,
+            _ => b.next.authorization.transition_id[0] ^= 1,
         }
+        // Only the broken predecessor link is locally invalid. The other
+        // substitutions require the certified history to detect them.
+        assert_eq!(
+            b.validate_against(&r.schedule.current).is_ok(),
+            mutation != 2
+        );
         // Re-sign the entire changed result. A genuine incumbent quorum is still insufficient
         // to bypass deterministic epoch/parent/pulse bindings.
         if let Some(b) = &r.schedule.boundary {
@@ -994,20 +1025,22 @@ fn altered_boundary_cannot_select_a_foreign_committee_or_freshness_seed() {
             }
         }
         qc.result = preserved_result_hash(&p, &r);
-        sign_qc(&mut qc, &chain.epoch(3).keys, &[0, 1, 2]);
+        sign_qc(&mut qc, &chain.epoch(6).keys, &[0, 1, 2]);
         replace_certificate(&mut p, &h, &qc, &r);
         let source = Source::new(&chain);
-        source.proofs.borrow_mut().insert(3, p);
-        let mut verifier = chain.verifier();
+        source.proofs.borrow_mut().insert(6, p.clone());
+        let mut verifier = chain.verifier_at(5);
         let cp = verifier.checkpoint().clone();
-        assert!(verifier.advance(&source, chain.proof(5)).is_err());
+        assert!(verifier.advance(&source, &p).is_err());
+        assert_eq!(*verifier.checkpoint(), cp);
+        assert!(verifier.advance(&source, chain.proof(8)).is_err());
         assert_eq!(*verifier.checkpoint(), cp);
     }
 }
 #[test]
 fn complete_native_checkpoint_roundtrips_and_requires_independent_network_and_chain() {
-    let c = Chain::new(&[(0..4, 3), (0..7, 6), (3..7, 9)], 7);
-    for h in 1..=7 {
+    let c = Chain::rotating(10);
+    for h in 1..=10 {
         let v = c.verifier_at(h);
         let bytes = v.checkpoint().encode_canonical().unwrap();
         let cp = SumeragiFinalityCheckpoint::decode_canonical(&bytes).unwrap();
@@ -1193,23 +1226,23 @@ fn observe_reads_every_member_and_promotes_only_fresh_quorum() {
 }
 #[test]
 fn observe_follows_authenticated_rotation_and_counts_members_just_behind_boundary() {
-    let c = Chain::new(&[(0..4, 3), (0..7, 6), (3..7, 9)], 7);
+    let c = Chain::rotating(10);
     let mut v = c.verifier();
     let s = Source::new(&c);
     assert_eq!(v.observe(&s, &CHALLENGE).unwrap().verified(), 4);
-    assert_eq!(v.checkpoint().height(), 7);
+    assert_eq!(v.checkpoint().height(), 10);
     assert_eq!(
         s.reads.borrow().iter().collect::<BTreeSet<_>>().len(),
         s.reads.borrow().len()
     );
-    let c = Chain::new(&[(0..4, 3), (0..7, 6), (3..7, 9)], 4);
-    let mut v = c.verifier_at(3);
+    let c = Chain::rotating(7);
+    let mut v = c.verifier_at(6);
     let mut s = Source::new(&c);
-    for k in &c.epoch(4).keys[..3] {
-        s.tips.insert(peer(k), 3);
+    for k in &c.epoch(7).keys[..3] {
+        s.tips.insert(peer(k), 6);
     }
     assert_eq!(v.observe(&s, &CHALLENGE).unwrap().verified(), 7);
-    assert_eq!(v.checkpoint().height(), 4);
+    assert_eq!(v.checkpoint().height(), 7);
 }
 #[test]
 fn observe_tolerates_f_faults_and_rolls_back_with_f_plus_one() {
@@ -1428,10 +1461,10 @@ fn native_result_decode_bounds_complete_committee_graphs_and_preserves_outer_lim
         Err(iroha_data_model::sumeragi_finality::CertifiedResultError::PreimageLength(_))
     ));
     // A boundary repeats complete target credentials in its exact atomic successor slots.
-    let chain = Chain::new(&[(0..4, 3), (0..31, 6), (0..4, 9)], 5);
+    let chain = Chain::new(&[(0..4, 3), (0..4, 6), (0..31, 9), (0..4, 12)], 8);
     let mut verifier = chain.verifier();
     verifier
-        .advance(&Source::new(&chain), chain.proof(5))
+        .advance(&Source::new(&chain), chain.proof(8))
         .unwrap();
     assert_eq!(verifier.committee_size().members(), 31);
 }
@@ -1471,31 +1504,31 @@ fn self_consistent_certificate_of_a_foreign_committee_is_rejected() {
 
 #[test]
 fn epoch_handoff_admits_only_the_committee_its_boundary_certified() {
-    let chain = Chain::new(&[(0..4, 3), (0..7, 6), (3..7, 9)], 5);
-    let mut verifier = chain.verifier_at(3);
+    let chain = Chain::rotating(8);
+    let mut verifier = chain.verifier_at(6);
     let checkpoint = verifier.checkpoint().clone();
     assert_eq!(verifier.committee_size().members(), 4);
-    // The boundary at height 3 certified the seven-member successor, which signs height 4.
+    // The boundary at height 6 certified the seven-member successor, which signs height 7.
     verifier
-        .advance(&Source::new(&chain), chain.proof(5))
+        .advance(&Source::new(&chain), chain.proof(8))
         .unwrap();
     assert_eq!(verifier.committee_size().members(), 7);
     // A self-consistent foreign committee, or the retired incumbent extending its own epoch
-    // past the boundary, certifies height 4 with an exact quorum of the committee it names.
+    // past the boundary, certifies height 7 with an exact quorum of the committee it names.
     let foreign = ordered_keys(200..207);
-    let mut extended = chain.epoch(3).context.clone();
+    let mut extended = chain.epoch(6).context.clone();
     extended.authorization.last_height = 9;
     for substitute in [
         recertify(
-            chain.proof(4),
-            &with_committee(&chain.epoch(4).context, &foreign),
+            chain.proof(7),
+            &with_committee(&chain.epoch(7).context, &foreign),
             &foreign,
             chain.root_scope(),
         ),
         recertify(
-            chain.proof(4),
+            chain.proof(7),
             &extended,
-            &chain.epoch(3).keys,
+            &chain.epoch(6).keys,
             chain.root_scope(),
         ),
     ] {
@@ -1503,7 +1536,7 @@ fn epoch_handoff_admits_only_the_committee_its_boundary_certified() {
             .decode_checked(chain.root_scope().into())
             .unwrap();
         let source = Source::new(&chain);
-        source.proofs.borrow_mut().insert(4, substitute.clone());
+        source.proofs.borrow_mut().insert(7, substitute.clone());
         let mut verifier =
             FinalityVerifier::from_checkpoint(checkpoint.clone(), chain.anchor.network_id, CHAIN)
                 .unwrap();
@@ -1511,7 +1544,7 @@ fn epoch_handoff_admits_only_the_committee_its_boundary_certified() {
             verifier.advance(&source, &substitute),
             Err(FinalityError::Native(_))
         ));
-        assert!(verifier.advance(&source, chain.proof(5)).is_err());
+        assert!(verifier.advance(&source, chain.proof(8)).is_err());
         assert_eq!(*verifier.checkpoint(), checkpoint);
     }
 }

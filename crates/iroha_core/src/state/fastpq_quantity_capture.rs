@@ -812,17 +812,44 @@ impl StateTransaction<'_, '_> {
                 .is_none()
     }
 
-    /// Check the retained chronology through its original prepared order. No
-    /// suffix search or capture-time uncharged map is introduced on any path.
-    fn quantity_tape_matches_final_lifecycles(
+    /// Check mandatory writes and optional tape against one immutable World.
+    /// The mandatory result must remain independent of optional tape failure.
+    fn quantity_post_checks(
         &self,
-        effects: &[iroha_data_model::fastpq::FastpqExecutionEffectV1],
-        order: &mut QuantityLifecycleOrder,
-    ) -> bool {
-        order.matches(
+        plan: &QuantityWritePlan<QuantityWriteKey, Quantity>,
+        archive: Option<(
+            &[iroha_data_model::fastpq::FastpqExecutionEffectV1],
+            &mut QuantityLifecycleOrder,
+        )>,
+    ) -> (bool, bool) {
+        if !self.quantity_post_state_matches(plan) {
+            return (false, false);
+        }
+        let Some((effects, order)) = archive else {
+            return (true, false);
+        };
+        // The just-checked port proves presence for its exact live lifecycle.
+        // A retirement proves absence instead and cannot serve as a live hit.
+        let live = plan
+            .lifecycles()
+            .first()
+            .filter(|(id, token)| !plan.retires(id, *token));
+        let valid = order.matches(
             effects,
             |kind, retired| {
-                if retired {
+                let balance = match kind {
+                    QuantityKindInput::Transfer(value) => Some(value.source),
+                    QuantityKindInput::Mint(value) | QuantityKindInput::Burn(value) => {
+                        Some(value.balance)
+                    }
+                    QuantityKindInput::Retire(..) => None,
+                };
+                let already_live = live.zip(balance).is_some_and(|((id, token), balance)| {
+                    id == balance.definition && *token == balance.incarnation
+                });
+                if retired || already_live {
+                    // Arithmetic still binds both transfer legs, including the
+                    // destination definition, incarnation and self-transfer chain.
                     Self::quantity_kind_arithmetic_matches(kind)
                 } else {
                     self.quantity_kind_matches_live_lifecycle(kind)
@@ -842,7 +869,8 @@ impl StateTransaction<'_, '_> {
                         .is_none()
                     && self.quantity_retirement_indexes_empty(&asset.definition)
             },
-        )
+        );
+        (true, valid)
     }
 
     #[cfg(test)]
@@ -1110,14 +1138,13 @@ impl StateTransaction<'_, '_> {
             return Err(QuantityCaptureIssue::InvalidFacts);
         }
         let entry_hash = context.entry.entry_hash;
-        let block = self
-            .block_fastpq_quantity_candidate
+        let parent = &*self.block_fastpq_quantity_candidate;
+        let pending_archive = &self.pending_fastpq_quantity_candidate;
+        let insert = parent
             .entries
-            .get(&entry_hash);
-        let pending = self
-            .pending_fastpq_quantity_candidate
-            .entries
-            .get(&entry_hash);
+            .prepare_insert(&pending_archive.entries, &entry_hash);
+        let block = insert.baseline;
+        let pending = insert.current;
         if block
             .into_iter()
             .chain(pending)
@@ -1194,8 +1221,6 @@ impl StateTransaction<'_, '_> {
         {
             return Err(QuantityCaptureIssue::Capacity);
         }
-        let parent = &*self.block_fastpq_quantity_candidate;
-        let pending_archive = &self.pending_fastpq_quantity_candidate;
         if pending_archive
             .base_usage
             .is_some_and(|base| base != parent.usage)
@@ -1236,15 +1261,11 @@ impl StateTransaction<'_, '_> {
                 .checked_sub(parent.usage)
                 .ok_or(QuantityCaptureIssue::InvalidFacts)?,
         };
-        let pending_capacity = pending_archive
-            .entries
-            .len()
-            .checked_add(usize::from(pending.is_none()))
+        let pending_capacity = insert
+            .pending_capacity
             .ok_or(QuantityCaptureIssue::Capacity)?;
-        let parent_capacity = parent
-            .entries
-            .merged_len(&pending_archive.entries)
-            .and_then(|size| size.checked_add(usize::from(block.is_none() && pending.is_none())))
+        let parent_capacity = insert
+            .parent_capacity
             .ok_or(QuantityCaptureIssue::Capacity)?;
         let budget = self.pipeline_ivm_prepared_cache.execution_budget();
         let pending_backing = pending_archive
@@ -1282,7 +1303,7 @@ impl StateTransaction<'_, '_> {
                 "local execution attempt did not complete".into(),
             ));
         }
-        let (mut journal, prepared) = match prepared {
+        let (mut journal, mut prepared) = match prepared {
             Ok(PreparedQuantityCapture {
                 journal: Err(refusal),
                 ..
@@ -1330,9 +1351,19 @@ impl StateTransaction<'_, '_> {
             .and_then(|journal| journal.write_plan.take());
         let result = apply(self);
         let completed_plan = self.world.quantity_mutation_observation.plan.take();
-        let post_state_matches = completed_plan
-            .as_ref()
-            .is_some_and(|plan| self.quantity_post_state_matches(plan));
+        let (post_state_matches, tape_matches) =
+            completed_plan.as_ref().map_or((false, false), |plan| {
+                let archive = prepared
+                    .as_mut()
+                    .filter(|_| result.is_ok())
+                    .map(|prepared| {
+                        (
+                            prepared.tape.effects.as_slice(),
+                            &mut prepared.lifecycle_order,
+                        )
+                    });
+                self.quantity_post_checks(plan, archive)
+            });
         self.world.quantity_mutation_observation.plan = previous_plan;
         self.world.quantity_mutation_observation.owned = previous_owned;
         let applied_ports = completed_plan
@@ -1371,7 +1402,7 @@ impl StateTransaction<'_, '_> {
                 .invalidate();
         }
         if result.is_ok()
-            && let Some(mut prepared) = prepared
+            && let Some(prepared) = prepared
         {
             let hash = prepared.tape.context.entry.entry_hash;
             let current_full = self
@@ -1391,12 +1422,7 @@ impl StateTransaction<'_, '_> {
                 self.quantity_candidate_issue(QuantityCaptureIssue::InterruptedScope);
                 return result;
             }
-            if !post_state_matches
-                || !self.quantity_tape_matches_final_lifecycles(
-                    &prepared.tape.effects,
-                    &mut prepared.lifecycle_order,
-                )
-            {
+            if !tape_matches {
                 self.quantity_candidate_issue(QuantityCaptureIssue::InvalidFacts);
                 return result;
             }

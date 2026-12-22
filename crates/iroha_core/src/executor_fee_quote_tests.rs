@@ -459,6 +459,80 @@ fn fee_quote_discovers_pipeline_gas_and_matches_strict_signed_payload_quote() {
 }
 
 #[test]
+fn warm_global_fee_read_still_checks_funding_and_original_decode_refusals() {
+    let (world, signer, authority, destination, _, asset, _) = pipeline_fee_world_fixture();
+    let payer = AssetId::new(asset.clone(), authority.clone());
+    let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+    fees.fee_asset_id = asset.clone();
+    fees.base_fee = Quantity::from(2_u32);
+    fees.per_byte_fee = Quantity::zero();
+    fees.per_instruction_fee = Quantity::zero();
+    fees.per_gas_unit_fee = Quantity::zero();
+    author_component_fee_policy(&world, &fees);
+    let currency = iroha_data_model::parameter::system::SumeragiNposParameters {
+        xor_asset_definition_id: asset.clone(),
+        ..Default::default()
+    };
+    let mut parameters = crate::state::parameter_cell_block_for_testing(&world).unwrap();
+    crate::state::set_parameter_cell_for_testing(
+        &mut parameters,
+        iroha_data_model::parameter::Parameter::Custom(currency.into_custom_parameter()),
+        world.sccp_committee_generations.allocation_budget(),
+    )
+    .unwrap();
+    parameters.commit();
+    let state = state_for_testing(world);
+    let transaction = TransactionBuilder::new(
+        executor_test_network_id(b"global-fee-read"),
+        authority,
+        FeePaymentIntent::authority(
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                asset,
+                fees.base_fee.clone(),
+            )],
+            None,
+        ),
+    )
+    .with_instructions([Transfer::asset_quantity(payer.clone(), 1_u32, destination)])
+    .sign(signer.private_key());
+    let input = ExecutionFeeInput::new(&transaction);
+    let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 1000, 0));
+    let mut tx = block.transaction();
+    assert!(input.global_fees.get().is_none());
+    validate_transaction_fee_admission(&mut tx, &input).unwrap();
+    assert!(input.global_fees.get().is_some());
+    validate_transaction_fee_admission(&mut tx, &input).unwrap();
+    tx.world
+        .public_lane_stake_reserves
+        .insert(payer.clone(), Quantity::from(999_999_u32));
+    let error = validate_transaction_fee_admission(&mut tx, &input).unwrap_err();
+    assert!(
+        matches!(error, ValidationFail::NotPermitted(reason) if reason.contains("insufficient"))
+    );
+    assert_eq!(
+        test_asset_balance(&tx, &payer),
+        Quantity::from(1_000_000_u32)
+    );
+    let refused = norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
+        || validate_transaction_fee_admission(&mut tx, &input),
+    );
+    assert!(refused.is_err());
+    assert!(
+        tx.borrow_execution_deferral()
+            .unwrap()
+            .decode_refusal()
+            .is_some()
+    );
+    drop(tx);
+    let mut retry = block.transaction();
+    let retry_input = ExecutionFeeInput::new(&transaction);
+    assert!(retry_input.global_fees.get().is_none());
+    validate_transaction_fee_admission(&mut retry, &retry_input).unwrap();
+}
+
+#[test]
 fn transfer_admission_checks_limits_and_balance_without_a_gas_tail() {
     let (world, nexus, mut pipeline, mut payload) = multi_component_fee_quote_fixture();
     pipeline.gas.accepted_assets.clear();

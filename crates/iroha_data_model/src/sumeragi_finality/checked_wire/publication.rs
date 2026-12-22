@@ -44,7 +44,7 @@ impl<'a> ComparedProposal<'a> {
     pub fn compare(block: &'a SignedBlock, wire: &'a [u8]) -> Result<Option<Self>, Error> {
         let scope = (core::unmetered_encode_root() && core::effective_decode_flags().is_none())
             .then(|| (parent::Registry::capture(), core::max_archive_len()));
-        if !block.matches_original_proposal_wire(wire)? {
+        if !block.matches_publication_proposal_wire(wire)? {
             return Ok(None);
         }
         let reusable = scope.and_then(|(registry, archive_limit)| {

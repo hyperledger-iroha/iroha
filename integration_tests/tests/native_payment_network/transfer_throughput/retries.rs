@@ -17,6 +17,18 @@ const MAX_RECORDS: usize = 64;
 pub(super) enum Stage {
     Fetch = 1,
     Prepare = 2,
+    Admit = 3,
+}
+
+/// Only the SDK's own request timeout can abandon an otherwise ready proof.
+/// A failed verification is fatal even if the clock crossed the deadline.
+pub(super) fn activation_expired(error: &eyre::Report, deadline: Instant) -> bool {
+    matches!(
+        error.downcast_ref::<iroha::Error>(),
+        Some(iroha::Error::Timeout {
+            operation: "activation evidence"
+        })
+    ) && Instant::now() >= deadline
 }
 
 fn timeout(error: &eyre::Report) -> bool {
@@ -83,6 +95,24 @@ enum Attempt {
 pub(super) struct Batch([OnceLock<Attempt>; ordered::MAX_READY as usize]);
 
 impl Batch {
+    // After the scoped workers join, the last consumed candidate can have
+    // expired during ordered admission. Count it once at its real height.
+    pub(super) fn expired_admission(
+        &mut self,
+        offset: usize,
+        height: u64,
+        peer: usize,
+        failure: Failure,
+    ) {
+        let slot = self.0[offset].get_mut().expect("prepared proof slot");
+        assert!(matches!(slot, Attempt::Ready));
+        *slot = Attempt::Retry {
+            height,
+            peer,
+            failure,
+        };
+    }
+
     pub(super) fn record(
         &self,
         offset: usize,
@@ -126,6 +156,7 @@ pub(super) struct Observer {
     discarded_retries: usize,
     fetch_retries: usize,
     prepare_retries: usize,
+    admit_retries: usize,
     retry_timeouts: usize,
     retry_time: Duration,
     longest: Duration,
@@ -163,6 +194,7 @@ impl Observer {
                     match failure.stage {
                         Stage::Fetch => self.fetch_retries += 1,
                         Stage::Prepare => self.prepare_retries += 1,
+                        Stage::Admit => self.admit_retries += 1,
                     }
                     self.retry_timeouts += usize::from(failure.timeout);
                     self.retry_time += failure.elapsed;
@@ -193,17 +225,18 @@ impl Observer {
     ) -> io::Result<()> {
         writeln!(
             out,
-            "proof_observer=1 status_polls={} status_behind={} status_errors={} status_timeouts={} status_us={} attempts={} retries={} fetch_retries={} prepare_retries={} retry_timeouts={} retry_us={} max_retry_us={} discarded={} discarded_ready={} discarded_retries={} retry_records={} next_height={next} unreconciled={remaining}",
+            "proof_observer=1 status_polls={} status_behind={} status_errors={} status_timeouts={} status_us={} attempts={} retries={} fetch_retries={} prepare_retries={} retry_timeouts={} admit_retries={} retry_us={} max_retry_us={} discarded={} discarded_ready={} discarded_retries={} retry_records={} next_height={next} unreconciled={remaining}",
             self.status_polls,
             self.status_behind,
             self.status_errors,
             self.status_timeouts,
             self.status_time.as_micros(),
             self.attempts,
-            self.fetch_retries + self.prepare_retries,
+            self.fetch_retries + self.prepare_retries + self.admit_retries,
             self.fetch_retries,
             self.prepare_retries,
             self.retry_timeouts,
+            self.admit_retries,
             self.retry_time.as_micros(),
             self.longest.as_micros(),
             self.discarded,
@@ -239,6 +272,49 @@ impl Observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_original_expired_activation_request_can_retry_admission() {
+        let now = Instant::now();
+        let expired = eyre::Report::new(iroha::Error::Timeout {
+            operation: "activation evidence",
+        })
+        .wrap_err("reader deadline");
+        assert!(activation_expired(&expired, now));
+        assert!(!activation_expired(
+            &expired,
+            now + Duration::from_secs(300)
+        ));
+        assert!(!activation_expired(
+            &eyre::eyre!("activation evidence deadline elapsed"),
+            now
+        ));
+        assert!(!activation_expired(
+            &eyre::eyre!("invalid certificate"),
+            now
+        ));
+        let other = iroha::Error::Timeout {
+            operation: "status",
+        };
+        assert!(!activation_expired(&other.into(), now));
+
+        let mut batch = Batch::default();
+        for slot in &batch.0 {
+            slot.set(Attempt::Ready).unwrap();
+        }
+        // Height 19 was published. Refuse 20 and discard both prepared successors.
+        let failure = Failure::new(Stage::Admit, &expired, now, now);
+        batch.expired_admission(1, 20, 3, failure);
+        let mut diagnostics = Observer::default();
+        diagnostics.complete(batch, 2, 22);
+        let mut output = Vec::new();
+        diagnostics.write_to(&mut output, now, 20, 100).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("attempts=4 retries=1 fetch_retries=0 prepare_retries=0 retry_timeouts=1 admit_retries=1"));
+        assert!(output.contains("discarded=2 discarded_ready=2 discarded_retries=0 retry_records=1 next_height=20 unreconciled=100"));
+        assert!(output.contains("height=20 peer=3 hint=22 stage=3 timeout=1 expired=1"));
+        assert!(output.ends_with("consumed=1\n"));
+    }
 
     #[test]
     fn ordered_retries_keep_discarded_successors_separate_and_numeric() {
