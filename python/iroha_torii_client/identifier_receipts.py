@@ -34,11 +34,13 @@ _IDENTIFIER_COMPACT_ALGORITHM_TAGS = {
     0x0D: 8,  # GOST R 34.10-2012 512 A
     0x0E: 9,  # GOST R 34.10-2012 512 B
     0x0F: 10,  # SM2
+    0x10: 11,  # ML-DSA-87
 }
 
 _IDENTIFIER_PUBLIC_KEY_MULTICODEC = {
     0xED: "ed25519",
     0xEE: "ml-dsa",
+    0x1212: "ml-dsa-87",
     0xEA: "bls_normal",
     0xE7: "secp256k1",
     0xEB: "bls_small",

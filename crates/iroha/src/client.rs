@@ -359,7 +359,7 @@ const CANONICAL_REQUEST_MAX_PATH_BYTES_V1: usize = 64 * 1024;
 const CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1: usize = 36 * 1024;
 const CANONICAL_REQUEST_MAX_NONCE_BYTES_V1: usize = 256;
 const CANONICAL_REQUEST_WITNESS_MAX_SIGNATURES_V1: usize = 64;
-const CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1: usize = Algorithm::MlDsa.signature_payload_len();
+const CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1: usize = Algorithm::MlDsa87.signature_payload_len();
 /// Maximum decoded bytes in one canonical V1 request witness.
 pub const CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1: usize = 3 * 1024 * 1024 / 4;
 /// Maximum canonical base64 bytes in one canonical V1 request-witness header.

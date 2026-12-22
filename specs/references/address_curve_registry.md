@@ -6,7 +6,7 @@ description: Canonical account-controller identities, committed admission policy
 # Account Curve Registry
 
 `iroha_crypto::Algorithm::ALL` and `account::curve::CurveId` define the same
-11 first-release signing identities in every build. Algorithm wire tags and
+12 first-release signing identities in every build. Algorithm wire tags and
 account curve IDs are different mappings; `CurveId::from_algorithm` is total.
 Optional backends do not remove identities from binary decoding, JSON names,
 address tags, or schema metadata. Unknown curve IDs still fail with
@@ -25,6 +25,11 @@ address tags, or schema metadata. Unknown curve IDs still fail with
 | `0x0D` | `gost3410-2012-512-paramset-a` | `gost` | 128 | 128 |
 | `0x0E` | `gost3410-2012-512-paramset-b` | `gost` | 128 | 128 |
 | `0x0F` | `sm2` | `sm` | 2 + DistID bytes + 65 | 64 |
+| `0x10` | `ml-dsa-87` | `pqc` for private-key operations and verification | 2592 | 4627 |
+
+The algorithm wire tag for `ml-dsa-87` is 11. Its public multicodec is
+`0x1212` and its expanded private-key multicodec is `0x1319`. Selecting
+`ml-dsa` (tag 4, ML-DSA-65) authorizes only that parameter set.
 
 The [JSON registry](address_curve_registry.json) records the same geometry.
 Its `feature` field describes an implementation dependency, not whether the
@@ -40,7 +45,10 @@ Ordinary account and multisignature admission uses the single
 Permitted curves are derived through `CurveId::from_algorithm`; there is no
 separate mutable curve allowlist and no node-local configuration fallback.
 BLS account controllers follow this policy without a blanket exemption.
-Consensus key requirements are a separate protocol constraint.
+Consensus key requirements are a separate protocol constraint. A purpose-specific
+wire bound can also restrict an operation. For example, Musubi V1 approvals
+accept at most 3,309 signature bytes, so a 4,627-byte ML-DSA-87 approval
+exceeds that format.
 
 The signed genesis source supplies the initial policy before State is
 initialized. The bootstrap owner must authenticate that exact source and retain

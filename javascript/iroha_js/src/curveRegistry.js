@@ -15,6 +15,7 @@ export const CurveId = Object.freeze({
   GOST_512_A: 13,
   GOST_512_B: 14,
   SM2: 15,
+  MLDSA87: 16,
 });
 
 export const CURVE_REGISTRY = Object.freeze([
@@ -83,6 +84,12 @@ export const CURVE_REGISTRY = Object.freeze([
     algorithm: CRYPTO_ALGORITHMS.SM2,
     publicKeyLength: 65,
     publicKeyMulticodec: 0x1306,
+  }),
+  Object.freeze({
+    id: CurveId.MLDSA87,
+    algorithm: CRYPTO_ALGORITHMS.ML_DSA_87,
+    publicKeyLength: 2592,
+    publicKeyMulticodec: 0x1212,
   }),
 ]);
 

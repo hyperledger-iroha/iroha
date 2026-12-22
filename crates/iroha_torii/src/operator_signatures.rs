@@ -109,8 +109,10 @@ fn parse_operator_signature_for_public_key(
     match algorithm {
         Algorithm::Ed25519 => iroha_crypto::ed25519_parse_signature(signature_bytes)
             .map_err(|_| OperatorSignatureError::invalid_header(HEADER_OPERATOR_SIGNATURE)),
-        Algorithm::MlDsa => iroha_crypto::mldsa65_parse_signature(signature_bytes)
-            .map_err(|_| OperatorSignatureError::invalid_header(HEADER_OPERATOR_SIGNATURE)),
+        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => {
+            iroha_crypto::mldsa_parse_signature(suite, signature_bytes)
+                .map_err(|_| OperatorSignatureError::invalid_header(HEADER_OPERATOR_SIGNATURE))
+        }
         _ => Signature::try_from_bytes_for_admission(signature_bytes)
             .map_err(|_| OperatorSignatureError::invalid_header(HEADER_OPERATOR_SIGNATURE)),
     }

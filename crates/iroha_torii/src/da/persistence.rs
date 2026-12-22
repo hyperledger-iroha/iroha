@@ -44,8 +44,8 @@ const RECEIPT_FILE_PREFIX: &str = "da-receipt";
 const RETIRED_RECEIPT_DIR_NAME: &str = "retired-da-receipts-v1";
 /// First-release ceiling for one durable DA receipt, including its PDP commitment and signature.
 const DA_RECEIPT_ARTIFACT_MAX_BYTES_V1: usize = 64 * 1024;
-/// First-release ceiling covering Ed25519, secp256k1, and ML-DSA-65 receipt signatures.
-const DA_RECEIPT_SIGNATURE_MAX_BYTES_V1: usize = 4 * 1024;
+/// First-release ceiling covering Ed25519, secp256k1, ML-DSA-65, and ML-DSA-87 receipt signatures.
+const DA_RECEIPT_SIGNATURE_MAX_BYTES_V1: usize = Algorithm::MlDsa87.signature_payload_len();
 /// First-release ceiling for one canonical DA manifest spool body.
 const DA_MANIFEST_ARTIFACT_MAX_BYTES_V1: usize = 2 * 1024 * 1024;
 /// First-release ceiling for one authorised DA pin-intent spool body.
@@ -2159,8 +2159,8 @@ fn verify_receipt_signature(
             iroha_crypto::ed25519_parse_signature(receipt.operator_signature.payload())
                 .map_err(|err| eyre!("DA receipt signature material is malformed: {err}"))?;
         }
-        Ok(Algorithm::MlDsa) => {
-            iroha_crypto::mldsa65_parse_signature(receipt.operator_signature.payload())
+        Ok(suite @ (Algorithm::MlDsa | Algorithm::MlDsa87)) => {
+            iroha_crypto::mldsa_parse_signature(suite, receipt.operator_signature.payload())
                 .map_err(|err| eyre!("DA receipt signature material is malformed: {err}"))?;
         }
         _ => {}

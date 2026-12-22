@@ -43,6 +43,7 @@ impl ValueEnum for AlgorithmArg {
             AlgorithmArg(Algorithm::Ed25519),
             AlgorithmArg(Algorithm::Secp256k1),
             AlgorithmArg(Algorithm::MlDsa),
+            AlgorithmArg(Algorithm::MlDsa87),
             #[cfg(feature = "gost")]
             AlgorithmArg(Algorithm::Gost3410_2012_256ParamSetA),
             #[cfg(feature = "gost")]
@@ -230,6 +231,7 @@ mod tests {
         let mut expected = BTreeSet::new();
         expected.insert("ed25519");
         expected.insert("secp256k1");
+        expected.insert("ml-dsa-87");
         if "bls_normal".parse::<Algorithm>().is_ok() {
             expected.insert("bls_normal");
         }

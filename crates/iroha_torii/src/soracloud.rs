@@ -2045,8 +2045,8 @@ fn verify_signature_for_signer(
         Ok(Algorithm::Ed25519) => {
             iroha_crypto::ed25519_parse_signature(signature.payload())?;
         }
-        Ok(Algorithm::MlDsa) => {
-            iroha_crypto::mldsa65_parse_signature(signature.payload())?;
+        Ok(suite @ (Algorithm::MlDsa | Algorithm::MlDsa87)) => {
+            iroha_crypto::mldsa_parse_signature(suite, signature.payload())?;
         }
         _ => {}
     }

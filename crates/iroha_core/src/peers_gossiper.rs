@@ -1023,8 +1023,8 @@ fn process_trust_records(
             Ok(iroha_crypto::Algorithm::Ed25519) => {
                 iroha_crypto::ed25519_parse_signature(&signature).ok()
             }
-            Ok(iroha_crypto::Algorithm::MlDsa) => {
-                iroha_crypto::mldsa65_parse_signature(&signature).ok()
+            Ok(suite @ (iroha_crypto::Algorithm::MlDsa | iroha_crypto::Algorithm::MlDsa87)) => {
+                iroha_crypto::mldsa_parse_signature(suite, &signature).ok()
             }
             _ => Signature::try_from_bytes(&signature).ok(),
         };

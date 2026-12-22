@@ -2648,20 +2648,13 @@ final class ToriiClientTests: XCTestCase {
             payload: payload,
             signatureHex: shortSignature.hexUppercased()
         )
-        for signature in [
-            overlongSignature,
-            Data(repeating: 0x33, count: MlDsaSuite.mlDsa87.parameters().signatureLength),
-        ] {
-            XCTAssertThrowsError(try identifierReceipt(
-                payload: payload,
-                signatureHex: signature.hexUppercased()
-            )) { error in
-                guard case let DecodingError.dataCorrupted(context) = error else {
-                    return XCTFail("Expected signature-bound decode refusal, got \(error)")
-                }
-                XCTAssertEqual(context.codingPath.map(\.stringValue), ["attestation", "signature"])
-                XCTAssertTrue(context.debugDescription.contains("exceeds the canonical signature bound"))
+        let overCap = Data(repeating: 0x33, count: MlDsaSuite.mlDsa87.parameters().signatureLength + 1)
+        XCTAssertThrowsError(try identifierReceipt(payload: payload, signatureHex: overCap.hexUppercased())) { error in
+            guard case let DecodingError.dataCorrupted(context) = error else {
+                return XCTFail("Expected signature-bound decode refusal, got \(error)")
             }
+            XCTAssertEqual(context.codingPath.map(\.stringValue), ["attestation", "signature"])
+            XCTAssertTrue(context.debugDescription.contains("exceeds the canonical signature bound"))
         }
 
         for prefix in ["ml-dsa", "mldsa", "mldsa65", "ML-DSA-65", "ML_DSA_65", "ML_DSA-65"] {
@@ -2671,11 +2664,11 @@ final class ToriiClientTests: XCTestCase {
             )
             XCTAssertEqual(try shortReceipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical), false, prefix)
 
-            for suite in [MlDsaSuite.mlDsa44, .mlDsa87] {
-                let signature = Data(
-                    repeating: 0x33,
-                    count: min(suite.parameters().signatureLength, params.signatureLength)
-                )
+            for signature in [
+                overlongSignature,
+                Data(repeating: 0x33, count: MlDsaSuite.mlDsa44.parameters().signatureLength),
+                Data(repeating: 0x33, count: MlDsaSuite.mlDsa87.parameters().signatureLength),
+            ] {
                 let receipt = try identifierReceipt(
                     payload: payload,
                     signatureHex: signature.hexUppercased()
@@ -2683,13 +2676,13 @@ final class ToriiClientTests: XCTestCase {
                 XCTAssertEqual(
                     try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical),
                     false,
-                    "protocol ML-DSA verification must reject the in-bound \(suite) signature for \(prefix)"
+                    "protocol ML-DSA verification must reject the in-bound \(signature.count)-byte signature for \(prefix)"
                 )
             }
         }
     }
 
-    func testIdentifierReceiptVerifierPinsMlDsa65ProtocolSuite() throws {
+    func testIdentifierReceiptVerifierPinsEachMlDsaProtocolSuite() throws {
         try requireNativeTestCapability(
             NoritoNativeBridge.shared.mldsaSupported,
             "ML-DSA bridge is unavailable in this environment."
@@ -2709,40 +2702,17 @@ final class ToriiClientTests: XCTestCase {
         for suite in MlDsaSuite.allCases {
             let keypair = try MlDsaKeypair.generate(suite: suite)
             let signature = try keypair.sign(message: message)
-            let multihash = CanonicalNorito.publicKeyMultihash(
-                algorithm: .mlDsa,
-                payload: keypair.publicKey
-            )
-            if signature.count > MlDsaSuite.mlDsa65.parameters().signatureLength {
-                XCTAssertThrowsError(try identifierReceipt(
-                    payload: payload,
-                    signatureHex: signature.hexUppercased()
-                )) { error in
-                    guard case let DecodingError.dataCorrupted(context) = error else {
-                        return XCTFail("Expected signature-bound decode refusal, got \(error)")
-                    }
-                    XCTAssertEqual(context.codingPath.map(\.stringValue), ["attestation", "signature"])
-                    XCTAssertTrue(context.debugDescription.contains("exceeds the canonical signature bound"))
+            let receipt = try identifierReceipt(payload: payload, signatureHex: signature.hexUppercased())
+            for (algorithm, expectedSuite) in [(SigningAlgorithm.mlDsa, MlDsaSuite.mlDsa65), (.mlDsa87, .mlDsa87)] {
+                let multihash = CanonicalNorito.publicKeyMultihash(algorithm: algorithm, payload: keypair.publicKey)
+                for resolverPublicKey in ["\(algorithm.wireName):\(multihash)", multihash] {
+                    let policy = identifierPolicy(owner: accountId, resolverPublicKey: resolverPublicKey)
+                    XCTAssertEqual(
+                        try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical),
+                        suite == expectedSuite,
+                        "signature, key and resolver suite must agree"
+                    )
                 }
-            }
-            // Keep wrong-suite key rejection reachable within the DTO's wire bound.
-            // The actual ML-DSA-65 signature remains unchanged and must verify.
-            let boundedSignature = Data(signature.prefix(MlDsaSuite.mlDsa65.parameters().signatureLength))
-            let receipt = try identifierReceipt(
-                payload: payload,
-                signatureHex: boundedSignature.hexUppercased()
-            )
-
-            for resolverPublicKey in ["ml-dsa:\(multihash)", multihash] {
-                let policy = identifierPolicy(
-                    owner: accountId,
-                    resolverPublicKey: resolverPublicKey
-                )
-                XCTAssertEqual(
-                    try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical),
-                    suite == .mlDsa65,
-                    "protocol verification must accept only ML-DSA-65 for \(resolverPublicKey)"
-                )
             }
         }
     }

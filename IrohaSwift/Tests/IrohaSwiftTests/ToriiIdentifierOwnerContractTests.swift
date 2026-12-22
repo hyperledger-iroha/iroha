@@ -55,7 +55,7 @@ final class ToriiIdentifierOwnerContractTests: XCTestCase {
     }
 
     func testSignatureBoundAndModelCaseStayStrict() throws {
-        let maximum = String(repeating: "ab", count: 3_309)
+        let maximum = String(repeating: "ab", count: 4_627)
         XCTAssertEqual(try ToriiIdentifierOwnerContract.signature(maximum, field: "signature"), maximum)
         XCTAssertThrowsError(try ToriiIdentifierOwnerContract.signature(maximum + "ab", field: "signature"))
         XCTAssertEqual(try ToriiIdentifierOwnerContract.modelSignature("AB", field: "signature"), "ab")

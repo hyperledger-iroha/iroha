@@ -493,11 +493,8 @@ private fun validateControllerPublicKey(curveId: Int, publicKey: ByteArray) {
             "invalid Ed25519 public key: expected a canonical point in the prime-order subgroup",
         )
     }
-    if (curveId == 0x02 && !MlDsaPublicKeyAdmission.isValid(publicKey)) {
-        throw AccountAddressException(
-            AccountAddressErrorCode.INVALID_PUBLIC_KEY,
-            "invalid ML-DSA-65 public key: expected ${MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH} nonzero bytes",
-        )
+    MlDsaPublicKeyAdmission.rejection(curveId, publicKey)?.let { reason ->
+        throw AccountAddressException(AccountAddressErrorCode.INVALID_PUBLIC_KEY, reason)
     }
 }
 
@@ -688,6 +685,7 @@ internal fun curveIdForAlgorithm(algorithm: String): Byte {
         "gost3410-2012-512-paramset-a" -> 13
         "gost3410-2012-512-paramset-b" -> 14
         "sm2" -> 15
+        "ml-dsa-87" -> 16
         else -> throw AccountAddressException(
             AccountAddressErrorCode.UNKNOWN_ALGORITHM,
             "unknown canonical signing algorithm: $algorithm",

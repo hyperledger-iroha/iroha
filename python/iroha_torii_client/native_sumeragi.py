@@ -190,7 +190,7 @@ _LANE_PARAMS = tuple("block_cadence_ms max_clock_drift_ms due_work_max_lag_ms ke
 _LANE_NONZERO_PARAMS = frozenset(("block_cadence_ms", "due_work_max_lag_ms", "payload_retry_interval_ms", "exec_budget_ms", "apply_budget_ms", "max_block_bytes", "epoch_length_blocks", "demotion_window"))
 _LANE_FRONTIER = frozenset(("height", "block_hash", "result"))
 _LANE_MEMBER = frozenset(("peer", "pop"))
-_KEY_ALGORITHMS = frozenset(("ed25519", "secp256k1", "ml-dsa", "bls_normal", "bls_small", "gost3410-2012-256-paramset-a", "gost3410-2012-256-paramset-b", "gost3410-2012-256-paramset-c", "gost3410-2012-512-paramset-a", "gost3410-2012-512-paramset-b", "sm2"))
+_KEY_ALGORITHMS = frozenset(("ed25519", "secp256k1", "ml-dsa", "ml-dsa-87", "bls_normal", "bls_small", "gost3410-2012-256-paramset-a", "gost3410-2012-256-paramset-b", "gost3410-2012-256-paramset-c", "gost3410-2012-512-paramset-a", "gost3410-2012-512-paramset-b", "sm2"))
 _BLS_NORMAL_POP_BYTES = 96
 
 def _byte32(value: Any, label: str) -> str:

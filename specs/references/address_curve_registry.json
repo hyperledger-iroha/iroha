@@ -1,5 +1,5 @@
 {
-  "version": 5,
+  "version": 6,
   "entries": [
     {
       "id": 1,
@@ -241,6 +241,26 @@
           "Parse the SEC1 uncompressed point and reject invalid encodings before invoking the SM2 verifier.",
           "Apply the key-encoded DistID to the verification context and reject signatures that do not bind to it.",
           "Require canonical 32-byte r and s limbs."
+        ]
+      }
+    },
+    {
+      "id": 16,
+      "hex": "0x10",
+      "algorithm": "ml-dsa-87",
+      "status": "registered",
+      "feature": "pqc",
+      "public_key_encoding": "2592-byte FIPS 204 ML-DSA-87 public key",
+      "signature_encoding": "4627-byte FIPS 204 ML-DSA-87 signature",
+      "notes": [
+        "Ordinary account admission requires explicit selection of ml-dsa-87 in the committed crypto policy."
+      ],
+      "validation": {
+        "public_key_bytes": 2592,
+        "signature_bytes": 4627,
+        "checks": [
+          "Check the key length and reject all-zero material.",
+          "Check signature framing and verify the ML-DSA-87 relation over the signed message."
         ]
       }
     }
