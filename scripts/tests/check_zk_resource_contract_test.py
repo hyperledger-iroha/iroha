@@ -415,6 +415,19 @@ def test_privacy_action_context_reserves_the_complete_signed_x509_frame() -> Non
         assert CHECKER["evaluate_relation"](rule["expr"], probe, rule["id"]) is fits, (cap, signers)
 
 
+def test_privacy_proof_attachment_fits_the_expansion_cap() -> None:
+    """An expansion cap one byte below the proof cap would refuse a permitted attachment."""
+    values = {item["id"]: item["value"] for item in CONTRACT["bounds"]}
+    rule = relation(CONTRACT, "privacy_proof_attachment_fits_expansion")
+    assert rule["expect"] == {"today": "holds", "x2_target": "holds"}
+    proof = values["proof.privacy_max_proof_bytes_per_action"]
+    assert proof == 9_437_184
+    assert values["proof.privacy_max_pgc_bootstrap_proof_bytes"] < proof
+    for cap, fits in ((proof - 1, False), (proof, True)):
+        probe = {**values, "transaction.max_decompressed_bytes": cap}
+        assert CHECKER["evaluate_relation"](rule["expr"], probe, rule["id"]) is fits, cap
+
+
 def test_node_local_validity_bounds_are_defects_owned_by_a_task() -> None:
     defects = {
         item["id"]: item["defect"]["owner"]
@@ -3294,6 +3307,7 @@ def test_committed_coherence_and_global_packing_guards_cannot_disappear() -> Non
         bound(CONTRACT, "transaction.max_signer_bytes"),
         bound(CONTRACT, "transaction.maximal_action_framing_bytes"),
         relation(CONTRACT, "privacy_action_context_fits_transaction"),
+        relation(CONTRACT, "privacy_proof_attachment_fits_expansion"),
     ):
         cases.extend((record["id"], site) for site in record["enforcement"])
     assert len(

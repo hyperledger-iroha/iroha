@@ -14,9 +14,9 @@ fn global_genesis_root_scope_uses_the_canonical_tagged_json_shape() {
     );
 }
 
-#[test]
-fn checked_in_genesis_templates_require_an_explicit_global_root_scope() {
-    let templates = [
+/// Every genesis template this repository ships, by name.
+fn checked_in_genesis_templates() -> [(&'static str, &'static str); 7] {
+    [
         (
             "default",
             include_str!("../../../../defaults/genesis.template.json"),
@@ -47,8 +47,61 @@ fn checked_in_genesis_templates_require_an_explicit_global_root_scope() {
                 "../../../iroha_kagami/tests/fixtures/taira_nevo_v2/unsigned-genesis.template.json"
             ),
         ),
-    ];
-    for (name, template) in templates {
+    ]
+}
+
+/// Executed genesis refuses transaction limits that cannot carry one maximal privacy action.
+/// A template that omits a limit commits its protocol default.
+#[test]
+fn checked_in_genesis_templates_carry_a_maximal_privacy_action() {
+    use iroha_data_model::{
+        parameter::system::{
+            TransactionParameters,
+            resource_coherence::{
+                validate_privacy_action_attachment, validate_privacy_action_context,
+            },
+        },
+        privacy::PrivacyConsensusLimitsV1,
+    };
+    let privacy = PrivacyConsensusLimitsV1::taira_default();
+    let defaults = TransactionParameters::default();
+    for (name, template) in checked_in_genesis_templates() {
+        let value: Value = json::from_str(template).unwrap();
+        let authored = value
+            .get("transactions")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|transaction| transaction.get("parameters"))
+            .filter_map(|parameters| parameters.get("transaction"))
+            .collect::<Vec<_>>();
+        let limit = |field: &str, default: std::num::NonZeroU64| {
+            authored
+                .iter()
+                .filter_map(|parameters| parameters.get(field))
+                .next_back()
+                .map_or(default, |value| {
+                    std::num::NonZeroU64::new(value.as_u64().unwrap()).unwrap()
+                })
+        };
+        validate_privacy_action_context(
+            limit("max_tx_bytes", defaults.max_tx_bytes),
+            limit("max_signatures", defaults.max_signatures),
+            &privacy,
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        validate_privacy_action_attachment(
+            limit("max_decompressed_bytes", defaults.max_decompressed_bytes),
+            &privacy,
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+}
+
+#[test]
+fn checked_in_genesis_templates_require_an_explicit_global_root_scope() {
+    for (name, template) in checked_in_genesis_templates() {
         let value: Value = json::from_str(template).unwrap();
         let _chain = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
             u16::try_from(value.get("chain_discriminant").unwrap().as_u64().unwrap()).unwrap(),

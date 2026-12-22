@@ -35,13 +35,15 @@ use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
     account::{AccountId, MultisigMember, MultisigPolicy},
     asset::AssetDefinitionId,
-    isi::privacy::{SubmitPrivacyProofV1, SubmitPrivacyZkX509CertificateV1},
+    isi::privacy::{
+        SubmitPrivacyIronwoodProofV1, SubmitPrivacyProofV1, SubmitPrivacyZkX509CertificateV1,
+    },
     parameter::{
         Parameters,
         system::resource_coherence::{
             MAX_TRANSACTION_SIGNER_BYTES, MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES,
             ResourceCoherenceError, maximal_action_transaction_bytes,
-            validate_privacy_action_context,
+            validate_privacy_action_attachment, validate_privacy_action_context,
         },
     },
     privacy::{
@@ -199,6 +201,12 @@ fn transport_builder(
                 .checked_add(envelope.proof.bytes().as_bytes().len())
                 .unwrap(),
         )
+    } else if let PrivacyRuntimeStatementV1::IronwoodHalo2ActionsV1(_) = &envelope.statement {
+        let instruction = SubmitPrivacyIronwoodProofV1::new(
+            envelope.clone().try_into().expect("Ironwood test input"),
+        );
+        let bytes = norito::canonical_frame_len(&instruction).unwrap();
+        (builder.with_instructions([instruction]), bytes)
     } else {
         let instruction = SubmitPrivacyProofV1::new(
             (envelope.clone())
@@ -280,34 +288,55 @@ fn multisig_transport_bytes(
     algorithm: Algorithm,
     count: usize,
 ) -> (u32, u64) {
-    let keys: Vec<_> = (0..count)
-        .map(|index| {
+    let keys = roster_keys(&vec![algorithm; count]);
+    let policy = roster_policy(&keys, count).expect("signature policy");
+    signed_transport_bytes(envelope, &policy, &keys)
+}
+
+/// One distinct key for each member of a roster.
+fn roster_keys(roster: &[Algorithm]) -> Vec<KeyPair> {
+    roster
+        .iter()
+        .enumerate()
+        .map(|(index, &algorithm)| {
             let seed = u16::try_from(index + 1).expect("signer seed");
             KeyPair::from_seed(
                 [seed.to_le_bytes().as_slice(), &[0x7a; 30]].concat(),
                 algorithm,
             )
         })
-        .collect();
-    let policy = MultisigPolicy::new(
-        u16::try_from(count).expect("signature threshold"),
+        .collect()
+}
+
+/// The equal-weight policy of these members, or `None` when no legal policy has them.
+fn roster_policy(keys: &[KeyPair], signatures: usize) -> Option<MultisigPolicy> {
+    MultisigPolicy::new(
+        u16::try_from(signatures).expect("signature threshold"),
         keys.iter()
             .map(|key| MultisigMember::new(key.public_key().clone(), 1).expect("member"))
             .collect(),
     )
-    .expect("signature policy");
+    .ok()
+}
+
+/// Sign with exactly these members and measure the resulting transaction.
+fn signed_transport_bytes(
+    envelope: &PrivacyRuntimeProofEnvelopeV1,
+    policy: &MultisigPolicy,
+    signers: &[KeyPair],
+) -> (u32, u64) {
     let (mut builder, submit_bytes) =
         transport_builder(envelope, AccountId::new_multisig(policy.clone()));
     builder.set_creation_time(CREATION_TIME);
     builder.set_nonce(NonZeroU32::MAX);
     builder.set_ttl(admissible_ttl());
     let signed = builder
-        .try_sign_multisig_with_policy(&policy, keys.iter().map(KeyPair::private_key))
+        .try_sign_multisig_with_policy(policy, signers.iter().map(KeyPair::private_key))
         .expect("sign the measured transaction");
     signed
         .verify_signature()
         .expect("actual signature verification");
-    assert_eq!(signed.signature_count(), count);
+    assert_eq!(signed.signature_count(), signers.len());
     assert_flag_required_metadata(&signed);
     let charged = if signed.attachments().is_some() {
         assert_eq!(signed_x509_charge(&signed), submit_bytes);
@@ -836,6 +865,141 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
         "ACTION_CONTEXT signer={signer} framing={framing} required_at_defaults={required} transaction_cap={}",
         defaults.transaction().max_tx_bytes()
     );
+}
+
+/// The dedicated Ironwood instruction has a longer wire identity than the Exact12 one. Its
+/// extra framing stays inside the allowance already reserved for the X.509 attachment.
+#[test]
+fn ironwood_ceiling_proofs_stay_within_the_reserved_framing() {
+    let limits = PrivacyConsensusLimitsV1::taira_default();
+    let parameters = Parameters::default().transaction();
+    let proof = PrivacyProofBytesV1::new(vec![0x5a; limits.max_proof_bytes_per_action as usize]);
+    let mut orchard = privacy_exact12_fixture_bundle_v1()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| fixture_envelope(&row.envelope_norito))
+        .find(|envelope| {
+            matches!(
+                envelope.statement,
+                PrivacyRuntimeStatementV1::OrchardHalo2ActionsV1(_)
+            )
+        })
+        .expect("Orchard fixture");
+    orchard.proof.bytes_mut().bytes.clone_from(&proof.bytes);
+    let PrivacyRuntimeStatementV1::OrchardHalo2ActionsV1(statement) = orchard.statement.clone()
+    else {
+        unreachable!("selected exact statement variant")
+    };
+    let ironwood = PrivacyRuntimeProofEnvelopeV1::bind_v1(
+        PrivacyRuntimeStatementV1::IronwoodHalo2ActionsV1(statement),
+        PrivacyRuntimeProofV1::IronwoodHalo2ActionsV1(proof),
+    )
+    .expect("Ironwood envelope");
+    ironwood
+        .validate_with_limits(&limits)
+        .expect("intrinsic envelope bounds and bindings, not native proof validity");
+    for &algorithm in Algorithm::ALL {
+        for count in [1, 16] {
+            let (charged, signed) = multisig_transport_bytes(&ironwood, algorithm, count);
+            assert!(charged <= limits.max_action_bytes);
+            let signers = NonZeroU64::new(count as u64).unwrap();
+            let bound = maximal_action_transaction_bytes(charged, signers).unwrap();
+            assert!(
+                signed <= bound && signed <= parameters.max_tx_bytes().get(),
+                "{algorithm} with {count} signers: {signed} bytes, bound {bound}"
+            );
+        }
+    }
+    let extra = multisig_context_bytes(&ironwood, Algorithm::MlDsa87, 16)
+        - multisig_context_bytes(&orchard, Algorithm::MlDsa87, 16);
+    println!("IRONWOOD_CONTEXT extra={extra}");
+    assert!(extra <= 317, "{extra} extra framing bytes");
+}
+
+/// Policies may mix signature algorithms. Every signer is reserved as ML-DSA-87, so a mixed
+/// roster never needs more than the same number of ML-DSA-87 signers.
+#[test]
+fn mixed_algorithm_rosters_stay_within_the_ceiling_reservation() {
+    let limits = PrivacyConsensusLimitsV1::taira_default();
+    let parameters = Parameters::default().transaction();
+    let signers = parameters.max_signatures();
+    let count = usize::try_from(signers.get()).unwrap();
+    let mut inline = full_statement_envelope(&limits);
+    inline.proof.bytes_mut().bytes = vec![0x5a; limits.max_proof_bytes_per_action as usize];
+    let x509 = ceiling_x509_envelope(&limits);
+
+    // Every algorithm in one roster, then each one replacing a single ML-DSA-87 signer.
+    let mut every = Algorithm::ALL.to_vec();
+    every.resize(count, Algorithm::MlDsa87);
+    let mut rosters = vec![every];
+    rosters.extend(Algorithm::ALL.iter().map(|&algorithm| {
+        let mut roster = vec![Algorithm::MlDsa87; count];
+        roster[0] = algorithm;
+        roster
+    }));
+    for envelope in [&inline, &x509] {
+        let (charged, largest) = multisig_transport_bytes(envelope, Algorithm::MlDsa87, count);
+        let bound = maximal_action_transaction_bytes(charged, signers).unwrap();
+        assert!(largest <= bound && bound <= parameters.max_tx_bytes().get());
+        for roster in &rosters {
+            let keys = roster_keys(roster);
+            let policy = roster_policy(&keys, count).expect("mixed policy");
+            let (mixed_charge, mixed) = signed_transport_bytes(envelope, &policy, &keys);
+            assert_eq!(mixed_charge, charged);
+            assert!(
+                mixed <= largest,
+                "{roster:?}: {mixed} bytes, above {largest}"
+            );
+        }
+    }
+
+    // Members that do not sign are outside the reservation. At the default caps even the
+    // largest legal policy fits beside a ceiling proof with sixteen of its largest signers.
+    let mut roster = vec![Algorithm::MlDsa87; 50];
+    let mut keys = roster_keys(&roster);
+    let mut policy = roster_policy(&keys, count).expect("fifty ML-DSA-87 members");
+    for &algorithm in [Algorithm::MlDsa, Algorithm::Ed25519].iter() {
+        loop {
+            roster.push(algorithm);
+            let larger = roster_keys(&roster);
+            let Some(accepted) = roster_policy(&larger, count) else {
+                roster.pop();
+                break;
+            };
+            (keys, policy) = (larger, accepted);
+        }
+    }
+    assert!(roster.len() > 50, "the largest policy mixes algorithms");
+    for envelope in [&inline, &x509] {
+        let (_, signed) = signed_transport_bytes(envelope, &policy, &keys[..count]);
+        println!(
+            "LARGEST_POLICY members={} policy={} transaction={signed}",
+            roster.len(),
+            policy.canonical_encoded_len(),
+        );
+        assert!(signed <= parameters.max_tx_bytes().get());
+    }
+}
+
+/// Admission counts every raw attachment byte, so the default expansion cap admits a ceiling
+/// X.509 proof and committed policy refuses the first cap that would not.
+#[test]
+fn ceiling_x509_attachment_fits_the_committed_expansion_cap() {
+    let limits = PrivacyConsensusLimitsV1::taira_default();
+    let defaults = Parameters::default().transaction();
+    let (builder, _) = transport_builder(
+        &ceiling_x509_envelope(&limits),
+        AccountId::new(roster_keys(&[Algorithm::MlDsa87])[0].public_key().clone()),
+    );
+    let key = roster_keys(&[Algorithm::MlDsa87]).remove(0);
+    let signed = builder.try_sign(key.private_key()).unwrap();
+    let raw = u64::try_from(signed.attachments().unwrap().total_occurrence_bytes()).unwrap();
+    assert_eq!(raw, u64::from(limits.max_proof_bytes_per_action));
+    let check = |cap| validate_privacy_action_attachment(NonZeroU64::new(cap).unwrap(), &limits);
+    assert_eq!(check(defaults.max_decompressed_bytes().get()), Ok(()));
+    assert_eq!(check(raw), Ok(()));
+    assert!(check(raw - 1).is_err());
 }
 
 /// All permitted X.509 usages and disclosures fit the one-member ML-DSA-87 reservation.

@@ -14009,7 +14009,7 @@
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/resource_coherence.rs",
-          "contains": "validate_successor_resource_limits( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next, after_next, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
+          "contains": "validate_successor_resource_limits( committed_height, &parameters.transaction, next, after_next, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
         },
         {
           "stage": "follower",
@@ -14173,6 +14173,20 @@
         {
           "path": "crates/iroha_core/src/resource_coherence/tests.rs",
           "name": "final_and_restored_policies_reserve_the_signed_x509_context_at_the_same_height"
+        },
+        {
+          "path": "crates/iroha_data_model/tests/maximum_proof_transport_v1.rs",
+          "name": "ironwood_ceiling_proofs_stay_within_the_reserved_framing",
+          "features": [
+            "privacy-exact12-conformance"
+          ]
+        },
+        {
+          "path": "crates/iroha_data_model/tests/maximum_proof_transport_v1.rs",
+          "name": "mixed_algorithm_rosters_stay_within_the_ceiling_reservation",
+          "features": [
+            "privacy-exact12-conformance"
+          ]
         }
       ],
       "enforcement": [
@@ -14199,7 +14213,49 @@
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/resource_coherence.rs",
-          "contains": "validate_successor_resource_limits( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next, after_next, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
+          "contains": "validate_successor_resource_limits( committed_height, &parameters.transaction, next, after_next, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
+        }
+      ]
+    },
+    {
+      "id": "privacy_proof_attachment_fits_expansion",
+      "expr": "max(proof.privacy_max_proof_bytes_per_action, min(proof.privacy_max_action_bytes, proof.privacy_max_pgc_bootstrap_proof_bytes)) <= transaction.max_decompressed_bytes",
+      "why": "Admission counts the raw bytes of every signed attachment against the committed expansion cap. The proof cap bounds an X.509 attachment. A PGC bootstrap attaches at most its fixed proof cap, further bounded by the action cap. The byte cap then admits every permitted attachment at each effective height; separate activation gates still decide which operations may attach a proof. Executed genesis, governance and snapshot restore refuse a lower cap.",
+      "expect": {
+        "today": "holds",
+        "x2_target": "holds"
+      },
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "name": "expansion_cap_admits_every_permitted_attachment_at_each_effective_height"
+        },
+        {
+          "path": "crates/iroha_core/src/resource_coherence/tests.rs",
+          "name": "final_and_restored_policies_admit_every_permitted_attachment"
+        },
+        {
+          "path": "crates/iroha_core/src/resource_coherence/tests.rs",
+          "name": "genesis_and_governance_admit_every_permitted_attachment"
+        },
+        {
+          "path": "crates/iroha_data_model/tests/maximum_proof_transport_v1.rs",
+          "name": "ceiling_x509_attachment_fits_the_committed_expansion_cap",
+          "features": [
+            "privacy-exact12-conformance"
+          ]
+        }
+      ],
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "contains": "validate_privacy_action_attachment(transaction.max_decompressed_bytes, limits)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "contains": "let max_attachment_bytes = privacy.max_proof_bytes_per_action.max( privacy .max_action_bytes .min(TAIRA_PRIVACY_MAX_PGC_BOOTSTRAP_PROOF_BYTES_V1), ); if u64::from(max_attachment_bytes) > max_decompressed_bytes.get() { return Err(ResourceCoherenceError::PrivacyAttachmentExceedsExpansion {"
         }
       ]
     },

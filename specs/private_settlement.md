@@ -2562,7 +2562,10 @@ account and fee context. Each projection already includes the authority, witness
 and primary signature. It reserves another 16 × 11,884 bytes for future signers
 using the same ML-DSA-87 allowance as the committed privacy-action check. The
 privacy submission's fixed framing applies only to that submission. The sole
-canonical writer counts the frame with one V1 wire-to-frame conversion.
+canonical writer counts the frame with one V1 wire-to-frame conversion. Execution
+recomputes the manifest and carrier digests. The manifest digests are streamed and
+need no frame buffer. If this node's encode-work allowance runs out while the carrier
+executes, the attempt is deferred and no rejection is committed.
 The SDK Register, Finalize and
 Abort builders and the durable workflow signer apply the same frame rule, with
 Register's reservation, to the actual signed bytes, after the signer returns them

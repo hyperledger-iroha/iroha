@@ -366,6 +366,69 @@ mod tests {
         );
     }
 
+    /// A carrier that exhausts this node's encode-work allowance before its signed binding is
+    /// checked has no verdict. Without a binding, the carrier is a rejection every node reaches.
+    fn assert_undigested_carrier_is_retryable<C: Execute + Clone>(
+        state: &crate::state::State,
+        sponsor: &AccountId,
+        carrier: &C,
+    ) {
+        let mut block = state.block(iroha_data_model::block::BlockHeader::new(
+            core::num::NonZeroU64::MIN,
+            None,
+            None,
+            0,
+            0,
+        ));
+        crate::execution_attempt::sweep_encode_work(|limits| {
+            let mut transaction = block.transaction();
+            let mut attempt = None;
+            let _ = norito::core::with_bounded_encode_work(limits, || {
+                let outcome = carrier.clone().execute(sponsor, &mut transaction);
+                let exhausted = norito::core::encode_work_refusal().is_some();
+                attempt = Some((outcome, exhausted, transaction.ensure_execution_ready()));
+                Ok(())
+            });
+            let (outcome, exhausted, ready) = attempt.expect("the carrier ran");
+            assert!(outcome.is_err());
+            assert_eq!(
+                ready.err().map(|retained| retained.reason()),
+                exhausted.then_some(ivm::error::ExecutionDeferral::ActiveMemoryCapacity)
+            );
+            assert_eq!(transaction.is_execution_deferred(), exhausted);
+            exhausted
+        });
+    }
+
+    #[test]
+    fn settlement_carriers_defer_when_this_node_cannot_encode_their_digests() {
+        let (bundle, _) =
+            crate::private_settlement::coordinator::tests::certified_commit_bundle_fixture();
+        let sponsor = bundle.manifest.sponsor().clone();
+        let state = crate::state::State::new_for_testing(
+            crate::state::World::default(),
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        let [register, finalize, abort] =
+            crate::private_settlement::carrier::tests::original_carrier_instructions(&bundle);
+        let carrier = register
+            .as_any()
+            .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
+            .unwrap();
+        assert_undigested_carrier_is_retryable(&state, &sponsor, carrier);
+        let carrier = finalize
+            .as_any()
+            .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
+            .unwrap();
+        assert_undigested_carrier_is_retryable(&state, &sponsor, carrier);
+        let carrier = abort
+            .as_any()
+            .downcast_ref::<AbortAtomicPrivateSettlementV1>()
+            .unwrap();
+        assert_undigested_carrier_is_retryable(&state, &sponsor, carrier);
+    }
+
     #[test]
     fn finalize_pays_an_account_plan_only_with_a_newly_applied_receipt() {
         use crate::private_settlement::global_state::PrivateSettlementGlobalStateOutcomeV1::{

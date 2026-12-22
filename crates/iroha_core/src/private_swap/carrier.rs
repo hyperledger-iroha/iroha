@@ -267,13 +267,14 @@ pub fn signed_private_swap_carrier_binding_v1(
     {
         return Err(not_permitted());
     }
-    let encoded_transaction = transaction.encode_wire_v1().map_err(|error| {
+    // Measure the wire without its bytes, so no refused allocation can reject the carrier.
+    let wire = transaction.wire_plan_v1().map_err(|error| {
         ValidationFail::InternalError(format!(
             "failed to encode private-swap carrier transaction: {error}"
         ))
     })?;
     let signed_transaction_bytes =
-        SignedTransaction::canonical_frame_len_from_wire_len_v1(encoded_transaction.len())
+        SignedTransaction::canonical_frame_len_from_wire_len_v1(wire.wire_length())
             .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or_else(|| {
                 ValidationFail::InternalError("private-swap carrier frame length overflows".into())
@@ -598,6 +599,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Execution binds the carrier of a committed transaction, so a node without memory for its
+    /// wire must not reject it.
+    #[test]
+    fn binding_a_carrier_allocates_no_wire() {
+        let fixture = priced_fixture();
+        let [(_, pool), ..] = carriers(&fixture);
+        let transaction = signed(&fixture, 0x61, authority_fee(), vec![pool]);
+        let expected = signed_private_swap_carrier_binding_v1(&transaction)
+            .expect("carrier")
+            .expect("binding");
+        assert_eq!(
+            expected.signed_transaction_bytes(),
+            u64::try_from(transaction.canonical_frame_len().unwrap()).unwrap()
+        );
+        let no_memory =
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let (wire, binding) = norito::core::with_decode_limits_scope(no_memory, || {
+            (
+                transaction.encode_wire_v1(),
+                signed_private_swap_carrier_binding_v1(&transaction),
+            )
+        });
+        assert!(wire.is_err(), "the wire needs an allocation");
+        assert_eq!(binding, Ok(Some(expected)));
     }
 
     #[test]

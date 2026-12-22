@@ -1041,6 +1041,23 @@ pub(crate) fn with_refused_execution_reservations<R>(body: impl FnOnce() -> R) -
     body()
 }
 
+/// Run `attempt` under growing encode-work allowances until one lets it finish, so that this
+/// node gives out at successive points. `attempt` reports whether it exhausted the allowance.
+#[cfg(test)]
+pub(crate) fn sweep_encode_work(mut attempt: impl FnMut(norito::core::EncodeWorkLimits) -> bool) {
+    let (mut max_operations, mut refusals) = (0, 0);
+    while attempt(norito::core::EncodeWorkLimits {
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: usize::MAX,
+        max_operations,
+        max_depth: usize::MAX,
+    }) {
+        refusals += 1;
+        max_operations += 1 + max_operations / 8;
+    }
+    assert!(refusals > 1, "one allowance cannot reach every encoding");
+}
+
 impl crate::state::WorldTransaction<'_, '_> {
     /// Retain the first original local retry owner at the common mutation boundary.
     /// This journal field has no serialization or monetary authority.
@@ -1121,7 +1138,16 @@ impl crate::state::StateTransaction<'_, '_> {
     ///
     /// The first refusal leaves exactly once. Reusing that same transaction after
     /// export is a custody invariant violation, not another copy of the original cause.
+    ///
+    /// Validators between an encoder and this boundary may keep only their closed error. The
+    /// caller's encode-work scope still remembers that this node ran out of allowance, so any
+    /// result reached since then is unfinished work. A refused source is a completed verdict.
     pub(crate) fn ensure_execution_ready(&mut self) -> Result<(), ExecutionDeferred> {
+        use norito::core::{EncodeWorkRefusal, encode_work_refusal};
+        if encode_work_refusal().is_some_and(|refusal| refusal != EncodeWorkRefusal::Source) {
+            self.world
+                .record_execution_deferral(ExecutionDeferral::ActiveMemoryCapacity);
+        }
         self.world.execution_deferral.borrow_mut().ensure_ready()
     }
 
