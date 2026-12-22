@@ -19,6 +19,37 @@ fn isolated_readback_cannot_clear_execution_refusals() {
 }
 
 #[test]
+fn split_read_requires_a_keyed_projection_and_only_the_five_custody_refusals() {
+    let mut report = Refusals::default();
+    let mut fields = Status::new();
+    let expected = [
+        ("world.runtime_change_sets", 1239),
+        ("world.contract_manifests", 1198),
+        ("world.contract_code", 1198),
+        ("world.smart_contract_state", 1287),
+        ("state.sccp", 654),
+    ];
+    for (field, code) in expected {
+        assert!(!report.split_read_matches(true));
+        report.reject(&mut fields, field.to_owned(), code);
+    }
+    assert!(!report.split_read_matches(false));
+    assert!(report.split_read_matches(true));
+    for (field, code) in expected {
+        report.fields.get_mut(field).unwrap()[0] = code + 1;
+        assert!(!report.split_read_matches(true), "{field}");
+        report.fields.get_mut(field).unwrap()[0] = code;
+    }
+    report.reject(&mut fields, "state.world".to_owned(), 290);
+    assert!(!report.split_read_matches(true));
+    report.fields.remove("state.world");
+    report.reject(&mut fields, "state.sccp".to_owned(), 204);
+    assert!(!report.split_read_matches(true));
+    assert_eq!(report.fields["state.sccp"], [654, 204]);
+    assert_eq!(fields["state.sccp"], "rejected");
+}
+
+#[test]
 fn projected_runtime_never_replaces_previous_storage_or_reuses_a_changed_selection() {
     let definitions = r#"{"revert":{},"blocks":{}}"#;
     for (cell, table, code) in [
