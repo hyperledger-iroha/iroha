@@ -10,9 +10,9 @@ use crate::{
 };
 pub use ivm_artifact_admission::{
     ContractArtifactError, VerifiedContractArtifact, verify_contract_artifact,
-    verify_contract_artifact_for_policy, verify_contract_artifact_with_declared_profile,
-    verify_contract_artifact_with_memory_budget,
-    verify_contract_artifact_with_memory_budget_for_policy,
+    verify_contract_artifact_for_policy, verify_contract_artifact_for_profile,
+    verify_contract_artifact_with_declared_profile, verify_contract_artifact_with_memory_budget,
+    verify_contract_artifact_with_memory_budget_for_profile,
 };
 use std::sync::Arc;
 /// Prepare a validated self-describing contract for repeated VM loading.
@@ -29,6 +29,33 @@ pub fn prepare_contract_for_policy(
 ) -> Result<PreparedContract, ContractArtifactError> {
     PreparedContract::prepare_for_policy(artifact, policy)
 }
+/// Prepare an immutable contract under one explicitly resolved profile, including the frozen
+/// baseline profile.
+///
+/// # Errors
+/// Returns the profile engine's admission rejection or a local preparation refusal.
+pub fn prepare_contract_for_profile(
+    artifact: Arc<[u8]>,
+    profile: crate::IvmProfileId,
+) -> Result<PreparedContract, ContractArtifactError> {
+    let verified =
+        ivm_artifact_admission::verify_contract_artifact_for_profile(artifact.as_ref(), profile)?;
+    PreparedContract::prepare_shared_verified(artifact.as_ref(), verified, None)
+}
+/// Prepare under an explicitly resolved profile with original State custody.
+///
+/// # Errors
+/// Returns the profile engine's admission rejection or a local preparation refusal.
+pub fn prepare_contract_with_memory_budget_for_profile(
+    artifact: &[u8],
+    budget: &iroha_allocation::AllocationBudget,
+    profile: crate::IvmProfileId,
+) -> Result<PreparedContract, ContractArtifactError> {
+    let verified = ivm_artifact_admission::verify_contract_artifact_with_memory_budget_for_profile(
+        artifact, budget, profile,
+    )?;
+    PreparedContract::prepare_shared_verified(artifact, verified, Some(budget))
+}
 /// Prepare immutable instructions, runtime indexes and artifact bytes in the original State pool.
 ///
 /// Funded operations stay outside process-global caches. The prepared shell,
@@ -42,16 +69,6 @@ pub fn prepare_contract_with_memory_budget(
     budget: &iroha_allocation::AllocationBudget,
 ) -> Result<PreparedContract, ContractArtifactError> {
     let verified = verify_contract_artifact_with_memory_budget(artifact, budget)?;
-    PreparedContract::prepare_shared_verified(artifact, verified, Some(budget))
-}
-/// Prepare with original State custody and an explicitly selected named host profile.
-pub fn prepare_contract_with_memory_budget_for_policy(
-    artifact: &[u8],
-    budget: &iroha_allocation::AllocationBudget,
-    policy: SyscallPolicy,
-) -> Result<PreparedContract, ContractArtifactError> {
-    let verified =
-        verify_contract_artifact_with_memory_budget_for_policy(artifact, budget, policy)?;
     PreparedContract::prepare_shared_verified(artifact, verified, Some(budget))
 }
 /// A prepared compiler-produced Kotodama test-suite artifact.
@@ -157,12 +174,14 @@ impl PreparedContract {
             instruction_entry_pc,
             literal_table.entries(),
             budget,
+            verified.profile.engine(),
         )
         .map_err(|error| ContractArtifactError::preparation("instruction preparation", error))?;
         let control_flow =
-            PreparedControlFlow::from_decoded(decoded.as_ref(), budget).map_err(|error| {
-                ContractArtifactError::preparation("control-flow preparation", error)
-            })?;
+            PreparedControlFlow::from_decoded(decoded.as_ref(), budget, verified.profile.engine())
+                .map_err(|error| {
+                    ContractArtifactError::preparation("control-flow preparation", error)
+                })?;
         PreparedContract::from_parts(PreparedContractParts {
             // Take our own byte allocation; an input Arc may have unrelated owners
             // whose lifetimes cannot be governed by this preparation reservation.
@@ -181,7 +200,8 @@ impl PreparedContract {
                 .map_err(|error| ContractArtifactError::preparation("artifact backing", error))?,
             },
             metadata: verified.metadata,
-            syscall_policy: verified.syscall_policy,
+            profile: verified.profile,
+            vector_length: verified.vector_length,
             manifest: verified.manifest,
             header_len: verified.header_len,
             code_offset: verified.code_offset,

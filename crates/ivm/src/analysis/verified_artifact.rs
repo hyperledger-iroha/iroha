@@ -24,8 +24,13 @@ pub fn analyze_verified_artifact_with_memory_budget(
         .borrow_admitted_program(bytes)
         .map_err(ProgramAnalysisError::Metadata)?;
     let stream = ValidatedInstructions::new(source.code()).map_err(ProgramAnalysisError::Decode)?;
-    aggregate::analyze(source.metadata().clone(), || stream.iter(), Some(budget))
-        .map_err(ProgramAnalysisError::Decode)
+    aggregate::analyze(
+        verified.profile.engine(),
+        source.metadata().clone(),
+        || stream.iter(),
+        Some(budget),
+    )
+    .map_err(ProgramAnalysisError::Decode)
 }
 
 #[cfg(test)]
