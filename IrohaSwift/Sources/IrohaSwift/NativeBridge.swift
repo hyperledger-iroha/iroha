@@ -1,5 +1,13 @@
 import Foundation
 import CryptoKit
+#if IROHASWIFT_SIMULATOR_ARTIFACT
+#if !os(iOS) || !arch(arm64) || !targetEnvironment(simulator)
+#error("The Debug simulator bridge requires an arm64 iOS Simulator.")
+#endif
+#if !IROHASWIFT_SIMULATOR_DEBUG
+#error("The Debug simulator bridge cannot enter a Release build.")
+#endif
+#endif
 #if IROHASWIFT_DEVICE_DEMO_ARTIFACT
 #if !os(iOS) || targetEnvironment(simulator)
 #error("A physical-device demo NoritoBridge is restricted to physical iOS devices.")

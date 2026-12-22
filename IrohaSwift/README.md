@@ -608,6 +608,23 @@ package them. The validator, Swift pin projector, and archive owner require the
 same explicit `--lockfile-path`; omitted, symbolic, source-contained alternate,
 and unreviewed external selections are rejected.
 
+For local Debug tests on an Apple Silicon iOS Simulator, select the application's
+public wallet runtime authority and signer as described below. Install the pinned
+Rust toolchain with the `aarch64-apple-ios-sim` target and populate the offline
+Cargo cache. Run from the Iroha repository root.
+
+```bash
+scripts/build_norito_simulator.sh
+MOBILE_SDK_IOS_SIMULATOR_DEBUG=1 swift package --package-path IrohaSwift dump-package
+```
+
+Prefix the consuming workspace's normal `xcodebuild test` command with
+`MOBILE_SDK_IOS_SIMULATOR_DEBUG=1`. The ordinary package manifest uses the
+single local slice under `target/norito-simulator` and checks the source commit,
+ABI, headers and binary checksum. Rebuild after changing native sources, the
+lockfile or wallet configuration. Keep this selector unset for device, macOS,
+Release and external artifact builds. This path does not qualify release artifacts.
+
 For integration inside this checkout, set the application's independently selected
 `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
 `MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX` public signer configuration.
