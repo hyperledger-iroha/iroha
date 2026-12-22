@@ -866,14 +866,6 @@ impl ExecutableProgramSummary {
             Self::Generic(summary) => summary.abi_hash,
         }
     }
-    /// Return the profile the program was resolved and prepared under.
-    #[must_use]
-    pub(crate) fn profile(&self) -> crate::smartcontracts::ivm::profile::ResolvedIvmProfile {
-        match self {
-            Self::Contract(summary) => summary.profile(),
-            Self::Generic(summary) => summary.profile(),
-        }
-    }
 }
 impl ProgramSummary {
     /// Prepare and summarize one complete deployable contract artifact.

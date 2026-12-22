@@ -2126,6 +2126,80 @@ seiyaku LifecycleTwo { permission CanRunLifecycleTwo;
         )
         .expect("ordinary calls run on the replacement at once");
     }
+    /// A replacement is compared with the code it replaces, so an owner can move a contract from the
+    /// original profile to this release's own in place, keeping its address and state, exactly while
+    /// the root can still verify the original code.
+    #[test]
+    fn a_baseline_predecessor_is_replaced_in_place_only_under_the_restoration() {
+        use crate::smartcontracts::ivm::profile::tests::contract;
+        let (state, authority, _) = test_state();
+        crate::runtime::retired_host_profile::restore_for_test(&state.world);
+        let mut block = state.block(default_header(1));
+        let mut transaction = block.transaction();
+        let address = ContractAddress::derive(
+            &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+                .parse()
+                .unwrap(),
+            &authority,
+            92,
+            DataSpaceId::UNIVERSAL,
+        )
+        .unwrap();
+        let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
+        let [original, replacement] = [
+            ivm::IvmProfileId::BASELINE_ABI_V1,
+            ivm::IvmProfileId::C10_ABI_V1,
+        ]
+        .map(|profile| {
+            let bytes = contract(profile);
+            let artifact = crate::smartcontracts::ivm::verify_contract_in_world(
+                &transaction.world,
+                &bytes,
+                &budget,
+            )
+            .expect("the restored root admits both profiles");
+            assert_eq!(artifact.profile, profile);
+            let id = ContractArtifactId::for_address(&address, artifact.code_hash).unwrap();
+            transaction.world.contract_code.insert(id, bytes);
+            transaction
+                .world
+                .contract_manifests
+                .insert(id, artifact.manifest);
+            artifact.code_hash
+        });
+        assert!(
+            !stored_artifact_has_retired_abi(&transaction.world, &address, original)
+                .expect("bounded fixed-header inspection"),
+            "the restored profile is executable, so its code is compared and not waved through"
+        );
+        assert_eq!(
+            contract_upgrade_added_scalars(
+                &transaction.world,
+                &budget,
+                &address,
+                original,
+                replacement
+            )
+            .expect("both artifacts verify and their storage is the same"),
+            Vec::new()
+        );
+
+        // Without the restoration, as on Taira today, the original code cannot be verified and the
+        // replacement is refused with the deployed text.
+        crate::runtime::retired_host_profile::withdraw_for_test(&mut transaction);
+        let refusal = contract_upgrade_added_scalars(
+            &transaction.world,
+            &budget,
+            &address,
+            original,
+            replacement,
+        )
+        .expect_err("the original code is not verifiable here");
+        assert!(
+            format!("{refusal:?}").contains("unsupported IVM program ABI version 0"),
+            "{refusal:?}"
+        );
+    }
     #[test]
     fn upgrades_require_exact_storage_and_actual_new_scalar_initialization() {
         use ivm_abi::state_value::{

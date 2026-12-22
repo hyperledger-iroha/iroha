@@ -171,8 +171,12 @@ mod tests {
         block::BlockHeader,
         isi::{InstructionBox, Log},
         level::Level,
-        runtime::{definition::RestrictionEntryV1, obligation::CompletionCaptureV1},
+        runtime::{
+            definition::{DefinitionDescriptorV1, RestrictionEntryV1},
+            obligation::CompletionCaptureV1,
+        },
     };
+    use mv::storage::StorageReadOnly as _;
 
     const NAMED: ivm::SyscallPolicy = ivm::SyscallPolicy::AbiV1RuntimeLifecycle;
 
