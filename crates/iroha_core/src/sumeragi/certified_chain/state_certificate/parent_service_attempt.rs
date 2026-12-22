@@ -5,10 +5,11 @@
 //! TODO: nested native body/result decoding retains its incomplete funding contract; this owner does not enable request-funded HTTP reads.
 
 use super::super::{AdmittedFrameRead, funded_authority::FundedAuthorityGraph};
+use super::parent_service_context::ParentServiceCurrent;
 use super::*;
 use iroha_allocation::AllocationBudget;
 use iroha_data_model::block::SharedSignedBlock;
-use iroha_data_model::sumeragi_finality::MeasuredBlockWire;
+use iroha_data_model::sumeragi_finality::{MeasuredBlockWire, taira_history::TairaSourceAnchorV1};
 use iroha_sumeragi::types::HeightConfig;
 
 /// Private attempt custody, not an imported certificate or a reusable State authority.
@@ -37,6 +38,8 @@ struct Original {
     chain: [u8; iroha_model_base::chain::MAX_CHAIN_ID_BYTES],
     chain_len: usize,
     genesis: HashOf<IrohaHeader>,
+    // Retain the audited original only when the service parent is A+1.
+    archived_predecessor: Option<Arc<TairaSourceAnchorV1>>,
 }
 struct Carrier {
     // A completed receipt retains its measurements on the same immutable body. The
@@ -63,6 +66,24 @@ fn index(height: u64) -> Result<NonZeroUsize, ParentServiceError> {
         .ok()
         .and_then(NonZeroUsize::new)
         .ok_or_else(|| parent_source_failure("parent-service source height is not addressable"))
+}
+// A supplies the schedule and links for A+1 only. Every later parent and
+// predecessor must be acquired as full current receipts, even on Taira.
+fn archived_predecessor(
+    anchor: Option<&Arc<TairaSourceAnchorV1>>,
+    parent_height: u64,
+) -> Result<Option<&Arc<TairaSourceAnchorV1>>, ParentServiceError> {
+    let Some(anchor) = anchor else {
+        return Ok(None);
+    };
+    if parent_height <= anchor.height()
+        || anchor.commitment().schedule.current.authorization.beacon == BeaconEpochBindingV1::PqV1
+    {
+        return Err(parent_source_failure(
+            "invalid archived parent-service boundary",
+        ));
+    }
+    Ok((anchor.height().checked_add(1) == Some(parent_height)).then_some(anchor))
 }
 impl Carrier {
     fn new(
@@ -198,7 +219,7 @@ impl ParentServicePreparation {
         let Some(parent) = &self.assembly_parent else {
             return Ok(None);
         };
-        self.require_view(view, parent.header().height().get())?;
+        let _ = self.require_view(view, parent.header().height().get())?;
         for carrier in [
             self.genesis.as_ref(),
             self.parent.as_ref().map(|read| &read.carrier),
@@ -241,7 +262,7 @@ impl ParentServicePreparation {
 
     /// Whether another attempt for the same parent may continue this preparation in place of a
     /// fresh one: its complete reads and authority recheck against `view` exactly as a retry of
-    /// this preparation would (`require_complete`). Reads and decodes nothing new.
+    /// this preparation would (`require_complete`), including the physical Taira pins.
     pub(crate) fn serves(&self, view: &(impl StateReadOnly + ?Sized), parent_height: u64) -> bool {
         self.require_complete(view, parent_height).is_ok()
     }
@@ -287,33 +308,41 @@ impl ParentServicePreparation {
                 chain,
                 chain_len: chain_bytes.len(),
                 genesis,
+                archived_predecessor: archived_predecessor(
+                    view.kura().taira_archived_parent(),
+                    parent_height,
+                )?
+                .cloned(),
             });
         }
-        self.require_view(view, parent_height)?;
-        if self.genesis.is_none() {
-            self.genesis = Some(Carrier::new(view, 1, &budget)?);
-        }
-        let genesis = self
-            .genesis
-            .as_mut()
-            .expect("original genesis read")
-            .complete(view, &budget)?
-            .block();
-        if self.authenticated.is_none() {
-            let (_, instance, scope) =
-                authenticate_genesis(genesis, view.network_id(), view.chain_id())
-                    .map_err(source)?;
-            if Some(scope)
-                != self
-                    .original
-                    .as_ref()
-                    .map(|original| original.tip.root_scope())
-            {
-                return Err(parent_source_failure(
-                    "signed genesis differs from original native root scope",
-                ));
+        if let Some(context) = self.require_view(view, parent_height)? {
+            self.authenticated = Some((context.instance, context.root_scope));
+        } else {
+            if self.genesis.is_none() {
+                self.genesis = Some(Carrier::new(view, 1, &budget)?);
             }
-            self.authenticated = Some((instance, scope));
+            let genesis = self
+                .genesis
+                .as_mut()
+                .expect("original genesis read")
+                .complete(view, &budget)?
+                .block();
+            if self.authenticated.is_none() {
+                let (_, instance, scope) =
+                    authenticate_genesis(genesis, view.network_id(), view.chain_id())
+                        .map_err(source)?;
+                if Some(scope)
+                    != self
+                        .original
+                        .as_ref()
+                        .map(|original| original.tip.root_scope())
+                {
+                    return Err(parent_source_failure(
+                        "signed genesis differs from original native root scope",
+                    ));
+                }
+                self.authenticated = Some((instance, scope));
+            }
         }
         let scope = self
             .authenticated
@@ -397,6 +426,22 @@ impl ParentServicePreparation {
                 "parent-service predecessor contradicts original State hash",
             ));
         }
+        if let Some(archived) = self
+            .original
+            .as_ref()
+            .and_then(|cut| cut.archived_predecessor.as_deref())
+        {
+            // A is a verified decision, never a current body. Check both parent
+            // hashes, the result and the exact scheduled authority as usual.
+            if self.authority.is_none() {
+                self.authority = Some(
+                    parent_service_authority(archived, parent, &budget)
+                        .map_err(parent_verification_source)?
+                        .into_graph(),
+                );
+            }
+            return Ok(());
+        }
         if self.predecessor.is_none() {
             self.predecessor = Some(ReceiptRead::new(view, parent_height - 1, &budget)?);
         }
@@ -434,7 +479,7 @@ impl ParentServicePreparation {
         &self,
         view: &(impl StateReadOnly + ?Sized),
         parent_height: u64,
-    ) -> Result<(), ParentServiceError> {
+    ) -> Result<Option<PrefixVerifierContext>, ParentServiceError> {
         let original = self
             .original
             .as_ref()
@@ -454,7 +499,34 @@ impl ParentServicePreparation {
                 "parent-service retry changed its original source, pool or native cut",
             ));
         }
-        Ok(())
+        // Revalidate the archived physical slots on every retry and lend. The
+        // retained anchor alone cannot authenticate the source on a later cut.
+        let taira = super::super::taira_context(view).map_err(source)?;
+        if let Some(context) = taira {
+            let anchor = view
+                .kura()
+                .taira_archived_parent()
+                .ok_or_else(|| parent_source_failure("Taira parent-service anchor is absent"))?;
+            if self.genesis.is_some()
+                || self.portable.is_some()
+                || view.kura().checkpoint_prefix_height().is_some()
+                || context.root_scope != original.tip.root_scope()
+                || self
+                    .authenticated
+                    .is_some_and(|identity| identity != (context.instance, context.root_scope))
+                || archived_predecessor(Some(anchor), parent_height)?.map(Arc::as_ptr)
+                    != original.archived_predecessor.as_ref().map(Arc::as_ptr)
+            {
+                return Err(parent_source_failure("Taira parent-service source changed"));
+            }
+        } else if original.archived_predecessor.is_some()
+            || (self.authenticated.is_some() && self.genesis.is_none())
+        {
+            return Err(parent_source_failure(
+                "Taira parent-service source disappeared",
+            ));
+        }
+        Ok(taira)
     }
 
     pub(super) fn require_complete(
@@ -462,7 +534,7 @@ impl ParentServicePreparation {
         view: &(impl StateReadOnly + ?Sized),
         parent_height: u64,
     ) -> Result<(), ParentServiceError> {
-        self.require_view(view, parent_height)?;
+        let taira = self.require_view(view, parent_height)?;
         if self.portable.is_some() {
             self.require_portable(view)?;
             self.genesis
@@ -480,11 +552,17 @@ impl ParentServicePreparation {
             return Ok(());
         }
         let original = self.original.as_ref().expect("original cut checked");
-        for carrier in [
-            self.genesis.as_ref(),
-            self.parent.as_ref().map(|read| &read.carrier),
-            self.predecessor.as_ref().map(|read| &read.carrier),
+        for (required, carrier) in [
+            (taira.is_none(), self.genesis.as_ref()),
+            (true, self.parent.as_ref().map(|read| &read.carrier)),
+            (
+                original.archived_predecessor.is_none(),
+                self.predecessor.as_ref().map(|read| &read.carrier),
+            ),
         ] {
+            if !required {
+                continue;
+            }
             carrier
                 .ok_or_else(|| {
                     parent_source_failure("original parent-service carrier is incomplete")
@@ -502,7 +580,7 @@ impl ParentServicePreparation {
         &self,
     ) -> (
         &dyn ParentServiceBlock,
-        &dyn ParentServiceBlock,
+        &dyn ParentServiceCurrent,
         AuthorityRef<'_>,
         &HeightConfig,
         PrefixVerifierContext,
@@ -550,9 +628,12 @@ impl ParentServicePreparation {
         )
     }
 
-    fn blocks(&self) -> (&dyn ParentServiceBlock, &dyn ParentServiceBlock) {
+    fn blocks(&self) -> (&dyn ParentServiceBlock, &dyn ParentServiceCurrent) {
         Self::blocks_from(
             self.portable.as_ref(),
+            self.original
+                .as_ref()
+                .and_then(|cut| cut.archived_predecessor.as_deref()),
             self.predecessor.as_ref(),
             self.parent.as_ref(),
         )
@@ -560,9 +641,10 @@ impl ParentServicePreparation {
 
     fn blocks_from<'a>(
         portable: Option<&'a iroha_data_model::sumeragi_finality::VerifiedPortableCheckpointV1>,
+        archived: Option<&'a TairaSourceAnchorV1>,
         predecessor: Option<&'a ReceiptRead>,
         parent: Option<&'a ReceiptRead>,
-    ) -> (&'a dyn ParentServiceBlock, &'a dyn ParentServiceBlock) {
+    ) -> (&'a dyn ParentServiceBlock, &'a dyn ParentServiceCurrent) {
         if let Some(sealed) = portable {
             return if let Some(parent) = parent {
                 (sealed.checkpoint(), parent.frame.committed())
@@ -573,8 +655,12 @@ impl ParentServicePreparation {
                 )
             };
         }
+        let predecessor: &dyn ParentServiceBlock = match archived {
+            Some(anchor) => anchor,
+            None => predecessor.expect("complete predecessor").frame.committed(),
+        };
         (
-            predecessor.expect("complete predecessor").frame.committed(),
+            predecessor,
             parent.expect("complete parent").frame.committed(),
         )
     }
@@ -623,7 +709,11 @@ impl ParentServicePreparation {
         &mut self,
         view: &(impl StateReadOnly + ?Sized),
         parent: &SignedBlock,
+        workers: Option<std::sync::Arc<rayon::ThreadPool>>,
     ) -> Result<(), ParentServiceError> {
+        if let Some(authority) = &mut self.authority {
+            authority.set_availability_pool(workers);
+        }
         self.require_producer_relation(view, parent)?;
         let original = self
             .parent
@@ -643,6 +733,9 @@ impl ParentServicePreparation {
     ) -> Result<(), ParentServiceError> {
         let (predecessor, current) = Self::blocks_from(
             self.portable.as_ref(),
+            self.original
+                .as_ref()
+                .and_then(|cut| cut.archived_predecessor.as_deref()),
             self.predecessor.as_ref(),
             self.parent.as_ref(),
         );
@@ -713,5 +806,109 @@ impl ParentServicePreparation {
                     std::ptr::from_ref::<SignedBlock>(read.frame.committed().block()) as usize
                 }),
         ]
+    }
+}
+
+#[cfg(test)]
+mod taira_tests {
+    use super::*;
+    use iroha_data_model::sumeragi_finality::{
+        SumeragiFinalityProof, taira_history::TairaOriginV1,
+    };
+
+    fn archived_edge() -> Arc<TairaSourceAnchorV1> {
+        let proof = |bytes: &[u8]| -> SumeragiFinalityProof {
+            norito::decode_canonical_with_limits(
+                bytes,
+                norito::canonical_decode_limits(bytes.len()),
+            )
+            .unwrap()
+        };
+        let first = proof(include_bytes!(
+            "../../../../../../fixtures/sumeragi/taira-adoption/1.norito"
+        ));
+        let second = proof(include_bytes!(
+            "../../../../../../fixtures/sumeragi/taira-adoption/2.norito"
+        ));
+        let third = proof(include_bytes!(
+            "../../../../../../fixtures/sumeragi/taira-adoption/3.norito"
+        ));
+        let mut walk = TairaOriginV1::authenticate(&first).unwrap().into_history();
+        walk.advance(&second).unwrap();
+        let anchor = walk.advance_with_source_anchor(&third).unwrap();
+        assert_eq!(anchor.block_hash(), third.block_header.hash());
+        assert_eq!(
+            (anchor.height(), anchor.core_hash(), anchor.result()),
+            walk.tip()
+        );
+        Arc::new(anchor)
+    }
+
+    #[test]
+    fn taira_parent_service_uses_the_archived_schedule_only_for_the_first_current_parent() {
+        let anchor = archived_edge();
+        assert!(archived_predecessor(None, 4).unwrap().is_none());
+        for height in [1, 2, 3] {
+            assert!(archived_predecessor(Some(&anchor), height).is_err());
+        }
+        for height in [5, u64::MAX] {
+            assert!(
+                archived_predecessor(Some(&anchor), height)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let selected = archived_predecessor(Some(&anchor), 4).unwrap().unwrap();
+        assert!(Arc::ptr_eq(selected, &anchor));
+        let source: &dyn ParentServiceBlock = selected.as_ref();
+        assert_eq!(source.height(), 3);
+        assert_eq!(source.block_hash(), anchor.block_hash());
+        assert_eq!(source.iroha_header(), anchor.header());
+        assert_eq!(source.core_hash().0, anchor.core_hash());
+        assert_eq!(source.result().0, anchor.result());
+        assert_eq!(source.root_scope(), SumeragiRootScope::Global);
+        assert!(std::ptr::eq(source.header().unwrap(), anchor.core_header()));
+        assert_eq!(source.active_result(), anchor.active_result());
+        assert!(std::ptr::eq(source.commitment(), anchor.commitment()));
+        assert_eq!(
+            ParentBeacon::from_checked(source.commitment(), source.header()),
+            anchor
+                .commitment()
+                .beacon
+                .map_or(ParentBeacon::None, ParentBeacon::Threshold)
+        );
+    }
+
+    #[test]
+    fn taira_parent_service_refuses_a_foreign_native_parent_and_mixed_retry() {
+        use crate::{
+            state::World,
+            sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+        };
+        let anchor = archived_edge();
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+        for time in [2_000, 3_000, 4_000] {
+            chain.commit_at(time, Vec::new());
+        }
+        let view = chain.state().view();
+        let mut prepared = ParentServicePreparation::default();
+        prepared.prepare(&view, 4).unwrap();
+        let retained = prepared.original_pointers();
+        let (archived, current) = ParentServicePreparation::blocks_from(
+            None,
+            Some(anchor.as_ref()),
+            None,
+            prepared.parent.as_ref(),
+        );
+        assert_eq!(archived.block_hash(), anchor.block_hash());
+        assert_eq!(current.height(), 4);
+        assert!(parent_service_authority(archived, current, &view.execution_budget()).is_err());
+        prepared.original.as_mut().unwrap().archived_predecessor = Some(anchor);
+        assert!(prepared.require_complete(&view, 4).is_err());
+        assert!(prepared.prepare(&view, 4).is_err());
+        assert_eq!(retained, prepared.original_pointers());
+        prepared.original.as_mut().unwrap().archived_predecessor = None;
+        prepared.require_complete(&view, 4).unwrap();
     }
 }

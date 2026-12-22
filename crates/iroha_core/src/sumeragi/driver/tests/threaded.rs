@@ -1039,7 +1039,12 @@ fn frame_limit_follows_committed_configurations() {
         Duration::from_secs(3),
         || handle.deliver(&peer, &row),
     );
-    let oversized = vec![0; 17 << 20];
+    let oversized = vec![
+        0;
+        limit
+            .checked_add(1)
+            .expect("one byte over the transport limit")
+    ];
     assert!(matches!(
         WireMessage::decode(&oversized, limit),
         Err(iroha_sumeragi::message::CodecError::TooLarge { len, max })

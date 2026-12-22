@@ -31,7 +31,6 @@ struct FrozenNetworkSource<'source> {
     admission: Option<
         Result<AdmittedEntrypoint<'source>, ExecutionAttemptError<TransactionRejectionReason>>,
     >,
-    genesis: Option<crate::block::AuthenticatedGenesisTransaction>,
     quarantine: QuarantineAdmission,
 }
 
@@ -49,6 +48,9 @@ struct FrozenQuarantinePolicy {
 
 pub(super) struct FrozenNetworkSources<'source> {
     sources: Vec<FrozenNetworkSource<'source>>,
+    // One authenticated capability per original ordinal at genesis only.
+    // Successor blocks never carry a header and two hashes in every slot.
+    genesis: Option<Vec<crate::block::AuthenticatedGenesisTransaction>>,
     pub(super) order: Option<Vec<usize>>,
     quarantine_policy: FrozenQuarantinePolicy,
 }
@@ -355,7 +357,6 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                     FrozenNetworkSource {
                         routing: RoutingDecision::default(),
                         admission,
-                        genesis: None,
                         quarantine: QuarantineAdmission::Normal,
                     }
                 })
@@ -391,9 +392,18 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                 ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
             )
         })?;
-        if genesis_account.is_none() {
+        let mut bootstrap = if let Some(authority) = genesis {
+            let mut entries = Vec::new();
+            entries.try_reserve_exact(count).map_err(|_| {
+                ExecutionAttemptError::Deferred(
+                    ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
+                )
+            })?;
+            Some((authority, entries))
+        } else {
             self.prepare_network_admission(&receipts, &mut sources);
-        }
+            None
+        };
         let mut receipts = receipts.into_iter();
         for (index, input) in source.network_entrypoints().enumerate() {
             let (routing, policy_route) = policy_routes.get(source, index)?;
@@ -488,12 +498,12 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             } else {
                 admission
             };
+            if let Some((authority, entries)) = &mut bootstrap {
+                entries.push(authority.transaction_for(source, index)?);
+            }
             let frozen = FrozenNetworkSource {
                 routing,
                 admission: Some(admission.map_err(ExecutionAttemptError::Rejected)),
-                genesis: genesis
-                    .map(|genesis| genesis.transaction_for(source, index))
-                    .transpose()?,
                 quarantine: QuarantineAdmission::Normal,
             };
             if let Some(slot) = sources.get_mut(index) {
@@ -502,7 +512,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                 sources.push(frozen);
             }
         }
-        self.freeze_network_order(sources)
+        self.freeze_network_order(sources, bootstrap.map(|(_, entries)| entries))
     }
 
     /// Both source kinds share frozen reveal order and no-refill quarantine
@@ -510,9 +520,15 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
     fn freeze_network_order(
         &self,
         mut sources: Vec<FrozenNetworkSource<'source>>,
+        genesis: Option<Vec<crate::block::AuthenticatedGenesisTransaction>>,
     ) -> Result<FrozenNetworkSources<'source>, ExecutionAttemptError<String>> {
         let count = self.source.network_entrypoint_count();
-        if sources.len() != count {
+        if sources.len() != count
+            || genesis.is_some() != self.source.header().is_genesis()
+            || genesis
+                .as_ref()
+                .is_some_and(|entries| entries.len() != count)
+        {
             return Err("Network admission lost a source position".into());
         }
         let quarantine_policy = FrozenQuarantinePolicy {
@@ -576,6 +592,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         }
         Ok(FrozenNetworkSources {
             sources,
+            genesis,
             order: Some(order),
             quarantine_policy,
         })
@@ -607,18 +624,28 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             return Err("Network quarantine policy changed after source admission".into());
         }
         let input_index = u32::try_from(index).map_err(|_| "Network position exceeds u32")?;
-        if self.network_resolved.get(index) != Some(&false) {
-            return Err("Network source is missing or already resolved".into());
-        }
+        let slot = NetworkRowSlot::prepare(&mut self.rows, &mut self.network_resolved, index)?;
         let input = self
             .source
             .network_entrypoint_at(index)
             .ok_or("Network source disappeared")?;
-        let frozen = self
+        let plan = self
             .network_sources
             .as_mut()
-            .and_then(|plan| plan.sources.get_mut(index))
+            .ok_or("Network admission has no frozen plan")?;
+        let frozen = plan
+            .sources
+            .get_mut(index)
             .ok_or("Network admission has no frozen source")?;
+        let genesis = plan
+            .genesis
+            .as_ref()
+            .map(|entries| {
+                entries
+                    .get(index)
+                    .ok_or("missing authenticated genesis source")
+            })
+            .transpose()?;
         let routing = frozen.routing;
         let admitted = frozen
             .admission
@@ -661,7 +688,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             routing,
             &(policy_route),
             admitted,
-            frozen.genesis.as_ref(),
+            genesis,
             quarantine == QuarantineAdmission::Overflow,
             reservation,
             cache,
@@ -677,8 +704,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             }
             destination.push_reserved(custody.take().expect("checked custody presence"));
         }
-        self.rows[index] = row;
-        self.network_resolved[index] = true;
+        slot.retain(row);
         Ok(())
     }
 }
@@ -762,10 +788,7 @@ pub(super) fn execute_network_attempt_with_amx<'attempt>(
     let lifecycle_enabled = state.lifecycle_output_enabled()?;
     let maximum = state.callback_output_byte_limit();
     let mut attempt = OutputTransaction::new(state)?;
-    let transaction = attempt
-        .transaction
-        .as_mut()
-        .ok_or("Network attempt is absent")?;
+    let transaction = &mut attempt.transaction;
     lifecycle::arm(transaction, lifecycle_enabled, maximum)?;
     bind_source(transaction, input, execution_index, routing)?;
     transaction.native_amx_leg_execution = amx_legs.map(|bank| {
@@ -988,10 +1011,7 @@ pub(super) fn execute_network_attempt_with_amx<'attempt>(
         .into());
     }
     if apply {
-        let transaction = attempt
-            .transaction
-            .as_mut()
-            .ok_or("Network attempt is absent")?;
+        let transaction = &mut attempt.transaction;
         transaction
             .world
             .external_event_buf
@@ -1136,7 +1156,7 @@ fn complete_network_rejection<
             && let Some(settle) = settle_fee
         {
             let mut fee = OutputTransaction::new(state)?;
-            let transaction = fee.transaction.as_mut().ok_or("fee attempt is absent")?;
+            let transaction = &mut fee.transaction;
             lifecycle::arm(transaction, lifecycle_enabled, maximum)?;
             bind_source(transaction, input, execution_index, routing)?;
             // The test scope constrains the actual fee decoder after business rollback.
@@ -1258,10 +1278,7 @@ fn settle_rejection_penalties(
     let lifecycle_enabled = state.lifecycle_output_enabled()?;
     let maximum = state.callback_output_byte_limit();
     let mut penalty = OutputTransaction::new(state)?;
-    let transaction = penalty
-        .transaction
-        .as_mut()
-        .ok_or("penalty attempt is absent")?;
+    let transaction = &mut penalty.transaction;
     lifecycle::arm(transaction, lifecycle_enabled, maximum)?;
     bind_source(transaction, input, execution_index, routing)?;
     #[cfg(test)]
@@ -1541,6 +1558,19 @@ pub(super) mod penalty_decode_test_scope {
 #[cfg(test)]
 mod same_entrypoint_tests {
     use super::*;
+
+    #[test]
+    fn frozen_admission_slot_excludes_genesis_custody() {
+        type Slot = FrozenNetworkSource<'static>;
+        type Verdict =
+            Result<AdmittedEntrypoint<'static>, ExecutionAttemptError<TransactionRejectionReason>>;
+        let fields = size_of::<Option<Verdict>>()
+            + size_of::<RoutingDecision>()
+            + size_of::<QuarantineAdmission>();
+        // A slot has at most two internal gaps plus trailing padding.
+        let ceiling = fields + 3 * (align_of::<Slot>() - 1);
+        assert!(size_of::<Slot>() <= ceiling);
+    }
 
     #[test]
     fn execution_runs_split_only_at_existing_pass_boundaries() {

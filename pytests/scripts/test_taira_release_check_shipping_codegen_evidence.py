@@ -59,6 +59,7 @@ class ShippingCodegenEvidenceTests(unittest.TestCase):
         return result, shipping, cargo, isolate
 
     def test_required_build_verifies_all_shipping_binaries_and_protected_libraries(self):
+        self.assertEqual(gate.shipping_harnesses(SCRIPT.parent.parent), self.shipping)
         _, shipping, cargo, isolate = self.build(self.events())
         shipping.assert_called_once_with(Path("/frozen"))
         isolate.assert_called_once()
@@ -76,6 +77,7 @@ class ShippingCodegenEvidenceTests(unittest.TestCase):
         for name, feature in (("iroha3d_taira", "profiling-endpoint"),
                               ("iroha3d_taira", "telegram-alerts"),
                               ("sorafs_external_software_signer", "external-software-signer-bin"),
+                              ("iroha-taira-connect", "taira-connect-bin"),
                               ("iroha-taira-connect", "zk-proof-tags")):
             events = self.events()
             event = next(event for event in events if event["target"]["name"] == name)

@@ -402,19 +402,42 @@ fn short_json_frame_declaring_a_length_above_the_archive_cap_is_a_verdict() {
 
 #[test]
 fn i105_resource_limit_defers_at_both_canonical_readers() {
-    use super::{account_address_refusal, i105_address_refusal};
+    use crate::{block::account_literal_refusal, queue::account_pattern_refusal, sns::SnsError};
     use iroha_data_model::account::address::AccountAddressError;
-    let limit = || AccountAddressError::DecodeResourceLimit;
-    assert!(account_address_refusal(limit()).is_none());
-    let expected = ExecutionDeferral::ActiveMemoryCapacity;
-    assert_eq!(i105_address_refusal(limit()).unwrap().reason(), expected);
-    assert_eq!(
-        crate::queue::account_pattern_refusal(limit())
-            .unwrap_err()
-            .reason(),
-        expected
+    use norito::core::DecodeResourceError;
+
+    let assert_deferred = |error: AccountAddressError, expected| {
+        assert!(matches!(
+            account_literal_refusal(error.clone()),
+            Err(SnsError::Deferred(reason)) if reason.reason() == expected
+        ));
+        assert_eq!(
+            account_pattern_refusal(error).unwrap_err().reason(),
+            expected
+        );
+    };
+    assert_deferred(
+        AccountAddressError::DecodeResource(DecodeResourceError::AllocationFailed { bytes: 65 }),
+        ExecutionDeferral::AllocationUnavailable,
     );
-    assert!(i105_address_refusal(AccountAddressError::ChecksumMismatch).is_none());
+    let zero = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+    norito::with_decode_limits_scope(zero, || {
+        assert_deferred(
+            AccountAddressError::DecodeResource(DecodeResourceError::TotalAllocationExceeded {
+                attempted: 1,
+                limit: 0,
+            }),
+            ExecutionDeferral::ActiveMemoryCapacity,
+        );
+        // A deterministic symbol bound or invalid checksum completes even under a live limit.
+        for intrinsic in [
+            AccountAddressError::DecodeResourceLimit,
+            AccountAddressError::ChecksumMismatch,
+        ] {
+            account_literal_refusal(intrinsic.clone()).unwrap();
+            assert!(!account_pattern_refusal(intrinsic).unwrap());
+        }
+    });
 }
 
 // B10 (review F7): account-address refusals use the one rule. The allocator now defers as

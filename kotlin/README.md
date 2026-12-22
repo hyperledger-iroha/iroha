@@ -1755,6 +1755,19 @@ provenance. Ordinary JVM unit-test compilation uses its compiler task graph and
 does not launch Cargo or the Android NDK. The `irohaDebugNativeBridge` selector
 has been removed; native packaging has no opt-out.
 
+The Taira Android SDK qualification runner requires the exact
+`org.hyperledger.iroha.sdk.release.TairaOriginalJUnitListener` and both test
+methods from either `TairaManagedNativeDeviceTest` or `TairaNativeLedgerWireTest`.
+Use the selectors in [TairaQualificationArguments](client-android/src/androidTest/java/org/hyperledger/iroha/sdk/release/TairaQualificationArguments.kt)
+with `#` between each class and method. Supply `irohaEvidenceRunId` (64 lowercase
+hex digits, nonzero), `irohaExpectedBridgeAbiVersion` and
+`irohaExpectedNativeSignerContractRevision` from the reviewed build. Only the
+read-only ledger tests accept and require `irohaLiveWire=1`. The listener emits
+`irohaSdkProcessObservationV1` with schema
+`iroha.taira-android-sdk-process-observation.v1` and retains `run.json` with
+schema `iroha.taira-android-sdk-original-run.v1`. Evidence collectors must use
+these exact names.
+
 For local device integration inside this checkout, create the ignored
 `dist/norito-bridge-android-local` directory with mode `0700` and set
 `MOBILE_SDK_ANDROID_ARTIFACT_DIR` to that exact absolute canonical path. Set

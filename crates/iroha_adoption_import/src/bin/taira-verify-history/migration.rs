@@ -5,6 +5,8 @@
 mod commission;
 #[path = "migration/producer.rs"]
 mod producer;
+#[path = "readback.rs"]
+mod readback;
 // Exercise signed change-set and undo checks in the lightweight verifier tests too.
 #[cfg(all(test, not(feature = "native-successor")))]
 #[path = "migration/producer/native/runtime.rs"]
@@ -31,16 +33,45 @@ use iroha_data_model::{
     account::AccountId, parameter::system::ConsensusMode, permission::Permission,
     sumeragi_finality::pq::TAIRA_CHAIN_ID_V1,
 };
+use iroha_fs::PrivateDirectory;
 use sha2::{Digest, Sha256};
 use std::io::BufReader;
 
 const HISTORY_LIMIT: usize = 64 << 20;
 
-fn directory(dir: &Path) -> Result<()> {
+pub(super) fn directory(dir: &Path) -> Result<()> {
     if !dir.symlink_metadata()?.is_dir() || dir.join("INCOMPLETE").try_exists()? {
         return Err("expected complete proof directory".into());
     }
     Ok(())
+}
+
+fn check_complete(inputs: &PrivateDirectory) -> Result<()> {
+    if inputs.read_optional("INCOMPLETE", 1)?.is_some() {
+        return Err("incomplete handoff inputs".into());
+    }
+    inputs.revalidate()?;
+    Ok(())
+}
+
+pub(super) fn destination<'a>(
+    output: &'a Path,
+    sources: &[&Path],
+) -> Result<(PrivateDirectory, &'a std::ffi::OsStr)> {
+    let name = output.file_name().ok_or("expected a new output name")?;
+    let parent = output.parent().ok_or("missing output parent")?;
+    let parent = PrivateDirectory::open(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })?;
+    let root = parent.path().canonicalize()?;
+    for source in sources {
+        if root.starts_with(source.canonicalize()?) {
+            return Err("handoff output must be separate from inputs".into());
+        }
+    }
+    Ok((parent, name))
 }
 
 fn regular(path: &Path, limit: usize) -> Result<File> {
@@ -93,6 +124,7 @@ fn authenticate(
     result: [u8; 32],
     table: &Path,
     retain: bool,
+    mut readback: Option<&mut readback::Scan>,
 ) -> Result<Source> {
     directory(root)?;
     if last < 2 || last.checked_add(2).is_none() {
@@ -106,23 +138,29 @@ fn authenticate(
     let genesis = proof(root, 1)?;
     let mut audit = inventory.audit(&genesis)?;
     let mut originals = retain.then(OriginalBuilder::default);
-    if let Some(store) = &mut originals {
-        store.push(&inventory, &genesis)?;
-    }
+    // Inspect exactly the proofs accepted by the contiguous audit. Reopening
+    // files after the walk would lose the binding to those verified bytes.
+    let mut inspect = |proof: &SumeragiFinalityProof| -> Result<()> {
+        if let Some(store) = &mut originals {
+            store.push(&inventory, proof)?;
+        }
+        if let Some(scan) = &mut readback {
+            scan.collect(proof)?;
+        }
+        Ok(())
+    };
+    inspect(&genesis)?;
+    drop(genesis);
     for height in 2..last {
         let p = proof(root, height)?;
         audit
             .advance(&p)
             .map_err(|e| format!("height {height}: {e}"))?;
-        if let Some(store) = &mut originals {
-            store.push(&inventory, &p)?;
-        }
+        inspect(&p)?;
     }
     let before_last = audit.history().clone();
     audit.advance(&tip)?;
-    if let Some(store) = &mut originals {
-        store.push(&inventory, &tip)?;
-    }
+    inspect(&tip)?;
     #[cfg(feature = "native-successor")]
     let (anchor, consensus) = if last > FOUNDATION_HEIGHT {
         use iroha_core::{state::AllocationBudget, sumeragi::certified_chain::ArchivedTairaParent};
@@ -161,7 +199,8 @@ fn authenticate(
 
 const ISSUE_LIMIT: usize = 16 << 20;
 const USAGE: &str = "usage: taira-verify-history --migration ARCHIVE A A_BLOCK A_RESULT RECEIPTS.tsv \
-    (stage-history NEW | stage-consensus NEW | stage-stakes PRINCIPALS SHA256 NEW | \
+    (stage-history NEW | readback-history RESTORED_DIR NEW | \
+    stage-consensus NEW | stage-stakes PRINCIPALS SHA256 NEW | \
     (produce-records|produce-escrow|produce-custody) LOCAL SNAPSHOT_SHA256 INPUT_SHA256 NEW_DIR | \
     evidence LOCAL NEXT_BLOCK NEXT_RESULT NEW | statement LOCAL NEXT_BLOCK NEXT_RESULT NEW | \
     assemble LOCAL NEXT_BLOCK NEXT_RESULT SIGNATURES NEW | \
@@ -252,6 +291,13 @@ fn reconcile(
     consensus: &TransitionConsensus,
 ) -> Result<Reconciliation> {
     directory(dir)?;
+    // Every path that uses a migration statement must reconstruct the local
+    // obligations, including the exact archive-derived NPoS projection.
+    if read(&dir.join("pre-execution-npos.norito"), HISTORY_LIMIT)?
+        != consensus.projection_bytes()?
+    {
+        return Err("pre-execution consensus records differ from archive".into());
+    }
     inventory.verify_readback(&read(&dir.join("target-history.norito"), HISTORY_LIMIT)?)?;
     let rows = read(&dir.join("source-issue.norito"), ISSUE_LIMIT)?;
     let target = read(&dir.join("target-issue.norito"), ISSUE_LIMIT)?;
@@ -469,6 +515,20 @@ impl<'a> Handoff<'a> {
         self.action.check_output(&archive, &current)
     }
 
+    fn export_dir(&self) -> Result<&Path> {
+        if self.readback.file_name() != Some(std::ffi::OsStr::new("target-history.norito")) {
+            return Err(
+                "expected LOCAL/target-history.norito from independently restored storage".into(),
+            );
+        }
+        let dir = self
+            .readback
+            .parent()
+            .ok_or("missing local export directory")?;
+        directory(dir)?;
+        Ok(dir)
+    }
+
     // Report unavailable inputs before spending minutes authenticating the whole
     // predecessor chain. The full verification reads and checks them again.
     fn preflight(&self, archive: &Path, last: u64) -> Result<()> {
@@ -488,6 +548,9 @@ impl<'a> Handoff<'a> {
             Action::Prepare(_) => {}
         }
         regular(self.readback, HISTORY_LIMIT).map_err(|e| format!("target history: {e}"))?;
+        let dir = self.export_dir()?;
+        regular(&dir.join("pre-execution-npos.norito"), HISTORY_LIMIT)
+            .map_err(|e| format!("local pre-execution NPoS schedule: {e}"))?;
         let evidence = read(self.evidence, 4096)?;
         if <[u8; 32]>::from(Sha256::digest(evidence)) != self.evidence_digest {
             return Err("independent migration inventory pin differs".into());
@@ -522,12 +585,16 @@ impl<'a> Handoff<'a> {
     fn run(&self, archive: &Path, source: Source) -> Result<()> {
         let last = source.anchor.height();
         self.check_paths(archive, last)?;
-        let local = self.local_evidence(source.inventory.commitments())?;
-        source
-            .inventory
-            .verify_readback(&read(self.readback, HISTORY_LIMIT)?)?;
+        let supplied = self.local_evidence(source.inventory.commitments())?;
+        let local = local_evidence(self.export_dir()?, &source.inventory, &source.consensus)?;
+        if supplied != local {
+            return Err(
+                "pinned migration evidence differs from the independent local export".into(),
+            );
+        }
         let first = proof(self.current, last + 1)?;
         let second = proof(self.current, last + 2)?;
+        source.consensus.verify_successors(&first, &second)?;
         // These are ordinary, independently certified decisions. The migration
         // statements cannot produce either decision or replace their quorums.
         let mut history = source.before_last.clone();
@@ -535,7 +602,6 @@ impl<'a> Handoff<'a> {
         let a1 = history.advance_current(&first)?;
         let a2 = history.advance_current(&second)?;
         a2.verify_immediate_global_successor_of(&a1, anchor.network_id(), TAIRA_CHAIN_ID_V1)?;
-        let mut schedule = source.consensus.schedule().clone();
         for (i, decision) in [&a1, &a2].into_iter().enumerate() {
             if <[u8; 32]>::from(Hash::from(decision.header().hash())) != self.block[i]
                 || decision.result().0 != self.result[i]
@@ -551,7 +617,6 @@ impl<'a> Handoff<'a> {
             {
                 return Err("migration requires the original NPoS handoff".into());
             }
-            schedule = schedule.advanced(outcome)?;
         }
         if a1.header().prev_block_hash() != Some(anchor.block_hash())
             || a1.commitment().execution.parent_world_state_root.0 != local.published_source
@@ -619,7 +684,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     };
     let last = height.parse::<u64>()?;
     let archive = Path::new(root);
-    let load = |retain| {
+    let load = |retain, readback: Option<&mut readback::Scan>| {
         authenticate(
             archive,
             last,
@@ -627,8 +692,19 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             digest(result)?,
             Path::new(table),
             retain,
+            readback,
         )
     };
+    if action == "readback-history" {
+        let [restored, output] = options else {
+            return Err(USAGE.into());
+        };
+        let mut scan = readback::Scan::open(Path::new(restored), last)?;
+        let source = load(false, Some(&mut scan))?;
+        scan.publish(archive, &source.inventory, Path::new(output))?;
+        println!("verified_readback_through={last}");
+        return Ok(());
+    }
     // Handoff verification consumes an existing certificate. Only the artifact
     // commands below always end in a new output path.
     if matches!(
@@ -637,7 +713,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     ) {
         let pins = Handoff::parse(action, options)?;
         pins.preflight(archive, last)?;
-        return pins.run(archive, load(false)?);
+        return pins.run(archive, load(false, None)?);
     }
     let (output, extras) = options.split_last().ok_or(USAGE)?;
     #[cfg(feature = "native-successor")]
@@ -682,7 +758,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    let source = load(produce)?;
+    let source = load(produce, None)?;
     let inventory = &source.inventory;
     let consensus = &source.consensus;
     let next = consensus.next()?;
@@ -747,8 +823,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         );
         return Ok(());
     }
-    let npos = consensus.projection_bytes()?;
     if action == "stage-consensus" {
+        let npos = consensus.projection_bytes()?;
         publish(path, &npos)?;
         println!("consensus_sha256={}", hex::encode(Sha256::digest(&npos)));
         return Ok(());
@@ -757,9 +833,6 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         return Err(USAGE.into());
     };
     let local = Path::new(local);
-    if read(&local.join("pre-execution-npos.norito"), HISTORY_LIMIT)? != npos {
-        return Err("pre-execution consensus records differ from archive".into());
-    }
     let evidence = local_evidence(local, inventory, consensus)?;
     let hash = Hash::from_marked_bytes(digest(block)?).ok_or("invalid block hash marker")?;
     let current = HashOf::from_untyped_unchecked(hash);
@@ -1017,6 +1090,22 @@ mod tests {
     }
 
     #[test]
+    fn handoff_requires_the_complete_local_export() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = args(tmp.path());
+        let other = tmp.path().join("stage-history.norito");
+        for mode in ["prepare-handoff", "verify-handoff"] {
+            let mut request = Handoff::parse(mode, &a).unwrap();
+            assert_eq!(request.export_dir().unwrap(), tmp.path());
+            fs::write(tmp.path().join("INCOMPLETE"), []).unwrap();
+            assert!(request.export_dir().is_err());
+            fs::remove_file(tmp.path().join("INCOMPLETE")).unwrap();
+            request.readback = &other;
+            assert!(request.export_dir().is_err());
+        }
+    }
+
+    #[test]
     fn missing_handoff_inputs_fail_before_history_scan() {
         let tmp = tempfile::tempdir().unwrap();
         let archive = tmp.path().join("history");
@@ -1050,6 +1139,14 @@ mod tests {
                 .contains("target history")
         );
         fs::write(request.readback, [1]).unwrap();
+        assert!(
+            request
+                .preflight(&archive, 5528)
+                .unwrap_err()
+                .to_string()
+                .contains("NPoS")
+        );
+        fs::write(tmp.path().join("pre-execution-npos.norito"), [1]).unwrap();
         fs::write(request.evidence, [1]).unwrap();
         assert!(request.preflight(&archive, 5528).is_err());
         request.evidence_digest = Sha256::digest([1]).into();

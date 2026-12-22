@@ -163,7 +163,7 @@ impl PreparedTransferDigests {
         pool: Option<&ThreadPool>,
         lead: usize,
     ) -> (Self, Option<PendingPaymentHashes>) {
-        let mut accounts = Accounts::new(sources.size_hint().1.unwrap_or(0), &PREPARATION_BUDGET);
+        let accounts = Accounts::new(sources.size_hint().1.unwrap_or(0), &PREPARATION_BUDGET);
         let payments = sources.filter_map(|(call, signed)| {
             let Executable::Instructions(instructions) = signed.instructions() else {
                 return None;
@@ -189,10 +189,7 @@ impl PreparedTransferDigests {
                 && !payment.object.is_zero())
             .then_some((call, payment))
         });
-        let payments = payments.inspect(|(_, payment)| accounts.observe(payment.source.account()));
-        let (mut plan, pending) = Self::pack(payments, pool, &PREPARATION_BUDGET, lead);
-        plan.1 = accounts;
-        (plan, pending)
+        Self::pack(payments, pool, &PREPARATION_BUDGET, lead, accounts)
     }
 
     #[cfg(test)]
@@ -201,7 +198,7 @@ impl PreparedTransferDigests {
         pool: Option<&ThreadPool>,
         budget: &AllocationBudget,
     ) -> Self {
-        Self::pack(payments, pool, budget, usize::MAX).0
+        Self::pack(payments, pool, budget, usize::MAX, Accounts::default()).0
     }
 
     fn pack<'a>(
@@ -209,6 +206,7 @@ impl PreparedTransferDigests {
         pool: Option<&ThreadPool>,
         budget: &AllocationBudget,
         lead: usize,
+        mut accounts: Accounts,
     ) -> (Self, Option<PendingPaymentHashes>) {
         let mut payments = payments.peekable();
         if payments.peek().is_none() {
@@ -242,14 +240,18 @@ impl PreparedTransferDigests {
         }
         for (call, transfer) in payments.take(capacity) {
             scratch.clear();
-            append_transfer_fields(
-                &mut scratch,
-                transfer.source.account(),
-                &transfer.destination,
-                transfer.source.definition(),
-                &transfer.object,
-                &call,
-            );
+            if let Some(prefix) = accounts.payment_prefix(transfer, &mut scratch) {
+                prefix.pack(&mut scratch, &call);
+            } else {
+                append_transfer_fields(
+                    &mut scratch,
+                    transfer.source.account(),
+                    &transfer.destination,
+                    transfer.source.definition(),
+                    &transfer.object,
+                    &call,
+                );
+            }
             if scratch.len() > MAX_WORDS {
                 continue;
             }
@@ -279,10 +281,7 @@ impl PreparedTransferDigests {
             first: rows,
             rest: None,
         };
-        (
-            Self(Some(runs), Accounts::default()),
-            tail.map(PendingPaymentHashes),
-        )
+        (Self(Some(runs), accounts), tail.map(PendingPaymentHashes))
     }
 
     /// Check every packed word of the actual occurrence, including the call and
@@ -293,7 +292,12 @@ impl PreparedTransferDigests {
         call: &Hash,
         scratch: &mut PoseidonDigestScratch,
     ) -> Hash {
-        let words = scratch.pack(delta, call);
+        let words = if let Some(prefix) = self.1.delta_prefix(delta) {
+            prefix.pack(&mut scratch.words, call);
+            scratch.words.as_slice()
+        } else {
+            scratch.pack(delta, call)
+        };
         self.lookup(call, words)
             .unwrap_or_else(|| Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(words)))
     }
@@ -370,6 +374,100 @@ mod tests {
         )
         .with_instructions(payments)
         .sign(ALICE_KEYPAIR.private_key())
+    }
+
+    #[test]
+    fn payer_prefix_restores_each_call_alignment_and_checks_every_word() {
+        let budget = AllocationBudget::new(1 << 20);
+        // One through nine signed mantissa bytes. The call can start in
+        // the same word as the end of the amount or at the next word.
+        for bit in [0, 7, 15, 23, 31, 39, 47, 55, 63] {
+            let (mut transfer, mut delta) = payment();
+            transfer.object = Quantity::from(1_u64 << bit);
+            delta.amount = transfer.object.clone();
+            let calls = [
+                Hash::new(b"first"),
+                Hash::new(b"second"),
+                Hash::new(b"unplanned"),
+            ];
+            let (plan, pending) = PreparedTransferDigests::pack(
+                calls[..2].iter().map(|&call| (call, &transfer)),
+                None,
+                &budget,
+                2,
+                Accounts::new(8, &budget),
+            );
+            assert!(pending.is_none());
+            assert!(plan.1.delta_prefix(&delta).is_some());
+            let mut scratch = PoseidonDigestScratch::default();
+            let mut reference = PoseidonDigestScratch::default();
+            for (i, call) in calls.iter().enumerate() {
+                let expected = poseidon_preimage_digest(&delta, call);
+                assert_eq!(plan.digest(&delta, call, &mut scratch), expected);
+                assert_eq!(scratch.words.as_slice(), reference.pack(&delta, call));
+                assert_eq!(
+                    plan.lookup(call, &scratch.words),
+                    (i < 2).then_some(expected)
+                );
+            }
+        }
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn payer_prefix_rechecks_typed_bindings_and_codec_scope() {
+        let (transfer, delta) = payment();
+        let mut different = transfer.clone();
+        different.destination = ALICE_ID.clone();
+        let budget = AllocationBudget::new(1 << 20);
+        let first = Hash::new(b"first");
+        let second = Hash::new(b"same payer, new recipient");
+        let (plan, _) = PreparedTransferDigests::pack(
+            [(first, &transfer), (second, &different)].into_iter(),
+            None,
+            &budget,
+            2,
+            Accounts::new(8, &budget),
+        );
+        let mut scratch = PoseidonDigestScratch::default();
+        let mut changed = delta.clone();
+        changed.to_account = different.destination;
+        assert!(plan.1.delta_prefix(&changed).is_none());
+        assert_eq!(
+            plan.lookup(&second, scratch.pack(&changed, &second)),
+            Some(poseidon_preimage_digest(&changed, &second))
+        );
+        let mut changed = delta.clone();
+        changed.from_account = BOB_ID.clone();
+        assert!(plan.1.delta_prefix(&changed).is_none());
+        let mut changed = delta.clone();
+        changed.asset_definition = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            "lily".parse().unwrap(),
+        );
+        assert!(plan.1.delta_prefix(&changed).is_none());
+        let mut changed = delta.clone();
+        for amount in [
+            "0.1".parse().unwrap(),
+            Quantity::from(2_u32),
+            Quantity::from(1_u128 << 71),
+        ] {
+            changed.amount = amount;
+            assert!(plan.1.delta_prefix(&changed).is_none());
+            assert_eq!(
+                plan.digest(&changed, &first, &mut scratch),
+                poseidon_preimage_digest(&changed, &first)
+            );
+        }
+        norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+            || assert!(plan.1.delta_prefix(&delta).is_none()),
+        );
+        {
+            let _layout = norito::core::WireLayoutGuard::enter(norito::core::WireLayout::Dense);
+            assert!(plan.1.delta_prefix(&delta).is_none());
+        }
+        assert!(plan.1.delta_prefix(&delta).is_some());
     }
 
     #[test]
@@ -628,6 +726,7 @@ mod tests {
                     Some(&pool),
                     &budget,
                     8,
+                    Accounts::default(),
                 );
                 assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
                 let (refused, tail) = pending.unwrap().finish_during(&pool, || {

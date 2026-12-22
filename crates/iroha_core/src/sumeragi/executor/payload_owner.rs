@@ -2735,6 +2735,8 @@ mod tests {
     #[test]
     fn completed_certified_lane_payload_preserves_original_busy_source_and_retires_on_request_or_execution()
      {
+        // Isolate the exact retry charge from reclamation of earlier State generations.
+        let _fixture_epoch = crossbeam_epoch::pin();
         lanes::merge::with_original_lane_merge_fixture(
             |chain, lane_blocks, certify, [first, _second]| {
                 super::super::publication_tests::with_worker_chain(

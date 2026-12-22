@@ -18,13 +18,16 @@ pub trait MapMode: NodeFunding + sealed::Sealed + Sized {
     /// Original displaced bookkeeping retained by a borrowed checkpoint.
     #[doc(hidden)]
     type RetainedBuffer<T: Copy>;
-    /// Exclusive ancestor slot for inheriting displaced buffers at nested apply.
+    /// Prepaid parent generation or exclusive ancestor buffer loan.
     #[doc(hidden)]
     type ParentSlot<T>: Default;
-    /// Retain the original parent borrow only when this mode can displace a buffer.
+    /// A prepaid checkpoint must reserve its generation before even read-only planning.
+    #[doc(hidden)]
+    const PREPAID: bool;
+    /// Retain a prepaid parent generation or buffer loan.
     #[doc(hidden)]
     fn parent_slot<T>(parent: Option<T>) -> Self::ParentSlot<T>;
-    /// Take that same borrow before moving any inherited buffer owners.
+    /// Take that same generation or loan before resolving the checkpoint.
     #[doc(hidden)]
     fn take_parent<T>(slot: &mut Self::ParentSlot<T>) -> Option<T>;
     /// Construct an empty checkpoint retention slot without allocating.
@@ -61,6 +64,7 @@ pub trait MapMode: NodeFunding + sealed::Sealed + Sized {
 
 impl sealed::Sealed for Untracked {}
 impl MapMode for Untracked {
+    const PREPAID: bool = false;
     type Buffer<T: Copy> = Vec<T>;
     // Untracked edits grow their original Vec in place and keep its capacity
     // on abort. No displaced allocation exists to retain in a checkpoint.
@@ -128,6 +132,7 @@ impl<K, V, P: NodeCloning<K, V>> NodeCloning<K, V> for Prepaid<P> {
     }
 }
 impl<P: NodeFunding> MapMode for Prepaid<P> {
+    const PREPAID: bool = true;
     type Buffer<T: Copy> = FixedTrackingBuffer<T, P::Charge>;
     type RetainedBuffer<T: Copy> = Option<Self::Buffer<T>>;
     type ParentSlot<T> = Option<T>;

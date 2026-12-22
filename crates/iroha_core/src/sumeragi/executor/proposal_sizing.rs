@@ -125,10 +125,8 @@ impl ServiceHistory {
         let mut ceiling = usize::MAX;
         let wrapped = count > HISTORY;
         if wrapped {
-            // A long rotation under pressure can still confirm a size if every
-            // miss is in the ring. The last call must have served it with
-            // headroom. Charge that entire call to the old cap to limit growth
-            // to the measured spare fraction. No added probe on this evidence.
+            // A long rotation can confirm a size only if every miss
+            // is still in the ring. Never extrapolate on this evidence.
             let (n, elapsed) = self.samples[(self.next + HISTORY - 1) % HISTORY];
             if seen.largest.1 <= budget
                 || seen.evicted_longest > budget
@@ -139,6 +137,26 @@ impl ServiceHistory {
                 return 0;
             }
             ceiling = n.min(capacity(current, elapsed.as_nanos(), budget));
+            // After a full affordable window outside the ring, an entire
+            // second window may already have served twice the stale cap.
+            // Confirm at most that doubling. Keep the latest-rate bound
+            // under recent pressure or without two consecutive successes.
+            let double = current.saturating_mul(2);
+            if count >= 2 * HISTORY
+                && seen.evicted_longest < budget
+                && seen.shortest.is_some_and(|t| !t.is_zero())
+                && self.samples[(self.next + HISTORY - 2) % HISTORY].1 < budget
+                && self.samples.iter().all(|&(size, _)| size >= double)
+                && self.samples.iter().any(|&(_, t)| t < budget - budget / 4)
+                && self
+                    .samples
+                    .iter()
+                    .map(|&(_, t)| t.as_nanos())
+                    .sum::<u128>()
+                    < budget.as_nanos() * HISTORY as u128
+            {
+                ceiling = double;
+            }
         }
         let probe = allow_probe && !wrapped;
         let count = count.min(HISTORY);
@@ -588,6 +606,86 @@ impl ProposalSizing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_serving_follower_adopts_a_demonstrated_size_only_once() {
+        // Shared recipient, height 19. Replay the unambiguous speculative
+        // worker calls on the incoming leader, including both views of H16.
+        // The last 2,250-input call alone supported only 324 at the cold
+        // cap. Every retained execution already served at least 1,125.
+        let calls = [
+            (1, 19_409),
+            (31, 58_145),
+            (250, 91_601),
+            (500, 118_017),
+            (500, 113_001),
+            (1000, 195_856),
+            (1000, 193_917),
+            (1000, 188_431),
+            (2000, 326_461),
+            (3935, 595_215),
+            (1125, 270_708),
+            (1125, 229_064),
+            (3285, 490_445),
+            (3087, 455_093),
+            (1125, 232_226),
+            (2250, 377_720),
+            (2250, 384_900),
+        ];
+        for (busy, pending, expected) in
+            [(false, 32_768, 500), (true, 32_768, 250), (false, 250, 250)]
+        {
+            let mut sizing = ProposalSizing::default();
+            for (n, us) in calls {
+                sizing.observe(n, Duration::from_micros(us));
+            }
+            assert_eq!(sizing.packing_limit(500, pending, busy, 0), expected);
+            assert_eq!(sizing.packing_limit(500, 32_768, false, 0), expected);
+        }
+    }
+
+    #[test]
+    fn sustained_follower_service_needs_two_complete_windows_and_obeys_pressure() {
+        let decide = |older: usize, prior_ms: u64, retained: [(usize, u64); HISTORY]| {
+            let mut sizing = ProposalSizing::default();
+            for _ in 0..older {
+                sizing.observe(600, Duration::from_millis(prior_ms));
+            }
+            for (n, ms) in retained {
+                sizing.observe(n, Duration::from_millis(ms));
+            }
+            sizing.input_limit(500, 32_768, false)
+        };
+        let mut samples = [(600, 300); HISTORY];
+        samples[0] = (1000, 625);
+        samples[HISTORY - 1] = (600, 400);
+        // Without full corroboration only the final call's headroom
+        // supports growth, to 250 * 500 / 400 = 312.
+        assert_eq!(decide(HISTORY, 300, samples), 500);
+        assert_eq!(decide(HISTORY - 1, 300, samples), 312);
+        assert_eq!(decide(HISTORY, 0, samples), 312);
+        assert_eq!(decide(HISTORY, 500, samples), 312);
+        assert_eq!(decide(HISTORY, 501, samples), 250);
+        for (index, changed, expected) in [
+            (2, (499, 300), 312),           // Smaller than the proposed doubling.
+            (2, (600, 0), 312),             // No elapsed time.
+            (HISTORY - 2, (600, 500), 312), // No consecutive spare time.
+            (2, (500, 625), 400),           // A smaller miss binds the rate.
+            (2, (500, 1000), 250),          // Severe pressure.
+        ] {
+            let mut altered = samples;
+            altered[index] = changed;
+            assert_eq!(decide(HISTORY, 300, altered), expected);
+        }
+        let mut saturated = [(600, 400); HISTORY];
+        saturated[0] = (1000, 625);
+        assert_eq!(decide(HISTORY, 300, saturated), 312);
+        let mut overrun = [(600, 550); HISTORY];
+        overrun[0] = (1000, 625);
+        overrun[HISTORY - 2] = (600, 300);
+        overrun[HISTORY - 1] = (600, 400);
+        assert_eq!(decide(HISTORY, 300, overrun), 312);
+    }
 
     #[test]
     fn long_disjoint_rotation_recovers_only_the_latest_confirmed_headroom() {

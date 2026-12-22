@@ -14352,7 +14352,6 @@
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(in crate::smartcontracts::isi) fn operator_refund(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn unbond_liability_release_height(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::pub(crate) fn ensure_canonical_pending_unbond(",
-    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn persist_share(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn prune_zero_custody_exited_validators(",
     "crates/iroha_core/src/smartcontracts/isi/staking_effects.rs::pub(super) fn verify_transfer_plan(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_staking_unbond_transfer(",
@@ -17944,6 +17943,7 @@
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_asset",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_payout_capacity",
     "crates/iroha_data_model/src/game.rs::macro_rules! game_session_records",
+    "crates/iroha_data_model/src/game.rs::game_session_records! {",
     "crates/iroha_data_model/src/game.rs::impl TryFrom<SignedStockCheckpointV1> for SignedGameCheckpointV1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn save(st",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn update_session_indexes"

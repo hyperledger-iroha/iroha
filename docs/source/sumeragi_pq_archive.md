@@ -34,7 +34,7 @@ select the execution, authorize a key transition or supply a trusted tip.
 
 ## Launch a native ML-DSA-65 validator
 
-Build `cargo build --locked --release -p irohad --bin iroha3d_pq` using
+Build `cargo build --locked --release -p irohad --features pq-launcher-bin --bin iroha3d_pq` using
 the normal release process. Run all commands for a validator from the same
 owner-controlled working directory on durable local storage. Use a different
 directory and operating-system account for each validator. The daemon uses
@@ -53,7 +53,10 @@ the usual reviewed release inputs. A minimal selection including both is
 
 The prebuilt directory and its authenticated provenance must match that
 inventory exactly. Map `iroha3d_pq` to `irohad` and `iroha-stock` to
-`iroha_cli`. The default inventory and aggregate release pipeline omit both.
+`iroha_cli`. Build those targets with `irohad/pq-launcher-bin` and
+`iroha_cli/stock-operator-bin`, respectively. The image builder requires
+the corresponding feature in the prebuilt provenance for each selected target.
+The default inventory and aggregate release pipeline omit both.
 The image starts `iroha3d` by default. Select `iroha3d_pq` or `iroha-stock`
 explicitly as the container command.
 
@@ -217,6 +220,19 @@ integers, boolean digits, LF endings and strictly increasing entrypoint
 bytes. Include rejections, the latest block and anonymous inputs. The
 external replay index excludes the anonymous inputs. Keep the original
 transaction bytes and full execution outputs with the archive.
+
+Keep the [original signed ledger and NPoS elections](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
+Reconstruct the [source receipt table](../../crates/iroha_adoption_import/src/retained_history.rs)
+from the complete authenticated archive through A. Independently select the
+predecessor height, block hash and certified execution result. Use a new
+output file in a private directory.
+
+```sh
+taira-verify-history --export-receipts "$ARCHIVE_DIR" "$A" "$A_BLOCK_HEX" "$A_RESULT_HEX" "$RECEIPTS"
+```
+
+This checks original input and output commitments without executing retired
+actions.
 
 ```sh
 verify_taira_cut() {
@@ -845,7 +861,7 @@ hashes and execution results independently from the reviewed transition.
 The output must be a new file outside live storage.
 
 ```sh
-cargo run --locked -p iroha_adoption_import --bin taira-verify-history -- \
+cargo run --locked -p iroha_adoption_import --features adoption-tools --bin taira-verify-history -- \
   "$ARCHIVE_DIR" "$A" "$A_BLOCK_HEX" "$A_RESULT_HEX" \
   --encoding-boundary "$F" "$F_BLOCK_HEX" "$CURRENT_DIR" \
   "$FIRST_CURRENT_BLOCK_HEX" "$FIRST_CURRENT_RESULT_HEX" "$NEW_PIN_FILE"
@@ -863,6 +879,52 @@ restoration verifies the complete prefix, committee history, current tip,
 predecessor and successor. The cold State reconstruction must reproduce the
 root certified by S+1. A missing source, a different boundary, a substitute
 snapshot or an attempt to replay from height one stops recovery.
+
+The Strict scan checks A+1 under the successor committee certified at A.
+Only a complete scan makes the archived decision at A available for
+parent-service verification. When S = A+1, that decision supplies the
+predecessor links, beacon and schedule for the current parent. Later
+parents use two current receipts. The executor checks the original signed
+instance against the commissioned foundation and journal, including the
+local genesis and A frame hashes. Different validators may retain different
+valid witnesses. A validator compares its frames to its own audited bytes.
+
+When the Core restart window crosses A, the node reads the original
+consensus headers in descending order from the audited decision at A.
+Each step checks both parent identities and the certified result. Core
+receives the full ascending window. Only the certified schedule at A
+selects the first current height. Archived headers grant no payload custody.
+
+Retain each validator’s original per-height `native-contexts` files alongside
+its Kura frames. Lane and SCCP recovery compare these projections to the
+ordered writes and lane state committed by the original decisions. Each
+validator must supply its own preimages. The public proofs alone cannot
+reconstruct them.
+
+The archived SCCP path accepts only a prefix with no direct
+`SubmitSccpForgeryEvidenceV1` instruction. It checks every original Network
+position, including rejected inputs, against the authenticated execution
+image. A submission, sealed input or unknown dispatch shape stops recovery.
+The original signed NPoS policy supplies the penalty delay. Restoration
+checks every committed SCCP delta, including the liability clock, generation
+records, offences and maximum, and compares both State cuts. Current
+transactions retain the full submission and penalty checks. If the archive
+contains a submission, preserve all records and stop before cutover.
+
+For an archived SCCP generation, each populated member must match the
+original lane, controller bytes and validator key from the four signed
+genesis registrations. Recovery verifies the original write before mapping
+the controller to its account commitment. It preserves unresolved members,
+key order and activation heights. The resulting row must pass the current
+generation checks. Any other roster or account representation stops the
+import. Verify the original generation preimages on all four restored
+copies before adopting the transition.
+
+Before publishing a restored snapshot the node reopens S and S+1 and
+verifies the successor's quorum, availability and parent State root.
+The final replay audit checks two current receipts above A and rebuilds
+the complete keyed State. Neither check decodes archived transactions as
+current transactions.
 
 The first current-format certificates and snapshot need a separately
 qualified transition. This code cannot produce them from a predecessor
@@ -882,8 +944,12 @@ Each validator authenticates both snapshot payloads, recomputes the
 published roots, reconciles the controller mappings, monetary rows and
 application obligations, and checks release and governance authorization.
 Use the resulting canonical Norito `TairaMigrationEvidenceV1` with its
-independent SHA-256 and the exported `RetainedHistoryV1` from the restored
-target. A staged copy of the source history cannot attest to target readback.
+independent SHA-256. Set `TARGET_HISTORY` to `$LOCAL/target-history.norito`
+beside the restored exports listed above. Run the updater's `consensus`
+phase with a fresh output path for `$LOCAL/pre-execution-npos.norito`.
+Every seat compares the schedule with the authenticated archive and
+reconstructs the evidence from its own exports before preparing a
+statement, assembling signatures or verifying the resulting certificate. A staged copy of the source history cannot attest to target readback.
 Each invocation rechecks the four commitments against the original receipts,
 the target history and the certified successors.
 
@@ -897,8 +963,7 @@ committee order at A**. Use new output paths outside both proof directories.
 handoff_check() {
   action=$1
   shift
-  taira-verify-history --migration "$ARCHIVE" "$A" "$A_BLOCK" "$A_RESULT" "$RECEIPTS_TSV" \
-    "$action" "$CURRENT" "$A1_BLOCK" "$A1_RESULT" "$A2_BLOCK" "$A2_RESULT" \
+  verify_taira_cut "$action" "$CURRENT_DIR" "$A1_BLOCK" "$A1_RESULT" "$A2_BLOCK" "$A2_RESULT" \
     "$LOCAL_EVIDENCE" "$LOCAL_EVIDENCE_SHA256" "$TARGET_HISTORY" "$@"
 }
 handoff_check prepare-handoff "$NEW_SIGNING_BYTES"
@@ -911,6 +976,84 @@ Preparation exports an unsigned statement. Assembly writes the canonical
 certificate only after complete native verification. Each validator verifies
 the resulting certificate using its own local evidence. These commands never
 sign, commission or install a change.
+
+#### Check the handoff and the four restored stores
+
+After commissioning the isolated rehearsal copies, independently
+restore each validator's own isolated copy with the authenticated snapshot
+at A+1 and a certified successor. Keep the original Kura frames and
+commissioned `pq-finality/` directory on each copy. Use absolute paths to
+the reviewed launcher and copied configuration. Verify the configured
+store paths before replay. Set `RESTORED_DIR` to an absolute path without
+symlink components. Choose a new directory in an existing private parent
+outside the copy and configuration directory.
+
+```sh
+(cd "$VALIDATOR_COPY" && "$IROHA3D_TAIRA" --config "$CONFIG" --check-replay \
+  --export-taira-history "$RESTORED_DIR")
+verify_taira_cut readback-history "$RESTORED_DIR" "$NEW_READBACK"
+```
+
+Allow room for a full copy of the archived frames. On failure, use the
+reported private stage and destination paths to reconcile interrupted
+output before retrying. Never remove an `INCOMPLETE` marker by hand or
+consume a failed export. Keep the source stores intact.
+
+Run the importer only after successful replay. It checks the independently
+restored external transaction index through A in `membership.norito` and
+projects receipts from `1.wire` through `A.wire`, the original Kura frames
+read from that validator's copy. Each execution must match the corresponding
+authenticated proof. The importer checks both tables against the source
+before publishing the readback. Preserve each validator's report, inputs and
+collection record separately. A matching image alone cannot prove custody
+of a validator store or authorize installation.
+
+Recheck the certificate against this scan using the same decision and
+evidence pins.
+
+```sh
+TARGET_HISTORY="$NEW_READBACK" handoff_check verify-handoff "$NEW_CERTIFICATE"
+```
+
+Replay each stopped validator's copy with the same reviewed executable.
+Startup opens `pq-finality/taira-encoding.norito`, the two migration files
+and `pq-finality/taira-history/` relative to that copy's working directory.
+Keep the live stores offline from this process.
+
+The packaged Taira launcher runs this check without its inherited signer
+descriptors. Use absolute paths for the executable and copied configuration.
+
+```sh
+(cd "$VALIDATOR_COPY" && "$IROHA3D_TAIRA" --config "$CONFIG" --check-replay)
+```
+
+The standard `iroha3d` launcher also supports this offline check. Retain the
+final JSON line unchanged only after a successful exit. Compare the four
+files offline.
+
+```sh
+python3 -B scripts/check_taira_replay.py --pins "$PINS" "$R1" "$R2" "$R3" "$R4"
+```
+
+The trusted JSON object in `$PINS` must contain `source_revision` (40 lowercase
+hex digits), `build_fingerprint`, `last_archived`, `archived_block_hash`,
+`tip_height`, `tip_hash`, `tip_result`, `selection_id`, `active_execution_policy_hash`
+and `validators`. Heights are integers. Digests use 64 lowercase hex digits.
+Use independently reviewed build, boundary and certified tip values.
+Each of the four validator objects binds the commissioned `node_id`,
+`node_fingerprint` and `node_config_fingerprint` to the `report_sha256` recorded
+at collection, including the line terminator. Authenticate these records
+separately from the submitted reports.
+
+The [comparison](../../scripts/check_taira_replay.py) allows different snapshot
+heights S with A < S < tip. It requires the original foundation at 5,527,
+matching policy, build, selection, suffix inventory and certified tip.
+It checks the signed origin configuration fingerprint and recomputes the
+build fingerprint from the version and source revision. This fingerprint
+does not identify the platform, compiled features or executable bytes.
+SoraFS observations must agree when available. They grant no activation authority.
+Agreement cannot prove independent custody of the four stores, replace the
+governed migration or establish live readiness.
 
 #### Publisher commissioning
 

@@ -283,6 +283,17 @@ def test_feature_classification_is_complete_and_counted(tree_scan) -> None:
             )
 
 
+def test_payment_transport_and_test_features_remain_in_the_census(tree_scan) -> None:
+    expected = {
+        "mobile": "service_surface",
+        "mutation-testing": "development_or_test",
+        "test-fixtures": "development_or_test",
+    }
+    assert tree_scan.crate_features()["iroha_payment"] == sorted(expected)
+    features = CENSUS["features"]["iroha_payment"]
+    assert {name: record["class"] for name, record in features.items()} == expected
+
+
 def test_the_detector_table_cannot_be_narrowed_in_the_census(tree_scan) -> None:
     def narrow(census):
         census["scan"]["detectors"]["env_read"]["pattern"] = "never"
@@ -488,6 +499,7 @@ def test_genesis_tools_handshake_and_cli_crates_are_scanned(tmp_path: Path) -> N
         "crates/iroha_cli/src/zk.rs": "ZK_CLI_FORCE",
         "crates/iroha_torii_shared/src/lib.rs": "ZK_SHARED_FORCE",
         "crates/connect_norito_bridge/src/lib.rs": "ZK_BRIDGE_FORCE",
+        "crates/iroha_payment/src/mobile/http.rs": "ZK_PAYMENT_FORCE",
         "crates/iroha_js_host/src/lib.rs": "ZK_JS_FORCE",
         "crates/iroha_plonk/src/lib.rs": "ZK_PLONK_FORCE",
     }
@@ -558,6 +570,24 @@ def test_a_read_of_an_uncommitted_node_policy_field_is_detected(tmp_path: Path) 
         "crypto.default_hash", "crypto.sm2_distid_default",
     }
     assert entry(CENSUS, "cfg.crypto.algorithms")["status"] == "open"
+
+
+def test_sccp_citizenship_bond_reads_remain_open_governance_policy(tree_scan) -> None:
+    """Admission and panel eligibility still consume the configured bond amount."""
+    owner = entry(CENSUS, "cfg.governance")
+    assert owner["status"] == "open" and owner["owner"] == "F.4"
+    sccp = "crates/iroha_core/src/smartcontracts/isi/sccp/"
+    pending = {
+        "crates/iroha_core/src/queue.rs": 1,
+        sccp + "fast_pause.rs": 2,
+        sccp + "fast_pause/certification.rs": 1,
+        sccp + "parliament_iface.rs": 1,
+        sccp + "read/native/fast_pause.rs": 1,
+    }
+    for path, count in pending.items():
+        key = (path, "node_policy_read", "governance.citizenship_bond_amount")
+        assert tree_scan.rows[key] == count
+        assert [*key, count] in owner["sites"]
 
 
 def test_fraud_reads_use_the_exact_committed_catalog_owner(tmp_path: Path) -> None:
@@ -1119,10 +1149,17 @@ def test_staking_monetary_owner_migrates_without_hiding_remaining_nexus_readers(
     staking = "crates/iroha_core/src/smartcontracts/isi/staking.rs"
     rows = {site[2] for site in nexus["sites"] if site[0] == staking and site[1] == "node_policy_read"}
     assert rows == {"staking.max_validators"}
-    source = tree_scan.text(staking)
-    slash = source.split("fn apply_slash_to_validator_inner(", 1)[1].split("\nfn ", 1)[0]
-    assert "state_transaction.nexus.staking" not in slash
-    assert "let max_slash_bps = state_transaction .staking_monetary_policy()" in " ".join(slash.split())
+    source, _ = CHECKER["mask_rust"](tree_scan.text(staking))
+    opening = source.index("{", source.index("fn apply_slash_to_validator_inner("))
+    slash = source[opening:CHECKER["_matching_brace"](source, opening)]
+    compact = re.sub(r"\s+", "", slash)
+    assert "state_transaction.nexus.staking" not in compact
+    assert re.search(
+        r"letpolicy=state_transaction\.staking_monetary_policy\(\)"
+        r"\.map_err\([^;]+\)\?;letmax_slash_bps=policy\.max_slash_bps;",
+        compact,
+    )
+    assert compact.count("letmax_slash_bps=") == 1
     assert "let slashable_exposure = funded_slash_exposure(slashable_exposure, &budget)?;" in slash
     assert "let allowed = slash_within_limit(amount, slashable_exposure.get(), max_slash_bps);" in slash
     assert "if !allowed {" in slash

@@ -184,6 +184,10 @@ class NativeInventoryTests(unittest.TestCase):
         names = inventory.validate_native_source_inventory(ROOT)
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
         self.assertEqual(len(names), 715)
+        self.assertIn(
+            "sumeragi::epoch_beacon::producer::tests::every_partial_requires_the_exact_sender_in_the_original_epoch",
+            names,
+        )
 
     def test_authenticated_epoch_schedule_stays_in_exact_boundary_census(self):
         owner, = (row for row in inventory.NATIVE_CORE_TEST_OWNERS

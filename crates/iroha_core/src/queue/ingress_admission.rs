@@ -7,7 +7,7 @@
 //! single-input operation against that view, in caller order.
 
 use super::{
-    AdmissionResources, Failure, GossipAdmission, IngressFeeReads, LocalRoutingPlan, Queue,
+    AdmissionReads, AdmissionResources, Failure, GossipAdmission, LocalRoutingPlan, Queue,
     QueuePrivacyRetirements, RoutingDecision, RoutingPlan, RoutingResolveError, SubmissionOrigin,
     TeuBacklogPublication,
 };
@@ -40,7 +40,7 @@ pub struct IngressAdmission<'op, 'state> {
     queue: &'op Queue,
     view: &'op StateView<'state>,
     retired: &'op mut [QueuePrivacyRetirements],
-    fee_reads: IngressFeeReads,
+    reads: AdmissionReads,
     used: usize,
     operations: usize,
     authorities: Vec<(
@@ -132,7 +132,7 @@ impl Queue {
                         queue: self,
                         view,
                         retired,
-                        fee_reads: IngressFeeReads::default(),
+                        reads: AdmissionReads::default(),
                         used: 0,
                         operations,
                         authorities: Vec::new(),
@@ -169,7 +169,7 @@ impl<'state> IngressAdmission<'_, 'state> {
             self.view,
             AdmissionResources {
                 retired: slot,
-                fee_reads: &mut self.fee_reads,
+                reads: &mut self.reads,
             },
         );
         if slot.is_occupied() {

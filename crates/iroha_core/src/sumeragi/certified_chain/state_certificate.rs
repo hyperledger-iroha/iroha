@@ -19,6 +19,7 @@ pub use parent_service_copy::{
 };
 use parent_service_qc::ParentServiceQcPreparation;
 mod parent_service_context;
+mod parent_service_inputs;
 mod taira_parent;
 pub use taira_parent::ArchivedTairaParent;
 mod parent_service_signers;
@@ -85,9 +86,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
                 .expect("genesis height is nonzero"),
             before_read,
         )?;
-        Self::from_genesis(ChainSource::State(view), genesis).map_err(|error| {
-            error.map_rejection(|error| QueryExecutionFail::Conversion(error.to_string()))
-        })
+        Self::from_genesis(ChainSource::State(view), genesis).map_err(query_chain_failure)
     }
 
     /// Authenticate a local certificate through this view's original execution tip.
@@ -127,44 +126,54 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         height: NonZeroUsize,
         before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
     ) -> Result<CertifiedBlock, ExecutionAttemptError<QueryExecutionFail>> {
-        let invalid = |message: String| {
-            ExecutionAttemptError::Rejected(QueryExecutionFail::Conversion(message))
-        };
         let ChainSource::State(view) = &self.source else {
-            return Err(invalid(
+            return Err(QueryExecutionFail::Conversion(
                 "certificate read requires original State authority".into(),
-            ));
+            )
+            .into());
         };
-        let parent_height = height
-            .get()
-            .checked_sub(1)
-            .and_then(NonZeroUsize::new)
-            .ok_or_else(|| invalid("genesis alone has no native CommitQC".into()))?;
-        let mut parent = None;
-        let mut current = None;
-        let history = view.canonical_history();
-        let retain = |receipt: CommittedBlock| {
-            if receipt.height() == height.get() as u64 {
-                current = Some(receipt);
-            } else {
-                parent = Some(receipt);
-            }
-            Ok(core::ops::ControlFlow::Continue(()))
-        };
-        if USE_CHECKPOINTS {
-            history.visit_executed_backwards_from_checkpoints(
-                parent_height,
-                height,
-                before_read,
-                retain,
-            )?;
-        } else {
-            history.visit_executed_backwards_until(parent_height, height, before_read, retain)?;
-        }
-        let parent = parent.ok_or_else(|| invalid("authenticated parent is absent".into()))?;
-        let current = current.ok_or_else(|| invalid("authenticated target is absent".into()))?;
-        self.verify_executed_successor(&parent, current)
-            .map_err(verification_attempt_failure)
+        self.verification_context()
+            .read_execution_pair::<USE_CHECKPOINTS>(*view, height, before_read)
+    }
+
+    fn taira_audit_context(
+        view: &'v V,
+    ) -> Result<PrefixVerifierContext, ExecutionAttemptError<QueryExecutionFail>> {
+        super::taira_context(view)
+            .map_err(query_chain_failure)?
+            .ok_or_else(|| {
+                QueryExecutionFail::Conversion("missing Taira replay authority".into()).into()
+            })
+    }
+
+    /// Recheck the restored original tip and its durable certified successor
+    /// before granting a Taira snapshot publication authority.
+    ///
+    /// # Errors
+    /// Refuses missing archive authority, a changed source, invalid native
+    /// succession or a local allocation or decoder refusal.
+    pub(crate) fn certified_taira_snapshot_pair(
+        view: &'v V,
+        successor_hash: HashOf<IrohaHeader>,
+    ) -> Result<(CommittedBlock, CertifiedBlock), ExecutionAttemptError<QueryExecutionFail>> {
+        Self::taira_audit_context(view)?.certify_snapshot_pair(view, successor_hash)
+    }
+
+    /// Audit the native end of a replay over the authenticated Taira archive.
+    /// The original archived genesis is never a current-format block source.
+    ///
+    /// # Errors
+    /// Refuses an uncommissioned archive, a missing current pair, or a failed
+    /// original-tip read or certificate verification. Local deferrals survive.
+    pub(crate) fn certified_taira_replay_tip(
+        view: &'v V,
+    ) -> Result<CertifiedBlock, ExecutionAttemptError<QueryExecutionFail>> {
+        let context = Self::taira_audit_context(view)?;
+        let boundary = view
+            .kura()
+            .taira_encoding_boundary()
+            .ok_or_else(|| QueryExecutionFail::Conversion("missing Taira encoding pins".into()))?;
+        context.certify_current_replay_pair(view, boundary.last_archived)
     }
 
     /// Verify one target and an optional older certificate in one original-tip walk.
@@ -301,16 +310,120 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
 }
 
 // Both State-view readers and the event-only source adapter use this same successor
-// relation. The context is private and comes from actual authenticated signed genesis;
-// no caller-supplied committee, result, or checkpoint can construct certificate authority.
+// relation. The private context is derived from authenticated signed genesis,
+// including the commissioned archive on Taira.
 impl PrefixVerifierContext {
+    // The certified successor lies outside the restored view's hash cut.
+    // Read the parent's original receipt through the execution tip, then
+    // reopen the pinned successor on that same Kura under the same pool.
+    fn certify_snapshot_pair(
+        &self,
+        view: &(impl StateReadOnly + ?Sized),
+        successor_hash: HashOf<IrohaHeader>,
+    ) -> Result<(CommittedBlock, CertifiedBlock), ExecutionAttemptError<QueryExecutionFail>> {
+        let index = NonZeroUsize::new(view.height())
+            .ok_or_else(|| QueryExecutionFail::Conversion("empty snapshot cut".into()))?;
+        let successor = index.checked_add(1).ok_or_else(|| {
+            QueryExecutionFail::Conversion("invalid snapshot successor height".into())
+        })?;
+        let mut parent = None;
+        view.canonical_history().visit_executed_backwards_until(
+            index,
+            index,
+            |_, _| Ok(()),
+            |receipt| {
+                parent = Some(receipt);
+                Ok(core::ops::ControlFlow::Break(()))
+            },
+        )?;
+        let parent = parent
+            .ok_or_else(|| QueryExecutionFail::Conversion("missing snapshot tip receipt".into()))?;
+        let budget = view.execution_budget();
+        let current = read_durable_pinned_block(view.kura(), successor, successor_hash, &budget)
+            .and_then(|block| read_frame(block, successor.get() as u64, self.root_scope))
+            .map_err(query_chain_failure)?;
+        let certified = self
+            .verify_executed_successor(&parent, current, &budget)
+            .map_err(verification_attempt_failure)?;
+        Ok((parent, certified))
+    }
+
+    // Snapshot restore requires a current tip above A and replay executes its
+    // successor. Neither member of this final pair may be an archived body.
+    fn certify_current_replay_pair(
+        &self,
+        view: &(impl StateReadOnly + ?Sized),
+        last_archived: u64,
+    ) -> Result<CertifiedBlock, ExecutionAttemptError<QueryExecutionFail>> {
+        let tip = view
+            .native_execution_tip()
+            .ok_or_else(|| QueryExecutionFail::Conversion("missing native replay tip".into()))?;
+        if tip
+            .height()
+            .checked_sub(last_archived)
+            .is_none_or(|count| count < 2)
+        {
+            return Err(ExecutionAttemptError::Rejected(
+                QueryExecutionFail::Conversion(
+                    "Taira replay requires a current parent and successor above the archive".into(),
+                ),
+            ));
+        }
+        let height = usize::try_from(tip.height())
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| QueryExecutionFail::Conversion("invalid native replay height".into()))?;
+        self.read_execution_pair::<false>(view, height, |_, _| Ok(()))
+    }
+
+    fn read_execution_pair<const USE_CHECKPOINTS: bool>(
+        &self,
+        view: &(impl StateReadOnly + ?Sized),
+        height: NonZeroUsize,
+        before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
+    ) -> Result<CertifiedBlock, ExecutionAttemptError<QueryExecutionFail>> {
+        let invalid = |message: String| {
+            ExecutionAttemptError::Rejected(QueryExecutionFail::Conversion(message))
+        };
+        let parent_height = height
+            .get()
+            .checked_sub(1)
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| invalid("genesis alone has no native CommitQC".into()))?;
+        let mut parent = None;
+        let mut current = None;
+        let history = view.canonical_history();
+        let retain = |receipt: CommittedBlock| {
+            if receipt.height() == height.get() as u64 {
+                current = Some(receipt);
+            } else {
+                parent = Some(receipt);
+            }
+            Ok(core::ops::ControlFlow::Continue(()))
+        };
+        if USE_CHECKPOINTS {
+            history.visit_executed_backwards_from_checkpoints(
+                parent_height,
+                height,
+                before_read,
+                retain,
+            )?;
+        } else {
+            history.visit_executed_backwards_until(parent_height, height, before_read, retain)?;
+        }
+        let parent = parent.ok_or_else(|| invalid("authenticated parent is absent".into()))?;
+        let current = current.ok_or_else(|| invalid("authenticated target is absent".into()))?;
+        self.verify_executed_successor(&parent, current, &view.execution_budget())
+            .map_err(verification_attempt_failure)
+    }
+
     pub(super) fn verify_executed_successor(
         &self,
         parent: &CommittedBlock,
         current: CommittedBlock,
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<CertifiedBlock, VerificationReadError> {
-        let certificate = self.prepare_executed_successor(parent, &current, budget)?;
+        let certificate = self.prepare_executed_successor(parent, &current, budget, None, None)?;
         Ok(certificate.into_certified(current))
     }
 
@@ -321,16 +434,27 @@ impl PrefixVerifierContext {
         parent: &CommittedBlock,
         current: &CommittedBlock,
         budget: &iroha_allocation::AllocationBudget,
+        workers: Option<std::sync::Arc<rayon::ThreadPool>>,
+        measured: Option<&MeasuredBlockWire>,
     ) -> Result<CertificateVerdict, VerificationReadError> {
         check_result_scope(parent, self.root_scope)?;
         check_result_scope(current, self.root_scope)?;
-        let authority = executed_successor_authority(parent, current, budget)?;
-        let certificate = self.prepare_certificate_with_scratch_admission(
-            current,
+        let mut authority = executed_successor_authority(parent, current, budget)?;
+        authority.set_availability_pool(workers);
+        let descriptor = measured.map(|measured| ParentCertificateSource {
+            original: current,
+            measured,
+        });
+        let certificate = self.prepare_certificate_source_with_admission(
+            descriptor.as_ref().map_or(
+                CertificateSource::Original(current),
+                CertificateSource::Parent,
+            ),
             authority.projection(),
             Some(authority.config()),
             None,
             &mut query_scratch_admission,
+            None,
         )?;
         verify_boundary_source(current, parent, authority.projection())?;
         Ok(certificate)
@@ -400,6 +524,12 @@ pub(super) fn query_scratch_admission(bytes: usize) -> Result<(), ExecutionDefer
         })
 }
 
+fn query_chain_failure(
+    error: ExecutionAttemptError<ChainReadError>,
+) -> ExecutionAttemptError<QueryExecutionFail> {
+    error.map_rejection(|error| QueryExecutionFail::Conversion(error.to_string()))
+}
+
 // Resource locality was established by the verifier's original scratch admission or
 // codec producer. Do not rediscover it from the projected QueryExecutionFail.
 pub(super) fn verification_attempt_failure(
@@ -428,6 +558,92 @@ mod allocation_tests {
             chain.commit(Vec::new());
         }
         chain
+    }
+
+    #[test]
+    fn snapshot_pair_reopens_both_durable_frames_after_a_successful_read() {
+        for damaged in [2, 3] {
+            let mut chain =
+                CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+            chain.commit(Vec::new());
+            // Keep the exact published view at height 2. Its Kura will also
+            // hold the certified successor, as on a restored snapshot.
+            let state = Arc::clone(chain.state());
+            let view = state.view();
+            let context = CertifiedChain::new(&view).unwrap().verification_context();
+            let expected_parent = chain.committed(2).id();
+            chain.commit(Vec::new());
+            let successor = chain.committed(3);
+            let hash = successor.block_hash();
+            assert_eq!(view.height(), 2);
+            assert!(matches!(
+                CertifiedChain::certified_taira_snapshot_pair(&view, hash),
+                Err(ExecutionAttemptError::Rejected(_))
+            ));
+            assert!(matches!(
+                context.certify_snapshot_pair(&view, chain.genesis().hash()),
+                Err(ExecutionAttemptError::Rejected(_))
+            ));
+            let (parent, certified) = context.certify_snapshot_pair(&view, hash).unwrap();
+            assert_eq!(parent.id(), expected_parent);
+            assert_eq!(certified.id(), successor.id());
+            drop((parent, certified));
+            // The cached blocks, header hashes and lengths are all unchanged.
+            chain
+                .kura()
+                .corrupt_native_frame_for_test(NonZeroUsize::new(damaged).unwrap());
+            assert!(
+                matches!(
+                    context.certify_snapshot_pair(&view, hash),
+                    Err(ExecutionAttemptError::Rejected(_))
+                ),
+                "accepted altered durable frame at height {damaged}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_replay_pair_requires_two_current_originals_and_no_genesis_reread() {
+        // Exercise the shared relation with a genuine signed fixture context.
+        // A local test chain has no authority to select the Taira reader.
+        let chain = pair_chain();
+        let view = chain.state().view();
+        assert!(matches!(
+            CertifiedChain::certified_taira_replay_tip(&view),
+            Err(ExecutionAttemptError::Rejected(_))
+        ));
+        let context = CertifiedChain::new(&view).unwrap().verification_context();
+        let tip = chain.height();
+        let expected = chain.committed(tip).id();
+        // Keep the durable indexes and commit marker intact so each
+        // corruption probes only the physical frame the reader requests.
+        chain
+            .kura()
+            .corrupt_native_frame_for_test(NonZeroUsize::MIN);
+        assert!(CertifiedChain::new(&view).is_err());
+
+        for last_archived in [tip - 1, tip, u64::MAX] {
+            let (result, reads) = relation_counts::measure(|| {
+                context.certify_current_replay_pair(&view, last_archived)
+            });
+            assert!(matches!(result, Err(ExecutionAttemptError::Rejected(_))));
+            assert!(reads.frames.is_empty() && reads.qcs.is_empty());
+        }
+        for last_archived in [tip - 2, tip - 3] {
+            let (result, reads) = relation_counts::measure(|| {
+                context.certify_current_replay_pair(&view, last_archived)
+            });
+            assert_eq!(result.unwrap().id(), expected);
+            assert_eq!(reads.frames, [tip, tip - 1]);
+            assert_eq!(reads.qcs, [tip]);
+        }
+
+        let parent = NonZeroUsize::new(view.height() - 1).unwrap();
+        chain.kura().corrupt_native_frame_for_test(parent);
+        assert!(matches!(
+            context.certify_current_replay_pair(&view, tip - 2),
+            Err(ExecutionAttemptError::Rejected(_))
+        ));
     }
 
     #[test]
@@ -493,7 +709,8 @@ mod allocation_tests {
                         .kura()
                         .get_block(NonZeroUsize::new(5).unwrap(), &budget)
                         .unwrap()
-                        .unwrap()
+                        .unwrap(),
+                    None,
                 )
                 .is_ok(),
             "the original source and pool remain usable after unwinding"
@@ -865,11 +1082,22 @@ mod allocation_tests {
             .unwrap();
         let refused = norito::core::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, 128),
-            || reader.parent_service_proposal_original(&parent),
+            || {
+                reader.parent_service_proposal_original(
+                    &parent,
+                    chain.state().pipeline_parallelism().pool(),
+                )
+            },
         );
         assert!(matches!(refused, Err(ParentServiceError::Deferred(_))));
-        let (original, counts) =
-            relation_counts::measure(|| reader.parent_service_proposal_original(&parent).unwrap());
+        let (original, counts) = relation_counts::measure(|| {
+            reader
+                .parent_service_proposal_original(
+                    &parent,
+                    chain.state().pipeline_parallelism().pool(),
+                )
+                .unwrap()
+        });
         assert_eq!(
             original.as_slice(),
             parent.commit_certificate().unwrap().commit_qc()
@@ -1116,6 +1344,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
     pub(crate) fn parent_service_proposal_original(
         &self,
         parent: &SignedBlock,
+        workers: Option<std::sync::Arc<rayon::ThreadPool>>,
     ) -> Result<iroha_data_model::consensus::NposParentServiceCommitQc, ParentServiceError> {
         let height = usize::try_from(parent.header().height().get())
             .ok()
@@ -1127,7 +1356,12 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
             height,
             |_, _| Ok(()),
             |predecessor, original_parent| {
-                self.finish_parent_service_proposal_original(parent, &predecessor, &original_parent)
+                self.finish_parent_service_proposal_original(
+                    parent,
+                    &predecessor,
+                    &original_parent,
+                    workers,
+                )
             },
         )
     }
@@ -1138,7 +1372,8 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         &self,
         parent: &SignedBlock,
         predecessor: &CommittedBlock,
-        original_parent: &CommittedBlock,
+        original_parent: &AdmittedCommittedBlock,
+        workers: Option<std::sync::Arc<rayon::ThreadPool>>,
     ) -> Result<iroha_data_model::consensus::NposParentServiceCommitQc, ParentServiceError> {
         let _certificate = self
             .verification_context()
@@ -1148,6 +1383,8 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
                 &self
                     .original_execution_budget()
                     .map_err(parent_verification_source)?,
+                workers,
+                Some(&original_parent.1),
             )
             .map_err(parent_verification_source)?;
         check_parent_service_original(parent, original_parent)?;
@@ -1313,7 +1550,7 @@ fn verify_parent_service_relation(
 
 fn verified_parent_service(
     proposal: &SignedBlock,
-    current: &dyn ParentServiceBlock,
+    current: &dyn parent_service_context::ParentServiceCurrent,
     signers: RetainedSigners,
 ) -> Result<VerifiedParentService, ParentServiceError> {
     Ok(VerifiedParentService {
@@ -1345,13 +1582,20 @@ impl ParentServicePreparation {
         self.require_complete(view, parent.header().height().get())?;
         let (predecessor, _, authority, config, context) = self.service_inputs();
         let original = self.native_current()?;
+        let descriptor = self
+            .completed_parent()
+            .map(|(_, measured)| ParentCertificateSource { original, measured });
         context
-            .prepare_certificate_with_scratch_admission(
-                original,
+            .prepare_certificate_source_with_admission(
+                descriptor.as_ref().map_or(
+                    CertificateSource::Original(original),
+                    CertificateSource::Parent,
+                ),
                 authority,
                 Some(config),
                 None,
                 &mut query_scratch_admission,
+                None,
             )
             .map_err(parent_verification_source)?;
         verify_service_boundary(original, predecessor, authority).map_err(parent_source_failure)?;
@@ -1415,6 +1659,7 @@ impl ParentServicePreparation {
         view: &(impl StateReadOnly + ?Sized),
         proposal: &SignedBlock,
         inputs: Option<&crate::tx::BlockInputsChecked<'_>>,
+        workers: Option<&rayon::ThreadPool>,
     ) -> Result<(), ParentServiceError> {
         if proposal
             .lane_merge()
@@ -1423,6 +1668,9 @@ impl ParentServicePreparation {
             return Err(ParentServiceError::Invalid(
                 "a proposal carries merged entrypoints".into(),
             ));
+        }
+        if let (Some(gate), Some(pool)) = (inputs, workers) {
+            parent_service_inputs::prepare_identities(proposal, gate, pool);
         }
         self.prepare_proposal_qc(view, proposal, inputs)
     }

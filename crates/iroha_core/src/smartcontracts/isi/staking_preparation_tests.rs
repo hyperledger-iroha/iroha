@@ -287,6 +287,13 @@ fn bond_preparation_counts_pending_nominations_only_toward_capacity() {
     block.commit_world_overlay_for_testing().unwrap();
     let mut block = state.block(release.as_ref().header());
     let mut tx = block.transaction_for_callback_testing();
+    // Establish the private MV row first. Removing the first request can move
+    // the second map entry, but must leave its own lot storage in place.
+    let last_lot = |share: &PublicLaneStakeShare| {
+        let lots = &share.pending_unbonds[&last].lots;
+        std::ptr::from_ref(lots.values().next().unwrap())
+    };
+    let original_lot = last_lot(tx.world.public_lane_stake_shares.get_mut(&key).unwrap());
     for request_id in [first, last] {
         assert_full(&tx);
         FinalizePublicLaneUnbond {
@@ -298,6 +305,11 @@ fn bond_preparation_counts_pending_nominations_only_toward_capacity() {
         }
         .execute(&staker, &mut tx)
         .unwrap();
+        if request_id == first {
+            let share = tx.world.public_lane_stake_shares.get(&key).unwrap();
+            assert_eq!(share.pending_unbonds.len(), 1);
+            assert_eq!(last_lot(share), original_lot);
+        }
     }
     assert!(tx.world.public_lane_stake_shares.get(&key).is_none());
     assert_eq!(

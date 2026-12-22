@@ -88,10 +88,8 @@ struct ExecutionOutputProducer<'owner, 'state, 'source> {
     budget: Option<ExecutionOutputBudget>,
     lifecycle: bool,
     unused_time: u32,
-    // Allocate the complete row vector before work. Network placeholders are
-    // private fallback values, never evidence of execution. The separate bit
-    // for each source must be resolved before finish can expose the collection.
-    // This also preserves source order when reveals execute out of input order.
+    // Reserve the complete backing before work. Only out-of-order reveals
+    // need placeholders. Every source must resolve its own bit before finish.
     rows: Vec<ExecutionOutputV1>,
     lifecycle_custody: Option<
         iroha_allocation::ChargedBuffer<
@@ -325,83 +323,97 @@ impl<'owner, 'state, 'source> ExecutionOutputProducer<'owner, 'state, 'source> {
                     ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
                 )
             })?;
-        for index in 0..plan.network_inputs {
-            producer
-                .rows
-                .push(ExecutionOutputV1::network_output_limit_rejection(index));
-            producer.network_resolved.push(false);
-        }
+        producer.network_resolved.resize(network_count, false);
         Ok(producer)
     }
 }
 
-/// Transaction plus non-WSV rollback guards. Restores ZK dedup on pre-apply
-/// unwind; witness overlays roll back on drop without resetting the recorder.
-/// An interruption during apply invalidates the whole still-gated `StateBlock`.
+/// Exclusively borrow the next canonical destination across an invocation.
+/// Dropping a slot without writing leaves its source unresolved.
+struct NetworkRowSlot<'a> {
+    rows: &'a mut Vec<ExecutionOutputV1>,
+    index: usize,
+    resolved: &'a mut bool,
+}
+
+impl<'a> NetworkRowSlot<'a> {
+    fn prepare(
+        rows: &'a mut Vec<ExecutionOutputV1>,
+        resolved: &'a mut [bool],
+        index: usize,
+    ) -> Result<Self, &'static str> {
+        let resolved = resolved
+            .get_mut(index)
+            .filter(|done| !**done)
+            .ok_or("Network source is missing or already resolved")?;
+        if index >= rows.capacity() {
+            return Err("Network row storage exhausted");
+        }
+        // Only fill positions skipped by a reveal, before starting its body.
+        // These private rows never consume a terminal reservation or set a bit.
+        while rows.len() < index {
+            let gap = u32::try_from(rows.len()).map_err(|_| "Network position exceeds u32")?;
+            rows.push(ExecutionOutputV1::network_output_limit_rejection(gap));
+        }
+        Ok(Self {
+            rows,
+            index,
+            resolved,
+        })
+    }
+
+    /// No other owner can change the length or reserved capacity after prepare.
+    fn retain(self, row: ExecutionOutputV1) {
+        if self.index == self.rows.len() {
+            self.rows.push(row);
+        } else {
+            self.rows[self.index] = row;
+        }
+        *self.resolved = true;
+    }
+}
+
+/// A live output attempt owns exactly one State journal and witness overlay.
+/// Both roll back on drop until checked application consumes the pair. Once
+/// application starts, an interruption invalidates the still-gated block.
 struct OutputTransaction<'block, 'state> {
-    transaction: Option<StateTransaction<'block, 'state>>,
-    witness: Option<crate::exec_witness::ExecWitnessOverlay>,
-    #[cfg(feature = "zk-preverify")]
-    zk_checkpoint: Option<crate::zk::DedupCache>,
+    transaction: StateTransaction<'block, 'state>,
+    witness: crate::exec_witness::ExecWitnessOverlay,
 }
 
 impl<'block, 'state> OutputTransaction<'block, 'state> {
-    // Keep the large State child in its final stack slot across witness
-    // acquisition and execution. Only the error branch carries an owned string.
     #[expect(
         clippy::inline_always,
-        reason = "avoid a second large State transaction stack frame in unoptimized builds"
+        reason = "construct the State child directly in its output owner"
     )]
     #[inline(always)]
     fn new(state: &'block mut StateBlock<'state>) -> Result<Self, String> {
-        let mut owner = Self {
-            transaction: None,
-            witness: None,
-            #[cfg(feature = "zk-preverify")]
-            zk_checkpoint: Some(state.zk_dedup.clone()),
-        };
         state.assert_execution_mutable();
         state
-            .initialize_transaction(true, |child| owner.transaction = Some(child))
-            .map_err(|error| error.to_string())?;
-        owner.witness = Some(crate::exec_witness::begin_exec_witness_overlay());
-        Ok(owner)
+            .initialize_transaction(
+                true,
+                #[cfg(feature = "zk-preverify")]
+                |cache| {
+                    crate::state::transaction_config::ProofDedup::Output(
+                        crate::state::TransactionConfig::new(cache),
+                    )
+                },
+                |transaction| Self {
+                    transaction,
+                    witness: crate::exec_witness::begin_exec_witness_overlay(),
+                },
+            )
+            .map_err(|error| error.to_string())
     }
 
     fn apply(mut self) -> Result<(), String> {
-        // Keep State, witness and auxiliary rollback owners armed through refusal.
-        // Taking State first would also prevent Drop from restoring zk_dedup.
-        if self.witness.is_none() {
-            return Err("output transaction witness owner is absent".into());
-        }
-        let transaction = self
-            .transaction
-            .as_mut()
-            .ok_or("output transaction State owner is absent")?;
-        if transaction.pending_nexus_fee_receipt.is_some() {
+        if self.transaction.pending_nexus_fee_receipt.is_some() {
             return Err("actual Nexus charge has no retained consensus receipt".into());
         }
-        transaction.prepare_apply()?;
-        self.transaction
-            .take()
-            .expect("checked output transaction State owner")
-            .apply_prepared();
-        self.witness
-            .take()
-            .expect("checked output transaction witness owner")
-            .commit();
+        self.transaction.prepare_apply()?;
+        self.transaction.apply_prepared();
+        self.witness.commit();
         Ok(())
-    }
-}
-
-impl Drop for OutputTransaction<'_, '_> {
-    fn drop(&mut self) {
-        #[cfg(feature = "zk-preverify")]
-        if let (Some(transaction), Some(checkpoint)) =
-            (self.transaction.as_mut(), self.zk_checkpoint.take())
-        {
-            *transaction.zk_dedup = checkpoint;
-        }
     }
 }
 
@@ -509,9 +521,7 @@ impl ExecutionOutputProducer<'_, '_, '_> {
         let result = (|| {
             let index =
                 usize::try_from(input_index).map_err(|_| "Network index exceeds host width")?;
-            if self.network_resolved.get(index) != Some(&false) {
-                return Err("Network output is foreign or already resolved".into());
-            }
+            let slot = NetworkRowSlot::prepare(&mut self.rows, &mut self.network_resolved, index)?;
             let input = self
                 .source
                 .network_entrypoint_at(index)
@@ -526,10 +536,7 @@ impl ExecutionOutputProducer<'_, '_, '_> {
             self.state
                 .retain_fastpq_source_invocation(Hash::from(input.execution_call_hash()))?;
             let mut attempt = OutputTransaction::new(self.state)?;
-            let transaction = attempt
-                .transaction
-                .as_mut()
-                .ok_or("output transaction is absent")?;
+            let transaction = &mut attempt.transaction;
             let call = Hash::from(input.execution_call_hash());
             let signed_hash = match input {
                 TransactionEntrypoint::External(signed) => Some(signed.hash()),
@@ -619,8 +626,7 @@ impl ExecutionOutputProducer<'_, '_, '_> {
                     };
                     drop(attempt);
                     work.account(self.state);
-                    self.rows[index] = row;
-                    self.network_resolved[index] = true;
+                    slot.retain(row);
                     return Ok(NetworkSuccessDisposition::OutputLimit);
                 }
             }
@@ -628,10 +634,7 @@ impl ExecutionOutputProducer<'_, '_, '_> {
             actual.validate_structure(self.source.header().height().get(), &self.source)?;
             let (row, disposition) = match reservation.finish(actual)? {
                 ReservedExecutionOutput::Accepted(row) => {
-                    let transaction = attempt
-                        .transaction
-                        .as_mut()
-                        .ok_or("output transaction is absent")?;
+                    let transaction = &mut attempt.transaction;
                     transaction
                         .world
                         .external_event_buf
@@ -661,8 +664,7 @@ impl ExecutionOutputProducer<'_, '_, '_> {
             };
             work.account(self.state);
             // In-place retention cannot allocate or fail after State application.
-            self.rows[index] = row;
-            self.network_resolved[index] = true;
+            slot.retain(row);
             Ok(disposition)
         })();
         if result.is_err() {

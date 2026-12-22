@@ -153,7 +153,8 @@ async fn policy_and_throttle_errors_keep_status_and_retry_contract_through_http_
                 PolicyViolation::AdmissionUnavailable,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "admission_unavailable",
-                None,
+                // The HTTP boundary supplies the default when the producer has no retry hint.
+                Some(1),
             ),
             (
                 PolicyViolation::RateLimited(RateLimitError::Limited {
@@ -211,13 +212,15 @@ async fn policy_and_throttle_errors_keep_status_and_retry_contract_through_http_
                     .details
                     .as_ref()
                     .and_then(|details| details.retry_after_seconds),
-                retry
+                retry,
+                "typed retry hint for {code} ({accept})"
             );
             assert_eq!(
                 headers
                     .get(RETRY_AFTER)
                     .map(|value| value.to_str().unwrap().to_owned()),
-                retry.map(|value| value.to_string())
+                retry.map(|value| value.to_string()),
+                "Retry-After for {code} ({accept})"
             );
         }
     }
@@ -236,6 +239,8 @@ async fn compliance_errors_keep_exact_source_and_catalog_through_http_boundary()
             assert_eq!(details.reject_code.as_deref(), Some(source));
             assert_eq!(details.field.as_deref(), Some("catalog_digest_hex"));
             assert_eq!(details.actual, Some(hex::encode([0xAC; 32])));
+            assert_eq!(details.retry_after_seconds, None);
+            assert!(!headers.contains_key(RETRY_AFTER));
             assert_eq!(headers[CACHE_CONTROL], "private, no-store, max-age=0");
         }
         let (status, headers, error) = through_boundary(compliance_unavailable(), accept).await;
@@ -245,6 +250,8 @@ async fn compliance_errors_keep_exact_source_and_catalog_through_http_boundary()
             error.message(),
             "the governed gateway compliance serving policy is unavailable"
         );
+        assert_eq!(error.details.unwrap().retry_after_seconds, Some(1));
+        assert_eq!(headers[RETRY_AFTER], "1");
         assert_eq!(headers[CACHE_CONTROL], "private, no-store, max-age=0");
     }
 }

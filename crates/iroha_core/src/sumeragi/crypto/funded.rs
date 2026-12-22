@@ -151,6 +151,9 @@ struct Credential {
 pub struct FundedBlsCommittee {
     credentials: ChargedBuffer<Credential>,
     scratch: Option<Mutex<ConsensusAggregateScratch<AllocationCharge>>>,
+    // The leader can lend the existing State workers to its original authority.
+    // No worker owns a second credential, aggregate scratch or row table.
+    availability_pool: Option<Arc<rayon::ThreadPool>>,
 }
 
 fn pairing_layout() -> Layout {
@@ -324,7 +327,16 @@ impl FundedBlsCommittee {
         Ok(Self {
             credentials,
             scratch,
+            availability_pool: None,
         })
+    }
+
+    /// Attach the existing assembly workers without changing any admitted key.
+    pub(in crate::sumeragi) fn set_availability_pool(
+        &mut self,
+        pool: Option<Arc<rayon::ThreadPool>>,
+    ) {
+        self.availability_pool = pool;
     }
 
     /// Observe original pool identity without acquiring capacity or copying any key.
@@ -400,7 +412,21 @@ impl FundedBlsCommittee {
     }
 }
 
+impl AvailabilityWorkers for FundedBlsCommittee {
+    fn for_each_row(&self, count: usize, visit: &(dyn Fn(usize) + Sync)) {
+        visit_rows(self.availability_pool.as_deref(), count, visit);
+    }
+}
+
 impl Crypto for FundedBlsCommittee {
+    fn availability_workers(&self) -> Option<&dyn AvailabilityWorkers> {
+        if can_fan_out(self.availability_pool.as_deref()) {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {
         Hash32(Hash::new_from_chunks(chunks).into())
     }

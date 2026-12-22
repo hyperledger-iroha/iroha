@@ -10842,6 +10842,33 @@
     "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_settlement.test_network.state_commitment"}
    },
    {
+    "id": "private_settlement.test_network.transparent_balance_commitment",
+    "method": "POST",
+    "path": "/v1/nexus/private-settlements/test-network/transparent-balance-commitment",
+    "surface": "diagnostic",
+    "effect": "read",
+    "sdk": "false",
+    "product": "atomic_settlement",
+    "does": "Read a commitment to selected transparent balances at one height on the local test validator.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/private_settlement_transparent.rs", "symbol": "async fn handler("},
+    "sdk_literal": "/v1/nexus/private-settlements/test-network/transparent-balance-commitment",
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/private_settlement/test_network_balances.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    },
+    "catalog_row": {
+     "path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs",
+     "symbol": "private_settlement.test_network.transparent_balance_commitment"
+    }
+   },
+   {
     "id": "private_swap.availability.share",
     "method": "POST",
     "path": "/v1/nexus/private-swaps/availability-shares",
@@ -13998,9 +14025,9 @@
      ]
     },
     {"path": "crates/iroha_private_settlement/src/native_session/supervisor.rs", "symbols": ["tracked", "execute", "run"]},
-    {"path": "crates/iroha/src/client/native_worker.rs", "symbols": ["run_native_worker", "WorkerJob"]},
+    {"path": "crates/iroha_payment/src/client/native_worker.rs", "symbols": ["run_native_worker", "WorkerJob"]},
     {
-     "path": "crates/iroha/src/client/native_worker/command_scope.rs",
+     "path": "crates/iroha_payment/src/client/native_worker/command_scope.rs",
      "symbols": ["native_worker_command_scope", "NativeWorkerCommand::run", "NativeWorkerCommandDrain::wait"]
     }
    ]
@@ -14307,7 +14334,13 @@
     "family": "rust",
     "path": "crates/iroha/src/client/private_settlement/priced.rs",
     "product": "atomic_settlement",
-    "symbols": ["encode_private_swap_v1", "private_swap_committee_v1", "private_swap_request_v1", "send_private_swap_v1"]
+    "symbols": [
+     "encode_private_swap_v1",
+     "private_swap_committee_quorum_v1",
+     "private_swap_committee_v1",
+     "private_swap_request_v1",
+     "send_private_swap_v1"
+    ]
    },
    {
     "family": "rust",

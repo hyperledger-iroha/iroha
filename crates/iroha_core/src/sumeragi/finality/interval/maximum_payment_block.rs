@@ -248,10 +248,9 @@ fn check_independent_selected_receipts(
     );
     let owner = NativeFinalityProofBudget::new(
         AllocationBudget::new(default_frame_bytes()),
-        // Core's standalone proof control measures the genuine full-block path.
-        // Actual default admission is qualified by Torii's original HTTP owner,
-        // whose concrete response controls Core cannot own across this boundary.
-        AllocationBudget::new(GENEROUS_TEST_GRAPH_BYTES),
+        // Torii independently checks this lower bound against its concrete
+        // response controls and retains the HTTP owner through the last slice.
+        AllocationBudget::new(default_graph_lower_bound()),
         norito::DecodeLimits::new(
             MAX_FINALITY_BLOCK_BYTES,
             MAX_FINALITY_BLOCK_BYTES,
@@ -273,8 +272,7 @@ fn check_independent_selected_receipts(
         });
     eprintln!("full16MiB paid native finality H{height} decoder admissions: {costs:?}");
     report_live_cost(live);
-    let interval =
-        interval.expect("explicit diagnostic custody verifies the legal full payment block");
+    let interval = interval.expect("default native custody verifies the legal full payment block");
     let proof = interval.proof(0).unwrap();
     eprintln!(
         "full16MiB paid native finality H{height} wire={} proof_frame={}",

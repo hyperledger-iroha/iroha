@@ -374,19 +374,41 @@ pub struct QueueLimits {
     per_lane: BTreeMap<LaneId, LaneSchedulingLimits>,
 }
 impl QueueLimits {
+    fn fallback_from_nexus(nexus: &Nexus) -> LaneSchedulingLimits {
+        LaneSchedulingLimits::new(
+            u64::from(nexus.fusion.exit_teu),
+            u64::from(nexus.da.rotation.window_slots.get()),
+        )
+    }
     /// Build limits using values from the runtime Nexus configuration.
     #[must_use]
     pub fn from_nexus(nexus: &Nexus) -> Self {
-        let fallback = LaneSchedulingLimits::new(
-            u64::from(nexus.fusion.exit_teu),
-            u64::from(nexus.da.rotation.window_slots.get()),
-        );
+        let fallback = Self::fallback_from_nexus(nexus);
         let mut per_lane = BTreeMap::new();
         for lane in nexus.lane_catalog.lanes() {
             let limits = Self::lane_limits_from_policy(lane, fallback);
             per_lane.insert(lane.id, limits);
         }
         Self { fallback, per_lane }
+    }
+    /// Compare the complete projection without rebuilding its map for each admission.
+    fn matches_policy(
+        &self,
+        fallback: LaneSchedulingLimits,
+        lanes: &[iroha_data_model::nexus::LaneConfig],
+    ) -> bool {
+        // LaneCatalog guarantees unique IDs sorted in the same order as the map.
+        // Compare in one pass, using exact membership if iteration order differs.
+        self.fallback == fallback
+            && self.per_lane.len() == lanes.len()
+            && self.per_lane.iter().zip(lanes).all(|((id, stored), lane)| {
+                let expected = Self::lane_limits_from_policy(lane, fallback);
+                if *id == lane.id {
+                    *stored == expected
+                } else {
+                    self.per_lane.get(&lane.id) == Some(&expected)
+                }
+            })
     }
     /// Derive lane-specific limits from typed overrides or fall back to the global defaults.
     pub(crate) fn lane_limits_from_policy(
@@ -1350,11 +1372,50 @@ enum TeuBacklogPublication {
     AfterBatch,
 }
 /// Scratch borrowed for one admission against the caller's fenced view.
-/// Privacy retirements are unique per operation. Only the root scope of
-/// an unmetered fee quote may be carried over to another input in the batch.
+/// Privacy retirements are unique per operation. Shared reads live no
+/// longer than the one committed view acquired for the ordered batch.
 struct AdmissionResources<'a> {
     retired: &'a mut QueuePrivacyRetirements,
-    fee_reads: &'a mut IngressFeeReads,
+    reads: &'a mut AdmissionReads,
+}
+
+#[derive(Default)]
+struct AdmissionReads {
+    fees: IngressFeeReads,
+    manifest: Option<ManifestEligibility>,
+}
+
+/// Exactly one authority projection per view, replaced on a route change.
+/// The lane set depends only on the committed catalog and next height. The
+/// Queue's manifest registry can change independently of either.
+struct ManifestEligibility {
+    lane: LaneId,
+    dataspace: DataSpaceId,
+    lanes: BTreeSet<LaneId>,
+    verified: std::cell::RefCell<Option<ManifestSnapshot>>,
+}
+
+impl ManifestEligibility {
+    fn contains(&self, lane: &LaneId) -> bool {
+        self.lanes.contains(lane)
+    }
+}
+
+type ManifestSnapshot = (
+    LaneManifestRegistryHandle,
+    Option<Arc<LaneManifestStatus>>,
+    ManifestAuthorityRules,
+);
+
+/// Own the resolved authority independently of the target status. A different
+/// eligible lane can supply the authority even when the target has policy rules.
+#[derive(Clone)]
+struct ManifestAuthorityRules(Option<Arc<GovernanceRules>>);
+
+impl ManifestAuthorityRules {
+    fn as_ref(&self) -> Option<&GovernanceRules> {
+        self.0.as_deref()
+    }
 }
 /// Exact detached owners retained by the operation which owns the outer guards.
 ///
@@ -1432,7 +1493,7 @@ trait QueueAdmissionStateAccess {
         &mut self,
         lane_id: LaneId,
         dataspace_id: DataSpaceId,
-    ) -> BTreeSet<LaneId>;
+    ) -> &ManifestEligibility;
     fn recheck_external_nexus_fee_admission(
         &mut self,
         queue: &Queue,
@@ -1454,7 +1515,8 @@ trait QueueAdmissionStateAccess {
 struct EagerAdmissionStateAccess<'view, 'state> {
     /// The actual committed observation shared by ordinary and native admission.
     view: &'view StateView<'state>,
-    fee_reads: Option<&'view mut IngressFeeReads>,
+    reads: Option<&'view mut AdmissionReads>,
+    local_manifest: Option<ManifestEligibility>,
     next_block_height: u64,
     ledger_time_ms: u64,
     /// Who submits the transaction; only the SCCP forgery ingress reads it.
@@ -1468,7 +1530,8 @@ impl EagerAdmissionStateAccess<'_, '_> {
     ) -> EagerAdmissionStateAccess<'view, 'state> {
         EagerAdmissionStateAccess {
             view,
-            fee_reads: None,
+            reads: None,
+            local_manifest: None,
             next_block_height,
             ledger_time_ms,
             origin: SubmissionOrigin::Remote,
@@ -1739,13 +1802,28 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
         &mut self,
         lane_id: LaneId,
         dataspace_id: DataSpaceId,
-    ) -> BTreeSet<LaneId> {
-        crate::state::nexus_manifest_authority_eligible_lanes_at_height(
-            lane_id,
-            dataspace_id,
-            &self.view.nexus,
-            self.next_block_height,
-        )
+    ) -> &ManifestEligibility {
+        let slot = match self.reads.as_deref_mut() {
+            Some(reads) => &mut reads.manifest,
+            None => &mut self.local_manifest,
+        };
+        if slot
+            .as_ref()
+            .is_some_and(|prior| prior.lane != lane_id || prior.dataspace != dataspace_id)
+        {
+            *slot = None;
+        }
+        slot.get_or_insert_with(|| ManifestEligibility {
+            lane: lane_id,
+            dataspace: dataspace_id,
+            lanes: crate::state::nexus_manifest_authority_eligible_lanes_at_height(
+                lane_id,
+                dataspace_id,
+                &self.view.nexus,
+                self.next_block_height,
+            ),
+            verified: Default::default(),
+        })
     }
     fn recheck_external_nexus_fee_admission(
         &mut self,
@@ -1776,7 +1854,7 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
             self.next_block_height,
             route_dataspace_id,
             sccp_committed_time_ms,
-            self.fee_reads.as_deref_mut(),
+            self.reads.as_deref_mut().map(|reads| &mut reads.fees),
         )
     }
     fn extract_lane_identity_metadata(
@@ -2186,7 +2264,7 @@ impl Queue {
                 }
                 state.with_lane_admission_view(|view| {
                     let mut accepted = 0;
-                    let mut fee_reads = IngressFeeReads::default();
+                    let mut reads = AdmissionReads::default();
                     for ((tx, plan), retired) in txs.into_iter().zip(retired.as_mut_slice()) {
                         if let Err(original) = self.sync_nexus_routing_with_view(view, retired) {
                             return Err(Failure {
@@ -2211,7 +2289,7 @@ impl Queue {
                             view,
                             AdmissionResources {
                                 retired,
-                                fee_reads: &mut fee_reads,
+                                reads: &mut reads,
                             },
                             SubmissionOrigin::Remote,
                             TeuBacklogPublication::AfterAdmission,
@@ -2754,22 +2832,32 @@ impl Queue {
         &self,
         lane_id: LaneId,
         dataspace_id: DataSpaceId,
-        authority_eligible_lanes: &BTreeSet<LaneId>,
-    ) -> Result<
-        (
-            LaneManifestRegistryHandle,
-            Option<LaneManifestStatus>,
-            Option<GovernanceRules>,
-        ),
-        GovernanceGuardError,
-    > {
-        let guard = self.lane_manifests.read();
-        guard.ensure_lane_ready(lane_id)?;
-        let status = guard.status(lane_id).cloned();
-        let authority_rules = guard
-            .dataspace_authority_rules_for_lanes(lane_id, dataspace_id, authority_eligible_lanes)?
-            .cloned();
-        Ok((Arc::clone(&*guard), status, authority_rules))
+        eligible: &ManifestEligibility,
+    ) -> Result<ManifestSnapshot, GovernanceGuardError> {
+        let source = Arc::clone(&self.lane_manifests.read());
+        // Each operation observes the currently installed immutable registry.
+        // A strong reference to the old owner prevents address reuse. Never
+        // cache a refusal or any transaction-specific authorization decision.
+        if eligible.lane == lane_id
+            && eligible.dataspace == dataspace_id
+            && let Some(previous) = eligible.verified.borrow().as_ref()
+            && Arc::ptr_eq(&previous.0, &source)
+        {
+            return Ok(previous.clone());
+        }
+        source.ensure_lane_ready(lane_id)?;
+        let status = source.status(lane_id).cloned().map(Arc::new);
+        let authority_rules = ManifestAuthorityRules(
+            source
+                .dataspace_authority_rules_for_lanes(lane_id, dataspace_id, &eligible.lanes)?
+                .cloned()
+                .map(Arc::new),
+        );
+        let snapshot = (source, status, authority_rules);
+        if eligible.lane == lane_id && eligible.dataspace == dataspace_id {
+            eligible.verified.replace(Some(snapshot.clone()));
+        }
+        Ok(snapshot)
     }
     fn enforcement_error(alias: &str, reason: impl Into<String>) -> Error {
         Error::GovernanceNotPermitted {
@@ -4659,7 +4747,7 @@ impl Queue {
                         Some(local),
                         AdmissionResources {
                             retired: &mut retired,
-                            fee_reads: &mut IngressFeeReads::default(),
+                            reads: &mut AdmissionReads::default(),
                         },
                         SubmissionOrigin::Remote,
                         TeuBacklogPublication::AfterBatch,
@@ -4855,7 +4943,7 @@ impl Queue {
             state_view,
             AdmissionResources {
                 retired: &mut retired,
-                fee_reads: &mut IngressFeeReads::default(),
+                reads: &mut AdmissionReads::default(),
             },
             SubmissionOrigin::Remote,
             TeuBacklogPublication::AfterAdmission,
@@ -4883,7 +4971,7 @@ impl Queue {
                         routing_plan,
                         AdmissionResources {
                             retired: &mut retired,
-                            fee_reads: &mut IngressFeeReads::default(),
+                            reads: &mut AdmissionReads::default(),
                         },
                         origin,
                         TeuBacklogPublication::AfterAdmission,
@@ -4993,7 +5081,7 @@ impl Queue {
         };
         let mut access = EagerAdmissionStateAccess::new(view, height, view.query_ledger_time_ms())
             .with_origin(origin);
-        access.fee_reads = Some(resources.fee_reads);
+        access.reads = Some(resources.reads);
         let prepared = self.prepare_checked_for_enqueue(
             checked,
             routing_plan,
@@ -5533,18 +5621,19 @@ impl Queue {
                     pending_teu,
                 } = admission;
                 let plain_transfer = plain_transfer(checked.as_accepted().entrypoint());
-                let ledger = {
-                    let _initialization = self.push_remove_lock.lock();
-                    if let Err(err) = self.check_startup_admission() {
-                        return Err(Self::refused(err, checked));
-                    }
-                    match self.resident_ledger(budget) {
-                        Ok(ledger) => ledger,
-                        Err(err) => return Err(Self::refused(err, checked)),
-                    }
+                // Initialization and admission use the same writer. Declare the moved
+                // guard after the mutation so even on unwind it unlocks before the
+                // last resident change republishes the watch.
+                let writer = self.push_remove_lock.lock();
+                if let Err(err) = self.check_startup_admission() {
+                    return Err(Self::refused(err, checked));
+                }
+                let ledger = match self.resident_ledger(budget) {
+                    Ok(ledger) => ledger,
+                    Err(err) => return Err(Self::refused(err, checked)),
                 };
                 let _resident_mutation = ledger.mutation();
-                let _guard = self.push_remove_lock.lock();
+                let _guard = writer;
                 if let Err(err) = self.check_startup_admission() {
                     return Err(Self::refused(err, checked));
                 }
@@ -6048,6 +6137,20 @@ impl Queue {
         };
         Self::duration_to_millis(self.time_source.get_unix_time()).saturating_sub(enqueued_at_ms)
     }
+    /// Count and minimum byte pressure for a nonempty ordinary submission.
+    /// One more input tests the same limits as the coarse watch.
+    fn ordinary_capacity_saturation(
+        &self,
+        tracked: usize,
+        retained_bytes: u64,
+        incoming: NonZeroUsize,
+    ) -> (bool, bool) {
+        let count = self.admission_faulted()
+            || incoming.get() > self.capacity.get().saturating_sub(tracked);
+        let byte_floor = Self::retained_byte_cost_floor_for_transactions(incoming.get());
+        let bytes = retained_bytes.saturating_add(byte_floor) > self.max_retained_bytes.get();
+        (count, bytes)
+    }
     /// The ordinary queue's pressure, from the resident ledger's ordinary counters. The
     /// ballot partition has its own count and byte budget: no ballot is in these counts.
     fn ordinary_pressure_snapshot(&self) -> QueuePressureSnapshot {
@@ -6056,11 +6159,8 @@ impl Queue {
         let retained_bytes = self.ordinary_retained_bytes();
         let max_retained_bytes = self.max_retained_bytes;
         let oldest_queued_tx_age_ms = self.oldest_queued_tx_age_ms();
-        // An inconsistent original admission index remains unavailable until recovery.
-        let saturated_by_count =
-            self.admission_faulted() || tracked_tx_count >= self.capacity.get();
-        let saturated_by_bytes =
-            retained_bytes.saturating_add(TX_RETAINED_OVERHEAD_BYTES) > max_retained_bytes.get();
+        let (saturated_by_count, saturated_by_bytes) =
+            self.ordinary_capacity_saturation(tracked_tx_count, retained_bytes, NonZeroUsize::MIN);
         let age_budget_ms = self.pressure_age_budget_ms.load(Ordering::Relaxed);
         let saturated_by_age =
             queued_tx_count > 0 && oldest_queued_tx_age_ms >= age_budget_ms && age_budget_ms > 0;
@@ -6077,10 +6177,16 @@ impl Queue {
         }
     }
     fn refresh_backpressure_state(&self, telemetry: Option<&StateTelemetry>) -> BackpressureState {
-        let snapshot = self.ordinary_pressure_snapshot();
+        // An installed ledger samples its own atomic counters under the watch
+        // fence. Only telemetry or a cold queue needs the richer snapshot.
+        // Retain the second ledger observation after a concurrent first push.
+        let snapshot = (telemetry.is_some() || self.resident_accounting.get().is_none())
+            .then(|| self.ordinary_pressure_snapshot());
         let state = self.resident_accounting.get().map_or_else(
             || {
-                let state = snapshot.into_backpressure();
+                let state = snapshot
+                    .expect("an installed resident ledger is never removed")
+                    .into_backpressure();
                 let _ = self.backpressure_tx.send_if_modified(|current| {
                     if *current == state {
                         false
@@ -6099,7 +6205,7 @@ impl Queue {
             },
         );
         #[cfg(feature = "telemetry")]
-        if let Some(tel) = telemetry {
+        if let (Some(tel), Some(snapshot)) = (telemetry, snapshot) {
             crate::telemetry::record_state_tx_queue_backpressure(
                 tel,
                 (snapshot.queued_tx_count as u64, self.capacity.get() as u64),
@@ -6112,8 +6218,6 @@ impl Queue {
                 snapshot.oldest_queued_tx_age_ms,
             );
         }
-        #[cfg(not(feature = "telemetry"))]
-        let _ = telemetry;
         state
     }
     /// Remove up to `expired_cull_batch` expired inputs, earliest deadline first.
@@ -6516,6 +6620,14 @@ impl Queue {
     pub fn pressure_snapshot(&self) -> QueuePressureSnapshot {
         self.ordinary_pressure_snapshot()
     }
+    /// Refresh the age threshold and the count/byte watch without requesting
+    /// an age measurement. A subsequent rich snapshot uses this threshold.
+    pub fn refresh_pressure_budget(&self, block_time: Duration) {
+        let budget_ms = Self::pressure_age_budget_ms_from_block_time(block_time);
+        self.pressure_age_budget_ms
+            .store(budget_ms, Ordering::Relaxed);
+        self.refresh_backpressure_state(None);
+    }
     /// Refresh the queue age budget from the effective block time and return
     /// the latest pressure snapshot.
     #[must_use]
@@ -6523,11 +6635,46 @@ impl Queue {
         &self,
         block_time: Duration,
     ) -> QueuePressureSnapshot {
-        let budget_ms = Self::pressure_age_budget_ms_from_block_time(block_time);
-        self.pressure_age_budget_ms
-            .store(budget_ms, Ordering::Relaxed);
-        self.refresh_backpressure_state(None);
+        self.refresh_pressure_budget(block_time);
         self.pressure_snapshot()
+    }
+    /// Refresh the same age budget and watch as a full pressure observation, then
+    /// check ordinary admission using only count and byte counters. Age is a
+    /// diagnostic and does not require locking or scanning the FIFO here.
+    /// Actual admission still charges the complete input under the queue writer.
+    ///
+    /// # Errors
+    /// Returns the saturated state when the incoming floor exceeds capacity
+    /// or the admission index is faulted.
+    pub fn check_ingress_capacity(
+        &self,
+        block_time: Duration,
+        incoming: NonZeroUsize,
+    ) -> Result<(), BackpressureState> {
+        self.refresh_pressure_budget(block_time);
+        let tracked = self.ordinary_active_len();
+        let queued = self.ordinary_queued_len();
+        let retained_bytes = self.ordinary_retained_bytes();
+        let (saturated_by_count, saturated_by_bytes) =
+            self.ordinary_capacity_saturation(tracked, retained_bytes, incoming);
+        if !saturated_by_count && !saturated_by_bytes {
+            return Ok(());
+        }
+        iroha_logger::debug!(
+            incoming_tx_count = incoming.get(),
+            queued,
+            tracked,
+            capacity = self.capacity.get(),
+            retained_bytes,
+            max_retained_bytes = self.max_retained_bytes.get(),
+            saturated_by_count,
+            saturated_by_bytes,
+            "rejecting transaction ingress before admission because queue capacity is saturated"
+        );
+        Err(BackpressureState::Saturated {
+            queued,
+            capacity: self.capacity,
+        })
     }
     /// Set the age budget used by queue pressure snapshots in tests.
     #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -6573,11 +6720,13 @@ impl Queue {
         ))
     }
     fn nexus_routing_matches(&self, nexus: &Nexus) -> bool {
-        let expected_limits = QueueLimits::from_nexus(nexus);
         *self.routing_policy.read() == nexus.routing_policy
             && self.lane_catalog.read().as_ref() == &nexus.lane_catalog
             && self.dataspace_catalog.read().as_ref() == &nexus.dataspace_catalog
-            && *self.nexus_limits.read() == expected_limits
+            && self.nexus_limits.read().matches_policy(
+                QueueLimits::fallback_from_nexus(nexus),
+                nexus.lane_catalog.lanes(),
+            )
     }
     /// Align cached Nexus metadata around an explicitly supplied test router.
     #[cfg(test)]

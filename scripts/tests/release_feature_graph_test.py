@@ -2067,7 +2067,9 @@ def test_workflow_parser_tracks_continued_package_feature_build() -> None:
 
 @pytest.mark.parametrize("relative,export", (
     (Path(".github/workflows/sorafs-orchestrator-sdk.yml"),
-     'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen" >> "$GITHUB_ENV"'),
+     'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen"\n'
+     '            echo "SORAFS_MOBILE_NATIVE_MANIFEST=$manifest"\n'
+     '          } >> "$GITHUB_ENV"'),
     (Path(".github/workflows/mobile_sdk_artifacts.yml"),
      'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$fixture_generator" >> "$GITHUB_ENV"'),
 ))
@@ -2380,6 +2382,13 @@ def test_root_dockerfile_reviews_every_profile_daemon(tmp_path: Path) -> None:
     assert "iroha3d" not in default and "iroha3d_taira" not in default
     shipped = {row.binary for row in checker.docker_shipping_targets(REPO, catalog, Path("Dockerfile"))}
     assert shipped == set(names)
+    # Stock operators can request these in a standalone prebuilt image.
+    for package, binary, feature in (
+        ("irohad", "iroha3d_pq", "pq-launcher-bin"),
+        ("iroha_cli", "iroha-stock", "stock-operator-bin"),
+    ):
+        assert checker._resolve_binary(catalog, binary, package).required_features == (feature,)
+        assert binary not in shipped
     (tmp_path / "Dockerfile").write_text(
         source.replace("profile_daemon=iroha3d_taira", 'profile_daemon="${TAIRA_DAEMON}"')
     )
@@ -2390,6 +2399,21 @@ def test_root_dockerfile_reviews_every_profile_daemon(tmp_path: Path) -> None:
     )
     with pytest.raises(RuntimeError, match="profile binaries must be literal binary names"):
         checker.docker_shipping_targets(tmp_path, catalog, Path("Dockerfile"))
+
+
+def test_stock_dockerfile_features_only_apply_to_the_requested_binary() -> None:
+    checker = load_checker()
+    source = (REPO / "Dockerfile").read_text()
+    checker._validate_dockerfile_cargo_scope(source, Path("Dockerfile"))
+    for changed in (
+        source.replace("iroha3d_pq)", "iroha3d)"),
+        source.replace("iroha-stock)", "*)"),
+        source.replace("iroha_cli/stock-operator-bin", "iroha_cli/dev-tools"),
+        source.replace('case "${bin}" in', 'case "${PROFILE}" in'),
+        source.replace('set -- "$@" --bin', 'set -- "$@" --features irohad/pq-launcher-bin; set -- "$@" --bin'),
+    ):
+        with pytest.raises(RuntimeError, match="unreviewed mutation"):
+            checker._validate_dockerfile_cargo_scope(changed, Path("Dockerfile"))
 
 
 def test_taira_docker_features_are_scoped_to_the_reviewed_workspace_targets(tmp_path: Path) -> None:
@@ -2409,6 +2433,7 @@ def test_taira_docker_features_are_scoped_to_the_reviewed_workspace_targets(tmp_
     for owner, feature in (
         ("irohad", "profiling-endpoint"),
         ("irohad", "telegram-alerts"),
+        ("iroha_torii", "taira-connect-bin"),
         ("iroha_torii", "zk-proof-tags"),
     ):
         scoped = [row for row in targets if row.package == owner]
@@ -2429,6 +2454,7 @@ def test_taira_docker_features_are_scoped_to_the_reviewed_workspace_targets(tmp_
     for changed in (
         source.replace('if [ "${CONFIG_PROFILE}" = "taira" ]', 'if [ "${CONFIG_PROFILE}" = "single" ]'),
         source.replace("irohad/profiling-endpoint", "irohad/dev-tools"),
+        source.replace("iroha_torii/taira-connect-bin,", ""),
         source.replace("iroha_torii/zk-proof-tags,", ""),
     ):
         (tmp_path / "Dockerfile").write_text(changed, encoding="utf-8")

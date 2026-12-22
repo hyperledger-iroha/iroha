@@ -89,9 +89,8 @@ impl Worker<'_> {
                     "completed proposal has no authenticated parent".into(),
                 )
             })?;
-            let instance = crate::sumeragi::certified_chain::CertifiedChain::new(&view)
-                .map_err(|error| error.map_rejection(|error| error.to_string()))?
-                .instance();
+            let instance = crate::sumeragi::certified_chain::authenticated_instance(&view)
+                .map_err(|error| error.map_rejection(|error| error.to_string()))?;
             let scheduled = view
                 .world()
                 .consensus_schedule()
@@ -172,9 +171,8 @@ impl Worker<'_> {
                 "proposal recovery awaits its exact original parent".into(),
             ));
         }
-        let instance = crate::sumeragi::certified_chain::CertifiedChain::new(&view)
-            .map_err(|error| error.map_rejection(|error| error.to_string()))?
-            .instance();
+        let instance = crate::sumeragi::certified_chain::authenticated_instance(&view)
+            .map_err(|error| error.map_rejection(|error| error.to_string()))?;
         let config = view
             .world()
             .consensus_schedule()

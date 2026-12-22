@@ -1125,6 +1125,7 @@ fn runtime_catalog_preparation_preserves_cut_and_publication_allocates_nothing()
             .expect("the added lane changes canonical geometry")
             .lanes
             .as_ptr();
+        let journal = std::ptr::from_ref(&*prepared.pending_lane_lifecycle);
         let successor_manifests = Arc::clone(&prepared.lane_manifests);
         let successor_privacy = prepared.lane_privacy_registry.clone();
         let prepared_held = pool.reserved_bytes();
@@ -1136,6 +1137,10 @@ fn runtime_catalog_preparation_preserves_cut_and_publication_allocates_nothing()
             "the actual catalog publication suffix must move already prepared owners"
         );
         assert_eq!(pool.reserved_bytes(), prepared_held);
+        assert_eq!(
+            journal,
+            std::ptr::from_ref(tx.pending_lane_lifecycle.as_deref().unwrap())
+        );
         assert!(successor.same_version(tx.world.parameters.get()));
         assert!(original.same_version(tx.world.parameters.get_before_transaction()));
         assert_eq!(tx.canonical_runtime.get_before_transaction(), &canonical);

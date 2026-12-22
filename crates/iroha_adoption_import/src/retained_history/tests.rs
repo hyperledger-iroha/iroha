@@ -108,7 +108,8 @@ fn inventory(proofs: &[SumeragiFinalityProof; 3]) -> Inventory {
     let mut receipts = Vec::new();
     for edge in proofs {
         project(
-            edge,
+            edge.height(),
+            &edge.block_wire,
             |row| {
                 receipts.push(row);
                 Ok(())
@@ -257,4 +258,92 @@ fn partial_invalid_and_invented_receipt_exports_never_complete_an_audit() {
     audit.advance(&proofs[1]).unwrap();
     assert_eq!(audit.advance(&proofs[2]), Err(HistoryError::Receipt));
     assert!(audit.finish().is_err());
+}
+
+#[test]
+fn reconstructed_table_binds_every_archived_decision_and_round_trips() {
+    let proofs = edges();
+    let block = <[u8; 32]>::from(Hash::from(proofs[2].block_header.hash()));
+    let result: [u8; 32] =
+        hex::decode("6895d28e7179cf4b9a5a84bbf4f677dadd5beb5f3b2192ac0cfb921a606cfa9e")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let make = |hash, execution, order: [usize; 3]| {
+        RetainedHistory::from_archive(3, hash, execution, |h| {
+            Ok(proofs[order[h as usize - 1]].clone())
+        })
+    };
+    let history = make(block, result, [0, 1, 2]).unwrap();
+    assert_eq!(history.image, inventory(&proofs));
+    assert_eq!(
+        RetainedHistory::read(history.to_tsv().unwrap().as_slice(), 3).unwrap(),
+        history
+    );
+    assert_eq!(make([0; 32], result, [0, 1, 2]), Err(HistoryError::Source));
+    assert_eq!(make(block, [0; 32], [0, 1, 2]), Err(HistoryError::Source));
+    for order in [[1, 0, 2], [0, 2, 1], [0, 1, 1]] {
+        assert!(make(block, result, order).is_err());
+    }
+    assert_eq!(
+        RetainedHistory::from_archive(3, block, result, |_| Err(HistoryError::Read)),
+        Err(HistoryError::Read)
+    );
+    let mixed = sample();
+    assert_eq!(
+        RetainedHistory::read(mixed.as_bytes(), 2)
+            .unwrap()
+            .to_tsv()
+            .unwrap(),
+        mixed.as_bytes()
+    );
+}
+
+#[test]
+fn original_projection_borrows_inputs_and_outputs_from_the_supplied_frame() {
+    let proofs = edges();
+    let mut count = 0;
+    for proof in &proofs {
+        let wire = proof.block_wire.clone();
+        let range = wire.as_ptr_range();
+        project_original(
+            proof.height(),
+            &wire,
+            |row, input, output| {
+                assert_eq!(row.height, proof.height());
+                for field in [input, output] {
+                    assert!(range.contains(&field.as_ptr()));
+                    assert!(field.as_ptr_range().end <= range.end);
+                }
+                count += 1;
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+    }
+    assert!(count > 0);
+    assert_eq!(count, inventory(&proofs).receipts.len());
+}
+
+#[test]
+fn restored_projection_matches_original_receipts_and_refuses_substituted_frames() {
+    let proofs = edges();
+    let expected = inventory(&proofs);
+    let mut rows = Vec::new();
+    for proof in &proofs {
+        rows.extend(restored_receipts(proof, &proof.block_wire).unwrap());
+        let mut corrupt = proof.block_wire.clone();
+        corrupt.truncate(corrupt.len() - 1);
+        assert_eq!(
+            restored_receipts(proof, &corrupt),
+            Err(HistoryError::Readback)
+        );
+    }
+    rows.sort_unstable_by_key(|row| row.entrypoint);
+    assert_eq!(rows, expected.receipts);
+    assert_eq!(
+        restored_receipts(&proofs[1], &proofs[2].block_wire),
+        Err(HistoryError::Readback)
+    );
 }

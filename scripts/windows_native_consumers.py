@@ -117,11 +117,13 @@ GAS_BENCH_POLICY = Suite(
 )
 
 
-def sdk_suite(*, windows: bool) -> Suite:
-    """Use the same SDK coverage on the native matrix and the Windows consumer runner."""
-    required = {
+def sdk_suites(*, windows: bool) -> tuple[Suite, Suite]:
+    """Require separate libtest transcripts from the SDK and its workflow owner."""
+    keys = {
         "config::private_key_file::tests::canonical_private_key_loads_on_every_native_platform": 1,
         "config::private_key_file::tests::native_key_parse_errors_never_echo_key_material": 1,
+    }
+    workflow = {
         "workflow::storage::tests::": 12,
         "workflow::engine_tests::": 14,
         "workflow::engine_tests::round_continuation_tests::": 2,
@@ -136,24 +138,29 @@ def sdk_suite(*, windows: bool) -> Suite:
         "workflow::testing::tests::": 3,
     }
     if windows:
-        required.update({
+        workflow.update({
             "workflow::storage::tests::original_journal_read_pins_native_name_through_both_read_boundaries": 1,
             "workflow::storage::tests::file_runner_lease_retains_native_ancestry_after_all_stores_drop": 1,
         })
     else:
-        required.update({
+        keys.update({
             "config::private_key_file::tests::native_key_reader_accepts_only_private_canonical_single_link_files": 1,
             "config::private_key_file::tests::native_key_reader_rejects_path_replacement_while_holding_original_file": 1,
+        })
+        workflow.update({
             "workflow::storage::tests::original_journal_read_refuses_late_absence_and_equal_byte_substitution": 1,
             "workflow::storage::tests::missing_workflow_under_displaced_root_is_unavailable_not_absent": 1,
         })
-    return Suite(
-        "iroha",
-        ("workflow::", "config::private_key_file::tests::"),
-        minimum=required,
-        allowed_ignores=(
-            "workflow::journal_tests::regenerate_canonical_byte_vectors",
-            "workflow::scenario_tests::regenerate_state_machine",
+    return (
+        Suite("iroha", ("config::private_key_file::tests::",), minimum=keys),
+        Suite(
+            "iroha_payment",
+            ("workflow::",),
+            minimum=workflow,
+            allowed_ignores=(
+                "workflow::journal_tests::regenerate_canonical_byte_vectors",
+                "workflow::scenario_tests::regenerate_state_machine",
+            ),
         ),
     )
 
@@ -519,7 +526,7 @@ GROUPS = {
         Suite("iroha_sccp_rpc", ("endpoints::tests::",), minimum={"native_secret_header_": 3}),
     ),
     "sdk": (
-        sdk_suite(windows=True),
+        *sdk_suites(windows=True),
         Suite(
             "iroha_js_host",
             ("secure_private_fs::",),

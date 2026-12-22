@@ -20,12 +20,11 @@
 //!
 //! # Constant time
 //!
-//! This is the portable implementation; no hardware carry-less multiplier is used.
-//! No operation branches on, or indexes memory by, element values. Carry-less
-//! multiplication of 64-bit words uses integer multiplication of operands with
+//! No operation branches on, or indexes memory by, element values. With `accel`,
+//! public CPU capabilities select PMULL or PCLMULQDQ where available.
+//! Portable multiplication of 64-bit words uses integer multiplication of operands with
 //! three-bit holes, so it is constant time wherever the target's 64-bit integer
 //! multiplier is, which holds on the 64-bit targets this workspace builds for.
-// TODO: add carry-less-multiply instruction paths behind the `accel` feature.
 
 use core::{
     fmt,
@@ -38,6 +37,13 @@ use zeroize::Zeroize;
 use crate::params::SecurityLevel;
 
 pub mod poly;
+
+#[cfg(all(
+    feature = "accel",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[allow(unsafe_code)]
+mod accel;
 
 /// Errors of field-element decoding and of the binary polynomial helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -128,10 +134,36 @@ const fn spread32(x: u64) -> u64 {
 }
 
 /// `out ^= a * b` over `GF(2)[x]`; `out` holds at least `a.len() + b.len()` words.
-fn mul_limbs(a: &[u64], b: &[u64], out: &mut [u64]) {
+#[inline]
+fn mul_limbs<const A: usize, const B: usize, const N: usize>(
+    a: &[u64; A],
+    b: &[u64; B],
+    out: &mut [u64; N],
+) {
+    #[cfg(all(
+        feature = "accel",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if accel::try_mul(a, b, out) {
+        return;
+    }
+    accumulate(a, b, out, clmul64);
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "keep the common limb schedule inside the CPU-specific target-feature boundary"
+)]
+#[inline(always)]
+fn accumulate<const A: usize, const B: usize, const N: usize>(
+    a: &[u64; A],
+    b: &[u64; B],
+    out: &mut [u64; N],
+    product: impl Fn(u64, u64) -> (u64, u64),
+) {
     for (i, &x) in a.iter().enumerate() {
         for (j, &y) in b.iter().enumerate() {
-            let (low, high) = clmul64(x, y);
+            let (low, high) = product(x, y);
             out[i + j] ^= low;
             out[i + j + 1] ^= high;
         }
@@ -148,6 +180,11 @@ fn square_limbs(a: &[u64], out: &mut [u64]) {
 
 /// Reduce `buf` modulo `x^(64 n) + sum_t x^t` over the low taps `t < 64`, leaving
 /// the result in `buf[..n]` and zero above.
+#[expect(
+    clippy::inline_always,
+    reason = "specialize the shifts for each field's fixed reduction taps and product width"
+)]
+#[inline(always)]
 fn reduce_limbs(buf: &mut [u64], n: usize, taps: &[u32]) {
     let mut i = buf.len();
     while i > n {
@@ -359,6 +396,8 @@ macro_rules! binary_field {
             /// The reduction polynomial without its leading term.
             const LOW: u64 = 0 $(| (1u64 << $tap))+;
 
+            // Keep both the modulus and the product width visible to the optimizer.
+            #[inline(always)]
             fn reduced(buf: &mut [u64]) -> Self {
                 reduce_limbs(buf, $limbs, Self::TAPS);
                 let mut limbs = [0u64; $limbs];
@@ -464,6 +503,7 @@ macro_rules! binary_field {
             type Output = Self;
 
             #[allow(clippy::suspicious_arithmetic_impl)]
+            #[inline]
             fn add(mut self, rhs: Self) -> Self {
                 self += rhs;
                 self
@@ -472,6 +512,7 @@ macro_rules! binary_field {
 
         impl AddAssign for $name {
             #[allow(clippy::suspicious_op_assign_impl)]
+            #[inline]
             fn add_assign(&mut self, rhs: Self) {
                 for (limb, other) in self.0.iter_mut().zip(rhs.0) {
                     *limb ^= other;
@@ -875,7 +916,32 @@ mod tests {
             let expected = clmul_reference(x, y);
             assert_eq!(bmul64(x, y), expected.0, "{x:#x} {y:#x}");
             assert_eq!(clmul64(x, y), expected, "{x:#x} {y:#x}");
+            let mut selected = [0; 2];
+            mul_limbs(&[x], &[y], &mut selected);
+            assert_eq!(selected, [expected.0, expected.1], "{x:#x} {y:#x}");
         }
+    }
+
+    #[test]
+    fn selected_multiplier_accumulates_each_limb_into_existing_words() {
+        fn check<const A: usize, const B: usize, const N: usize>(rng: &mut SplitMix) {
+            for _ in 0..128 {
+                let a: [u64; A] = core::array::from_fn(|_| rng.next());
+                let b: [u64; B] = core::array::from_fn(|_| rng.next());
+                let mut actual: [u64; N] = core::array::from_fn(|_| rng.next());
+                let mut expected = actual;
+                accumulate(&a, &b, &mut expected, clmul_reference);
+                mul_limbs(&a, &b, &mut actual);
+                assert_eq!(actual, expected);
+            }
+        }
+        let mut rng = SplitMix(3);
+        check::<2, 2, 4>(&mut rng);
+        check::<3, 3, 6>(&mut rng);
+        check::<4, 4, 8>(&mut rng);
+        check::<4, 1, 5>(&mut rng);
+        check::<4, 12, 16>(&mut rng);
+        check::<12, 12, 24>(&mut rng);
     }
 
     #[test]

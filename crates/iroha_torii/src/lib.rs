@@ -29755,6 +29755,9 @@ async fn reserve_verified_transaction_authorities(
     limiter: &limits::RateLimiter,
     authorities: &[AccountId],
 ) -> Result<limits::RateLimitReservation, Error> {
+    if let [authority] = authorities {
+        return reserve_verified_transaction_authority_now(limiter, Some(authority));
+    }
     limiter
         .reserve_many_repeated(
             authorities
@@ -29778,11 +29781,7 @@ fn reserve_verified_transaction_authority_now(
     authority: Option<&AccountId>,
 ) -> Result<limits::RateLimitReservation, Error> {
     limiter
-        .reserve_many_repeated_now(
-            authority
-                .map(|authority| (transaction_verified_authority_key(authority), 1))
-                .into_iter(),
-        )
+        .reserve_one_owned_now(1, || authority.map(transaction_verified_authority_key))
         .ok_or_else(transaction_rate_limit_error)
 }
 fn try_acquire_transaction_ingress_compute(
@@ -30041,8 +30040,8 @@ async fn submit_prepared_transaction_ingress(
 
 /// What one entry of a shared local batch dispatch produced.
 enum SharedTransactionDispatch {
-    /// The entry's complete response and its rate reservation, if one was taken.
-    Complete(Response, Option<limits::RateLimitReservation>),
+    /// The fields reported by the batch and the entry's rate reservation, if taken.
+    Complete(BatchEntryStatus, Option<limits::RateLimitReservation>),
     /// Another validator executes the entry's route. Its original proxy dispatch continues
     /// with the reservation already taken.
     #[cfg(feature = "connect")]
@@ -30064,48 +30063,36 @@ fn submit_prepared_transaction_in_admission(
     app: &SharedAppState,
     admission: &mut queue::IngressAdmission<'_, '_>,
     prepared: PreparedFreshTransactionIngress,
-    minimal_response: bool,
-    format: ResponseFormat,
 ) -> SharedTransactionDispatch {
     let PreparedFreshTransactionIngress {
         transaction,
         routing_plan,
         committed_replay,
     } = prepared;
-    let complete = |response| SharedTransactionDispatch::Complete(response, None);
+    let complete =
+        |result| SharedTransactionDispatch::Complete(BatchEntryStatus::local(result), None);
     if let Err(error) = require_current_transaction_route(&routing_plan) {
-        return complete(error.into_response());
+        return complete(Err(error));
     }
     if let Err(message) = ordinary_transaction_ingress::authenticate_lifecycle_certificate(
         app,
         transaction.entrypoint(),
         &routing_plan,
     ) {
-        return complete(
-            Error::Query(iroha_data_model::ValidationFail::NotPermitted(message)).into_response(),
-        );
+        return complete(Err(Error::Query(
+            iroha_data_model::ValidationFail::NotPermitted(message),
+        )));
     }
     if (committed_replay && !app.queue.is_expired(&transaction))
         || admission.contains_exact_pending_input(&transaction)
     {
         return complete(
-            match ordinary_transaction_ingress::validate_retry_route_in_admission(
+            ordinary_transaction_ingress::validate_retry_route_in_admission(
                 app,
                 admission,
                 &transaction,
                 &routing_plan,
-            ) {
-                Ok(route) => transaction_submission_response(
-                    app,
-                    transaction.hash_as_entrypoint(),
-                    signed_transaction_hash_for_entrypoint(transaction.entrypoint()),
-                    route,
-                    "local",
-                    minimal_response,
-                    format,
-                ),
-                Err(error) => error.into_response(),
-            },
+            ),
         );
     }
     let reservation = match reserve_verified_transaction_authority_now(
@@ -30113,7 +30100,7 @@ fn submit_prepared_transaction_in_admission(
         transaction.authority_opt(),
     ) {
         Ok(reservation) => reservation,
-        Err(error) => return complete(error.into_response()),
+        Err(error) => return complete(Err(error)),
     };
     #[cfg(feature = "connect")]
     if !admission
@@ -30129,26 +30116,9 @@ fn submit_prepared_transaction_in_admission(
             reservation,
         );
     }
-    let entrypoint_hash = transaction.entrypoint().hash();
-    let signed_hash = signed_transaction_hash_for_entrypoint(transaction.entrypoint());
-    let response = match ordinary_transaction_ingress::admit_in_admission(
-        app,
-        admission,
-        transaction,
-        routing_plan,
-    ) {
-        Ok(route) => transaction_submission_response(
-            app,
-            entrypoint_hash,
-            signed_hash,
-            route,
-            "local",
-            minimal_response,
-            format,
-        ),
-        Err(error) => error.into_response(),
-    };
-    SharedTransactionDispatch::Complete(response, Some(reservation))
+    let result =
+        ordinary_transaction_ingress::admit_in_admission(app, admission, transaction, routing_plan);
+    SharedTransactionDispatch::Complete(BatchEntryStatus::local(result), Some(reservation))
 }
 async fn handler_post_transaction_entrypoint(
     State(app): State<SharedAppState>,

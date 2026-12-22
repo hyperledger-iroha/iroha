@@ -2543,13 +2543,12 @@ impl Execute for SchedulePublicLaneUnbond {
             &self.amount,
         )?;
         let validator_key = validator_storage_key(self.lane_id, &self.validator);
-        let mut validator_snapshot = state_transaction
+        let validator = state_transaction
             .world
             .public_lane_validators
             .get(&validator_key)
-            .cloned()
             .ok_or_else(|| Error::InvariantViolation("validator not registered".into()))?;
-        ensure_public_lane_validator_record_matches_key(&validator_key, &validator_snapshot)?;
+        ensure_public_lane_validator_record_matches_key(&validator_key, validator)?;
         let slashable_through_height =
             scheduled_validator_deactivation_height(state_transaction, self.lane_id)
                 .map_err(|error| retain_staking_attempt(state_transaction, error))?
@@ -2561,15 +2560,13 @@ impl Execute for SchedulePublicLaneUnbond {
                 })?;
         let liability_release_height =
             unbond_liability_release_height(state_transaction, slashable_through_height)?;
-        let amount = self.amount.clone();
         let share_key = stake_key(self.lane_id, &self.validator, &self.staker);
-        let mut share = state_transaction
+        let share = state_transaction
             .world
             .public_lane_stake_shares
             .get(&share_key)
-            .cloned()
             .ok_or_else(|| Error::InvariantViolation("stake position not found".into()))?;
-        ensure_public_lane_stake_share_matches_key(&share_key, &share)?;
+        ensure_public_lane_stake_share_matches_key(&share_key, share)?;
         if share.pending_unbonds.contains_key(&self.request_id) {
             return Err(Error::InvariantViolation(
                 "unbond request already scheduled".into(),
@@ -2588,29 +2585,37 @@ impl Execute for SchedulePublicLaneUnbond {
                 "stake share reached maximum pending-unbond capacity".into(),
             ));
         }
-        if share.bonded < amount {
+        if share.bonded < self.amount {
             return Err(Error::InvariantViolation(
                 "unbond exceeds bonded amount".into(),
             ));
         }
-        if operator_refund && share.bonded != amount {
+        if operator_refund && share.bonded != self.amount {
             return Err(Error::InvariantViolation(
                 "exited operator must refund the complete remaining nomination".into(),
             ));
         }
-        if validator_snapshot.total_stake < amount {
+        // The policy reads can latch a local refusal but do not edit either
+        // row. Reborrow after them so a refused request copies neither graph.
+        let validator = state_transaction
+            .world
+            .public_lane_validators
+            .get(&validator_key)
+            .ok_or_else(|| Error::InvariantViolation("validator not registered".into()))?;
+        if validator.total_stake < self.amount {
             return Err(Error::InvariantViolation(
                 "unbond exceeds validator total stake".into(),
             ));
         }
-        validator_snapshot.total_stake =
-            quantity_sub(&(validator_snapshot.total_stake.clone()), &(amount.clone()))?;
+        let total_stake = quantity_sub(&validator.total_stake, &self.amount)?;
+        let mut validator_snapshot = validator.clone();
+        validator_snapshot.total_stake = total_stake;
         if is_self_stake_share_staker(
             &self.staker,
             &self.validator,
             &validator_snapshot.stake_account,
         ) {
-            validator_snapshot.self_stake = quantity_sub(&validator_snapshot.self_stake, &amount)?;
+            validator_snapshot.self_stake = quantity_sub(&validator.self_stake, &self.amount)?;
             if validator_snapshot.self_stake.is_zero()
                 && validator_snapshot.election_exit_height.is_none()
             {
@@ -2624,18 +2629,27 @@ impl Execute for SchedulePublicLaneUnbond {
                 validator_snapshot.status = PublicLaneValidatorStatus::Exiting(block_timestamp_ms);
             }
         }
-        ensure_frozen_validator_binding_preserved(
+        if let Err(error) = ensure_frozen_validator_binding_preserved(
             state_transaction,
             &validator_snapshot,
             "schedule_public_lane_unbond",
-        )
-        .map_err(|error| retain_staking_attempt(state_transaction, error))?;
-        let bonded = quantity_sub(&share.bonded, &amount)?;
+        ) {
+            return Err(retain_staking_attempt(state_transaction, error));
+        }
+        let bonded = quantity_sub(&share.bonded, &self.amount)?;
         if self.staker != self.validator {
             delegation::check_floor(state_transaction, &bonded)?;
         }
+        // TODO(S8): admit the successful private draft and World edit to the
+        // original pool. No pending request is copied during preflight.
+        let mut share = state_transaction
+            .world
+            .public_lane_stake_shares
+            .get(&share_key)
+            .cloned()
+            .ok_or_else(|| Error::InvariantViolation("stake position not found".into()))?;
         let lots = share
-            .take_bonded_lots(&amount)
+            .take_bonded_lots(&self.amount)
             .map_err(|message| Error::InvariantViolation(message.into()))?;
         share.bonded = bonded;
         share.pending_unbonds.insert(
@@ -2643,7 +2657,7 @@ impl Execute for SchedulePublicLaneUnbond {
             PublicLaneUnbonding {
                 lots,
                 request_id: self.request_id,
-                amount: amount.clone(),
+                amount: self.amount.clone(),
                 release_at_ms: self.release_at_ms,
                 slashable_through_height,
                 liability_release_height,
@@ -2654,8 +2668,8 @@ impl Execute for SchedulePublicLaneUnbond {
             .public_lane_validators
             .insert(validator_key, validator_snapshot);
         persist_share(state_transaction, share_key, share);
-        status::record_public_lane_bonded_delta(self.lane_id, &amount, false);
-        status::record_public_lane_pending_unbond_delta(self.lane_id, &amount, true);
+        status::record_public_lane_bonded_delta(self.lane_id, &self.amount, false);
+        status::record_public_lane_pending_unbond_delta(self.lane_id, &self.amount, true);
         #[cfg(feature = "telemetry")]
         {
             state_transaction
@@ -2738,7 +2752,7 @@ impl Execute for FinalizePublicLaneUnbond {
             ));
         }
         // Policy reads and the numeric cache leave the original validated
-        // request untouched. Check the signed commitment before copying a row.
+        // request untouched. Check the signed commitment against that read.
         let spec = state_transaction
             .numeric_spec_for(&stake_ctx.asset_definition)
             .map_err(Error::from)?;
@@ -2771,13 +2785,8 @@ impl Execute for FinalizePublicLaneUnbond {
         ) {
             return Err(retain_staking_attempt(state_transaction, error));
         }
-        // TODO(S8): the released row's retained graph and World updates still
-        // need original-pool custody. Rejected requests never build this draft.
-        let mut share = original.clone();
-        let pending = share
-            .pending_unbonds
-            .remove(&self.request_id)
-            .expect("the validated request is in the unchanged private copy");
+        // The transfer rechecks the original request and edits only asset and
+        // reserve custody. Keep the share untouched on every transfer refusal.
         crate::smartcontracts::isi::asset::isi::execute_staking_unbond_transfer(
             state_transaction,
             authority,
@@ -2789,12 +2798,25 @@ impl Execute for FinalizePublicLaneUnbond {
             stake_ctx.staker_asset,
             self.monetary_plan.amount,
         )?;
-        persist_share(state_transaction, share_key, share);
-        status::record_public_lane_pending_unbond_delta(self.lane_id, &pending.amount, false);
+        // TODO(S8): fund the World writer and its undo preimage from the
+        // original pool. No second draft of sibling requests is needed.
+        let shares = &mut state_transaction.world.public_lane_stake_shares;
+        let share = shares
+            .get_mut(&share_key)
+            .expect("the transfer retained the validated stake position");
+        let amount = share
+            .pending_unbonds
+            .remove(&self.request_id)
+            .expect("the transfer retained the validated request")
+            .amount;
+        if share.bonded.is_zero() && share.pending_unbonds.is_empty() {
+            shares.remove(share_key);
+        }
+        status::record_public_lane_pending_unbond_delta(self.lane_id, &amount, false);
         #[cfg(feature = "telemetry")]
         state_transaction
             .telemetry
-            .decrease_public_lane_pending_unbond(self.lane_id, &pending.amount);
+            .decrease_public_lane_pending_unbond(self.lane_id, &amount);
         prune_zero_custody_exited_validators(state_transaction)?;
         Ok(())
     }
@@ -9039,7 +9061,9 @@ pub(crate) mod tests {
         .execute(&validator, &mut stx)
         .expect("register validator");
         let release_at_ms = stx.block_unix_timestamp_ms();
-        for request in [Hash::new("bounded-unbond-1"), Hash::new("bounded-unbond-2")] {
+        let first = Hash::new("bounded-unbond-1");
+        let mut duplicate_cost = None;
+        for request in [first, Hash::new("bounded-unbond-2")] {
             SchedulePublicLaneUnbond {
                 lane_id,
                 validator: validator.clone(),
@@ -9050,6 +9074,30 @@ pub(crate) mod tests {
             }
             .execute(&validator, &mut stx)
             .expect("request up to the configured cap must succeed");
+
+            // The second retry also exceeds the pending cap. Duplicate identity
+            // must win in both cases without copying the extra request's lots.
+            let retry = SchedulePublicLaneUnbond {
+                lane_id,
+                validator: validator.clone(),
+                staker: validator.clone(),
+                request_id: first,
+                amount: Quantity::from(100_u64),
+                release_at_ms,
+            };
+            let allocations = crate::test_allocations::allocations_during(|| {
+                let err = retry.execute(&validator, &mut stx).expect_err("duplicate");
+                assert!(matches!(
+                    err, Error::InvariantViolation(message)
+                        if &message[..] == "unbond request already scheduled"
+                ));
+            });
+            if let Some(previous) = duplicate_cost.replace(allocations) {
+                assert!(
+                    allocations <= previous,
+                    "duplicate refusal allocated more as pending custody grew"
+                );
+            }
         }
         let validator_before = stx
             .world

@@ -2,7 +2,8 @@
 
 The first release uses one commitment layout across account classes. The
 implementation and its generated artifacts require joint qualification before
-use on a network. Taira must preserve its signed genesis (section 9.2). Minamoto
+use on a network. Taira retains compatible history and replaces
+an incompatible testnet with fresh signed genesis (section 9.2). Minamoto
 requires a one-time adoption import (section 9.3). Section 11 records the
 remaining decisions and the rulings used for this candidate.
 
@@ -2991,29 +2992,22 @@ Networks:
 
 | Network | Foundation today | Cutover for this change | Pending |
 | --- | --- | --- | --- |
-| Taira (testnet) | adopted at its upgrade checkpoint (a660d601da) | governed successors preserving the signed genesis and complete ledger (section 9.2) | open items 25 and 26 |
+| Taira (testnet) | adopted at its upgrade checkpoint (a660d601da) | preserve compatible history or start a fresh signed testnet and archive BPNG transactions (section 9.2) | open items 25 and 26 |
 | Minamoto (mainnet) | not adopted | adopts the foundation and this layout at its own checkpoint, preserving XOR balances and claimability (section 9.3) | items 13, 14, 17, 19, 20, 24, 27 and 47 |
 
 ### 9.2 Owner decision and Taira
 
-**Taira deployment direction, 2026-12-16.** Preserve the original genesis,
-NPoS elections, the complete ledger and historical signatures. The proposed reset
-of 2026-12-09 is superseded for this deployment. This direction does not
-ratify a block, authorize any new State root or change a live definition.
+The [deployment command](../docs/source/taira_release.md#deploy-taira) preserves
+the ledger on compatible updates. If all four validators confirm the same
+incompatibility, start a **new Taira testnet** with fresh signed genesis.
+Retain the original signed history for BPNG transaction recovery where available.
+Do not re-execute payments, copy balances or reinterpret prior signatures under
+the new NetworkId. Other testnet state need not migrate.
 
-Almost every deployed interface contains `AccountId`. The candidate must
-identify each affected immutable definition, provide its governed successor
-and migrate every dependent obligation at the selected boundary. Keep all
-source data until a complete restore, independent read-back, application
-reconciliation and recovery rehearsal succeed. A candidate that lacks any
-required definition, source proof or controller must leave the network on
-its deployed release. Do not reinterpret an existing definition in place.
-
-Use the [Taira adoption archive](../docs/source/stock_replay.md#check-the-original-taira-archive)
-to prove the original decisions. Keep predecessor decoders in the isolated
-importer only. Account admission, the voting handoff and the NPoS threshold
-beacon each have independent authorization. Selecting a new algorithm never
-authorizes a reset. Minamoto retains the separate scope in section 9.3.
+This decision applies to Taira alone. Changes within a running network still
+require governed successors for immutable definitions. Keep the
+[original Taira archive](../docs/source/stock_replay.md#check-the-original-taira-archive)
+separate. Minamoto retains the scope in section 9.3.
 
 Taira deployment requirements, in the order they are needed. Both are
 additive, deployable to the current chain, and live in Taira's node
@@ -3034,9 +3028,8 @@ configuration and edge renderer:
    name `x-iroha-public-key` and are deployed (section 6.3). This is at the
    latest before the first upgraded Torii request that requires the header.
 
-Historical reset impact assessment from the superseded plan. Preserve the
-original identity and pins. These entries describe the consequences of a
-reset and must not be used as a deployment checklist.
+Keep historical identity pins for offline readers. The following assessment
+records the impact of a new genesis on consumers and fixtures.
 
 | Item | Why it is affected | Decision needed |
 | --- | --- | --- |
@@ -3789,8 +3782,8 @@ history leaves behind the signed history root and in the assignment IDs, roster
 root and credential authorization. Their original signatures remain historical
 evidence.
 
-The deployment decisions cover preservation of Taira's signed history
-(section 9.2, 2026-12-16) and Minamoto's
+The deployment decisions cover Taira replacement and BPNG transaction
+retention (section 9.2) and Minamoto's
 XOR holdings and claimability (section 9.3, 2026-12-13). Everything in
 the "Decided during implementation" lists below was ruled by the coordinator, a
 lane or this record's spec lane, is applied provisionally, and awaits the

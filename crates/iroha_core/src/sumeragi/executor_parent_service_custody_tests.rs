@@ -1103,12 +1103,12 @@ fn parent_service_missing_predecessor_retries_original_tip_and_refuses_nontip_pr
                     super::super::certified_chain::CertifiedChain::new_for_parent_service(&view)
                         .unwrap();
                 prepared
-                    .prepare_producer_copy(&view, parent.block())
+                    .prepare_producer_copy(&view, parent.block(), None)
                     .unwrap();
                 assert_eq!(
                     prepared.proposal_original(&view, parent.block()).unwrap(),
                     reader
-                        .parent_service_proposal_original(parent.block())
+                        .parent_service_proposal_original(parent.block(), None)
                         .unwrap(),
                     "tip-only retained preparation preserves the existing parent-service relation"
                 );

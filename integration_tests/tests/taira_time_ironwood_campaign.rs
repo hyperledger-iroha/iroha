@@ -63,9 +63,9 @@ use sorafs_manifest::ProviderAdmissionEnvelopeV1;
 
 /// Holds the network open after the run, so application scenarios can point at it.
 const HOLD_ENV: &str = "TAIRA_ACTIVATION_CAMPAIGN_HOLD_SECS";
-/// Taira's selection as read from its authenticated runtime route and replayed State.
+/// Current disposable repair successor pinned by Core's candidate activation tests.
 pub(crate) const REPAIRED_SELECTION: &str =
-    "f4f73c1261d087963bdfdd045b09551e9dbefbc889b9e735b62f72d9e49e07bb";
+    "345d8d96cd7c00b83e71f3fcce4a5dd85fadffd6360378677d42e09ff536b337";
 const ENVELOPE: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../fixtures/sorafs_manifest/provider_admission/envelope_v1.to"
@@ -328,6 +328,10 @@ pub(crate) fn apply_repair(network: &Network, client: &Client) -> Result<()> {
         source_closure_digest: [0x34; 32],
         payload: repair_payload(network, now_ms / 1000)?,
     };
+    ensure!(
+        plan.change_set.successor.to_string() == REPAIRED_SELECTION,
+        "repair draft differs from the candidate selection"
+    );
     let preimage = plan.signing_bytes()?;
     let signatures = roster
         .iter()
@@ -341,7 +345,7 @@ pub(crate) fn apply_repair(network: &Network, client: &Client) -> Result<()> {
         .try_into()
         .map_err(|_| eyre!("four signatures"))?;
     let certificate = SorafsRepairCertificateV1 { plan, signatures };
-    client.submit(ApplySorafsRepairV1 { certificate }, fee())?;
+    applied(client, ApplySorafsRepairV1 { certificate }.into())?;
     wait_until("the repair on every peer", Duration::from_secs(120), || {
         for peer in network.peers() {
             if selection_id(peer)? != REPAIRED_SELECTION {

@@ -23,6 +23,7 @@ workspace = true
 default = ["daemon", "irohad_lib/default"]
 daemon = ["irohad_lib/daemon", "telemetry", "schema-endpoint", "gost", "sm", "dag-recovery-verify", "expensive-telemetry"]
 external-software-signer-bin = ["daemon"]
+pq-launcher-bin = ["daemon"]
 dev-tools = ["daemon", "irohad_lib/dev-tools"]
 accel-metal = ["fastpq-gpu", "irohad_lib/accel-metal"]
 accel-cuda = ["fastpq-gpu", "irohad_lib/accel-cuda"]
@@ -50,7 +51,7 @@ required-features = ["daemon"]
 [[bin]]
 name = "iroha3d_pq"
 path = "src/bin/iroha3d_pq.rs"
-required-features = ["daemon"]
+required-features = ["pq-launcher-bin"]
 
 [[bin]]
 name = "iroha3d_taira"

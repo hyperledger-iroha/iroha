@@ -711,7 +711,7 @@ impl StateTransaction<'_, '_> {
         );
         let canonical_runtime =
             (self.canonical_runtime.get() != &canonical_runtime).then_some(canonical_runtime);
-        let pending_lane_lifecycle = PendingAutoscaleLaneLifecycle {
+        let pending_lane_lifecycle = Box::new(PendingAutoscaleLaneLifecycle {
             catalog_update: lifecycle_update,
             updated_lane_manifests,
             updated_lane_privacy: lane_privacy_registry.clone(),
@@ -720,7 +720,7 @@ impl StateTransaction<'_, '_> {
             transition_height: block_height,
             expected_incarnation_root: payload.expected_incarnation_root,
             runtime_catalog: Some(runtime),
-        };
+        });
 
         Ok(PreparedConsensusCatalogTransition {
             axt_authorization_transitioned,
@@ -787,7 +787,7 @@ struct PreparedConsensusCatalogTransition {
         reason = "publication must not allocate; staging takes a Box"
     )]
     lane_incarnation_activation_heights: Box<BTreeMap<LaneId, u64>>,
-    pending_lane_lifecycle: PendingAutoscaleLaneLifecycle,
+    pending_lane_lifecycle: Box<PendingAutoscaleLaneLifecycle>,
     canonical_runtime: Option<SnapshotNexusRuntime>,
 }
 

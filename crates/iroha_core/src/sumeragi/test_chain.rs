@@ -3394,6 +3394,33 @@ mod tests {
     }
 
     #[test]
+    fn replay_reply_releases_request_custody_before_the_caller_reuses_the_pool() {
+        // Retired State generations must not perturb this exact request accounting.
+        let _pin = crossbeam_epoch::pin();
+        let config = || TestChainConfig::new(World::new(), 1_000);
+        let mut source = CertifiedTestChain::start(config()).unwrap();
+        assert_eq!(source.commit(vec![source.tick(1_999)]), [true]);
+        let mut restored = CertifiedTestChain::start(config()).unwrap();
+        restored.replay_from(&source).unwrap();
+        let budget = restored.state.ivm_execution_budget();
+        budget.with_deferred_refund_notifications(|_| {
+            let baseline = budget.reserved_bytes();
+            for change_certificate in [false, true, false] {
+                let (body, mut qc) = restored.committed_body(source.height()).unwrap().unwrap();
+                assert!(budget.reserved_bytes() > baseline);
+                if change_certificate {
+                    qc.result.0[0] ^= 1;
+                }
+                let result = restored.executor.replay(&body, &qc);
+                assert_eq!(result.is_err(), change_certificate);
+                drop((result, body, qc));
+                assert_eq!(budget.reserved_bytes(), baseline);
+                assert_eq!(restored.tip, source.tip);
+            }
+        });
+    }
+
+    #[test]
     fn configured_genesis_and_exact_certified_replay_preserve_native_ownership() {
         let config = || {
             let mut config = TestChainConfig::new(World::new(), 1_000);

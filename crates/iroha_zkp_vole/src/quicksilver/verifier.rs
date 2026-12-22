@@ -185,9 +185,11 @@ impl<F: LambdaField> ConstraintSystem for Verifier<'_, F> {
         }
     }
 
+    #[inline]
     fn add(&self, a: Key<F>, b: Key<F>) -> Key<F> {
-        let (degree, Some((left, right))) = a.degree.sum(b.degree) else {
-            return Key::marked(a.degree.sum(b.degree).0);
+        let (degree, operands) = a.degree.sum(b.degree);
+        let Some((left, right)) = operands else {
+            return Key::marked(degree);
         };
         // The operand of lower degree is multiplied by the missing power of Delta.
         let key = match left.cmp(&right) {
@@ -198,10 +200,12 @@ impl<F: LambdaField> ConstraintSystem for Verifier<'_, F> {
         Key { key, degree }
     }
 
+    #[inline]
     fn mul(&self, a: Key<F>, b: Key<F>) -> Key<F> {
-        let (degree, Some(_)) = a.degree.product(b.degree) else {
-            return Key::marked(a.degree.product(b.degree).0);
-        };
+        let (degree, operands) = a.degree.product(b.degree);
+        if operands.is_none() {
+            return Key::marked(degree);
+        }
         Key {
             key: a.key * b.key,
             degree,
@@ -320,6 +324,31 @@ mod tests {
             power = system.mul(power, w[0]);
         }
         assert_eq!(power.degree, Degree::Overflow);
+    }
+
+    #[test]
+    fn invalid_operands_preserve_error_priority_and_clear_the_key() {
+        let keys = [element(1)];
+        let system =
+            Verifier::<F>::with_keys(&keys, element(2), 1, &[1u8; 104]).expect("valid challenge");
+        let valid = system.witness(0);
+        let missing = system.witness(1);
+        let mut power = valid;
+        for _ in 1..DEGREE {
+            power = system.mul(power, valid);
+        }
+        let overflow = system.mul(power, valid);
+        assert_eq!(overflow, Key::marked(Degree::Overflow));
+        for (a, b, expected) in [
+            (overflow, valid, Degree::Overflow),
+            (missing, valid, Degree::BadIndex),
+            (missing, overflow, Degree::BadIndex),
+        ] {
+            for (left, right) in [(a, b), (b, a)] {
+                assert_eq!(system.add(left, right), Key::marked(expected));
+                assert_eq!(system.mul(left, right), Key::marked(expected));
+            }
+        }
     }
 
     #[test]

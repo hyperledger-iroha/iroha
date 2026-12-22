@@ -16,9 +16,9 @@ use iroha_model_base::name::Name;
 use iroha_test_network::*;
 use iroha_test_samples::{ALICE_ID, BOB_ID, BOB_KEYPAIR};
 use iroha_torii_shared::subscriptions::{
-    SubscriptionCancelMode, SubscriptionRevision, subscription_billing_binding_key, usage,
+    SUBSCRIPTION_BILLING_PROGRAM, SubscriptionCancelMode, SubscriptionRevision,
+    subscription_billing_binding_key, usage,
 };
-use ivm::{ProgramMetadata, syscalls};
 use std::{
     collections::BTreeMap,
     time::{Duration, SystemTime},
@@ -53,29 +53,29 @@ fn schedule_start_ms(network: &sandbox::SerializedNetwork) -> u64 {
 // A one-shot can first match in the block following registration. The interval
 // includes the parent timestamp and excludes the new block's timestamp.
 fn first_billing_tick(registered_at_ms: u64, start_ms: u64) -> Result<Duration> {
-    eyre::ensure!(
-        registered_at_ms <= start_ms,
-        "billing registration at {registered_at_ms}ms missed the one-shot due at {start_ms}ms"
-    );
-    Ok(Duration::from_millis(start_ms) + Duration::from_millis(1))
+    let first_eligible = registered_at_ms.max(start_ms);
+    first_eligible
+        .checked_add(1)
+        .map(Duration::from_millis)
+        .ok_or_else(|| {
+            eyre!("no ledger timestamp follows billing eligibility at {first_eligible}ms")
+        })
 }
 
 #[test]
-fn one_shot_billing_requires_registration_before_the_interval_passes() -> Result<()> {
+fn one_shot_billing_waits_for_both_registration_and_the_signed_date() -> Result<()> {
     let tick = Duration::from_millis(45_001);
     assert_eq!(first_billing_tick(44_999, 45_000)?, tick);
     assert_eq!(first_billing_tick(45_000, 45_000)?, tick);
-    assert!(first_billing_tick(45_001, 45_000).is_err());
+    assert_eq!(
+        first_billing_tick(45_001, 45_000)?,
+        Duration::from_millis(45_002)
+    );
+    assert!(first_billing_tick(u64::MAX, 45_000).is_err());
+    assert!(first_billing_tick(44_999, u64::MAX).is_err());
     Ok(())
 }
 
-fn ivm_syscall_program(syscall: u32) -> IvmBytecode {
-    use ivm_abi::encoding::wide;
-    let mut blob = ProgramMetadata::default().encode();
-    blob.extend_from_slice(&wide::encode_scall(syscall).to_le_bytes());
-    blob.extend_from_slice(&wide::encode_halt().to_le_bytes());
-    IvmBytecode::from_compiled(blob)
-}
 fn asset_value(client: &Client, asset_id: &AssetId) -> Result<Quantity> {
     let asset = client
         .client()
@@ -197,7 +197,9 @@ async fn register_subscription(
     let schedule = TimeSchedule::starting_at(Duration::from_millis(state.next_charge_ms));
     let filter = TimeEventFilter::new(ExecutionTime::Schedule(schedule));
     let action = Action::new(
-        Executable::Ivm(ivm_syscall_program(syscalls::SYSCALL_SUBSCRIPTION_BILL)),
+        Executable::Ivm(IvmBytecode::from_compiled(
+            SUBSCRIPTION_BILLING_PROGRAM.to_vec(),
+        )),
         Repeats::Exactly(1),
         state.provider.clone(),
         filter,

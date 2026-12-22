@@ -234,7 +234,7 @@ def shipping_binary_features(binary):
                   "sorafs_governance_dag", "sorafs_external_software_signer"}:
         return ["default", "external-software-signer-bin", "telegram-alerts", "profiling-endpoint"]
     if binary in {"iroha-taira-connect", "attachment_sanitizer"}:
-        return ["default", "zk-proof-tags"]
+        return ["default", "taira-connect-bin", "zk-proof-tags"]
     return ["default"]
 
 
@@ -804,6 +804,11 @@ class BeaconGateTests(unittest.TestCase):
                 "state::tests::public_lane_staking_roundtrip_through_state_json",
                 "state::stake_reserves::tests::restored_lots_obey_both_cut_heights_and_the_original_pending_window",
                 "state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block",
+                "state::validator_committee::tests::committee_progress_authenticates_every_seat_and_rejects_cross_attempt_proofs",
+                "state::validator_committee::tests::committee_bls_consent_and_beacon_readiness_reject_network_generation_replay",
+                "state::validator_committee::tests::committee_pending_transcript_cannot_activate_or_escape_its_attempt_cutoff",
+                "state::validator_committee::tests::generation::committee_bootstrap_rejects_genuine_dkg_from_another_generation",
+                "state::validator_committee::tests::generation::committee_restore_rejects_genuine_dkg_from_another_generation",
                 "sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats",
                 "sumeragi::lanes::custody::tests::stake_compaction_uses_last_retained_cut_of_original_registration",
                 "validation_fee_rewards::exposure::historical_operator_payment_changes_start_a_new_cohort",
@@ -811,6 +816,7 @@ class BeaconGateTests(unittest.TestCase):
                 "validation_fee_rewards::reconciliation::tests::restore_accepts_claim_before_same_block_recovery_but_rejects_a_later_claim",
                 "validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_reward_stake_uses_eligible_principal_and_original_nomination_lots",
                 "validation_fee::tests::runtime_wrapper_tests::reward_tests::staking_fee_tests::staking_principal_and_distinct_retail_payment_enforce_signed_payer_bounds",
+                "validation_fee::tests::runtime_wrapper_tests::reward_tests::staking_fee_tests::retail_nomination_rejects_stale_included_quote_and_replays_paid_overage",
                 "validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_production_conversion_replays_two_validators_and_both_nominator_claims",
                 "state::deserialize::reward_service_clock_reconciles_activation_and_retired_policy_cuts",
                 "state::deserialize::unclaimed_reward_owner_is_bound_to_both_snapshot_heights",
@@ -828,6 +834,8 @@ class BeaconGateTests(unittest.TestCase):
             ),
             "primitives-quantity": ("numeric::quantity_accumulator::tests::xor_basis_points_use_currency_precision_and_preserve_refused_inputs",),
         }
+        for stage in gate.CORE_VALIDATOR_STAKING_STAGES:
+            self.assertEqual(gate.CORE_STARTUP_STAGES.count(stage), 1)
         for scope in gate.QUALIFICATION_SCOPES:
             stages = gate.qualification_stages(scope)
             for harness, required in controls.items():
@@ -2746,7 +2754,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
 
     def test_codegen_failure_stops_fixtures_and_checkpoint_changes_without_metadata_pass(self):
         env = {"CARGO": "/fixed/cargo", "CARGO_HOME": "/isolated", "CARGO_TARGET_DIR": "/warm"}
-        shipping = ("cli-bin", "kagami", "taira-launcher", "sorafs-bin")
+        shipping = ShippingMetadataCheckTests.shipping
         later = ("run_config_checks", "run_stages",
                  "check_shipping_binaries", "compile_network_binaries", "run_network_checks",
                  "independent_check_evidence")
@@ -3077,7 +3085,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
         for scope in gate.QUALIFICATION_SCOPES:
             copies, checkpoint = self.copies(), MagicMock()
             selected = gate.qualification_stages(scope)
-            shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+            shipping = ShippingMetadataCheckTests.shipping
             early, _, _ = gate.native_harness_plan(selected, shipping)
             independent = (("cli", selected["cli"]),) + early
             evidence = gate.independent_check_evidence(copies, independent, qualification_scope=scope)
@@ -3101,7 +3109,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
             checkpoint.assert_not_called()
 
     def test_shipping_codegen_failure_stops_long_tests_and_new_checkpoint(self):
-        shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+        shipping = ShippingMetadataCheckTests.shipping
         for scope in gate.QUALIFICATION_SCOPES:
             for reuse in (False, True):
                 copies, checkpoint, output, executed = self.copies(), MagicMock(), io.StringIO(), []
@@ -3166,7 +3174,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
         return independent, prefix, deferred
 
     def test_pre_network_partition_places_each_selected_independent_test_once(self):
-        shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+        shipping = ShippingMetadataCheckTests.shipping
 
         def rows(groups):
             return [(name, test) for name, stages in groups for _, tests in stages for test in tests]
@@ -3197,7 +3205,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                                        priority_torii=startup, native_archive=())
 
     def test_exact_pre_network_checkpoint_skips_prefix_but_reruns_network_and_deferred_groups(self):
-        shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+        shipping = ShippingMetadataCheckTests.shipping
         for scope in gate.QUALIFICATION_SCOPES:
             for reuse in (True, False):
                 copies, order, executed = self.copies(), [], []
@@ -5346,7 +5354,7 @@ class NativeTestBatchBuildTests(unittest.TestCase):
         return process
 
     def test_release_codegen_alone_enforces_the_complete_exact_harness_census(self):
-        shipping = ("cli-bin", "kagami", "taira-launcher", "sorafs-bin")
+        shipping = ShippingMetadataCheckTests.shipping
         for scope in gate.QUALIFICATION_SCOPES:
             _, names, _ = gate.native_harness_plan(gate.qualification_stages(scope), shipping)
             metadata_lines = "".join(json.dumps({
@@ -5584,15 +5592,16 @@ class NativeTestMetadataCheckTests(unittest.TestCase):
             "filenames": ["/warm/metadata.rmeta"]}) + "\n"
 
     def test_metadata_checks_exact_complete_test_graph_with_preserved_cargo_custody(self):
-        shipping = ("cli-bin", "kagami", "taira-launcher", "sorafs-bin")
+        shipping = ShippingMetadataCheckTests.shipping
         for scope in gate.QUALIFICATION_SCOPES:
             _, names, _ = gate.native_harness_plan(gate.qualification_stages(scope), shipping)
             self.assertEqual(names, (
                 "config", "norito-exact-field", "primitives-quantity", "primitives-quantity-allocations", "allocation", "allocation-shared", "mv", "mv-ebr", "mv-map", "mv-admitted-map", "concread", "config-fixtures", "config-unit", "genesis", "data-model",
                 "kagami", "deploy", "proof", "proof-flows", "crypto", "p2p", "core", "core-zk",
                 "sumeragi", "schema", "test-network", "client", "wallet", "torii-unit", "torii", "torii-shared",
-                "torii-lifecycle", "daemon", "network", "cli", "cli-bin", "taira-launcher",
-                "sorafs-bin",
+                "torii-lifecycle", "daemon", "network", "cli", "taira-launcher", "cli-bin",
+                "sorafs-bin", "attachment-sanitizer", "taira-connect", "taira-broker",
+                "sorafs-governance", "sorafs-signer",
             ))
             lines = "[cargo-fast] warm lane\n" + "".join(self.artifact(name) for name in names)
             lines += self.artifact("core")  # Cargo may repeat an identical target.
@@ -5612,6 +5621,8 @@ class NativeTestMetadataCheckTests(unittest.TestCase):
             self.assertEqual(check_command[4], "--keep-going")
             self.assertNotIn("--keep-going", build_command)
             self.assertEqual(check_command[5:-3], build_command[4:-2])
+            self.assertIn("irohad/external-software-signer-bin",
+                          check_command[check_command.index("--features") + 1].split(","))
             self.assertEqual(check_command[-3:], ["--profile", "test", "--message-format=json-render-diagnostics"])
             self.assertEqual(build_command[-2:], ["--no-run", "--message-format=json-render-diagnostics"])
             for forbidden in ("--tests", "--all-targets", "--all-features", "--no-default-features",
@@ -5780,7 +5791,8 @@ class ShippingMetadataCheckTests(unittest.TestCase):
             "--bin", "attachment_sanitizer", "--bin", "iroha-taira-connect",
             "--bin", "taira_bootle_lantern_broker", "--bin", "sorafs_governance_dag",
             "--bin", "sorafs_external_software_signer", "--features",
-            "irohad/external-software-signer-bin,iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint",
+            "irohad/external-software-signer-bin,iroha_torii/taira-connect-bin,"
+            "iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint",
             "--message-format=json-render-diagnostics",
         ])
         for forbidden in ("--profile", "--tests", "--test", "--lib", "--all-targets",
@@ -7293,8 +7305,16 @@ class NativeTestOutputOpenFileTests(unittest.TestCase):
             ]:
                 run.return_value = CompletedProcess([], code, stdout, stderr)
                 self.assertEqual(gate.native_test_output_confirmed_closed(Path("/exact/test")), expected)
-            run.side_effect = TimeoutExpired("lsof", 5)
-            self.assertFalse(gate.native_test_output_confirmed_closed(Path("/exact/test")))
+            for platform, limit in (("darwin", 120), ("linux", 5)):
+                with self.subTest(platform=platform), patch.object(gate.sys, "platform", platform):
+                    run.side_effect = TimeoutExpired("lsof", limit)
+                    self.assertIsNone(gate.native_test_output_confirmed_closed(Path("/exact/test")))
+                    self.assertEqual(run.call_args.kwargs["timeout"], limit)
+                    flags = ["-S120"] if platform == "darwin" else []
+                    self.assertEqual(
+                        run.call_args.args[0][1:],
+                        ["-nP", *flags, "-F", "p", "--", "/exact/test"],
+                    )
 
 
 

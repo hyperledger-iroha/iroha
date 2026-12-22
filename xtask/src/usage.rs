@@ -39,10 +39,10 @@ fn print_usage() {
         "    Measure PoR verification time against the Halo2 verifier budget using the provided manifest/payload (defaults to fixtures/da/reconstruct/rs_parity_v1). Fails if verification exceeds the budget."
     );
     eprintln!(
-        "  cargo xtask kagami-profiles --xor-allocations-dir <DIR> [--profile <iroha3-dev|iroha3-nexus>] [--out <dir>] [--kagami <path>] [--nexus-xor-asset-definition-id <BASE58>]"
+        "  cargo xtask kagami-profiles --xor-allocations-dir <DIR> --genesis-creation-time-ms <MILLISECONDS> [--profile <iroha3-dev|iroha3-nexus|all>] [--out <dir>] [--kagami <path>] [--nexus-xor-asset-definition-id <BASE58>]"
     );
     eprintln!(
-        "    Rebuild the canned Kagami profile bundles (genesis + PoPs + snippets) under defaults/kagami for Iroha 3 smoke tests; Nexus regeneration requires an explicit canonical XOR asset id."
+        "    Supply <profile>.json allocations and a nonzero creation time. The default selection (all) and iroha3-nexus require the canonical Nexus XOR asset ID. Set --out to a private directory to avoid replacing defaults/kagami profiles."
     );
     eprintln!(
         "  cargo xtask zk-dev-vote-fixture [--out <path>] [--verify] [--print-hashes] [--summary-json <path|->] [--attestation <path|->]"

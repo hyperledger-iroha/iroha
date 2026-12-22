@@ -1562,7 +1562,7 @@ Files:
 - docker-compose.yml — full validator committee mounting the shared genesis and per-peer configs
 {runtime_key_note}
 Regenerate:
-- cargo xtask kagami-profiles --profile {profile}{nexus_regeneration_arg} --xor-allocations-dir <DIR> --genesis-creation-time-ms {genesis_creation_time_ms}
+- `cargo xtask kagami-profiles --profile {profile}{nexus_regeneration_arg} --xor-allocations-dir <DIR> --genesis-creation-time-ms {genesis_creation_time_ms} --out <PRIVATE_OUTPUT_DIR>`
 
 Kagemusha Load:
 - Load is submitted through normal block transactions. This bundle provisions no separate publisher service or issuer keys.
@@ -2824,7 +2824,8 @@ mod tests {
         assert!(readme.contains("genesis.expected_hash"));
         assert!(readme.contains("peer0.toml through peerN.toml"));
         assert!(readme.contains(&format!(
-            "cargo xtask kagami-profiles --profile iroha3-dev --xor-allocations-dir <DIR> --genesis-creation-time-ms {PROFILE_GENESIS_CREATION_TIME_MS}\n"
+            "cargo xtask kagami-profiles --profile iroha3-dev --xor-allocations-dir <DIR> \
+             --genesis-creation-time-ms {PROFILE_GENESIS_CREATION_TIME_MS} --out <PRIVATE_OUTPUT_DIR>`\n"
         )));
         assert!(!readme.contains("--nexus-xor-asset-definition-id"));
         assert!(readme.contains("Load is submitted through normal block transactions"));
@@ -2864,10 +2865,11 @@ mod tests {
             Some("ABCD"),
             Some("xor-definition-id"),
         );
-        assert!(readme.contains(
+        assert!(readme.contains(&format!(
             "cargo xtask kagami-profiles --profile iroha3-nexus \
-             --nexus-xor-asset-definition-id xor-definition-id --xor-allocations-dir <DIR>"
-        ));
+             --nexus-xor-asset-definition-id xor-definition-id --xor-allocations-dir <DIR> \
+             --genesis-creation-time-ms {PROFILE_GENESIS_CREATION_TIME_MS} --out <PRIVATE_OUTPUT_DIR>`\n"
+        )));
         assert!(readme.contains("3 logical lanes (`core`, `governance`, `zk`)"));
         assert!(readme.contains("single physical `universal` dataspace"));
     }

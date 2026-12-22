@@ -645,13 +645,25 @@ impl NativeFinalityFixture {
     /// Install explicit synthetic network outputs for codec/verifier tests.
     /// This does not execute the transaction instructions or transfer any assets.
     pub fn install_network_results(block: &mut SignedBlock, results: Vec<TransactionResultInner>) {
+        Self::install_transaction_results(block, results.into_iter().map(Into::into));
+    }
+
+    /// Install complete synthetic results, including optional Nexus fee receipts.
+    /// This does not perform execution or move any funds.
+    ///
+    /// # Panics
+    /// Panics if a result cannot be attached within the fixture's block limits.
+    pub fn install_transaction_results(
+        block: &mut SignedBlock,
+        results: impl IntoIterator<Item = crate::transaction::TransactionResult>,
+    ) {
         let outputs = results
             .into_iter()
             .enumerate()
             .map(|(index, result)| {
                 ExecutionOutputV1::Network(NetworkExecutionOutputV1 {
                     input_index: index.try_into().unwrap(),
-                    result: result.into(),
+                    result,
                     completions: vec![],
                 })
             })

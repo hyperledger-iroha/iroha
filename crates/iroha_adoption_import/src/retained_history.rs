@@ -23,6 +23,7 @@ use iroha_data_model::{
         taira_history::{
             TairaHistoryV1, TairaOriginV1, TairaSourceAnchorV1,
             migration::{FOUNDATION_BLOCK, FOUNDATION_HEIGHT},
+            same_archived_execution,
         },
     },
     transaction::TransactionEntrypoint,
@@ -34,7 +35,8 @@ use thiserror::Error;
 const HEADER: &[u8] =
     b"entrypoint_hex\theight\tposition\tanonymous\trejected\tinput_sha256\toutput_sha256\n";
 const MAX_LINE: u64 = 256;
-const MAX_ENTRIES: usize = 262_144;
+/// Maximum receipts or replay entries in either independent scan.
+pub const MAX_ENTRIES: usize = 262_144;
 const MAX_IMAGE: usize = 64 * 1024 * 1024;
 
 /// Input refusals never echo transaction or account data.
@@ -195,6 +197,10 @@ impl RetainedHistory {
                 return Err(HistoryError::Format);
             }
         }
+        Self::from_rows(through, rows)
+    }
+
+    fn from_rows(through: u64, rows: Vec<RetainedReceiptV1>) -> Result<Self, HistoryError> {
         let external = rows
             .iter()
             .filter(|row| !row.anonymous)
@@ -204,6 +210,76 @@ impl RetainedHistory {
             })
             .collect();
         Self::from_target(through, external, rows)
+    }
+
+    /// Reconstruct the source table from consecutive original proofs. The caller
+    /// selects the final height, ledger hash and execution result independently.
+    /// Never use this table in place of a scan of the restored target store.
+    ///
+    /// # Errors
+    /// Rejects a missing decision, an unauthenticated projection, an unexpected
+    /// foundation or tip, duplicate entrypoints and oversized inventories.
+    pub fn from_archive(
+        through: u64,
+        block: [u8; 32],
+        result: [u8; 32],
+        mut load: impl FnMut(u64) -> Result<SumeragiFinalityProof, HistoryError>,
+    ) -> Result<Self, HistoryError> {
+        if through < 2 {
+            return Err(HistoryError::Source);
+        }
+        let mut rows = Vec::new();
+        let mut collect = |row| {
+            if rows.len() == MAX_ENTRIES {
+                return Err(HistoryError::Limit);
+            }
+            rows.push(row);
+            Ok(())
+        };
+        let genesis = load(1)?;
+        let origin = TairaOriginV1::authenticate(&genesis).map_err(|_| HistoryError::Source)?;
+        checked_projection(&genesis, origin.commitment(), &mut collect)?;
+        let mut history = origin.into_history();
+        for height in 2..=through {
+            let proof = load(height)?;
+            let anchor = advance_source(&mut history, &proof)?;
+            if anchor.height() != height
+                || (height == through
+                    && (anchor.block_hash().as_ref() != &block || anchor.result() != result))
+            {
+                return Err(HistoryError::Source);
+            }
+            checked_projection(&proof, anchor.commitment(), &mut collect)?;
+        }
+        rows.sort_unstable_by_key(|row| row.entrypoint);
+        Self::from_rows(through, rows)
+    }
+
+    /// Encode the ordered source export consumed by [Self::read].
+    ///
+    /// # Errors
+    /// Refuses a receipt table larger than the offline import limit.
+    pub fn to_tsv(&self) -> Result<Vec<u8>, HistoryError> {
+        use std::io::Write as _;
+        let mut bytes = HEADER.to_vec();
+        for row in self.receipts() {
+            writeln!(
+                bytes,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                hex::encode(row.entrypoint),
+                row.height,
+                row.position,
+                u8::from(row.anonymous),
+                u8::from(row.rejected),
+                hex::encode(row.input_sha256),
+                hex::encode(row.output_sha256),
+            )
+            .map_err(|_| HistoryError::Encoding)?;
+            if bytes.len() > MAX_IMAGE {
+                return Err(HistoryError::Limit);
+            }
+        }
+        Ok(bytes)
     }
 
     /// Validate the independently exported external replay table and complete
@@ -389,37 +465,68 @@ impl RetainedHistory {
         commitment: &ExecutionResultCommitment,
     ) -> Result<usize, HistoryError> {
         let height = proof.height();
-        let execution = &commitment.execution;
-        let mut inputs = MerkleTree::<TransactionEntrypoint>::default();
-        let mut outputs = MerkleTree::<ExecutionOutputV1>::default();
-        let mut count = 0;
-        project(
-            proof,
-            |row| {
-                if self.receipt(height, row.position) != Some(&row) {
-                    return Err(HistoryError::Receipt);
-                }
-                inputs.add(HashOf::from_untyped_unchecked(Hash::prehashed(
-                    row.entrypoint,
-                )));
-                count += 1;
-                Ok(())
-            },
-            |hash| outputs.add(HashOf::from_untyped_unchecked(hash)),
-        )?;
-        if inputs.root() != proof.block_header.merkle_root()
-            || inputs.commitment() != execution.transaction_input_commitment
-            || outputs.commitment() != execution.transaction_output_commitment
-            || count
-                != self
-                    .positions
-                    .range((height, 0)..=(height, u32::MAX))
-                    .count()
+        let count = checked_projection(proof, commitment, |row| {
+            if self.receipt(height, row.position) != Some(&row) {
+                return Err(HistoryError::Receipt);
+            }
+            Ok(())
+        })?;
+        if count
+            != self
+                .positions
+                .range((height, 0)..=(height, u32::MAX))
+                .count()
         {
             return Err(HistoryError::Receipt);
         }
         Ok(count)
     }
+}
+
+// Both reconstruction and independent readback use the exact same certified
+// projection, including outputs that do not correspond to network inputs.
+fn checked_projection(
+    proof: &SumeragiFinalityProof,
+    commitment: &ExecutionResultCommitment,
+    mut accept: impl FnMut(RetainedReceiptV1) -> Result<(), HistoryError>,
+) -> Result<usize, HistoryError> {
+    let execution = &commitment.execution;
+    let mut inputs = MerkleTree::<TransactionEntrypoint>::default();
+    let mut outputs = MerkleTree::<ExecutionOutputV1>::default();
+    let mut count = 0;
+    project(
+        proof.height(),
+        &proof.block_wire,
+        |row| {
+            accept(row)?;
+            inputs.add(HashOf::from_untyped_unchecked(Hash::prehashed(
+                row.entrypoint,
+            )));
+            count += 1;
+            Ok(())
+        },
+        |hash| outputs.add(HashOf::from_untyped_unchecked(hash)),
+    )?;
+    if inputs.root() != proof.block_header.merkle_root()
+        || inputs.commitment() != execution.transaction_input_commitment
+        || outputs.commitment() != execution.transaction_output_commitment
+    {
+        return Err(HistoryError::Receipt);
+    }
+    Ok(count)
+}
+
+fn advance_source(
+    history: &mut TairaHistoryV1,
+    proof: &SumeragiFinalityProof,
+) -> Result<TairaSourceAnchorV1, HistoryError> {
+    let anchor = history
+        .advance_with_source_anchor(proof)
+        .map_err(|_| HistoryError::Source)?;
+    if anchor.height() == FOUNDATION_HEIGHT && anchor.block_hash().as_ref() != &FOUNDATION_BLOCK {
+        return Err(HistoryError::Source);
+    }
+    Ok(anchor)
 }
 
 /// One streaming pass over a complete authenticated archive. Any refusal
@@ -451,14 +558,7 @@ impl RetainedHistoryAudit<'_> {
         if std::mem::replace(&mut self.failed, true) || proof.height() > self.inventory.through() {
             return Err(HistoryError::Source);
         }
-        let anchor = self
-            .history
-            .advance_with_source_anchor(proof)
-            .map_err(|_| HistoryError::Source)?;
-        if anchor.height() == FOUNDATION_HEIGHT && anchor.block_hash().as_ref() != &FOUNDATION_BLOCK
-        {
-            return Err(HistoryError::Source);
-        }
+        let anchor = advance_source(&mut self.history, proof)?;
         self.seen += self.inventory.verify_block(proof, anchor.commitment())?;
         self.consensus.advance(&anchor)?;
         if anchor.height() == self.inventory.through() {
@@ -585,21 +685,46 @@ fn identity(input: &[u8], height: u64) -> Result<([u8; 32], bool), HistoryError>
     }
 }
 
-fn project(
+/// Read one original Kura frame against the exact proof passed to the source
+/// audit. Witnesses may differ. Project the physical bytes, never the proof's
+/// copy. This equality check grants no finality or custody assurance.
+///
+/// # Errors
+/// Refuses a mismatched execution or unsupported original receipt layout.
+pub fn restored_receipts(
     proof: &SumeragiFinalityProof,
+    wire: &[u8],
+) -> Result<Vec<RetainedReceiptV1>, HistoryError> {
+    same_archived_execution(proof, wire).map_err(|_| HistoryError::Readback)?;
+    let mut rows = Vec::new();
+    project(
+        proof.height(),
+        wire,
+        |row| {
+            rows.push(row);
+            Ok(())
+        },
+        |_| {},
+    )?;
+    Ok(rows)
+}
+
+fn project(
+    height: u64,
+    wire: &[u8],
     mut accept: impl FnMut(RetainedReceiptV1) -> Result<(), HistoryError>,
     leaf: impl FnMut(Hash),
 ) -> Result<(), HistoryError> {
-    project_original(proof, |row, _, _| accept(row), leaf)
+    project_original(height, wire, |row, _, _| accept(row), leaf)
 }
 
 fn project_original(
-    proof: &SumeragiFinalityProof,
+    height: u64,
+    wire: &[u8],
     mut accept: impl FnMut(RetainedReceiptV1, &[u8], &[u8]) -> Result<(), HistoryError>,
     mut leaf: impl FnMut(Hash),
 ) -> Result<(), HistoryError> {
     let _flags = codec::DecodeFlagsGuard::enter(codec::default_encode_flags());
-    let wire = proof.block_wire.as_slice();
     let payload = wire
         .get(1 + codec::Header::SIZE..)
         .ok_or(HistoryError::Layout)?;
@@ -641,7 +766,6 @@ fn project_original(
             _ => return Err(HistoryError::Layout),
         };
         let input = field(&mut inputs)?;
-        let height = proof.height();
         let (entrypoint, anonymous) = identity(input, height)?;
         accept(
             RetainedReceiptV1 {

@@ -16,7 +16,7 @@ and `dev-tools` target-selection flags.
 
 ## Offline Stock operator
 
-Build `cargo build --locked -p iroha_cli --bin iroha-stock`. The separate
+Build `cargo build --locked -p iroha_cli --features stock-operator-bin --bin iroha-stock`. The separate
 binary has no wallet unlock, transaction submission or network access.
 Use `iroha-stock <command> --help` for the input contract. See the
 [PQ validator launcher](../../docs/source/sumeragi_pq_archive.md) and

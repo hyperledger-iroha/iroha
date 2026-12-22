@@ -20,6 +20,9 @@
 //! one-line JSON report. A matched nonempty replay also observes the unchanged native SoraFS
 //! activation inventory on its final State; this optional diagnostic never changes the replay
 //! verdict and grants no qualification, governance approval or activation authority.
+//! The ordinary CLI emits a typed incompatibility when an authenticated boundary rules
+//! out required genesis replay or a matched Taira selection requires an absent definition.
+//! Both cases still exit unsuccessfully.
 
 use super::*;
 use iroha_allocation::AllocationBudget;
@@ -32,8 +35,10 @@ use iroha_core::{
 use norito::derive::{JsonDeserialize, JsonSerialize};
 use std::num::NonZeroUsize;
 
+pub(crate) mod fee_evidence_export;
 pub(crate) mod stock_row;
 mod taira_compatibility;
+mod taira_readback;
 pub use taira_compatibility::TairaReplayCompatibilityV1;
 mod suffix_inventory;
 pub use suffix_inventory::KagemushaSuffixRowInventoryV1;
@@ -267,6 +272,58 @@ impl ReplayCheckReportV1 {
 
 fn failure(message: impl Into<String>) -> Report<MainError> {
     Report::new(MainError::CheckReplay).attach(message.into())
+}
+
+/// A specific conflict with authenticated history. Missing inputs, local failures and
+/// snapshot corruption never produce this diagnostic.
+#[derive(Debug, JsonSerialize)]
+struct ReplayHistoryConflict {
+    outcome: String,
+    reason: String,
+    network_id: NetworkId,
+    tip_height: u64,
+    tip_hash: String,
+    boundary_height: u64,
+    boundary_hash: String,
+    #[norito(skip_serializing_if = "Option::is_none")]
+    selection_id: Option<String>,
+    #[norito(skip_serializing_if = "Option::is_none")]
+    missing_definition: Option<String>,
+}
+
+fn replay_history_conflict(
+    error: &TryReadSnapshotError,
+    copy: &Kura,
+    network_id: NetworkId,
+    checkpoint: UpgradeCheckpointV1,
+    tip_height: u64,
+) -> Option<ReplayHistoryConflict> {
+    // A genesis-only snapshot also requires replay. Its absence of a later signed
+    // generation says nothing about this release. The native selector excludes
+    // all snapshots below the configured or durable history boundary.
+    if !matches!(error, TryReadSnapshotError::NativeExecutionReplayRequired)
+        || checkpoint.height <= 1
+        || checkpoint.height >= tip_height
+        || copy.get_durable_block_hash(NonZeroUsize::MIN)? != network_id.into_genesis_hash()
+        || copy
+            .get_durable_block_hash(NonZeroUsize::new(usize::try_from(checkpoint.height).ok()?)?)?
+            != checkpoint.block_hash
+    {
+        return None;
+    }
+    let tip_hash =
+        copy.get_durable_block_hash(NonZeroUsize::new(usize::try_from(tip_height).ok()?)?)?;
+    Some(ReplayHistoryConflict {
+        outcome: "incompatible".into(),
+        reason: "history_boundary_requires_genesis_replay".into(),
+        network_id,
+        tip_height,
+        tip_hash: crate::compatibility_probe::hex_hash(tip_hash),
+        boundary_height: checkpoint.height,
+        boundary_hash: crate::compatibility_probe::hex_hash(checkpoint.block_hash),
+        selection_id: None,
+        missing_definition: None,
+    })
 }
 
 /// Replay a copy of the stopped node's store with this build (see the module documentation).
@@ -545,10 +602,16 @@ fn check_replay_diagnostic(
         Ok(state) => (state, true),
         Err(error) => {
             if let Some(checkpoint) = copy.history_boundary() {
-                return Err(Report::new(error).change_context(MainError::CheckReplay).attach(format!(
+                let conflict =
+                    replay_history_conflict(&error, &copy, network_id, checkpoint, tip_height);
+                let report = Report::new(error).change_context(MainError::CheckReplay).attach(format!(
                         "blocks up to the runtime history boundary at height {} are never re-executed; replay needs an authenticated snapshot at or above the boundary",
                         checkpoint.height
-                    )));
+                    ));
+                return Err(match conflict {
+                    Some(conflict) => report.attach_opaque(conflict),
+                    None => report,
+                });
             }
             if !snapshot_failure_allows_empty_state_fallback(&error, false) {
                 return Err(Report::new(error)
@@ -969,16 +1032,50 @@ pub fn run_check_replay(
     config: &Config,
     pq_launcher: bool,
     build: iroha_core::release_identity::CompiledBuildMetadata,
+    export: Option<&Path>,
+    config_path: Option<&Path>,
 ) -> ReportResult<(), MainError> {
-    let report = if NetworkId::from_genesis_hash(config.genesis.expected_hash).as_bytes()
-        == &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1
-    {
-        check_replay_diagnostic(config, pq_launcher, Some(build), |_, _| {}, |_, _| Ok(()))?
+    let taira = NetworkId::from_genesis_hash(config.genesis.expected_hash).as_bytes()
+        == &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
+    if export.is_some() && !taira {
+        return Err(failure(
+            "history export requires the original Taira network",
+        ));
+    }
+    let mut published = false;
+    let report = if taira {
+        let destination = export
+            .map(|path| taira_readback::Destination::open(config, path, config_path))
+            .transpose()
+            .map_err(failure)?;
+        check_replay_diagnostic(
+            config,
+            pq_launcher,
+            Some(build),
+            |_, _| {},
+            |matched, _| {
+                if let Some(destination) = destination {
+                    destination.export(matched).map_err(failure)?;
+                    published = true;
+                }
+                Ok(())
+            },
+        )
     } else if pq_launcher {
-        check_replay_observed(config, true, |_, _| {}, |_, _| Ok(()))?
+        check_replay_observed(config, true, |_, _| {}, |_, _| Ok(()))
     } else {
-        check_replay(config)?
-    };
+        check_replay(config)
+    }
+    .inspect_err(|error| {
+        if let Some(conflict) = error.downcast_ref::<ReplayHistoryConflict>()
+            && let Ok(json) = norito::json::to_json(conflict)
+        {
+            println!("{json}");
+        }
+    })?;
+    if export.is_some() && report.is_ok() && !published {
+        return Err(failure("Taira export requires nonempty matched replay"));
+    }
     let json = norito::json::to_json(&report).map_err(|error| failure(error.to_string()))?;
     println!("{json}");
     if report.is_ok() {

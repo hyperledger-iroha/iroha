@@ -113,7 +113,10 @@ pub(in crate::sumeragi) mod artifacts;
 mod native_acquisition;
 pub(crate) use archive_prefix::{ArchiveCapturePrefix, ArchivePrefixPoint};
 mod successor_context;
+mod taira_resume;
 pub(crate) use successor_context::SuccessorContextPreparation;
+use taira_resume::taira_context;
+pub(crate) use taira_resume::{authenticated_instance, authenticated_root};
 mod prefix_checkpoints;
 mod retained_query_authority;
 pub(crate) use retained_query_authority::QueryCacheOwner;
@@ -138,8 +141,8 @@ mod identity;
 pub(crate) use identity::committed_identity;
 pub(crate) use prefix_checkpoints::{FinalityPrefixCheckpoints, PrefixCheckpoint};
 use query_projection::{
-    CertificateSource, CheckedFrameRef, ParentBeacon, ParentProjection, PrefixRef,
-    ProjectedCertificateSource,
+    CertificateSource, CheckedFrameRef, ParentBeacon, ParentCertificateSource, ParentProjection,
+    PrefixRef, ProjectedCertificateSource,
 };
 mod terminal_selection;
 pub(crate) use artifacts::PrefixArtifacts;
@@ -1264,7 +1267,13 @@ fn read_frame_admitted(
 
 /// One complete receipt in exact backing admitted by the original history pool.
 /// Nested result graphs and cryptographic scratch retain their separate funding rules.
-pub(crate) struct AdmittedCommittedBlock(iroha_allocation::ChargedBuffer<CommittedBlock>);
+// An admitted receipt may still need to emit its proposal before this
+// walk returns. Keep the same immutable reader beside its charged slot.
+// Demoting the receipt to an owned value releases that optional image.
+pub(crate) struct AdmittedCommittedBlock(
+    iroha_allocation::ChargedBuffer<CommittedBlock>,
+    MeasuredBlockWire,
+);
 
 impl AdmittedCommittedBlock {
     /// Use the existing complete frame decoder and original slot-transfer kernel.
@@ -1275,7 +1284,9 @@ impl AdmittedCommittedBlock {
         validation: &mut EpochValidationScope,
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<Self, ExecutionAttemptError<ChainReadError>> {
-        read_frame_admitted(block, height, root_scope, validation, budget).map(Self)
+        let frame = block.into();
+        read_frame_admitted(frame.clone(), height, root_scope, validation, budget)
+            .map(|receipt| Self(receipt, frame))
     }
 
     /// Move the original receipt only after its full decode has returned.
@@ -2014,6 +2025,7 @@ impl PrefixVerifierContext {
         Ok(certificate.into_certified(committed))
     }
 
+    #[cfg(test)]
     fn prepare_certificate_with_scratch_admission(
         &self,
         committed: &CommittedBlock,
@@ -2022,32 +2034,13 @@ impl PrefixVerifierContext {
         artifacts: Option<PrefixArtifacts>,
         admit_scratch: &mut dyn FnMut(usize) -> Result<(), ExecutionDeferred>,
     ) -> Result<CertificateVerdict, VerificationReadError> {
-        self.prepare_certificate_with_original_pool(
-            committed,
-            authority,
-            config,
-            artifacts,
-            admit_scratch,
-            None,
-        )
-    }
-
-    fn prepare_certificate_with_original_pool(
-        &self,
-        committed: &CommittedBlock,
-        authority: AuthorityRef<'_>,
-        config: Option<&iroha_sumeragi::types::HeightConfig>,
-        artifacts: Option<PrefixArtifacts>,
-        admit_scratch: &mut dyn FnMut(usize) -> Result<(), ExecutionDeferred>,
-        budget: Option<&iroha_allocation::AllocationBudget>,
-    ) -> Result<CertificateVerdict, VerificationReadError> {
         self.prepare_certificate_source_with_admission(
             CertificateSource::Original(committed),
             authority,
             config,
             artifacts,
             admit_scratch,
-            budget,
+            None,
         )
     }
 
@@ -2301,8 +2294,10 @@ fn verify_availability_source(
         )
         .map_err(availability_error);
     }
-    let CertificateSource::Original(committed) = source else {
-        unreachable!()
+    let (committed, parent) = match source {
+        CertificateSource::Original(committed) => (committed, None),
+        CertificateSource::Parent(parent) => (parent.original, Some(parent.measured)),
+        CertificateSource::Projected(_) => unreachable!(),
     };
     let payload_len = header.payload_len as usize;
     admit_scratch(payload_len).map_err(VerificationReadError::Deferred)?;
@@ -2314,8 +2309,16 @@ fn verify_availability_source(
             iroha_allocation::AllocatorRefusal::from_vec_reserve(original, layout).into(),
         )
     })?;
-    super::payload::write_reserved_proposal(&committed.block, payload_len, &mut payload)
-        .map_err(|error| malformed(error.to_string()))?;
+    // Only the writer changes. Admission and allocation still precede
+    // projection, and the full signed row check below consumes these bytes.
+    if !parent.is_some_and(|frame| {
+        payload.resize(payload_len, 0);
+        frame.try_write_parent_proposal_into(&committed.block, &mut payload)
+    }) {
+        payload.clear();
+        super::payload::write_reserved_proposal(&committed.block, payload_len, &mut payload)
+            .map_err(|error| malformed(error.to_string()))?;
+    }
     iroha_data_model::sumeragi_finality::verify_payload_availability_with_admission(
         header.instance,
         config,

@@ -12,7 +12,10 @@ crates/iroha_core/src/smartcontracts/isi/sorafs_topology_authority.rs	// TODO: r
 crates/iroha_data_model/src/isi/sorafs/topology_authority.rs	/// TODO: connect the purpose-owned Core adapter and finalized Check proof before admission.
 crates/iroha_data_model/src/sorafs/release_manifest_authority.rs	//! TODO: Add persisted indices, same-State Check consumer and finalized daemon state source
 crates/iroha_data_model/src/sorafs/topology_authority.rs	//! The typed V1 ISI is registered but Core admission is closed. TODO: integrate this reducer into
+crates/iroha_torii/src/lib.rs	// TODO: submit a ledger transaction once Core can verify its effect certificate.
 crates/iroha_torii/src/mcp.rs	// TODO: Move audited `AdditiveOnly` declarations into explicit curated capability entries as
+crates/iroha_torii/src/routing.rs	// TODO(account-id cutover): an authority without a controller record (no
+crates/iroha_torii/src/sorafs/moderation_runtime.rs	// TODO(account-id cutover): an authority without a record (no transaction
 crates/iroha_torii/src/sorafs/token/signer_completed_finality.rs	// TODO: give finalize_check itself durable sign/submit/recovery custody;
 crates/iroha_torii/src/sorafs/token/signer_completed_phase.rs	// TODO: accept/SignerFinality::validate still project some original reader refusals.
 crates/iroha_torii/src/sorafs/token/signer_completed_phase.rs	//! TODO: receipt/custody nested codec provenance, pre-return observer transport custody and
@@ -31,10 +34,12 @@ crates/sorafs_manifest/src/signer/stream_token_evidence.rs	// TODO: fund this ou
 crates/sorafs_manifest/src/signer/stream_token_evidence/request.rs	// TODO: preserve original receipt/custody codec admission throughout this
 crates/sorafs_manifest/src/signer/topology.rs	//! a permitted operation. TODO: add native topology custody/current-Check/operation producers and
 crates/sorafs_node/src/provider_ingest_runtime/completed_musubi_capture.rs	// TODO: compile outside tests once the opaque attestation driver is
+crates/sorafs_orchestrator/src/proxy.rs	// TODO: Require a current, call-bound viewer grant before opening
 scripts/check_sorafs_production_promotion_bundle.py	# TODO: Connect purpose-owned native completed-operation/current-state verification for
 scripts/check_sorafs_production_promotion_bundle.py	# TODO: Replace this with a purpose-owned native custody/operation Check verifier, never
 scripts/check_sorafs_production_promotion_bundle.py	# TODO: Replace this with purpose-owned native custody, Reserve/Complete and finalized
 scripts/check_sorafs_production_promotion_bundle.py	# TODO: Verify the role-16 topology subject, current native Check, exact executed
+scripts/ci/run_soracloud_test_gate.py	# TODO: Drive boot and attestation through a stock daemon supervisor.
 scripts/formal/check_sora_parliament_source_contract.py	# TODO: delete with the timed-OVN ballot path
 scripts/formal/check_sora_parliament_source_contract.py	# TODO: the timed-OVN ballot keeps the only committed-pulse contradiction check, on
 scripts/formal/check_sora_parliament_source_contract.py	# TODO: the timed-OVN release-slot half below leaves with the timed-OVN ballot
@@ -48,5 +53,4 @@ scripts/sorafs_javascript_package_source.py	TODO: consume this relation in the f
 scripts/sorafs_javascript_qualification_source.py	TODO: join this private core to the fixed runner/tool closure and candidate owner.
 scripts/sorafs_javascript_runtime_custody.py	# TODO: Join this complete physical input set to the fixed child and retain it
 scripts/sorafs_python_consumer_artifact.py	# joins. TODO: complete their signed producer/aggregate approval integration.
-scripts/taira_release_transfer.py	# TODO: admit a different native target only with its actual supported host authority.
 specs/sorafs/negative_promotion_archive.md	TODO: Qualify the production signing workflow and actual signed SoraFS subject;

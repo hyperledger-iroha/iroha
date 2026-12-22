@@ -99,6 +99,7 @@ impl<'a> CheckedWire<'a> {
         MeasuredBlockWire {
             block: shell.initialize(self.block),
             identities,
+            parent_image: None,
         }
     }
 
@@ -178,6 +179,8 @@ pub(super) fn encode_proposal(
 pub struct MeasuredBlockWire {
     block: SharedSignedBlock,
     identities: Option<Identities>,
+    // Available only for an exact parent-service read in this decoder mode.
+    parent_image: Option<parent::Image>,
 }
 
 #[derive(Clone)]
@@ -191,6 +194,7 @@ impl From<SharedSignedBlock> for MeasuredBlockWire {
         Self {
             block,
             identities: None,
+            parent_image: None,
         }
     }
 }
@@ -223,6 +227,7 @@ impl MeasuredBlockWire {
         Self {
             block,
             identities: Self::identities(wire),
+            parent_image: None,
         }
     }
 

@@ -7741,7 +7741,13 @@ def test_android_codegen_sorafs_fixture_replay_uses_no_follow_io() -> None:
     assert "FIXTURE_METADATA_FIELD_DIAGNOSTIC" in replay
     assert "PROFILE_HANDLE_RE" in replay
     assert "STORAGE_CLASSES" in replay
-    assert "if not plan_rendered_path_is_safe(path)" in replay
+    assert 'REGISTER_PIN_EXAMPLE_FILENAME = "iroha.instruction.v1::sorafs::RegisterPinManifest.json"' in replay
+    assert 'if path.name == REGISTER_PIN_EXAMPLE_FILENAME' in replay
+    assert 'and path.parent.name == "instruction_examples"' in replay
+    assert "if not plan_rendered_path_is_safe(preflight_path)" in replay
+    assert "if path.is_absolute() or not plan_rendered_path_is_safe(path)" in replay
+    assert "def test_canonical_example_name_preserves_parent_and_near_match_refusals" in replay_test
+    assert "def test_canonical_example_name_still_refuses_symlink_ownership" in replay_test
     assert "def require_relative_fixture_path" in replay
     assert "path.is_absolute()" in replay
     assert "def require_fixture_name" in replay

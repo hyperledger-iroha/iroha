@@ -34,6 +34,8 @@ ROOT = Path(renderer.__file__).resolve().parents[1]
 runner.ROOT = ROOT
 GUEST_FILE = SCRIPTS / 'taira_update_guest.py'
 OPERATION = 'update-' + '1' * 32
+SIGNER = 'D' * 40
+TREE = 'e' * 40
 CAPACITY_SOURCE = (SCRIPTS / 'taira_disk_capacity.py').read_bytes()
 
 
@@ -65,14 +67,23 @@ def deployment():
           'local_plan_sha256':'c'*64}}
 
 
+def current_deployment():
+    value = deployment()
+    value.update(schema='taira.runtime-deployment.v2', config_filename='config.toml',
+                 kura_hash_journal='storage/kura/blocks/canonical/blocks.hashes')
+    value['current'].update(kind='completed-update', plan_schema='taira.daemon-update.plan.v2',
+                            result_schema='taira.daemon-update.result.v2')
+    return value
+
+
 def installed_unit(role):
     raw=renderer.render(role, '/fixture/retained/key', '/fixture/retained/seed').encode()
     old=f'/srv/taira/{role}/current/bin/iroha3d_taira'.encode()
     return raw.replace(old, deployment()['current']['daemon'].encode(), 1)
 
 
-def fixture():
-    value=deployment()
+def fixture(value=None):
+    value = deployment() if value is None else value
     build={'commit':'a'*40, 'target':'x86_64-unknown-linux-gnu', 'profile':'release',
         'environment_sha256':'e'*64,
         'jobs':6, 'source_unchanged':True, 'toolchain_unchanged':True,
@@ -90,7 +101,7 @@ def fixture():
 def plan_for(build=None, prior=None, value=None, failed_start=None):
     global guest
     if build is None or prior is None:
-        default_build,default_prior=fixture()
+        default_build,default_prior=fixture(value)
         build=default_build if build is None else build
         prior=default_prior if prior is None else prior
     guest=fresh_guest()
@@ -176,8 +187,10 @@ def failed_chain_fixture(directory, commits=('a', 'c'), historical_second=False)
     return build, prior, chain, entries
 
 
-def local_inputs(directory):
-    build,prior=fixture();value=deployment()
+def local_inputs(directory, *, historical=False):
+    value = deployment() if historical else current_deployment()
+    build, prior = fixture(value)
+    build.update(signer_fingerprint=SIGNER, tree=TREE)
     root=Path(directory).resolve()
     prior_path=root/'prior.json';prior_raw=json.dumps(prior).encode();prior_path.write_bytes(prior_raw)
     value['current'].update(local_plan=str(prior_path),local_plan_sha256=runner.sha(prior_raw))
@@ -226,10 +239,14 @@ class CanonicalUpdateContractTests(unittest.TestCase):
     def test_taira_docker_inventory_and_node_features_match_the_linux_release(self):
         import check_release_feature_graph as graph
         import taira_cargo_artifact
+        import taira_release
 
         dockerfile = (ROOT / 'Dockerfile').read_text()
         graph._validate_dockerfile_cargo_scope(dockerfile, Path('Dockerfile'))
-        self.assertEqual(graph.TAIRA_DOCKER_FEATURES, taira_cargo_artifact.TAIRA_NODE_FEATURES)
+        self.assertEqual(graph.TAIRA_DOCKER_FEATURES,
+                         ('iroha_torii/taira-connect-bin', *taira_cargo_artifact.TAIRA_NODE_FEATURES))
+        self.assertEqual(taira_release.TAIRA_RELEASE_FEATURES,
+                         ('irohad/external-software-signer-bin', *graph.TAIRA_DOCKER_FEATURES))
         selection = re.search(r'taira\)\s+profile_daemon=([a-z0-9_]+);\s+profile_binaries="([^"]+)"',
                               dockerfile.replace('\\\n', ' '))
         self.assertIsNotNone(selection)
@@ -306,7 +323,7 @@ class CoordinatorTests(unittest.TestCase):
 
     def test_cli_failed_start_uses_installed_units_without_promoting_failed_health(self):
         with tempfile.TemporaryDirectory() as temporary:
-            value, build, descriptor, result = local_inputs(temporary)
+            value, build, descriptor, result = local_inputs(temporary, historical=True)
             prior = json.loads(Path(value['current']['local_plan']).read_bytes())
             failed, records = failed_fixture(value, prior)
             reference = write_failed_reference(descriptor.parent / 'failed', records)
@@ -669,6 +686,107 @@ class CoordinatorTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     guest.verify_restored_checkpoint(obs, cp)
 
+    def test_stopped_tip_publication_requires_local_strict_replay_through_that_tip(self):
+        role = guest.ROLES[0]
+        stopped = {'role': role, 'systemd': {'InvocationID': 'a' * 32}, 'public': {'height': 219}}
+        started = {'role': role, 'systemd': {'InvocationID': 'b' * 32}, 'public': {'height': 228}}
+        selected = {'pointer_stamp': [0] * 7 + [90_000], 'selector': 'c' * 64}
+        tip = {'height': 221, 'hash': 'd' * 64}
+        published = {'time_us': 100, 'message': 'Successfully created a snapshot of state at_height=221'}
+        with patch.object(guest, 'snapshot_selection', return_value=selected), \
+             patch.object(guest, 'native_kura_tip', return_value=tip), \
+             patch.object(guest, 'snapshot_events', return_value=[published]):
+            checkpoint = guest.checkpoint_barrier(stopped, stopped=True)
+        self.assertEqual(checkpoint['checkpoint_height'], 221)
+        messages = [
+            'Validated snapshot block hashes against Kura snapshot_height=215 kura_height=221',
+            'Successfully loaded the state from a snapshot at_height=215',
+            'Strict startup replay complete stored_height=221 restored_height=215',
+            'Sumeragi rebuilt the state from genesis and Kura height=221 instance=abc',
+        ]
+        events = [{'_SYSTEMD_INVOCATION_ID': 'b' * 32, '__REALTIME_TIMESTAMP': str(110 + i),
+                   'MESSAGE': message} for i, message in enumerate(messages)]
+
+        def verify(rows, cp=checkpoint, observation=started):
+            raw = b'\n'.join(json.dumps(row).encode() for row in rows)
+            response = subprocess.CompletedProcess([], 0, stdout=raw, stderr=b'')
+            with patch.object(guest.subprocess, 'run', return_value=response) as query:
+                result = guest.verify_restored_checkpoint(observation, cp, allow_authenticated_replay=True)
+                self.assertIn('Strict startup replay complete', query.call_args.args[0][-1])
+                return result
+
+        with patch.object(guest, 'native_kura_hash', return_value=tip['hash']) as read:
+            receipt = verify(events)
+            read.assert_called_once_with(role, 221)
+            self.assertEqual(receipt['strict_snapshot_height'], 215)
+            self.assertEqual(receipt['restored_height'], 221)
+            self.assertTrue(receipt['native_strict_checkpoint_verified'])
+            self.assertNotIn('native_authenticated_kura_replay_verified', receipt)
+            self.assertEqual(receipt['invocation_id'], started['systemd']['InvocationID'])
+            self.assertEqual(len(receipt['events']), 4)
+
+            def retained(row, expected=started['systemd']['InvocationID']):
+                return guest.require_retained_restore_proof(
+                    row, checkpoint, source='e' * 40, network=guest.NETWORK,
+                    expected_invocation=expected)
+
+            self.assertTrue(retained(receipt))
+            for missing in ('checkpoint_height', 'kura_tip', 'proof_kind'):
+                removed = checkpoint.pop(missing)
+                try:
+                    with self.subTest(missing=missing), self.assertRaises(RuntimeError):
+                        retained(receipt)
+                finally:
+                    checkpoint[missing] = removed
+            with self.assertRaises(RuntimeError):
+                retained(receipt, 'f' * 32)
+            incomplete = {k: v for k, v in receipt.items() if k not in ('strict_snapshot_height', 'invocation_id')}
+            with self.assertRaises(RuntimeError):
+                retained(incomplete)
+            with self.assertRaises(RuntimeError):
+                retained(incomplete | {'events': []})
+            with self.assertRaises(RuntimeError):
+                retained(receipt | {'events': receipt['events'][:-1] + [receipt['events'][-1] | {'invocation_id': 'a' * 32}]})
+            for change in ({'strict_snapshot_height': 221}, {'restored_height': 228},
+                           {'invocation_id': 'a' * 32}, {'events': receipt['events'][:-1]}):
+                with self.subTest(change=change), self.assertRaises(RuntimeError):
+                    retained(receipt | change)
+            for change in ({'proof_kind': 'native_strict_restore'}, {'cohort_stopped': False},
+                           {'proof_invocation_id': None}, {'invocation_id': None},
+                           {'checkpoint_height': 220}, {'invocation_id': 'b' * 32}, {'role': guest.ROLES[1]}):
+                with self.subTest(change=change), self.assertRaises(RuntimeError):
+                    verify(events, checkpoint | change)
+            for i in range(4):
+                with self.subTest(missing=i), self.assertRaises(RuntimeError):
+                    verify(events[:i] + events[i + 1:])
+                with self.subTest(duplicate=i), self.assertRaises(RuntimeError):
+                    verify(events + [events[i]])
+                with self.subTest(mixed=i), self.assertRaisesRegex(RuntimeError, 'invocation'):
+                    verify(events[:i] + [events[i] | {'_SYSTEMD_INVOCATION_ID': 'a' * 32}] + events[i + 1:])
+            for i, message in [(0, messages[0].replace('221', '220')),
+                               (1, messages[1].replace('215', '216')),
+                               (2, messages[2].replace('215', '214')),
+                               (2, messages[2].replace('221', '220')),
+                               (3, messages[3].replace('221', '228')),
+                               (3, messages[3] + ' height=221')]:
+                with self.subTest(message=message), self.assertRaises(RuntimeError):
+                    verify(events[:i] + [events[i] | {'MESSAGE': message}] + events[i + 1:])
+            for invalid in ('145', '221', '222'):
+                with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                    verify([event | {'MESSAGE': event['MESSAGE'].replace('215', invalid)} for event in events])
+            with self.assertRaises(RuntimeError):
+                verify(events[:2] + [events[2] | {'__REALTIME_TIMESTAMP': '109'}, events[3]])
+            for message in ['Kura retains the configured-primary replay floor; rebuilding state from blocks',
+                            'Snapshot restore is disabled', 'emergency Fast',
+                            'Replaying authenticated complete Kura prefix start_height=215']:
+                with self.subTest(message=message), self.assertRaises(RuntimeError):
+                    verify(events + [events[-1] | {'MESSAGE': message}])
+            with self.assertRaisesRegex(RuntimeError, 'not restored'):
+                verify(events, observation=started | {'public': {'height': 220}})
+            read.return_value = 'f' * 64
+            with self.assertRaisesRegex(RuntimeError, 'prefix hash changed'):
+                verify(events)
+
     def test_current_invocation_strict_restore_authenticates_a_newer_selected_generation(self):
         observation = {'role': guest.ROLES[0], 'systemd': {'InvocationID': 'f' * 32},
                        'public': {'height': 221}}
@@ -922,8 +1040,11 @@ class CoordinatorTests(unittest.TestCase):
                                        'retained_native_snapshot_verified': True,
                                        'commit': guest.OLD, 'network_id': guest.NETWORK},
                        'after.json': [{'role': role, 'public': {'commit': guest.OLD, 'network_id': guest.NETWORK}} for role in guest.ROLES],
-                       'checkpoint-stopped.json': [{'role': role} for role in guest.ROLES],
-                       'checkpoint-restored.json': [{'role': role, 'native_strict_checkpoint_verified': True} for role in guest.ROLES]}
+                       'checkpoint-stopped.json': [
+                           {'role': role, 'proof_kind': 'native_strict_restore',
+                            'checkpoint_height': 199, 'kura_tip': {'height': 200, 'hash': 'c' * 64}}
+                           for role in guest.ROLES],
+                       'checkpoint-restored.json': [{'role': role, 'native_strict_checkpoint_verified': True, 'restored_height': 199} for role in guest.ROLES]}
             for name, value in records.items():
                 (prior / name).write_text(json.dumps(value))
             before_bytes = {p.name: p.read_bytes() for p in prior.iterdir()}
@@ -963,8 +1084,11 @@ class CoordinatorTests(unittest.TestCase):
                 baseline.mkdir()
                 baseline_records = {
                     'intent.json': prior, 'after.json': records['before.json'],
-                    'checkpoint-stopped.json': [{'role': role} for role in guest.ROLES],
-                    'checkpoint-restored.json': [{'role': role, 'native_strict_checkpoint_verified': True}
+                    'checkpoint-stopped.json': [
+                           {'role': role, 'proof_kind': 'native_strict_restore',
+                            'checkpoint_height': 199, 'kura_tip': {'height': 200, 'hash': 'c' * 64}}
+                           for role in guest.ROLES],
+                    'checkpoint-restored.json': [{'role': role, 'native_strict_checkpoint_verified': True, 'restored_height': 199}
                                                  for role in guest.ROLES],
                     'result.json': {'schema': 'taira.daemon-update.result.v1',
                                     'runtime_update_complete': True, 'state_preserved': True,
@@ -1025,7 +1149,7 @@ class CoordinatorTests(unittest.TestCase):
                 self.assertEqual(contents, {str(path): path.read_bytes() for path in root.rglob('*.json')})
 
     def simulate(self, failure=None, *, recovery=False, same_artifacts=False, failed_chain_depth=1,
-                 retirement_changed=True, modern=True):
+                 retirement_changed=True, modern=True, replay=None):
         build, metadata = fixture()
         if recovery:
             with tempfile.TemporaryDirectory() as temporary:
@@ -1155,6 +1279,9 @@ class CoordinatorTests(unittest.TestCase):
                 if failure == 'config-check':
                     raise RuntimeError('candidate configuration validation failed')
             stack.enter_context(patch.object(guest, 'native_private_command', side_effect=check_config))
+            # These synthetic cohorts have no ledger. The isolated replay suite supplies
+            # real copy fixtures and exercises this pre-stop decision separately.
+            stack.enter_context(patch.object(guest, 'prestop_replay', side_effect=replay, return_value=[]))
             def retire_configs(operation, action, before, prepared=None):
                 events.append('config-retirement-' + action)
                 self.assertEqual(operation, plan['operation'])
@@ -1896,7 +2023,7 @@ class CohortProgressTests(unittest.TestCase):
         self.assertEqual(guest.COHORT_STALL_TIMEOUT_SECONDS, 600)
         self.assertEqual(guest.COHORT_MAX_TIMEOUT_SECONDS, 90 * 60)
         self.assertEqual(runner.GUEST_OPERATION_TIMEOUT_SECONDS,
-                         guest.COHORT_MAX_TIMEOUT_SECONDS + 60 * 60 + guest.MAX_FAILED_START_ATTEMPTS * 4 * 20)
+                         5 * guest.COHORT_MAX_TIMEOUT_SECONDS + 60 * 60 + guest.MAX_FAILED_START_ATTEMPTS * 4 * 20)
         tree = ast.parse(Path(runner.__file__).read_text())
         apply = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'apply_plan')
         remote = [node for node in ast.walk(apply) if isinstance(node, ast.Call)
@@ -2261,7 +2388,7 @@ class FailedStartChainTests(unittest.TestCase):
         baseline.mkdir()
         records = {'intent.json': prior, 'after.json': first['before.json'],
             'checkpoint-stopped.json': first['checkpoint-stopped.json'],
-            'checkpoint-restored.json': [{'role': role, 'native_strict_checkpoint_verified': True}
+            'checkpoint-restored.json': [{'role': role, 'native_strict_checkpoint_verified': True, 'restored_height': 199}
                 for role in deployment()['roles']],
             'result.json': {'schema': 'taira.daemon-update.result.v1',
                 'runtime_update_complete': True, 'state_preserved': True,
@@ -2347,7 +2474,7 @@ class FailedStartChainTests(unittest.TestCase):
 
     def test_same_artifact_cli_plans_a_fresh_operation_without_building_or_contacting_host(self):
         with tempfile.TemporaryDirectory() as temporary:
-            value, build, descriptor, result = local_inputs(temporary)
+            value, build, descriptor, result = local_inputs(temporary, historical=True)
             prior = json.loads(Path(value['current']['local_plan']).read_bytes())
             failed, records = failed_fixture(value, prior)
             reference = write_failed_reference(Path(temporary) / failed['operation'], records)
@@ -2756,7 +2883,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
 
     def test_legacy_mutation_refused_before_ssh(self):
         with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
-            _, _, descriptor, result = local_inputs(folder)
+            _, _, descriptor, result = local_inputs(folder, historical=True)
             argv = cli_argv(descriptor, result, descriptor.parent / 'attempt')[:-1]
             stack.enter_context(patch.object(runner.subprocess, 'check_output', return_value='optimizations'))
             stack.enter_context(patch.object(runner.retry, 'validate_ssh'))
@@ -2764,15 +2891,29 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
             for mode in ('--deploy', '--apply-prepared', '--prepare-artifacts'):
                 with patch.object(sys, 'argv', argv + [mode]), self.assertRaisesRegex(RuntimeError, 'v2 deployment'):
                     runner.main()
+            plan = descriptor.parent / 'historical.json'
+            plan.write_text(json.dumps(plan_for()))
+            args = SimpleNamespace(plan=plan, plan_sha256=runner.sha(plan.read_bytes()))
+            with self.assertRaisesRegex(RuntimeError, 'only v2 update plans'):
+                runner.apply_plan(args)
             remote.assert_not_called()
+
+    def test_failed_start_chain_is_offline_only(self):
+        args = cli_argv('/deployment', '/result', '/output')[:-1] + ['--failed-start-chain', '/chain']
+        for mode in ('--deploy', '--apply-prepared'):
+            with self.subTest(mode=mode), patch.object(sys, 'argv', args + [mode]), \
+                 patch.object(runner, 'read_public') as read, patch.object(runner.subprocess, 'run') as remote:
+                with self.assertRaisesRegex(RuntimeError, 'offline review with --plan-only'):
+                    runner.main()
+                read.assert_not_called()
+                remote.assert_not_called()
 
     def test_deploy_stages_one_plan_and_verifies_before_apply(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
-            # Isolate the transfer contract of the retained v1 fixture.
-            stack.enter_context(patch.object(runner, 'check_release_input'))
+            verify_tree = stack.enter_context(patch.object(runner, 'signed_preparation_tree', return_value=TREE))
             deployment_record, build, descriptor, result = local_inputs(directory)
             output = descriptor.parent / 'attempt'
-            argv = cli_argv(descriptor, result, output)[:-3] + ['--deploy']
+            argv = cli_argv(descriptor, result, output)[:-3] + ['--deploy', '--expected-signer', SIGNER]
             stack.enter_context(patch.object(sys, 'argv', argv))
             stack.enter_context(patch.object(runner.subprocess, 'check_output', return_value='optimizations'))
             stack.enter_context(patch.object(runner.retry, 'validate_ssh'))
@@ -2781,6 +2922,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
             events = []
 
             def admission(plan, phase, path):
+                verify_tree.assert_called_once_with(build['commit'], SIGNER)
                 events.append(phase)
                 return admission_for(plan, phase)
 
@@ -2819,8 +2961,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
 
     def test_preview_digest_binds_the_exact_plan_before_transfer(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
-            # Isolate the transfer contract of the retained v1 fixture.
-            stack.enter_context(patch.object(runner, 'check_release_input'))
+            stack.enter_context(patch.object(runner, 'signed_preparation_tree', return_value=TREE))
             _, _, descriptor, result = local_inputs(directory)
             preview = descriptor.parent / 'preview.json'
             output = descriptor.parent / 'attempt'
@@ -2832,7 +2973,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
                 runner.main()
             receipt = json.loads(printed.getvalue())
             self.assertEqual(receipt['plan_sha256'], runner.sha(preview.read_bytes()))
-            argv = cli_argv(descriptor, result, output)[:-3] + ['--operation', receipt['operation'],
+            argv = cli_argv(descriptor, result, output)[:-3] + ['--expected-signer', SIGNER, '--operation', receipt['operation'],
                 '--expect-plan-sha256', receipt['plan_sha256']]
             with patch.object(sys, 'argv', argv + ['--apply-prepared']), \
                  patch.object(runner, 'apply_plan') as apply:
@@ -2886,11 +3027,11 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
     def test_failed_stage_never_dispatches_apply(self):
         with tempfile.TemporaryDirectory() as directory:
             _, _, descriptor, result = local_inputs(directory)
-            argv = cli_argv(descriptor, result, descriptor.parent/'attempt')[:-1] + ['--deploy']
+            argv = cli_argv(descriptor, result, descriptor.parent/'attempt')[:-1] + ['--deploy', '--expected-signer', SIGNER]
             with patch.object(sys, 'argv', argv), \
                  patch.object(runner.subprocess, 'check_output', return_value='optimizations'), \
                  patch.object(runner.retry, 'validate_ssh'), \
-                 patch.object(runner, 'check_release_input'), \
+                 patch.object(runner, 'signed_preparation_tree', return_value=TREE), \
                  patch.object(runner, 'prepare_artifacts', side_effect=RuntimeError('no transfer')), \
                  patch.object(runner.subprocess, 'run') as dispatch:
                 with self.assertRaisesRegex(RuntimeError, 'no transfer'):
@@ -2909,12 +3050,12 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
                         runner.main()
                     remote.assert_not_called(); observation.assert_not_called()
             clean = ['taira_update.py', '--prepare-artifacts', '--deployment', str(descriptor),
-                '--prepared-result', str(result), '--operation', OPERATION,
+                '--prepared-result', str(result), '--expected-signer', SIGNER, '--operation', OPERATION,
                 '--output', str(descriptor.parent/'prepared-output')]
             with patch.object(sys, 'argv', clean), redirect_stdout(io.StringIO()), \
                  patch.object(runner.subprocess, 'check_output', return_value='optimizations'), \
                  patch.object(runner.retry, 'validate_ssh', return_value=['approved']), \
-                 patch.object(runner, 'check_release_input'), \
+                 patch.object(runner, 'signed_preparation_tree', return_value=TREE), \
                  patch.object(runner, 'prepare_artifacts', return_value={}) as prepare, \
                  patch.object(runner, 'make_plan') as plan, patch.object(runner, 'apply_plan') as apply:
                 runner.main()
@@ -2973,7 +3114,43 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
 
 class StorageAdmissionTests(unittest.TestCase):
     def setUp(self):
-        self.plan = plan_for()
+        self.plan = plan_for(value=current_deployment())
+
+    def test_only_typed_pre_stop_decision_gets_a_distinct_unsuccessful_status(self):
+        import taira_constants
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            build_path = root / 'build.json'
+            build_path.write_text(json.dumps(fixture()[0]))
+            record = dict(self.plan['deployment'], network_id=taira_constants.NETWORK_ID)
+            plan = dict(self.plan, deployment=record, network_id=record['network_id'],
+                        build_result_path=str(build_path), build_result_sha256=runner.sha(build_path.read_bytes()))
+            plan_path = root / 'plan.json'
+            plan_path.write_text(json.dumps(plan))
+            args = SimpleNamespace(plan=plan_path, plan_sha256=runner.sha(plan_path.read_bytes()))
+            report = dict(schema='taira.replay-decision.v1', decision='incompatible', reason=guest.HISTORY_CONFLICT,
+                          network_id=plan['network_id'], commit=plan['commit'], operation=plan['operation'],
+                          deployment_sha256=guest.deployment_digest(record),
+                          tips=[dict(role=r, kura_tip=dict(height=200, hash='b'*64)) for r in record['roles']])
+
+            def child(argv, **kwargs):
+                kwargs['stdout'].write(json.dumps(report).encode())
+                return subprocess.CompletedProcess(argv, 0)
+
+            with patch.object(runner, 'retained_artifacts'), patch.object(runner.retry, 'validate_ssh'), \
+                 patch.object(runner, 'admit_storage'), patch.object(runner, 'verify_prepared_remote'), \
+                 patch.object(runner.subprocess, 'run', side_effect=child), redirect_stderr(io.StringIO()):
+                args.output = root / 'valid'
+                with self.assertRaises(SystemExit) as stopped:
+                    runner.apply_plan(args)
+                self.assertEqual(stopped.exception.code, runner.INCOMPATIBLE_EXIT)
+                self.assertFalse((args.output / 'next-deployment.json').exists())
+                self.assertEqual(json.loads((args.output / 'stdout.json').read_bytes()), report)
+                args.output = root / 'invalid'
+                report['reason'] = 'transport_timeout'
+                with self.assertRaisesRegex(RuntimeError, 'invalid Taira incompatibility'):
+                    runner.apply_plan(args)
+                self.assertFalse((args.output / 'next-deployment.json').exists())
 
     @staticmethod
     def filesystem(path, *, device=1, free=32 * 1024**3):
@@ -3042,7 +3219,7 @@ class StorageAdmissionTests(unittest.TestCase):
         self.assertFalse(any(row['label'].startswith('candidate artifact')
                              for row in shared['guest_plan']['allocations']))
         paths = (self.plan['deployment']['runtime_root'],
-                 '/etc/systemd/system', self.plan['deployment']['state_root'])
+                 '/etc/systemd/system', self.plan['deployment']['state_root'], self.plan['deployment']['config_root'])
         separate = admission_for(self.plan, 'apply', inspect=lambda path:
                                  self.filesystem(path, device=paths.index(str(path)) + 1))
         self.assertEqual(len(separate['guest_capacity']['filesystems']), len(paths))
@@ -3345,6 +3522,23 @@ class NativeReplayTokenBoundaryTests(unittest.TestCase):
             {'time_us': 2, 'message': 'Kura retains the configured-primary replay floor; rebuilding state from blocks'},
             {'time_us': 3, 'message': 'Sumeragi rebuilt the state from genesis and Kura' + height_separator + 'height=146'},
         ]
+
+    def test_full_prefix_receipt_cannot_also_claim_a_strict_snapshot(self):
+        guest = fresh_guest()
+        tip = {'height': 146, 'hash': 'a' * 64}
+        stopped = {'role': 'seat', 'checkpoint_height': 145, 'kura_tip': tip}
+        receipt = dict(role='seat', native_strict_checkpoint_verified=False,
+                       native_authenticated_kura_replay_verified=True,
+                       proof_kind='native_authenticated_kura_replay', retained_kura_tip=tip,
+                       source_commit='b' * 40, network_id='network', restored_height=146,
+                       events=self.events())
+        def check(record):
+            return guest.require_retained_restore_proof(record, stopped, source='b' * 40,
+                                                       network='network', allow_authenticated_replay=True)
+        self.assertFalse(check(receipt))
+        for extra in ({'strict_snapshot_height': 145}, {'invocation_id': 'c' * 32}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, 'cannot claim'):
+                check(receipt | extra)
 
     def test_every_rust_unicode_whitespace_boundary_and_suffix_is_accepted(self):
         guest = fresh_guest()

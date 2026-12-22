@@ -76,6 +76,7 @@ pub(crate) mod output_test_support;
 pub mod payload;
 mod prepared_signatures;
 pub(crate) use prepared_signatures::parent_result::ResultOverlap;
+pub(crate) use prepared_signatures::payload_comparison::verify_ordinary_frame;
 pub(crate) mod prepared_source;
 mod proposal;
 mod proposal_prefix;
@@ -2030,7 +2031,7 @@ fn decode_framed_versioned_signed_block_inner(
         let frame = source
             .strip_prefix(&[version])
             .ok_or(NoritoFrameError::NonCanonicalEncoding)?;
-        norito::verify_exact_canonical_frame(&block, frame)
+        verify_ordinary_frame(&block, frame)
     };
     // A complete match proves every length, the header and the end of the source.
     // The decoder has already bounded the archive. Avoid a separate counting pass

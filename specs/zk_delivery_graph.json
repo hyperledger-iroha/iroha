@@ -134,7 +134,7 @@
           "crates/iroha_data_model/src/sumeragi_finality/commitment.rs",
           "crates/iroha_data_model/src/sumeragi_finality/world_state.rs",
           "crates/iroha/src/client/workflow_ledger.rs",
-          "crates/iroha/src/workflow/journal.rs",
+          "crates/iroha_payment/src/workflow/journal.rs",
           "crates/iroha_core_zk/src/kagemusha_wallet_state_v1/native_owner/ledger.rs",
           "crates/iroha_core_zk/src/verification.rs"
         ],
@@ -2838,7 +2838,7 @@
           "fixtures/zk/operation_v1/scenarios/validated_refusal_of_the_only_dispatch_closes_the_identity.json",
           "crates/iroha/src/client/operation_contract.rs",
           "crates/iroha/src/client.rs",
-          "crates/iroha/src/workflow/contract.rs",
+          "crates/iroha_payment/src/workflow/contract.rs",
           "fixtures/zk/workflow_v1/state_machine.json",
           "scripts/check_operation_contract.py",
           "scripts/tests/check_operation_contract_test.py",
@@ -2898,7 +2898,7 @@
           {
             "clause": "Provide shared prepare/prove/local-verify/build/sign/submit/finality and durable-operation handling, with a mandatory high-level call and advanced prepared canonical ISI form for external signing, batches and contracts.",
             "state": "partial",
-            "proof": "specs/zk_operation_contract.md and fixtures/zk/operation_v1/contract.json, rendered by crates/iroha/src/client/operation_contract.rs and compared byte for byte by `CARGO_TARGET_DIR=target/claude-s1-20261019 CARGO_INCREMENTAL=0 nice -n 10 cargo test -p iroha --lib --locked --offline --jobs 6 client::operation_contract`, define the provisional contract: the mandatory durable execute_operation, the advanced calls prepare, prove, local_verify, build, sign, submit and await_finality with their stages and shared-reducer events, the ten durable states, the PreparedZkOperationV1 and BuiltZkOperationV1 fields, external-signature verification and one-transaction batches. crates/iroha/src/workflow/contract.rs extends the shared stage vocabulary with local_verify, build and finality (fixtures/zk/workflow_v1/state_machine.json). No family implements execute_operation or the advanced calls yet (S1-A2 core, S1-A3 Rust); the contract form stays partial until I.2/I.3 types exist; the canonical artifact types and vectors belong to S1-A2."
+            "proof": "specs/zk_operation_contract.md and fixtures/zk/operation_v1/contract.json, rendered by crates/iroha/src/client/operation_contract.rs and compared byte for byte by `CARGO_TARGET_DIR=target/claude-s1-20261019 CARGO_INCREMENTAL=0 nice -n 10 cargo test -p iroha --lib --locked --offline --jobs 6 client::operation_contract`, define the provisional contract: the mandatory durable execute_operation, the advanced calls prepare, prove, local_verify, build, sign, submit and await_finality with their stages and shared-reducer events, the ten durable states, the PreparedZkOperationV1 and BuiltZkOperationV1 fields, external-signature verification and one-transaction batches. crates/iroha_payment/src/workflow/contract.rs extends the shared stage vocabulary with local_verify, build and finality (fixtures/zk/workflow_v1/state_machine.json). No family implements execute_operation or the advanced calls yet (S1-A2 core, S1-A3 Rust); the contract form stays partial until I.2/I.3 types exist; the canonical artifact types and vectors belong to S1-A2."
           },
           {
             "clause": "All six SDK families share semantic contracts, fixtures and typed errors; per-capability bindings ship in each functional delivery, without waiting for aggregate ports/conformance.",
@@ -2930,15 +2930,15 @@
       "evidence": {
         "source": "3cec95295cd863a4cd278dc5114bcd9243bee2b4 plus the externally changed integration working tree, reassessed 2026-10-12. Historical source-pinned SDK run at the earlier 6043d97c4003da4bbb3fc772d9a0548b3f456b16 working-tree checkpoint passed 63 tests, failed 0 and ignored 2 fixture exporters; binary SHA-256 75357b7edbd6b24571e4776e18dcbdda893b5a06d8054e8231c969204e09416c. This is not current-source consumer qualification. Of its 20 selected source pins, 17 still match and 3 changed (Cargo.lock, Norito core.rs, Torii utils.rs). Earlier literal merge markers no longer appear in the inspected Core/model/SDK/Torii source at the latest read, but the changed dependency candidate has not been built or tested. Prior 46-module/54-SDK runs and two scratch mutations are older checkpoint evidence; wallet checks remain separate component scope. That checkpoint also had an offline blobby-cache refusal; the user subsequently authorized dependency installation and current Core/native builds have run. It is historical evidence, not a current unresolved installation permission or hardware blocker.",
         "paths": [
-          "crates/iroha/src/workflow.rs",
-          "crates/iroha/src/workflow/contract.rs",
-          "crates/iroha/src/workflow/engine.rs",
-          "crates/iroha/src/workflow/journal.rs",
-          "crates/iroha/src/workflow/storage.rs",
-          "crates/iroha/src/workflow/testing.rs",
-          "crates/iroha/src/workflow/journal_tests.rs",
-          "crates/iroha/src/workflow/engine_tests.rs",
-          "crates/iroha/src/workflow/scenario_tests.rs",
+          "crates/iroha_payment/src/workflow.rs",
+          "crates/iroha_payment/src/workflow/contract.rs",
+          "crates/iroha_payment/src/workflow/engine.rs",
+          "crates/iroha_payment/src/workflow/journal.rs",
+          "crates/iroha_payment/src/workflow/storage.rs",
+          "crates/iroha_payment/src/workflow/testing.rs",
+          "crates/iroha_payment/src/workflow/journal_tests.rs",
+          "crates/iroha_payment/src/workflow/engine_tests.rs",
+          "crates/iroha_payment/src/workflow/scenario_tests.rs",
           "crates/iroha/src/client/workflow_ledger.rs",
           "crates/iroha/src/client/workflow_ledger_tests.rs",
           "specs/zk_durable_workflow.md",
@@ -2953,7 +2953,7 @@
           "scripts/tests/check_durable_workflow_contract_test.py",
           "Makefile",
           ".github/workflows/pr.yml",
-          "crates/iroha/src/workflow/error.rs",
+          "crates/iroha_payment/src/workflow/error.rs",
           "crates/iroha/src/client.rs",
           "crates/iroha_version/src/lib.rs",
           "crates/iroha_data_model/src/transaction/signed.rs",
@@ -2995,17 +2995,17 @@
           {
             "clause": "Expose separately named bootstrap/DKG workflow calls with idempotent steps, durable progress and resumable transaction identities.",
             "state": "partial",
-            "proof": "crates/iroha/src/workflow/engine.rs and crates/iroha/src/client/workflow_ledger.rs expose separately named bootstrap/DKG workflows with persisted identities, bounded plans, status-before-retry and CAS restarts. The historical python3 dist/zk-delivery-handoff/scripts/run_sdk_original_decode_review.py executed the actual SDK workflow/account adapter and three evidence transport cases at its recorded source checkpoint: 63 passed, 0 failed, 2 fixture exporters ignored. The retained log and source/binary manifest establish that checkpoint only. Original journal, versioned signed and unsigned refusal propagation and actual checked-writer boundaries were exercised without publishing custody or sending HTTP; those selected workflow sources still match, while the dependency/current integration candidate changed. A fresh current-source SDK run is pending. Non-Rust SDK workflow engines/shared scenario execution and S.1 multisignature prepared signing remain implementation gaps, not platform TODOs."
+            "proof": "crates/iroha_payment/src/workflow/engine.rs and crates/iroha/src/client/workflow_ledger.rs expose separately named bootstrap/DKG workflows with persisted identities, bounded plans, status-before-retry and CAS restarts. The historical python3 dist/zk-delivery-handoff/scripts/run_sdk_original_decode_review.py executed the actual SDK workflow/account adapter and three evidence transport cases at its recorded source checkpoint: 63 passed, 0 failed, 2 fixture exporters ignored. The retained log and source/binary manifest establish that checkpoint only. Original journal, versioned signed and unsigned refusal propagation and actual checked-writer boundaries were exercised without publishing custody or sending HTTP; those selected workflow sources still match, while the dependency/current integration candidate changed. A fresh current-source SDK run is pending. Non-Rust SDK workflow engines/shared scenario execution and S.1 multisignature prepared signing remain implementation gaps, not platform TODOs."
           },
           {
             "clause": "State cross-transaction partial completion explicitly.",
             "state": "met",
-            "proof": "specs/zk_durable_workflow.md currently states per-transaction atomicity only and retains confirmed irreversible steps during cancellation. crates/iroha/src/workflow/scenario_tests.rs defines all 70 scenarios against the Rust engine; progress separates confirmed/irreversible/unresolved/failed/not-started/rolled-back, with rolled-back always empty. The historical 63-test SDK selection ran this scenario suite and genuine cancellation/read-refusal custody controls. No current-source rerun or cross-transaction rollback is claimed; the explicit partial-completion contract remains present in the current source."
+            "proof": "specs/zk_durable_workflow.md currently states per-transaction atomicity only and retains confirmed irreversible steps during cancellation. crates/iroha_payment/src/workflow/scenario_tests.rs defines all 70 scenarios against the Rust engine; progress separates confirmed/irreversible/unresolved/failed/not-started/rolled-back, with rolled-back always empty. The historical 63-test SDK selection ran this scenario suite and genuine cancellation/read-refusal custody controls. No current-source rerun or cross-transaction rollback is claimed; the explicit partial-completion contract remains present in the current source."
           },
           {
             "clause": "Test interruption before submission, after ambiguous submission and after irreversible progress; resume checks committed outcome before retrying and never fabricates cross-transaction atomicity.",
             "state": "partial",
-            "proof": "The historical python3 dist/zk-delivery-handoff/scripts/run_sdk_original_decode_review.py passed 63 actual SDK tests at its source-pinned checkpoint, including interruption/status recovery, ambiguous admission, irreversible progress, cancellation races and six original-reader/writer regressions. Its zero/tight budgets preserved original kind after retirement and an unrelated equal-budget scope, unchanged stored/signed custody and successful same-byte retry; malformed data still yielded corruption/rejection and signed preflight refusal sent no HTTP. The earlier lower version 11 and model wire 10 tests passed at their recorded checkpoints, including bare-decode versus late checked-writer controls. None is promoted to the changed current dependency candidate, which still needs actual SDK/consumer qualification. Prior scratch CAS/refund mutants and 39 workflow guard tests are historical evidence. Non-Rust families and external multisignature signing remain open. crates/iroha/src/workflow/storage.rs now asserts actual native private custody for every journal, CAS lock and runner lease; its Linux storage suite passes. Full Windows SDK storage/engine execution remains pending separately from the native filesystem controls; specs/windows_intel_completion_goals.md tracks that outcome. Wider CoreZK/IVM/governance proof-reader error erasure and remaining wallet-original paths are separate F.2/F.4/product dependencies; neither a wallet component result nor this historical Rust workflow result qualifies them."
+            "proof": "The historical python3 dist/zk-delivery-handoff/scripts/run_sdk_original_decode_review.py passed 63 actual SDK tests at its source-pinned checkpoint, including interruption/status recovery, ambiguous admission, irreversible progress, cancellation races and six original-reader/writer regressions. Its zero/tight budgets preserved original kind after retirement and an unrelated equal-budget scope, unchanged stored/signed custody and successful same-byte retry; malformed data still yielded corruption/rejection and signed preflight refusal sent no HTTP. The earlier lower version 11 and model wire 10 tests passed at their recorded checkpoints, including bare-decode versus late checked-writer controls. None is promoted to the changed current dependency candidate, which still needs actual SDK/consumer qualification. Prior scratch CAS/refund mutants and 39 workflow guard tests are historical evidence. Non-Rust families and external multisignature signing remain open. crates/iroha_payment/src/workflow/storage.rs now asserts actual native private custody for every journal, CAS lock and runner lease; its Linux storage suite passes. Full Windows SDK storage/engine execution remains pending separately from the native filesystem controls; specs/windows_intel_completion_goals.md tracks that outcome. Wider CoreZK/IVM/governance proof-reader error erasure and remaining wallet-original paths are separate F.2/F.4/product dependencies; neither a wallet component result nor this historical Rust workflow result qualifies them."
           }
         ]
       }
@@ -3582,15 +3582,16 @@
       "owner": "IVM and proof owners",
       "requires": [],
       "outputs": [
-        "Inventory all 90 currently listed opcodes, every current and added abi_syscall_list entry, ABI_V1_SYSCALL_METADATA/syscall_name, VmTrapKind and NumericFault against whole-invocation relation obligations."
+        "Inventory all 58 opcodes admitted by the single IVM instruction predicate (wide::is_valid_opcode), every current and added abi_syscall_list entry, ABI_V1_SYSCALL_METADATA/syscall_name, VmTrapKind and NumericFault against whole-invocation relation obligations."
       ],
       "acceptance": [
-        "Default syscall exclusions are empty. Include typed values, initialization, ordering/pointers, calls/copyback, fault/gas/padding, vector/parallel/precompile/continuation/recursion and private masking. Distinguish prepare rejection, interpreter/syscall traps and host invariants; unknown/unmapped semantics keep completion open."
+        "Default syscall exclusions are empty. Include typed values, initialization, ordering/pointers, calls/copyback, fault/gas/padding, precompile/continuation/recursion and private masking. Distinguish prepare rejection, interpreter/syscall traps and host invariants; unknown/unmapped semantics keep completion open."
       ],
       "status": "implemented",
       "evidence": {
-        "source": "d651d51715fd16881b34d75384c4b9ea95cbd229 plus the uncommitted M.1 changes in the working tree (integration pass 2: one producer record in crates/ivm/src/proof_coverage/traps.rs and the regenerated line of crates/ivm/docs/proof_coverage_inventory.json)",
+        "source": "First-release source and inventory inspected at e630e776f93b805b8e20623706024b19128663ee. The recorded command outcomes are historical checks of d651d51715fd16881b34d75384c4b9ea95cbd229 plus the uncommitted M.1 changes in the working tree (integration pass 2: one producer record in crates/ivm/src/proof_coverage/traps.rs and the regenerated line of crates/ivm/docs/proof_coverage_inventory.json)",
         "paths": [
+          "crates/ivm_abi/src/instruction.rs",
           "crates/ivm/src/proof_coverage.rs",
           "crates/ivm/src/proof_coverage/opcodes.rs",
           "crates/ivm/src/proof_coverage/syscalls.rs",
@@ -3618,24 +3619,24 @@
         ],
         "acceptance": [
           {
-            "clause": "Inventory all 90 currently listed opcodes, every current and added abi_syscall_list entry, ABI_V1_SYSCALL_METADATA/syscall_name, VmTrapKind and NumericFault against whole-invocation relation obligations.",
+            "clause": "Inventory all 58 opcodes admitted by the single IVM instruction predicate (wide::is_valid_opcode), every current and added abi_syscall_list entry, ABI_V1_SYSCALL_METADATA/syscall_name, VmTrapKind and NumericFault against whole-invocation relation obligations.",
             "state": "met",
-            "proof": "crates/ivm/src/proof_coverage/opcodes.rs (90 entries behind a compile-time guard), crates/ivm/src/proof_coverage/syscalls.rs (226 entries in abi_syscall_list order, named through syscall_name) and crates/ivm/src/proof_coverage/traps.rs (32 VmTrapKind, 41 VMError, 13 NumericFaultV1, 11 PointerAbiFaultV1) bind every entry to obligation classes beside the 18 invocation-wide obligations of crates/ivm/src/proof_coverage/invocation.rs. cargo test --locked -p ivm --lib proof_coverage (39 passed on this tree) compares each table with the sources in both directions and cargo run --locked -p ivm --features dev-tools --bin gen_proof_coverage_inventory -- --check exits 0 for the generated crates/ivm/docs/proof_coverage_inventory.json; the module tree replaces the location first decided, which the plan author accepted in scratchpad/codex/M.1-q2.md and crates/ivm/docs/proof_coverage.md records."
+            "proof": "crates/ivm_abi/src/instruction.rs admits exactly the 58 opcodes in crates/ivm/docs/proof_coverage_inventory.json. The compile-time check in crates/ivm/src/proof_coverage/opcodes.rs covers all 256 opcode bytes. crates/ivm/src/proof_coverage/syscalls.rs binds the ABI list to its names, and crates/ivm/src/proof_coverage/traps.rs covers trap kinds, VM errors and numeric and pointer faults. crates/ivm/src/proof_coverage/invocation.rs records the invocation-wide obligations. crates/ivm/docs/proof_coverage.md describes the source checks exercised by cargo test --locked -p ivm --lib proof_coverage and the artifact checked by cargo run --locked -p ivm --features dev-tools --bin gen_proof_coverage_inventory -- --check."
           },
           {
             "clause": "Default syscall exclusions are empty.",
             "state": "met",
-            "proof": "DEFAULT_SYSCALL_EXCLUSIONS in crates/ivm/src/proof_coverage.rs is the empty list and crates/ivm/docs/proof_coverage_inventory.json renders default_syscall_exclusions as []. Test default_syscall_exclusions_are_empty_and_completion_stays_open in crates/ivm/src/proof_coverage/tests.rs passed in cargo test --locked -p ivm --lib proof_coverage."
+            "proof": "DEFAULT_SYSCALL_EXCLUSIONS in crates/ivm/src/proof_coverage.rs is empty. crates/ivm/docs/proof_coverage_inventory.json records default_syscall_exclusions as [] and completion_open as true. The test default_syscall_exclusions_are_empty_and_completion_stays_open in crates/ivm/src/proof_coverage/tests.rs guards both conditions."
           },
           {
-            "clause": "Include typed values, initialization, ordering/pointers, calls/copyback, fault/gas/padding, vector/parallel/precompile/continuation/recursion and private masking.",
+            "clause": "Include typed values, initialization, ordering/pointers, calls/copyback, fault/gas/padding, precompile/continuation/recursion and private masking.",
             "state": "met",
-            "proof": "The 22 obligation classes in crates/ivm/src/proof_coverage.rs name typed_values, initialization, memory_ordering, pointers, calls, copyback, faults, gas, padding, vector, parallel, precompile, continuation, proof_composition, vm_recursion and private_masking (continuation and recursion split as the plan author ruled in scratchpad/codex/M.1-q1.md), and crates/ivm/src/proof_coverage/phases.rs ties initialization, gas and padding to the four run phases outside the dispatch arms. Tests obligation_classes_cover_the_acceptance_terms_and_are_all_used, opcode_traps_and_obligation_profiles_are_consistent and run_phases_match_the_interpreter_and_root_call_sources passed in cargo test --locked -p ivm --lib proof_coverage."
+            "proof": "The 20 obligation classes in crates/ivm/src/proof_coverage.rs include typed_values, initialization, memory_ordering, pointers, calls, copyback, faults, gas, padding, precompile, continuation, proof_composition, vm_recursion and private_masking. crates/ivm/src/proof_coverage/phases.rs covers initialization, gas and padding across the four run phases. The tests obligation_classes_cover_the_acceptance_terms_and_are_all_used, opcode_traps_and_obligation_profiles_are_consistent and run_phases_match_the_interpreter_and_root_call_sources in crates/ivm/src/proof_coverage/tests.rs check those mappings."
           },
           {
             "clause": "Distinguish prepare rejection, interpreter/syscall traps and host invariants; unknown/unmapped semantics keep completion open.",
             "state": "met",
-            "proof": "TrapOrigin in crates/ivm/src/proof_coverage/traps.rs separates prepare_rejection, initialization_trap, interpreter_trap, syscall_trap, host_invariant, local_deferral and outside_invocation over 97 producer files whose 265 (variant, file) pairs are compared with the sources in both directions (origins are reviewed, as accepted in scratchpad/codex/M.1-q2.md); completion_blockers in crates/ivm/src/proof_coverage.rs stays open for any single open semantic, and the artifact reports completion_open true with nine open semantics and seven blockers. Tests trap_origins_distinguish_rejections_traps_invariants_and_deferrals, vm_error_producers_match_every_constructing_source_file and completion_decision_isolates_every_blocker passed in cargo test --locked -p ivm --lib proof_coverage, and the generator crates/ivm/src/bin/gen_proof_coverage_inventory.rs passed cargo test --locked -p ivm --features dev-tools --bin gen_proof_coverage_inventory (7 passed)."
+            "proof": "TrapOrigin in crates/ivm/src/proof_coverage/traps.rs separates prepare_rejection, initialization_trap, interpreter_trap, syscall_trap, host_invariant, local_deferral and outside_invocation. The tests trap_origins_distinguish_rejections_traps_invariants_and_deferrals and vm_error_producers_match_every_constructing_source_file in crates/ivm/src/proof_coverage/tests.rs check the origins and producer sites. completion_decision_isolates_every_blocker checks that any unresolved semantic keeps completion open. crates/ivm/docs/proof_coverage_inventory.json reports seven open semantics and seven blockers. The generator in crates/ivm/src/bin/gen_proof_coverage_inventory.rs is covered by cargo test --locked -p ivm --features dev-tools --bin gen_proof_coverage_inventory."
           }
         ]
       }
@@ -3672,7 +3673,7 @@
         "Preserve r6's seeded minimums and measure scalar/memory/calls/crypto/storage/AXT representation before optimizing it."
       ],
       "acceptance": [
-        "One million programs EACH for scalar/control, memory, calls, faults and whole invocation; at least 1,000 actual proofs per class;10,000 host comparisons per syscall plus an actual proof of each;100,000 random/edge precompile inputs and one million vector/parallel programs. Zero divergences, field/constraint mutations, hardware parity and operation-v1 four-peer invocation/restart; do not delete semantics to fit budgets."
+        "One million programs EACH for scalar/control, memory, calls, faults and whole invocation; at least 1,000 actual proofs per class;10,000 host comparisons per syscall plus an actual proof of each;100,000 random/edge precompile inputs and one million program comparisons across scalar and accelerated hosts. Zero divergences, field/constraint mutations, hardware parity and operation-v1 four-peer invocation/restart; do not delete semantics to fit budgets."
       ],
       "status": "planned"
     },

@@ -196,6 +196,56 @@ impl TairaMigrationPlanV1 {
         Ok(())
     }
 
+    /// Reproduce the exact plan and encoding boundary from an authenticated prefix and
+    /// both certified current decisions before requesting any detached attestations.
+    /// The caller must compare the boundary and the local evidence with independent pins.
+    /// This check grants no migration authority. It leaves the original history unchanged.
+    ///
+    /// # Errors
+    /// Refuses a mismatched source, noncontiguous decision, changed consensus mode,
+    /// invalid plan or either inconsistent published World root.
+    pub fn prepare_handoff(
+        before_last: &TairaHistoryV1,
+        last: &SumeragiFinalityProof,
+        current: &SumeragiFinalityProof,
+        successor: &SumeragiFinalityProof,
+        local: TairaMigrationEvidenceV1,
+    ) -> Result<(Self, TairaEncodingBoundaryV1), MigrationError> {
+        let mut history = before_last.clone();
+        let anchor = history
+            .advance_with_source_anchor(last)
+            .map_err(|_| MigrationError::Source)?;
+        let first = history
+            .advance_current(current)
+            .map_err(|_| MigrationError::Successor)?;
+        let expected = Self::prepare(&anchor, first.header().hash(), first.result().0, local)?;
+        let second = history
+            .advance_current(successor)
+            .map_err(|_| MigrationError::Successor)?;
+        second
+            .verify_immediate_global_successor_of(&first, anchor.network_id(), TAIRA_CHAIN_ID_V1)
+            .map_err(|_| MigrationError::Successor)?;
+        for block in [&first, &second] {
+            let schedule = &block.commitment().schedule;
+            if schedule.current.mode != ConsensusMode::Npos
+                || schedule
+                    .boundary
+                    .as_ref()
+                    .is_some_and(|b| b.next.mode != ConsensusMode::Npos)
+            {
+                return Err(MigrationError::Successor);
+            }
+        }
+        if first.header().prev_block_hash() != Some(anchor.block_hash())
+            || first.commitment().execution.parent_world_state_root.0 != local.published_source
+            || second.commitment().execution.parent_world_state_root.0 != local.published_target
+        {
+            return Err(MigrationError::Successor);
+        }
+        let boundary = expected.boundary;
+        Ok((expected, boundary))
+    }
+
     /// Domain-separated canonical message for each validator's local signing service.
     ///
     /// # Errors
@@ -284,40 +334,10 @@ impl TairaMigrationCertificateV1 {
         successor: &SumeragiFinalityProof,
         local: TairaMigrationEvidenceV1,
     ) -> Result<TairaEncodingBoundaryV1, MigrationError> {
-        let mut history = before_last.clone();
-        let anchor = history
-            .advance_with_source_anchor(last)
-            .map_err(|_| MigrationError::Source)?;
-        let first = history
-            .advance_current(current)
-            .map_err(|_| MigrationError::Successor)?;
-        let expected =
-            TairaMigrationPlanV1::prepare(&anchor, first.header().hash(), first.result().0, local)?;
+        let (expected, boundary) =
+            TairaMigrationPlanV1::prepare_handoff(before_last, last, current, successor, local)?;
         Self::verify_bytes(certificate, &expected)?;
-        let second = history
-            .advance_current(successor)
-            .map_err(|_| MigrationError::Successor)?;
-        second
-            .verify_immediate_global_successor_of(&first, anchor.network_id(), TAIRA_CHAIN_ID_V1)
-            .map_err(|_| MigrationError::Successor)?;
-        for block in [&first, &second] {
-            let schedule = &block.commitment().schedule;
-            if schedule.current.mode != ConsensusMode::Npos
-                || schedule
-                    .boundary
-                    .as_ref()
-                    .is_some_and(|b| b.next.mode != ConsensusMode::Npos)
-            {
-                return Err(MigrationError::Successor);
-            }
-        }
-        if first.header().prev_block_hash() != Some(anchor.block_hash())
-            || first.commitment().execution.parent_world_state_root.0 != local.published_source
-            || second.commitment().execution.parent_world_state_root.0 != local.published_target
-        {
-            return Err(MigrationError::Successor);
-        }
-        Ok(expected.boundary)
+        Ok(boundary)
     }
 }
 

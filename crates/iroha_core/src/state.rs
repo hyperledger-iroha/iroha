@@ -357,8 +357,8 @@ mod trigger_lifecycle;
 use crate::smartcontracts::isi::sorafs_authority::{
     SorafsAuthorityHeadV1, SorafsAuthorityLeaseV1, SorafsAuthorityProposalRecordV1,
 };
-pub mod upgrade_checkpoint;
 pub mod taira_successor;
+pub mod upgrade_checkpoint;
 #[cfg(test)]
 mod world_view_admission_parameters_tests;
 pub use native_execution_tip::NativeExecutionTip;
@@ -428,10 +428,10 @@ mod native_pristine_control;
 mod original_execution_recorder;
 pub use native_execution_projection::NativeExecutionProjectionV1;
 mod native_lane_state_verified;
-pub(crate) use native_lane_state::validate_restored_sumeragi_lane_cut;
 #[cfg(test)]
+pub(crate) use native_lane_state::validate_sumeragi_lane_retirement_holds;
 pub(crate) use native_lane_state::{
-    validate_sumeragi_lane_retirement_holds, validate_sumeragi_lane_state,
+    validate_restored_sumeragi_lane_cut, validate_sumeragi_lane_state,
 };
 pub use native_lane_state_verified::VerifiedSumeragiLaneState;
 mod native_execution_evidence;
@@ -577,6 +577,7 @@ use crate::{
 #[cfg(any(test, feature = "iroha-core-tests"))]
 use iroha_data_model::da::types::BlobDigest;
 pub(crate) mod storage_transactions;
+mod taira_replay_membership;
 mod transaction_config;
 pub use transaction_config::TransactionConfig;
 // Covers the inclusive 1 MiB canonical Kotodama argument-record boundary,
@@ -2124,52 +2125,56 @@ impl<'world, V: mv::CellValue, C: Send + Sync + 'static> CellField<'world, V, C>
 }
 
 macro_rules! world_field_transaction {
-    ($field:expr, runtime_generic_artifacts) => {
+    ($scratch:ident, $field:expr, runtime_generic_artifacts) => {
         $field.try_transaction_admitted()?
     };
-    ($field:expr, runtime_generic_values) => {
+    ($scratch:ident, $field:expr, runtime_generic_values) => {
         $field.try_transaction_admitted()?
     };
-    ($field:expr, consensus_evidence) => {
+    ($scratch:ident, $field:expr, consensus_evidence) => {
         $field.try_transaction_admitted()?
     };
-    ($field:expr, runtime_selection) => {
+    ($scratch:ident, $field:expr, runtime_selection) => {
         crate::runtime::execution::SelectionTransaction::new($field.transaction())
     };
-    ($field:expr, sccp_reconciliations) => {
+    ($scratch:ident, $field:expr, sccp_reconciliations) => {
         $field.try_transaction_admitted()?
     };
-    ($field:expr, sccp_reconciliation_proven) => {
+    ($scratch:ident, $field:expr, sccp_reconciliation_proven) => {
         $field.try_transaction_admitted()?
     };
-    ($field:expr, sccp_pending_refund_amount) => {
+    ($scratch:ident, $field:expr, sccp_pending_refund_amount) => {
         $field.try_transaction_admitted()?
     };
-    ($field:expr, sccp_reconciliation_due) => {
+    ($scratch:ident, $field:expr, sccp_reconciliation_due) => {
         $field.try_transaction_admitted()?
     };
-    ($field:expr, sccp_forgery_offences) => {
+    ($scratch:ident, $field:expr, sccp_forgery_offences) => {
         $field.try_transaction_admitted()?
     };
-    ($field:expr, sccp_light_client_sets) => {
+    ($scratch:ident, $field:expr, sccp_light_client_sets) => {
         $field.try_transaction_admitted()?
     };
-    ($field:expr, sccp_committee_generations) => {
+    ($scratch:ident, $field:expr, sccp_committee_generations) => {
         $field.try_transaction_admitted()?
     };
-    ($field:expr, sccp_anchor_chunks) => {
+    ($scratch:ident, $field:expr, sccp_anchor_chunks) => {
         $field.try_transaction_admitted()?
     };
-    ($field:expr, assets) => {
-        fastpq_quantity_storage::QuantityStorageTransaction::new($field.value_transaction())
+    ($scratch:ident, $field:expr, assets) => {
+        fastpq_quantity_storage::QuantityStorageTransaction::new(
+            $field.value_transaction_with_scratch(&mut $scratch.balances),
+        )
     };
-    ($field:expr, asset_definitions) => {
-        fastpq_quantity_storage::QuantityStorageTransaction::new($field.value_transaction())
+    ($scratch:ident, $field:expr, asset_definitions) => {
+        fastpq_quantity_storage::QuantityStorageTransaction::new(
+            $field.value_transaction_with_scratch(&mut $scratch.definitions),
+        )
     };
-    ($field:expr, triggers) => {
+    ($scratch:ident, $field:expr, triggers) => {
         $field.transaction()
     };
-    ($field:expr, $ordinary:ident) => {
+    ($scratch:ident, $field:expr, $ordinary:ident) => {
         $field.world_transaction()
     };
 }
@@ -2188,6 +2193,7 @@ macro_rules! build_world_transaction_from_fields {
         let authorization_identities = axt_authorization_identities($state);
         let uid_binding_execution = $state.uid_binding_run.as_mut().map(|run| run.transaction());
         let policy_decode_controls = $state.policy_decode_controls.clone();
+        let scratch = &mut $state.quantity_scratch;
         // Split fields through one concrete mutable borrow, without repeatedly
         // borrowing the entire prepaid owner through DerefMut.
         let fields = &mut **$state.fields.as_mut().expect("original World block fields");
@@ -2207,9 +2213,9 @@ macro_rules! build_world_transaction_from_fields {
             payment_keys: None,
             axt_last_authorization_identities: authorization_identities,
             axt_authorization_transitioned: BTreeSet::new(),
-            $($prefix: world_field_transaction!(fields.$prefix, $prefix),)*
-            $($privacy: world_field_transaction!(fields.$privacy, $privacy),)*
-            $($suffix: world_field_transaction!(fields.$suffix, $suffix),)*
+            $($prefix: world_field_transaction!(scratch, fields.$prefix, $prefix),)*
+            $($privacy: world_field_transaction!(scratch, fields.$privacy, $privacy),)*
+            $($suffix: world_field_transaction!(scratch, fields.$suffix, $suffix),)*
             axt_current_slot: $axt_current_slot,
             axt_lane_map: $axt_lane_map,
             current_dataspace_id: None,
@@ -5636,8 +5642,17 @@ pub struct WorldData {
     /// Included for formal correctness, although used only below the block level.
     external_event_buf: Cell<Vec<EventBox>>,
 }
+/// Reuse storage for private row replacements only inside this executing block.
+/// Neither the immutable World nor a captured or published block owns this workspace.
+#[derive(Default)]
+struct QuantityJournalScratch {
+    balances: mv::storage::ValueScratch<AssetId, AssetValue>,
+    definitions: mv::storage::ValueScratch<AssetDefinitionId, AssetDefinition>,
+}
+
 /// One World execution owner, including joint release of every field writer.
 pub struct WorldBlock<'world> {
+    quantity_scratch: QuantityJournalScratch,
     /// Original native binding decoder bank, independent of rollbackable World fields.
     pub(crate) uid_binding_run: Option<asset_uid::binding_custody::retry::BindingRun>,
     /// Original canonical policy counters shared by this native execution attempt.
@@ -15945,12 +15960,12 @@ pub struct StateTransaction<'block, 'state> {
     public_lane_staking_status_overlay: crate::status::PublicLaneStakingStatusOverlay,
     pub(crate) _curr_block: BlockHeader,
     /// `_curr_block` and its hash as captured when this transaction opened.
-    curr_block_hash_cache: (BlockHeader, HashOf<BlockHeader>),
+    curr_block_hash_cache: (&'block BlockHeader, HashOf<BlockHeader>),
     /// `governance_due_applied` of this block's block-start pass (`specs/sccp.md` §4.7.2):
     /// whether a keepalive of this block is justified by Parliament's work (K2, K3).
     pub(crate) governance_due_applied: bool,
     #[cfg(feature = "zk-preverify")]
-    pub(crate) zk_dedup: &'block mut crate::zk::DedupCache,
+    pub(crate) zk_dedup: transaction_config::ProofDedup<'block>,
     /// Transaction-local pipeline preferences. Changes never propagate to the block.
     pub pipeline: TransactionConfig<'block, iroha_config::parameters::actual::Pipeline>,
     /// The exact block-owned immutable policy; rollback never acquires another source.
@@ -15971,8 +15986,8 @@ pub struct StateTransaction<'block, 'state> {
     block_pending_lane_lifecycle: &'block mut Option<PendingAutoscaleLaneLifecycle>,
     /// Whether an earlier accepted transaction already staged a lifecycle transition.
     lane_lifecycle_already_staged_in_block: bool,
-    /// Lifecycle transition staged by this transaction until atomic apply.
-    pending_lane_lifecycle: Option<PendingAutoscaleLaneLifecycle>,
+    /// Only a catalog transition allocates this journal, before publication.
+    pending_lane_lifecycle: Option<Box<PendingAutoscaleLaneLifecycle>>,
     /// Lane governance manifest registry snapshot for this transaction.
     pub lane_manifests: LaneManifestRegistryHandle,
     /// Lane privacy commitment registry snapshot for this transaction.
@@ -16181,7 +16196,7 @@ pub struct StateTransaction<'block, 'state> {
     /// Transfer transcripts staged during the current transaction execution.
     pending_transfer_transcripts: Vec<iroha_data_model::fastpq::TransferTranscript>,
     /// Immutable source-height context shared with the parent block.
-    fastpq_source_context: Arc<crate::fastpq::FastpqBlockStartSourceContext>,
+    fastpq_source_context: &'block Arc<crate::fastpq::FastpqBlockStartSourceContext>,
     /// Canonical source/output capacity frozen before this block's start effects.
     fastpq_source_policy: (
         iroha_data_model::parameter::FastpqSourcePolicyV1,
@@ -16193,17 +16208,16 @@ pub struct StateTransaction<'block, 'state> {
     /// Parent accumulator changed only by this transaction's apply boundary.
     block_fastpq_source_captures: &'block mut crate::fastpq::FastpqSourceCaptureAccumulator,
     /// Captures and failures discarded together with a rolled-back transaction.
-    pending_fastpq_source_captures: crate::fastpq::FastpqSourceCaptureAccumulator,
+    pending_fastpq_source_captures: prepared_transfer_transcript::PendingSources,
     /// Block-level accumulator for AXT envelope records.
     block_axt_envelopes: &'block mut Vec<AxtEnvelopeRecord>,
     /// Pending AXT envelopes captured during this transaction execution.
     pending_axt_envelopes: Vec<AxtEnvelopeRecord>,
     /// Immutable AXT policy/issuer/key context inherited from the parent block.
-    axt_block_start_snapshot: Arc<AxtBlockStartSnapshot>,
-    /// Parent block's accepted AXT counter state, updated only on transaction apply.
-    block_axt_next_handle_counters: &'block mut BTreeMap<DataSpaceId, u64>,
-    /// Transaction-local AXT counters used for admission and envelope recording.
-    axt_next_handle_counters_after_block: BTreeMap<DataSpaceId, u64>,
+    axt_block_start_snapshot: &'block AxtBlockStartSnapshot,
+    /// Accepted counters used only to project admission policy. Actual counter
+    /// writes belong to the World journal, never to this block-start projection.
+    axt_next_handle_counters: &'block BTreeMap<DataSpaceId, u64>,
     /// Parent block's sticky set of successful authorization transitions.
     block_axt_authorization_transitioned: &'block mut BTreeSet<DataSpaceId>,
     /// Block-level accumulator for durable native independent-batch outcomes.
@@ -16338,7 +16352,7 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
     #[must_use]
     pub(crate) fn curr_block_hash(&self) -> HashOf<BlockHeader> {
         let (header, hash) = &self.curr_block_hash_cache;
-        if *header == self._curr_block {
+        if *header == &self._curr_block {
             *hash
         } else {
             self._curr_block.hash()
@@ -39140,12 +39154,12 @@ impl AxtBlockContextSource for StateBlock<'_> {
 }
 impl AxtBlockContextSource for StateTransaction<'_, '_> {
     fn block_start_axt_snapshot(&self) -> Option<&AxtBlockStartSnapshot> {
-        Some(&self.axt_block_start_snapshot)
+        Some(self.axt_block_start_snapshot)
     }
     fn execution_axt_policy_snapshot(&self) -> Option<AxtPolicySnapshot> {
         Some(
             self.axt_block_start_snapshot
-                .policy_with_counters(&self.axt_next_handle_counters_after_block),
+                .policy_with_counters(self.axt_next_handle_counters),
         )
     }
 }
@@ -41869,7 +41883,12 @@ impl<'state> StateBlock<'state> {
         &mut self,
         ingest_event_telemetry: bool,
     ) -> Result<StateTransaction<'_, 'state>, StateStorageAdmissionError> {
-        self.initialize_transaction(ingest_event_telemetry, std::convert::identity)
+        self.initialize_transaction(
+            ingest_event_telemetry,
+            #[cfg(feature = "zk-preverify")]
+            transaction_config::ProofDedup::Direct,
+            std::convert::identity,
+        )
     }
 
     /// Construct once in the caller's destination. Ordinary callers return the
@@ -41879,6 +41898,10 @@ impl<'state> StateBlock<'state> {
     fn initialize_transaction<'block, T>(
         &'block mut self,
         ingest_event_telemetry: bool,
+        #[cfg(feature = "zk-preverify")] dedup: impl FnOnce(
+            &'block mut crate::zk::DedupCache,
+        )
+            -> transaction_config::ProofDedup<'block>,
         finish: impl FnOnce(StateTransaction<'block, 'state>) -> T,
     ) -> Result<T, StateStorageAdmissionError> {
         self.require_storage_admission()?;
@@ -41920,13 +41943,10 @@ impl<'state> StateBlock<'state> {
         let lane_manifests = Arc::clone(&fields.lane_manifests);
         let lane_privacy_registry = fields.lane_privacy_registry.clone();
         let lane_lifecycle_already_staged_in_block = fields.pending_autoscale_lifecycle.is_some();
-        let axt_block_start_snapshot = Arc::clone(
-            fields
-                .axt_block_start_snapshot
-                .as_ref()
-                .expect("StateBlock constructors must freeze AXT authorization before use"),
-        );
-        let axt_next_handle_counters_after_block = fields.axt_next_handle_counters.clone();
+        let axt_block_start_snapshot = fields
+            .axt_block_start_snapshot
+            .as_deref()
+            .expect("StateBlock constructors must freeze AXT authorization before use");
         Ok(finish(StateTransaction {
             c10_execution: None,
             genesis_crypto_policy: fields.genesis_crypto_policy.as_ref(),
@@ -41964,12 +41984,12 @@ impl<'state> StateBlock<'state> {
                 crate::status::begin_public_lane_staking_status_overlay(),
             _curr_block: fields._curr_block,
             curr_block_hash_cache: (
-                fields._curr_block,
+                &fields._curr_block,
                 transaction_header_hash(&fields._curr_block),
             ),
             governance_due_applied: fields.governance_due_applied,
             #[cfg(feature = "zk-preverify")]
-            zk_dedup: &mut fields.zk_dedup,
+            zk_dedup: dedup(&mut fields.zk_dedup),
             pipeline: TransactionConfig::new(&mut fields.pipeline),
             static_policy: fields.runtime_policy.static_inputs(),
             nexus: TransactionConfig::new(&mut fields.nexus),
@@ -42072,12 +42092,10 @@ impl<'state> StateBlock<'state> {
             block_fastpq_quantity_candidate: &mut fields.fastpq_quantity_candidate,
             pending_fastpq_quantity_candidate: fastpq_quantity_capture::QuantityCandidateArchive::default(),
             pending_transfer_transcripts: Vec::new(),
-            fastpq_source_context: Arc::clone(
-                fields
-                    .fastpq_source_context
-                    .as_ref()
-                    .expect("StateBlock constructors must freeze FASTPQ source context before use"),
-            ),
+            fastpq_source_context: fields
+                .fastpq_source_context
+                .as_ref()
+                .expect("StateBlock constructors must freeze FASTPQ source context before use"),
             fastpq_source_policy: fields
                 .fastpq_source_policy_at_block_start
                 .expect("StateBlock constructors freeze FASTPQ source policy before use"),
@@ -42088,13 +42106,11 @@ impl<'state> StateBlock<'state> {
                 None => crate::fastpq::source_reservation::admission::SourceQuotaTransaction::unavailable("StateBlock has no frozen source capacity".into()),
             },
             block_fastpq_source_captures: &mut fields.fastpq_source_captures,
-            pending_fastpq_source_captures: crate::fastpq::FastpqSourceCaptureAccumulator::default(
-            ),
+            pending_fastpq_source_captures: prepared_transfer_transcript::PendingSources::default(),
             block_axt_envelopes: &mut fields.axt_envelopes,
             pending_axt_envelopes: Vec::new(),
             axt_block_start_snapshot,
-            block_axt_next_handle_counters: &mut fields.axt_next_handle_counters,
-            axt_next_handle_counters_after_block,
+            axt_next_handle_counters: &fields.axt_next_handle_counters,
             block_axt_authorization_transitioned: &mut fields.axt_authorization_transitioned,
             block_batch_transfer_outcomes: &mut fields.batch_transfer_outcomes,
             pending_batch_transfer_outcomes: BTreeMap::new(),
@@ -45484,7 +45500,7 @@ impl StateTransaction<'_, '_> {
                 .updated_lane_incarnation_activation_heights
                 .clone(),
         ));
-        self.pending_lane_lifecycle = Some(PendingAutoscaleLaneLifecycle {
+        self.pending_lane_lifecycle = Some(Box::new(PendingAutoscaleLaneLifecycle {
             catalog_update: lifecycle_update,
             updated_lane_manifests,
             updated_lane_privacy,
@@ -45493,7 +45509,7 @@ impl StateTransaction<'_, '_> {
             transition_height: block_height,
             expected_incarnation_root: payload.expected_incarnation_root,
             runtime_catalog: None,
-        });
+        }));
         self.refresh_canonical_runtime();
         Ok(())
     }
@@ -46385,7 +46401,9 @@ impl StateTransaction<'_, '_> {
 
     /// Publish after `prepare_apply` while the exclusive transaction remains owned.
     /// Only this module and its output owner may use the checked commit seam.
-    #[allow(clippy::too_many_lines)]
+    // Consume the large State journal in the output owner's existing slot.
+    #[allow(clippy::too_many_lines, clippy::inline_always)]
+    #[inline(always)]
     fn apply_prepared(self) {
         // NOTE: intentionally destruct self not to forget apply some fields
         let Self {
@@ -46444,8 +46462,6 @@ impl StateTransaction<'_, '_> {
             mut pending_fastpq_source_captures,
             block_axt_envelopes,
             mut pending_axt_envelopes,
-            block_axt_next_handle_counters,
-            axt_next_handle_counters_after_block,
             block_axt_authorization_transitioned,
             block_batch_transfer_outcomes,
             pending_batch_transfer_outcomes,
@@ -46457,6 +46473,12 @@ impl StateTransaction<'_, '_> {
             public_lane_staking_status_overlay,
             ..
         } = self;
+        // As before, successful preparation transfers proof ownership before
+        // any irreversible part of State apply. A refused child is disposable.
+        #[cfg(feature = "zk-preverify")]
+        if let transaction_config::ProofDedup::Output(cache) = self.zk_dedup {
+            cache.apply();
+        }
         if let Some(pending) = pending_lane_lifecycle {
             nexus.apply();
             *block_lane_manifests = Arc::clone(&pending.updated_lane_manifests);
@@ -46464,7 +46486,7 @@ impl StateTransaction<'_, '_> {
             lane_incarnations.apply();
             lane_incarnation_lineage.apply();
             lane_incarnation_activation_heights.apply();
-            *block_pending_lane_lifecycle = Some(pending);
+            *block_pending_lane_lifecycle = Some(*pending);
         }
         canonical_runtime.apply();
         zk.apply();
@@ -46524,7 +46546,7 @@ impl StateTransaction<'_, '_> {
                     crate::fastpq::FastpqSourceCaptureError::ExecutionIdentityMismatch,
                 ));
             }
-            block_fastpq_source_captures.merge(pending_fastpq_source_captures);
+            pending_fastpq_source_captures.merge_into(block_fastpq_source_captures);
             if let Some(hash) = tx_call_hash {
                 crate::exec_witness::merge_transfer_transcripts(
                     fastpq_transcripts,
@@ -46543,7 +46565,6 @@ impl StateTransaction<'_, '_> {
         if !pending_axt_envelopes.is_empty() {
             block_axt_envelopes.append(&mut pending_axt_envelopes);
         }
-        *block_axt_next_handle_counters = axt_next_handle_counters_after_block;
         block_axt_authorization_transitioned.append(&mut world.axt_authorization_transitioned);
         for (entrypoint_hash, mut outcomes) in pending_batch_transfer_outcomes {
             block_batch_transfer_outcomes
@@ -48864,8 +48885,17 @@ pub(crate) mod deserialize {
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<World, StateRestoreError> {
         let ivm = IVM::new(0);
-        let map = SnapshotJsonMap::parse_admitted(input, "world", canonical_world_field_order(), budget)?;
-        parse_world_for_chain(budget, map, &IvmSeed { ivm: &ivm, _marker: PhantomData }, None)
+        let map =
+            SnapshotJsonMap::parse_admitted(input, "world", canonical_world_field_order(), budget)?;
+        parse_world_for_chain(
+            budget,
+            map,
+            &IvmSeed {
+                ivm: &ivm,
+                _marker: PhantomData,
+            },
+            None,
+        )
     }
 }
 include!("state/default_oracle.rs");

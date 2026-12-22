@@ -186,7 +186,15 @@ def _authenticated_prebuilt(
         "target": "x86_64-unknown-linux-gnu",
         "cargo_profile": "deploy",
         "default_features": True,
-        "selected_features": ["irohad/external-software-signer-bin"],
+        "selected_features": [
+            feature
+            for binary, feature in (
+                ("iroha-stock", "iroha_cli/stock-operator-bin"),
+                ("sorafs_external_software_signer", "irohad/external-software-signer-bin"),
+                ("iroha3d_pq", "irohad/pq-launcher-bin"),
+            )
+            if binary in package_by_binary
+        ],
         "acceleration": acceleration_record("x86_64-unknown-linux-gnu"),
         "binaries": rows,
     }
@@ -773,8 +781,11 @@ def test_taira_profile_includes_every_native_release_binary_and_package() -> Non
     start = dockerfile.index('if [ "${CONFIG_PROFILE}" = "taira" ]; then')
     end = dockerfile.index("done;", start) + len("done;")
     command = dockerfile[start:end].replace("\\\n", " ")
-    for profile in ("single", "nexus", "taira"):
-        binaries = _dockerfile_build_inventory(profile, default).stdout.split()
+    for profile, requested in (
+        ("single", default), ("nexus", default), ("taira", default),
+        ("nexus", "iroha3d_pq iroha-stock"),
+    ):
+        binaries = _dockerfile_build_inventory(profile, requested).stdout.split()
         result = subprocess.run(
             ["/bin/sh", "-euc", command + '\nprintf "%s\\n" "$@"'],
             env={"CONFIG_PROFILE": profile, "PROFILE": "deploy", "CARGOFLAGS": "",
@@ -787,7 +798,11 @@ def test_taira_profile_includes_every_native_release_binary_and_package() -> Non
         assert [args[i + 1] for i, value in enumerate(args) if value == "--bin"] == binaries
         features = ["external-software-signer-bin"]
         if profile == "taira":
-            features.append("iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint")
+            features.append("iroha_torii/taira-connect-bin,iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint")
+        if "iroha3d_pq" in binaries:
+            features.append("irohad/pq-launcher-bin")
+        if "iroha-stock" in binaries:
+            features.append("iroha_cli/stock-operator-bin")
         assert [args[i + 1] for i, value in enumerate(args) if value == "--features"] == features
 
 

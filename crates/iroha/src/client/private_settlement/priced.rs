@@ -42,7 +42,8 @@ impl std::error::Error for PrivateSwapHttpError {}
 /// than the one-second `Retry-After` a member advertises.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrivateSwapQuorumPatienceV1 {
-    /// How long after dispatch a member may still be asked again.
+    /// Retries must begin before this duration has elapsed since dispatch.
+    /// This does not cancel requests already in flight.
     pub window: Duration,
     /// Also ask again after HTTP 503. A sponsor learns of its registration
     /// from one peer and can ask for Commit before a committee member has
@@ -58,6 +59,21 @@ impl PrivateSwapQuorumPatienceV1 {
     };
     const FIRST_PAUSE: Duration = Duration::from_millis(10);
     const LONGEST_PAUSE: Duration = Duration::from_millis(160);
+
+    // An OS sleep can overrun the requested pause. Check the same dispatch
+    // clock again on wake before counting or starting another request.
+    fn pause_before_retry(
+        self,
+        pause: Duration,
+        elapsed: impl Fn() -> Duration,
+        sleep: impl FnOnce(Duration),
+    ) -> bool {
+        if pause >= self.window.saturating_sub(elapsed()) {
+            return false;
+        }
+        sleep(pause);
+        elapsed() < self.window
+    }
 
     /// True when this failure is one a member is asked again after.
     fn covers(self, failure: &eyre::Report) -> bool {
@@ -237,13 +253,13 @@ impl Client {
                         let again = reply
                             .as_ref()
                             .is_err_and(|failure| patience.covers(failure))
-                            && dispatched.elapsed() + pause <= patience.window
-                            && !returned.load(Ordering::Acquire);
-                        if !again {
-                            break reply;
-                        }
-                        std::thread::sleep(pause);
-                        if returned.load(Ordering::Acquire) {
+                            && !returned.load(Ordering::Acquire)
+                            && patience.pause_before_retry(
+                                pause,
+                                || dispatched.elapsed(),
+                                std::thread::sleep,
+                            );
+                        if !again || returned.load(Ordering::Acquire) {
                             break reply;
                         }
                         asked_again.fetch_add(1, Ordering::Relaxed);
@@ -582,6 +598,38 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn priced_retry_rechecks_its_dispatch_window_after_sleep() {
+        use std::cell::Cell;
+
+        let patience = PrivateSwapQuorumPatienceV1 {
+            window: Duration::from_millis(20),
+            await_committed_state: false,
+        };
+        let pause = PrivateSwapQuorumPatienceV1::FIRST_PAUSE;
+        for (wake_ms, expected) in [(15, true), (20, false), (35, false)] {
+            let elapsed = Cell::new(Duration::from_millis(5));
+            let wake = Duration::from_millis(wake_ms);
+            let retry = patience.pause_before_retry(
+                pause,
+                || elapsed.get(),
+                |requested| {
+                    assert_eq!(requested, pause);
+                    elapsed.set(wake);
+                },
+            );
+            assert_eq!(elapsed.get(), wake);
+            assert_eq!(retry, expected, "wake at {wake_ms} ms");
+        }
+        for elapsed_ms in [10, 20, 35] {
+            assert!(!patience.pause_before_retry(
+                pause,
+                || Duration::from_millis(elapsed_ms),
+                |_| panic!("no time to retry"),
+            ));
+        }
     }
 
     #[test]

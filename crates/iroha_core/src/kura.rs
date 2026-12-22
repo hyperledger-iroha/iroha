@@ -145,6 +145,7 @@ include!("kura/windows_evidence.rs");
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static INDEX_TREE_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static INDEX_STRUCTURE_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static APPEND_FRAME_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static AUTONOMOUS_ATTEMPT_FRAME_DECODES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static SIDECAR_DIRECTORY_CANONICALIZATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -570,7 +571,16 @@ impl Kura {
     }
 
     fn index_outputs_valid(block: &SignedBlock, witness: Option<PreparedIndexWitness<'_>>) -> bool {
-        if witness.is_some_and(|witness| witness.covers(block)) {
+        if witness
+            .as_ref()
+            .is_some_and(|witness| witness.covers_structure(block))
+        {
+            // This exact store call already checked the proposal, result rows
+            // (including fee lengths), transcripts and policy before I/O.
+            #[cfg(test)]
+            INDEX_STRUCTURE_REUSES.set(INDEX_STRUCTURE_REUSES.get() + 1);
+            true
+        } else if witness.is_some_and(|witness| witness.covers(block)) {
             // The original execution witness verified every leaf and internal
             // node before the certificate-only move. Recheck all fallible
             // proposal, output, fee and policy structure in this invocation.
@@ -5090,9 +5100,20 @@ impl Kura {
         }
         let hashes = block_store.read_block_hashes(0, block_index_count)?;
         let mut index = TransactionEntrypointIndex::complete_empty();
-        Self::validate_committed_block_prefix(block_store, &hashes, Some(&mut index))?;
+        let audited =
+            Self::validate_committed_block_prefix(block_store, &hashes, Some(&mut index))?;
         if block_store.read_hashes_count()? != u64::try_from(block_index_count)? {
             return Err(Error::HashesFileHeightMismatch);
+        }
+        // Only the complete Strict scan may expose A. Recovery preflights
+        // validate the same source but discard their provisional evidence.
+        if let Some(archive) = &block_store.taira_history {
+            let height = archive.boundary.last_archived;
+            let parent = audited.ok_or(Error::CanonicalBlockWireMismatch { height })?;
+            archive
+                .audited
+                .set(parent)
+                .map_err(|_| Error::CanonicalBlockWireMismatch { height })?;
         }
         Ok(ChainValidation {
             hashes,
@@ -5104,7 +5125,7 @@ impl Kura {
         block_store: &mut BlockStore,
         expected: &[HashOf<BlockHeader>],
         mut transaction_entrypoint_index: Option<&mut TransactionEntrypointIndex>,
-    ) -> Result<()> {
+    ) -> Result<Option<taira_history::AuditedParent>> {
         if block_store.read_hashes_count()? < u64::try_from(expected.len())? {
             return Err(Error::HashesFileHeightMismatch);
         }
@@ -5126,6 +5147,11 @@ impl Kura {
         };
         let mut buffer = Vec::new();
         let mut previous = None;
+        let mut genesis_wire = None;
+        let mut archived_parent = None;
+        let first_current = archive
+            .as_ref()
+            .and_then(|source| source.boundary.last_archived.checked_add(1));
         block_store.scan_index_prefix(
             u64::try_from(expected.len())?,
             |block_store, height, slot| {
@@ -5138,20 +5164,23 @@ impl Kura {
                     && height <= source.boundary.last_archived
                 {
                     let bytes = bytes.ok_or(Error::CanonicalBlockWireMismatch { height })?;
-                    let proof = source
-                        .match_slot(height, hash, bytes)
-                        .map_err(|_| Error::CanonicalBlockWireMismatch { height })?;
+                    let proof = source.match_slot(height, hash, bytes)?;
                     if proof.block_header.prev_block_hash() != previous {
                         return Err(Error::CanonicalBlockWireMismatch { height });
                     }
-                    if height > 1 {
+                    if height == 1 {
+                        genesis_wire = Some(Hash::new(bytes));
+                    } else if height == source.boundary.last_archived {
+                        let genesis =
+                            genesis_wire.ok_or(Error::CanonicalBlockWireMismatch { height: 1 })?;
+                        archived_parent = Some(source.capture_parent(
+                            walk,
+                            &proof,
+                            [genesis, Hash::new(bytes)],
+                        )?);
+                    } else {
                         walk.advance(&proof)
-                            .map_err(|_| Error::CanonicalBlockWireMismatch { height })?;
-                    }
-                    if height == source.boundary.last_archived
-                        && walk.tip().2 != source.boundary.archived_result
-                    {
-                        return Err(Error::CanonicalBlockWireMismatch { height });
+                            .map_err(|error| taira_history::proof_failure(height, error))?;
                     }
                     // Historical proofs grant no current transaction locators.
                     if let Some(index) = index {
@@ -5167,11 +5196,21 @@ impl Kura {
                     {
                         return Err(Error::CanonicalBlockWireMismatch { height });
                     }
+                    if let (Some(source), Some(walk)) = (&archive, &mut history)
+                        && first_current == Some(height)
+                    {
+                        let parent = archived_parent
+                            .as_ref()
+                            .ok_or(Error::CanonicalBlockWireMismatch { height })?;
+                        source.check_first_current(walk, parent, block.header(), &mut buffer)?;
+                    }
                     // These locators are structural. Queries authenticate the original carrier
                     // against its committed State cut before granting execution authority.
                     if let Some(index) = index {
                         Self::insert_transaction_entrypoint_heights(index, index_height, &block);
                     }
+                } else if first_current == Some(height) {
+                    return Err(Error::CanonicalBlockWireMismatch { height });
                 } else if let Some(index) = index {
                     index.incomplete_heights.insert(index_height);
                 }
@@ -5183,7 +5222,7 @@ impl Kura {
             index.complete = index.incomplete_heights.is_empty()
                 && index.indexed_heights.len() == expected.len();
         }
-        Ok(())
+        Ok(archived_parent)
     }
     #[iroha_logger::log(skip_all)]
     fn receive_blocks_loop(&self, shutdown_signal: &ShutdownSignal) {

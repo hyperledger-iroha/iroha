@@ -33,9 +33,22 @@ Stay read-only until the user explicitly asks to mutate live state. Treat
 authorization headers as runtime-only secrets; never persist them in tracked
 files or committed documentation.
 
+## Public deployment
+
+For an explicitly authorized rollout use [`make deploy-taira`](../../docs/source/taira_release.md#deploy-taira)
+on the provisioned controller. It retains a compatible ledger and automatically
+creates new signed genesis after four matching native incompatibility reports.
+Verify the BPNG archive receipt after replacement. The prior transactions stay
+bound to their original network. Timeouts and incomplete checks never authorize
+a reset.
+
 ## Disposable deployment
 
-Before the first run on each native x86_64 Linux validator, install root-owned,
+The public OVH host uses `x86_64-unknown-linux-gnu` release artifacts. The
+disposable harness builds locally on one native x86_64 Linux host and runs
+four validators, each with an x86_64 guest. AArch64 is for independent build checks.
+
+Before the first local run, install root-owned,
 single-link executable implementations at `/usr/bin/qemu-system-x86_64`,
 `/usr/bin/setpriv`, `/usr/bin/ldd`, `/usr/bin/bwrap`, `/usr/bin/nsenter`, and
 `/usr/bin/socat`. All listed entries except `socat` must be direct files.
@@ -59,7 +72,24 @@ The daemon's bounded startup probe verifies the remaining namespace, QEMU
 user-network listener/private connector, QMP, firewall, and cgroup posture. It
 does not start or verify the workload loopback bridge.
 
-Run from the repository root:
+Follow the asset preparation steps in `configs/soranexus/taira/README.md`.
+As uid 0, use the same-revision `iroha` and the three verified x86_64 image
+paths exported by the preparer. They must name distinct, nonempty direct
+regular files. The generator runs offline without `client.toml`. Use a
+root-owned parent outside the repository, managed devnet and Cargo target,
+with no symlinks or group/other-writable ancestors. The generator creates
+the absent canary directory with mode `0700` and files with mode `0600`.
+
+```bash
+iroha taira inrou-workspace \
+  --kernel "$IROHA_INROU_PORTABLE_KERNEL_IMAGE" \
+  --rootfs "$IROHA_INROU_PORTABLE_ROOTFS_IMAGE" \
+  --initrd "$IROHA_INROU_PORTABLE_INITRD_IMAGE" \
+  --output-dir /private/runtime/taira-inrou-canary \
+  --json
+```
+
+Run the harness from the repository root as uid 0:
 
 ```bash
 python3 scripts/taira_devnet.py up \
@@ -402,7 +432,21 @@ or privileged code-management authority: acquire and verify the exact alias
 scope, and obtain operator admission only for operations that require a
 privileged management permission.
 
+## Updating an initialized testnet
+
+Confirm that the new daemon can replay the installed history. For a compatible
+release, use [the Taira updater](../../docs/source/taira_release.md#updating-an-initialized-testnet).
+`python3 scripts/taira_update.py --plan-only` uses the deployment record and
+prepared release for an offline preview. Write the plan to a new file under
+a private directory. Only an explicitly authorized rollout can use `--deploy`
+with a fresh output directory. An update preserves the ledger and cannot
+perform a fresh-genesis cutover.
+
 ## Public reset and canary qualification
+
+Never use fresh-network reset steps for the commissioned Taira account ID
+cutover or recovery. Follow the [ledger preservation decision](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
+and the [retained-ledger procedure](../../docs/source/taira_release.md#updating-an-initialized-testnet).
 
 For explicitly authorized public reset or write-canary qualification, use the
 admitted same-revision `iroha taira public-reset apply` workflow. It owns the ordered onboarding,
@@ -414,15 +458,17 @@ form. Keep the populated
 token in the owner-only runtime workspace. Do not replace the compiled protocol
 with a parallel Python implementation.
 
-Public-reset inventory, authorization, journal and report explicitly bind
-`qualification_scope`. Use `core_testnet` for basic Taira connectivity:
-four-validator convergence, onboarding, faucet and an Applied write, restart
-persistence, public Torii/MCP checks and application connectivity. Advanced
-Inrou workloads are qualified separately. The `inrou` scope additionally runs
-the Inrou mutations and fresh same-revision read-only Inrou checks; retained
-receipts never substitute for current workload liveness. A core testnet result
-does not claim Inrou qualification. The existing host stage/preseed barrier
-remains part of installation in both scopes.
+The inventory, authorization, journal and report must agree on
+`qualification_scope`. Use `core_testnet` for four-validator convergence,
+onboarding, faucet, an Applied write, restart persistence and connectivity
+checks. Omit `--inrou-stage-dir`, including during recovery, and leave the
+Inrou fields null. Core validators may report KVM API 0 or 12.
+
+Use `full_inrou` for the additional guest workload. Supply `--inrou-stage-dir`
+and the complete matching Inrou inputs. This scope requires KVM API 12 on all
+four validators and guest preseed before startup. Verify the mutations and
+fresh same-revision read-only checks. Retained receipts cannot establish
+current workload liveness.
 
 The basic scope restarts one validator and proves all four converge before the
 postrestart onboarding, faucet and Applied write. Inrou qualification exercises

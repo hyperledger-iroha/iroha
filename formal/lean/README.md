@@ -1045,8 +1045,15 @@ reads. The restart source checks cover both the signed-genesis identity
 and the original Taira testnet adoption identity in `node.rs`. For Taira,
 `anchorOk` assumes that the historical and current decisions, adoption
 checkpoint, snapshot root and original tip have already been authenticated.
-That restore path needs a certified successor to the snapshot. The replay
-theorem establishes neither this prerequisite nor its availability.
+An adopted store cannot restart from genesis. Isolated Taira replay uses
+temporary storage with its own lane frames, without FASTPQ extraction.
+The snapshot must be newer than the last archived block and have a certified
+successor in the copy. The source checks bind these guards in
+`prepare_genesis`, `prepare_restored` and `IsolatedSource::admits_archived_suffix`.
+The executor source checks bind instance selection and the physical archive
+checks in `certified_chain/taira_resume.rs`. The theorem assumes that the
+successor is available and authenticated. It does not certify a migration
+or any validator store.
 
 `CrashFeedback.beforeMarker`, `acrossDurable` and `visiblePending`
 tie the cuts to the actual worker append or archive refusal. `notified` ties
@@ -1464,7 +1471,7 @@ Run the native regression tests for authenticated replacement, durable cursor re
 ```sh
 cargo test --locked -p irohad_lib --lib -- amx_relay::ledger::retry_tests:: amx_relay::ledger::approval_tests::
 cargo test --locked -p irohad_lib --lib -- amx_relay::ledger::pending_progress_tests:: amx_relay::pending_custody::tests:: --test-threads=1
-cargo test --locked -p iroha --lib -- workflow::engine_tests:: workflow::journal_tests::
+cargo test --locked -p iroha_payment --lib -- workflow::engine_tests:: workflow::journal_tests::
 ```
 
 ## Modelling rules

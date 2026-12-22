@@ -25,6 +25,10 @@ mod fee_audit;
 // third successor authority. The scenario submits no later Global work.
 const ROTATION_HISTORY_BOUND: u64 = 3 * EPOCH + 1;
 
+// Both owners approve the same expiry before Begin. Only the Global decision
+// must fit this window. The banks may deliver that decision after rotation.
+const ROTATION_DECISION_SECS: u64 = 300;
+
 // Customer payments use the Global root's existing universal data space.
 fn customer_asset() -> AssetDefinitionId {
     AssetDefinitionId::derive_from_components(
@@ -230,7 +234,7 @@ fn deliver_boundary(
     let global = &exchange.roots[0];
     let original = exchange
         .runtime
-        .block_on(evidence::global_at(global, height))?;
+        .block_on(evidence::global_at(global, height, None))?;
     evidence::assert_boundary(&original, epoch, current, next, generation)?;
     let decided = &original
         .commitment()
@@ -276,7 +280,7 @@ fn parent_registration_sources(
     global: &amx::Root,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let successor = runtime.block_on(evidence::global_at(global, 2))?;
+    let successor = runtime.block_on(evidence::global_at(global, 2, None))?;
     amx::authenticated_parent_sources(global, runtime, &successor)
 }
 
@@ -315,7 +319,6 @@ struct RotationSetup {
 // Keep durable setup owners behind one box in the test wrapper. Preparation
 // returns before recovery acquires its proof temporaries; the recovery phase
 // borrows this same setup without moving the large Exchange through the wrapper.
-// TODO: Qualify this phase boundary with the complete default-stack network test.
 #[inline(never)]
 #[cfg(unix)]
 fn prepare_rotation_exchange() -> Result<Box<RotationSetup>> {
@@ -427,6 +430,7 @@ fn recover_original_decision_after_rotation(setup: &mut RotationSetup) -> Result
     verify_final_rotation_effects(
         &setup.exchange,
         &setup.workload,
+        &pending,
         &receipts,
         &handoffs,
         &custody.boundaries,
@@ -445,11 +449,7 @@ fn freeze_original_rotation_payment(
     exchange
         .runtime
         .block_on(exchange.roots[0].restart_service())?;
-    // Both owners sign before approval and Begin. Reserve room in that same intent
-    // for admission, the deliberate relay pause and funding, and restart through
-    // decision. These three rotation windows fit the signed 1 s cadence policy.
-    // Individual waits and the signed height deadline remain independent bounds.
-    let (transaction, approvals) = exchange.begin((3 * WAIT).as_secs(), 0xA3, false)?;
+    let (transaction, approvals) = exchange.begin(ROTATION_DECISION_SECS, 0xA3, false)?;
     let original_prepare =
         evidence::pause_with_pending(exchange, transaction.id()?, PendingKind::Prepare)?;
     let prepare_fee = evidence::native_carrier_fee(&exchange.roots[2], &original_prepare)?;
@@ -520,9 +520,10 @@ fn freeze_original_rotation_payment(
         global_tip < EPOCH,
         "initial payment must be decided in epoch zero"
     );
-    let certified = exchange
-        .runtime
-        .block_on(evidence::global_at(&exchange.roots[0], global_tip))?;
+    let certified =
+        exchange
+            .runtime
+            .block_on(evidence::global_at(&exchange.roots[0], global_tip, None))?;
     ensure!(certified.commitment().schedule.current.authorization.epoch == 0);
     // The funding was consumed only by Prepare; Settle is durably signed but
     // cannot debit principal or fees until explicitly replenished after rotation.
@@ -828,6 +829,7 @@ fn release_original_rotation_payment(
 fn verify_final_rotation_effects(
     exchange: &amx::Exchange,
     workload: &rotation_payments::CustomerWorkload,
+    pending: &FrozenRotationPayment,
     receipts: &amx::ExchangeReceipt,
     handoffs: &evidence::BankHandoffs,
     boundaries: &[evidence::BoundaryId; 3],
@@ -848,7 +850,7 @@ fn verify_final_rotation_effects(
             workload,
         )?;
     }
-    assert_final_customer_effects(exchange, workload)?;
+    assert_final_customer_effects(exchange, workload, pending)?;
     exchange.assert_no_background_blocks(final_heights)
 }
 
@@ -858,6 +860,7 @@ fn verify_final_rotation_effects(
 fn assert_final_customer_effects(
     exchange: &amx::Exchange,
     workload: &rotation_payments::CustomerWorkload,
+    pending: &FrozenRotationPayment,
 ) -> Result<()> {
     // Authenticate aggregate customer effects against the final complete World;
     // a query response or height locator alone cannot establish monetary credit.
@@ -874,7 +877,13 @@ fn assert_final_customer_effects(
             height == ROTATION_HISTORY_BOUND,
             "customer proof left the audited Global tip"
         );
-        let final_block = Box::pin(evidence::global_at(&exchange.roots[0], height)).await?;
+        let begin = pending.transaction.begin()?;
+        let final_block = Box::pin(evidence::global_at(
+            &exchange.roots[0],
+            height,
+            Some((&begin, &pending.old_decision)),
+        ))
+        .await?;
         let world = cut.world_snapshot.authenticate(&final_block)?;
         ensure!(
             world.schema_hash()

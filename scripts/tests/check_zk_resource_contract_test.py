@@ -4738,7 +4738,7 @@ def test_every_compared_limit_and_literal_of_the_path_crates_is_classified() -> 
         and "path" in scope
         and not any(scope["path"].startswith(crate + "/") for crate in PATH_CRATES)
     }
-    assert extra == {"crates/iroha/src/client/native_payment/session.rs"}
+    assert extra == {"crates/iroha_payment/src/client/native_payment/session.rs"}
     assert len(paths) > 1500 and all(
         any(path.startswith(crate + "/") for crate in PATH_CRATES) or path in extra for path in paths
     )

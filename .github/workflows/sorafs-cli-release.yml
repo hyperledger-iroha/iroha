@@ -709,15 +709,22 @@ jobs:
       - name: Finalize platform checksums
         shell: bash
         run: |
+          set -euo pipefail
           cd artifacts/sorafs-cli
+          test ! -d SHA256SUMS
+          # Keep the unfinished inventory outside the tree being hashed.
+          checksums="$(mktemp ../sorafs-cli-checksums.XXXXXX)"
+          trap 'rm -f "$checksums"' EXIT
           find . -type f ! -name SHA256SUMS -print | LC_ALL=C sort | while IFS= read -r file; do
             file="${file#./}"
             if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "$file"
+              sha256sum -- "$file"
             else
-              shasum -a 256 "$file"
+              shasum -a 256 -- "$file"
             fi
-          done > SHA256SUMS
+          done > "$checksums"
+          mv "$checksums" SHA256SUMS
+          trap - EXIT
       - name: Upload unsigned release candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

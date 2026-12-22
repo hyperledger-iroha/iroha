@@ -119,7 +119,8 @@ impl OriginalBuilder {
             return Err(HistoryError::Source);
         }
         project_original(
-            proof,
+            proof.height(),
+            &proof.block_wire,
             |row, input, output| {
                 if inventory.receipt(row.height, row.position) != Some(&row) {
                     return Err(HistoryError::Receipt);

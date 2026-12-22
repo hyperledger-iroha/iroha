@@ -6,113 +6,77 @@ description: Bootstrap workflow for creating Nexus lane manifests, catalog entri
 
 # Elastic Lane Provisioning Toolkit (NX-7)
 
-> **Roadmap item:** NX-7 — Elastic lane provisioning tooling  
-> **Status:** Tooling complete — generates manifests, catalog snippets, Norito payloads, smoke tests,
-> and the load-test bundle helper now stitches slot latency gating + evidence manifests so validator
-> load runs can be published without bespoke scripting.
+A data space owns its validator committee and policy. Each lane references
+one data space. For a running network, use the governed deployment workflow
+in [Network deployment](network_deployment.md). The offline helper prepares
+files for review. It does not authorize, sign or apply a catalog change.
 
-Each data space owns its validator cohort and governance policy. Use
-`scripts/nexus_lane_bootstrap.sh` to prepare a lane governance manifest, catalog
-entries, and rollout evidence for the owning data space.
+## 1. Inputs
 
-## 1. Prerequisites
+Use the approved data space manifest hash and a roster of public validator
+bindings. Supply one JSON object per line in `--validators-file`, or pass
+each JSON object with `--validator`. Each object requires the canonical
+account in `validator` and its consensus peer identity in `peer_id`.
+The optional `torii_url` identifies the peer's public HTTP endpoint.
+For a committee of `3f + 1` validators, the planner derives
+`fault_tolerance = f` and `quorum = 2f + 1`, with `1 <= f <= 10`.
+Check the authorities, peer identities, routing and governance module against
+the selected network before using the files.
 
-1. Governance approval for the lane alias, owning data space, that data space's
-   validator cohort and fault tolerance (`f`), and the lane settlement policy.
-2. A finalized list of validator account and peer ID pairs for the owning data space and a
-   protected namespace list for the lane. In the V1 manifest layout, every
-   lane in one data space must project the same validator cohort and quorum.
-3. Access to the node configuration repository so you can append the generated snippets.
-4. Paths for the lane manifest registry (see `nexus.registry.manifest_directory` and
-   `cache_directory`).
-5. Telemetry contacts/PagerDuty handles for the lane so alerts can be wired as soon as the lane
-   comes online.
+## 2. Generate the offline plan
 
-## 2. Generate lane artefacts
-
-Run the helper from the repository root. Set `PAYMENTS_DATA_SPACE_HASH` to
-the approved 32-byte manifest hash for the payments data space and
-`PAYMENTS_VALIDATORS` to the file of account and peer ID pairs for its
-four validators. For optional Space Directory encoding, set
-`PAYMENTS_CAPABILITY_JSON` to a separate `AssetPermissionManifest` for the same
-data space. Omit both encoding flags when preparing only the lane configuration.
+Set `DATA_SPACE_HASH` to the approved 32-byte hash in hex and
+`VALIDATOR_BINDINGS` to the roster file. This example uses the third lane
+in a three-lane catalog. Add `--dry-run` to preview the summary and TOML
+without writing files.
 
 ```bash
 scripts/nexus_lane_bootstrap.sh \
   --lane-alias payments \
-  --lane-id 3 \
+  --lane-id 2 \
   --dataspace-alias payments \
-  --dataspace-hash "$PAYMENTS_DATA_SPACE_HASH" \
+  --dataspace-hash "${DATA_SPACE_HASH:?required}" \
   --governance-module parliament \
   --settlement-handle xor_global \
-  --validators-file "$PAYMENTS_VALIDATORS" \
-  --quorum 3 \
+  --validators-file "${VALIDATOR_BINDINGS:?required}" \
   --protected-namespace payments \
-  --description "High-throughput interbank payments lane" \
-  --dataspace-description "Payments data space" \
-  --route-instruction finance::pacs008 \
-  --encode-space-directory "$PAYMENTS_CAPABILITY_JSON" \
-  --space-directory-out payments.capability.to \
+  --description "Interbank payments" \
   --telemetry-contact payments-ops@sora.org \
   --output-dir artifacts/nexus/payments_lane
 ```
 
-Key flags:
+The wrapper imports the pure planner from the checkout's Python SDK.
+It reads the first eight hash bytes as a little-endian unsigned data space ID. An explicit
+`--dataspace-id` checks that derivation. The reserved `universal` data
+space has ID zero. The lane index and data space ID are independent.
 
-- `--lane-id` must match the new entry’s index in `nexus.lane_catalog`.
-- Supply `--dataspace-hash` as 64 hex characters for every data space except
-  `universal`, which reserves ID 0 and permits omitting the hash.
-  `DataSpaceId::from_hash` reads the first eight bytes as a little-endian
-  unsigned integer. The summary records that ID and the TOML preserves the
-  full hash for the node to derive it. An optional `--dataspace-id` must
-  match. Reuse the same alias and hash for lanes sharing a data space.
-- Repeat `--validator ACCOUNT_ID PEER_ID` or use `--validators-file` with one
-  whitespace-separated pair per line. Each account and peer must be unique.
-- `--route-instruction` / `--route-account` emit ready-to-paste routing rules.
-- `--metadata key=value` (or `--telemetry-contact/channel/runbook`) capture runbook contacts so
-  dashboards immediately list the right owners.
-- `--allow-runtime-upgrades` + `--runtime-upgrade-*` add the runtime-upgrade hook to the manifest
-  when the lane requires extended operator controls.
-- `--encode-space-directory CAPABILITY_JSON` passes the UAID capability manifest
-  to `cargo xtask space-directory encode`. Its `dataspace` must match the selected
-  data space. Relative `--space-directory-out` paths resolve under `--output-dir`.
+To encode a separate Space Directory grant for the same data space, add
+`--encode-space-directory "$CAPABILITY_JSON"`. Supply an approved
+`AssetPermissionManifest` with a matching `dataspace` field. The wrapper
+runs `cargo xtask space-directory encode` and stages the payload alongside
+the plan. Use `--space-directory-out payments.capability.to` to choose a
+file name under `--output-dir`. A dry run only previews the command.
 
-The script produces three artefacts inside the `--output-dir` (defaults to the current directory),
-plus an optional fourth when encoding is enabled:
+## 3. Review the files
 
-1. `<slug>.manifest.json` — lane manifest containing the validator quorum, protected namespaces, and
-   optional runtime-upgrade hook metadata.
-2. `<slug>.catalog.toml` — a TOML snippet with `[[nexus.lane_catalog]]`, a
-   candidate `[[nexus.dataspace_catalog]]`, and any requested routing rules.
-   Omit or merge the candidate data space entry when binding the lane to an
-   existing data space. For a new data space, ensure
-   `fault_tolerance` sizes its consensus/relay committee (`3f+1`) and archive
-   evidence of the distinct deployed cohort.
-3. `<slug>.summary.json` — audit summary describing the geometry (slug, segments, metadata) plus the
-   required rollout steps. When encoding is requested, `space_directory_encode.command`
-   records a replayable command. `executed` becomes true only after the encoder
-   succeeds and the helper installs its output. A dry run leaves it false.
-4. `<slug>.manifest.to` (or `--space-directory-out`) — optional encoded UAID
-   capability manifest for Space Directory publication.
+- `<alias>.manifest.json` is a native lane governance manifest. Preserve
+  the exact alias, including case, in the registry filename. Space Directory
+  asset-permission manifests use a separate schema and encoder.
+- `<slug>.catalog.toml` contains proposed lane, data space and routing
+  entries. Merge the lane into the appropriate catalog. For an existing
+  data space, reuse its descriptor and check its roster and quorum.
+  Do not append a second descriptor. Verify `nexus.lane_count` covers
+  the new index and that the governance module is configured.
+- `<slug>.summary.json` records the inputs for review. The segment
+  labels are for diagnostics. Core derives the physical store identities.
+- When requested, `<slug>.manifest.to` holds the separate capability.
+  Check `space_directory_encode.command` and `space_directory_encode.executed`
+  in the summary. Encoding must succeed before any files are published.
 
-Use `--dry-run` to preview the summary and snippet without writing files, and `--force` to overwrite
-existing artefacts.
-
-## 3. Apply the changes
-
-1. Copy the manifest JSON into the configured `nexus.registry.manifest_directory` (and into the cache
-   directory if the registry mirrors remote bundles). Commit the file if manifests are versioned in
-   your configuration repo.
-2. Append the catalog snippet to `config/config.toml` (or the appropriate `config.d/*.toml`). Ensure
-   `nexus.lane_count` is at least `lane_id + 1`, and update any `nexus.routing_policy.rules` that
-   should point at the new lane.
-3. If the rollout includes an approved capability grant, submit its separate
-   payload with `iroha app space-directory manifest publish --manifest <capability.to>`.
-   The generated lane JSON belongs in the governance registry.
-4. Run `iroha3d --sora --config path/to/config.toml --trace-config` and archive the trace output in
-   the rollout ticket. This proves the new geometry matches the generated slug/kura segments.
-5. Restart the validators assigned to the lane once the manifest/catalog changes are deployed. Keep
-   the summary JSON in the ticket for future audits.
+Use `--force` only for deliberate replacements. For a prepared node,
+validate its full configuration with `iroha3d --config path/to/config.toml
+--check-config` under its selected profile. Check registry and lifecycle
+readiness separately after authorized deployment.
 
 ## 4. Build a registry distribution bundle
 
@@ -126,13 +90,13 @@ scripts/nexus_lane_registry_bundle.sh \
   --manifest artifacts/nexus/payments_lane/payments.manifest.json \
   --output-dir artifacts/nexus/payments_lane/registry_bundle \
   --default-module parliament \
-  --module name=parliament,module_type=parliament,param.quorum=2 \
+  --module name=parliament,module_type=parliament,param.quorum=3 \
   --bundle-out artifacts/nexus/payments_lane/registry_bundle.tar.gz
 ```
 
 Results:
 
-1. `manifests/<slug>.manifest.json` — copy these into `nexus.registry.manifest_directory`.
+1. `manifests/<alias>.manifest.json` — copy these into `nexus.registry.manifest_directory`.
 2. `cache/governance_catalog.json` — drop into `nexus.registry.cache_directory` to override or swap
    governance modules (`--module …` entries override the cached catalog). This is the pluggable
    module path for NX-2: replace a module definition, re-run the bundler, and distribute the cache
@@ -152,7 +116,7 @@ must now expose a non-empty `manifest_path`—the helper fails fast when that ev
 NX-7 change controls include the signed bundle references automatically:
 
 ```bash
-scripts/nexus_lane_smoke.py \
+python3 scripts/nexus_lane_smoke.py \
   --lifecycle-file artifacts/nexus/lanes/nexus_lifecycle.json \
   --metrics-url https://torii.example.com/metrics \
   --lane-alias payments \
@@ -176,7 +140,7 @@ scripts/nexus_lane_smoke.py \
   --min-slot-samples 10
 ```
 
-Add `--insecure` when testing self-signed environments. The script exits non-zero if the lane is
+The script exits non-zero if the lane is
 missing, sealed, or metrics/telemetry drift from the expected values. Use the new `--min-block-height`,
 `--max-finality-lag`, `--max-settlement-backlog`, and `--max-headroom-events` knobs to keep per-lane
 block height/finality/backlog/headroom telemetry within your operational envelopes. Pair them with
@@ -199,7 +163,7 @@ committed TEU per slot creeps beyond the configured headroom, and the CLI prints
 capacity/ratio/deferral summary so evidence packets capture the same numbers that CI validated.
 
 After the smoke run succeeds, archive the Prometheus snapshot and slot summary with
-`scripts/telemetry/bundle_slot_artifacts.py --metrics <metrics.prom> --summary artifacts/nx18/slot_summary.json --out-dir artifacts/nx18`.
+`python3 scripts/telemetry/bundle_slot_artifacts.py --metrics <metrics.prom> --summary artifacts/nx18/slot_summary.json --out-dir artifacts/nx18`.
 The helper copies both artefacts into `artifacts/nx18/` and emits `slot_bundle_manifest.json`
 with SHA-256 digests so the NX-18 evidence bundle contains exactly what the gate evaluated.
 
@@ -207,7 +171,7 @@ For air-gapped validations (or CI) you can replay a captured Nexus lifecycle
 response instead of hitting a live endpoint:
 
 ```bash
-scripts/nexus_lane_smoke.py \
+python3 scripts/nexus_lane_smoke.py \
   --lifecycle-file fixtures/nexus/lanes/status_ready.json \
   --metrics-file fixtures/nexus/lanes/metrics_ready.prom \
   --lane-alias core \
@@ -246,7 +210,7 @@ the smoke helper. The `--telemetry-file` flag accepts the newline-delimited log
 and `--require-alias-migration old:new` asserts that a `alias_migrated` event recorded the rename:
 
 ```bash
-scripts/nexus_lane_smoke.py \
+python3 scripts/nexus_lane_smoke.py \
   --lifecycle-file fixtures/nexus/lanes/status_ready.json \
   --metrics-file fixtures/nexus/lanes/metrics_ready.prom \
   --telemetry-file fixtures/nexus/lanes/telemetry_alias_migrated.ndjson \
@@ -289,7 +253,7 @@ bundle manifest into one artefact set so load runs can be published directly to 
 2. Baseline the lane before the run:
 
    ```bash
-   scripts/nexus_lane_smoke.py \
+   python3 scripts/nexus_lane_smoke.py \
      --lifecycle-file artifacts/nexus/lanes/nexus_lifecycle.json \
      --metrics-url https://torii.example.com/metrics \
      --lane-alias payments \
@@ -327,7 +291,7 @@ bundle manifest into one artefact set so load runs can be published directly to 
    `load_test_manifest.json` tying everything together for governance review:
 
    ```bash
-   scripts/nexus_lane_load_test.py \
+   python3 scripts/nexus_lane_load_test.py \
      --lifecycle-file artifacts/nexus/load/payments-2026q2/nexus_lifecycle.json \
      --metrics-file artifacts/nexus/load/payments-2026q2/metrics.prom \
      --telemetry-file artifacts/nexus/load/payments-2026q2/nexus.lane.topology.ndjson \
@@ -375,13 +339,13 @@ While the workload is saturating the lane:
 2. Compute slot-duration quantiles and archive the summary:
 
    ```bash
-   scripts/telemetry/check_slot_duration.py \
+   python3 scripts/telemetry/check_slot_duration.py \
      artifacts/nexus/load/payments-2026q2/metrics.prom \
      --max-p95-ms 1000 \
      --max-p99-ms 1100 \
      --min-samples 200 \
      --json-out artifacts/nexus/load/payments-2026q2/slot_summary.json
-   scripts/telemetry/bundle_slot_artifacts.py \
+   python3 scripts/telemetry/bundle_slot_artifacts.py \
      --metrics artifacts/nexus/load/payments-2026q2/metrics.prom \
      --summary artifacts/nexus/load/payments-2026q2/slot_summary.json \
      --out-dir artifacts/nexus/load/payments-2026q2/slot_bundle \
@@ -414,7 +378,7 @@ The run directory must include a telemetry pack (`prometheus.tgz`, OTLP stream, 
 any workload harness output). Validate it and stamp the metadata that governance expects:
 
 ```bash
-scripts/telemetry/validate_nexus_telemetry_pack.py \
+python3 scripts/telemetry/validate_nexus_telemetry_pack.py \
   artifacts/nexus/load/payments-2026q2 \
   --manifest-out artifacts/nexus/load/payments-2026q2/telemetry_manifest.json \
   --expected prometheus.tgz --expected otlp.ndjson \
@@ -428,7 +392,7 @@ Finally, attach the telemetry log captured earlier and require alias migration e
 renames during the test:
 
 ```bash
-scripts/nexus_lane_smoke.py \
+python3 scripts/nexus_lane_smoke.py \
   --lifecycle-file artifacts/nexus/load/payments-2026q2/nexus_lifecycle.json \
   --metrics-file artifacts/nexus/load/payments-2026q2/metrics.prom \
   --telemetry-file artifacts/nexus/load/payments-2026q2/nexus.lane.topology.ndjson \
@@ -472,32 +436,3 @@ checks remain separate open gates until their own artifacts pass.
 - Archive the lane registry bundle separately from any Space Directory publication evidence.
 - Follow `specs/sora_nexus_operator_onboarding.md` for smoke tests (FindNetworkStatus, Torii
   reachability) and capture the evidence with the artefact set produced above.
-
-## 8. Dry-run example
-
-To preview the artefacts without writing files:
-
-```bash
-scripts/nexus_lane_bootstrap.sh \
-  --lane-alias payments \
-  --lane-id 3 \
-  --dataspace-alias payments \
-  --dataspace-hash "$PAYMENTS_DATA_SPACE_HASH" \
-  --governance-module parliament \
-  --settlement-handle xor_global \
-  --validators-file "$PAYMENTS_VALIDATORS" \
-  --quorum 3 \
-  --dry-run
-```
-
-The command prints the JSON summary and the TOML snippet to stdout, allowing quick iteration during
-planning.
-
----
-
-For additional context see:
-
-- `specs/nexus_operations.md` — operational checklist and telemetry requirements.
-- `specs/sora_nexus_operator_onboarding.md` — detailed onboarding flow that references the
-  new helper.
-- `specs/nexus_lanes.md` — lane geometry, slugs, and storage layout used by the tool.

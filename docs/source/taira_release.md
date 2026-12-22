@@ -1,4 +1,70 @@
-# Local Taira release preparation
+# Deploy Taira
+
+```sh
+make deploy-taira
+```
+
+Use a clean, signed `optimizations` checkout, Python 3.11+, Git, the pinned
+Rust toolchain, cached Cargo dependencies, Zig and cargo-zigbuild. The first
+run asks you to check the commit signer and tool digests against trusted
+copies. The controller remembers them, the SSH paths and network identity in
+`~/.iroha/taira-deploy` (mode 0700). Keep the directory for recovery.
+Builds resume by commit. Each attempt has its own private logs and generated
+records. You do not need to create deployment JSON.
+
+On first use the [OVH routes](taira_retry.md#ovh-ssh-routes) select the first
+available identity in the controller directory (`ovh_ed25519`), then
+`~/.ssh/ovh_ed25519`, then `~/.ssh/id_ed25519`. The command
+checks the public host key in the controller's `ovh_known_hosts` or, on
+initial setup, `~/.ssh/known_hosts` against the provisioning fingerprint.
+The defaults are edge user `taira` and Torii ports 8080–8083. For different paths or accounts, run
+`python3 scripts/deploy_taira.py --help` and supply the overrides once.
+SSH-signed releases use `~/.ssh/id_ed25519.pub` by default for transfer.
+`python3 scripts/deploy_taira.py --plan-only` prints the local build scope
+without contacting hosts or validating the installation.
+
+The BPNG installation uses `taira-public-catalog8-validator-*` units with
+separate state and storage roots. These units indicate occupied validators
+even when the native directories are absent. First commissioning requires
+an owner-authorized transition to the native reset guards.
+
+- **Compatible release.** The controller discovers the four running validators,
+  builds all nine executables and [checks replay](#updating-an-initialized-testnet)
+  on private copies before stopping services. A compatible update retains the
+  ledger. Repeating an installed release verifies all programs and readiness.
+- **Incompatible ledger.** When all four native checks agree on the same
+  incompatibility, the controller automatically starts a new Taira network
+  with a new NetworkId and fresh genesis. The signed reset binds the actual
+  occupied releases. The native coordinator moves each stopped state into
+  `/var/lib/taira/.public-reset-control-v1/<role>/rollback/<nonce>/state`.
+  The controller checks the original journal prefixes and the final archived
+  tips before replacing its saved NetworkId. Its private attempt contains
+  `bpng-archive.json` with both network identities, the prior daemon commit,
+  the relative Kura journal path and each validator's archived state path.
+  Keep those directories. BPNG data space `8648377547929788715` can participate
+  in cross-space transactions, so the archive retains the original signed
+  blocks across all data spaces. It records bodies already omitted at a
+  checkpoint. The new ledger starts without the old balances or transactions.
+  The command never resubmits old payments.
+- **Fresh genesis.** Both an incompatible installation and four verified
+  vacant seats use the [signed reset](../../configs/soranexus/taira/README.md#public-reset).
+  The controller runs Kagami and the signed CLI to generate genesis, validator
+  keys, clients, beacon inputs, units, inventory and authorization for
+  `full_inrou`. The host needs its existing reset guards, KVM and Inrou assets,
+  and a root-only `/private/runtime/taira-public-reset/authority/` containing
+  `id_ed25519`, `known_hosts`, `owner-signing-key`, `trusted-public-key.json`,
+  the release owner's approved `native-edge-capability.json` and `taira.conf`.
+  The command cannot grant itself edge authority or create the owner's keys.
+
+Missing inputs, a failed configuration check, unreadable history, a timeout
+or disagreement between validators stop deployment. None authorizes a reset.
+The archive stays on the OVH host. Use independent backup storage if it must
+survive loss of that host.
+
+An interrupted apply retains its journal. Reconcile the reported attempt before
+retrying. Separate service credentials and governance decisions still apply.
+
+## Local Taira release preparation
 
 Build the [nine Linux executables](taira_release_transfer.md) together and
 capture read-only copies with `scripts/taira_release.py prepare`. Every release
@@ -280,9 +346,11 @@ The commands enforce separate lane ownership: mutable
 development checks cannot use a captured release lane, and authenticated
 preparation cannot use the routine development lane. Preparation uses the
 release profile and six jobs for the full inventory. Cargo uses package defaults
-plus `iroha_torii/zk-proof-tags`, `irohad/telegram-alerts`,
-`irohad/profiling-endpoint` and `irohad/external-software-signer-bin` for
-the signer executable. Preparation selects the Rust toolchain from the captured
+plus `iroha_torii/zk-proof-tags`, `irohad/telegram-alerts` and
+`irohad/profiling-endpoint`. The release explicitly selects
+`iroha_torii/taira-connect-bin` for the standalone Connect relay and
+`irohad/external-software-signer-bin` for the signer executable.
+Preparation selects the Rust toolchain from the captured
 `rust-toolchain.toml`, then runs Cargo from `/` with the captured manifest and
 `.cargo/config.toml` explicitly selected. A persistent config-free Cargo home
 under the project target reuses the existing registry and Git caches. Ancestor
@@ -452,6 +520,11 @@ The command publishes verified binary/source receipts and leaves activation to
 the native deployment workflow below.
 
 ## Preparing validator configuration for a public reset
+
+These steps apply only to an authorized fresh network. The
+[deployment controller](#deploy-taira) can create one after all four
+validators confirm the same replay incompatibility. To recover or upgrade
+the original ledger, follow the [retained-ledger requirements](#updating-an-initialized-testnet).
 
 Generate the fresh four-validator Taira bundle with the same-revision native Kagami
 on the approved Linux validator host. Keep its private output outside Git at the
@@ -652,44 +725,86 @@ signed source and release admission remain required. The implementation is
 
 ## Updating an initialized testnet
 
+Use this procedure only for a candidate that can restart the retained ledger.
+The [current candidate](../../status.md) cannot restart commissioned Taira.
+Keep the deployed binaries in service. Its World-only root requires genesis
+replay, which the configured upgrade checkpoint forbids. Preserve the original
+genesis, ledger, elections and historical signatures through the
+[governed transition](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
+Qualification requires matching replay from a positive-height snapshot on all
+four validators. Artifact preparation, a local plan and configuration checks
+cannot establish that result.
+
+A binary update changes the executable path while retaining the installed
+validator launcher. If the checked-out renderer differs, add
+`--retained-renderer /absolute/path/to/installed/taira_validator_unit.py`
+to `--plan-only`, `--deploy` and `--apply-prepared`. The public source bytes
+must match the deployment record and predecessor receipt. Keep the path and bytes unchanged
+between preview and apply. Omit this option for `--prepare-artifacts`, which
+only stages binaries. A unit needs the restore-aware launcher installed before
+it can act on a storage-restored marker. After quarantine, complete a normal
+restart before using the validator as an update predecessor.
+
 `scripts/taira_update.py` updates an existing four-validator deployment from a
 completed `x86_64-unknown-linux-gnu` preparation. Its [OVH deployment
 record](taira_disk_capacity.md#routine-updater-binding-and-admission) binds
 the [OVH login and sudo roles](taira_retry.md#ovh-ssh-routes) on a single host,
-the network, retained directories and
-completed predecessor receipts. Keep that record outside Git. Use this procedure
-only when the new daemon can replay the installed history. See the
-[account ID cutover](../../status.md#deployment-state) before selecting a candidate.
-The [Taira preservation decision](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
-requires a governed account transition on the original chain. Do not use a
-reset for this deployment. [Verify the archived decisions](stock_replay.md#check-the-original-taira-archive)
-and the [authorized handoff](sumeragi_pq_archive.md#offline-monetary-migration-check)
-separately. A successful archive check alone cannot authorize a switch.
+the network, retained directories and either the initial observation or
+completed predecessor receipts. Keep the v2 record outside Git.
 
-For a governed encoding transition, use `python3 scripts/taira_update.py handoff --help`.
-The four offline commands use the same independently pinned native verifier
-and absolute paths. Copy a hard-linked Cargo binary into a private directory
-as a regular single-link file and verify its approved digest. Each command
-takes `--verifier`, `--verifier-sha256`, `--archive`, `--height`, `--block`,
-`--result` and `--receipts`. Use the phase's `--help` for the additional inputs.
+The updater checks each ledger copy before stopping services. If all four
+validators confirm the same incompatibility, it leaves the installation
+running and exits with status 42. Only `make deploy-taira` proceeds to a
+signed replacement after rechecking the receipt, release, configuration
+and ledger identities. See the [Taira deployment decision](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
 
-1. Run `stage` to reproduce the source inventory. Preserve the original foundation at 5,527.
-2. Run `prepare` independently on each seat with the certified successors,
-   local evidence and an independent readback from restored storage.
-3. Once the authorized signing process has produced four signatures, pass
-   them to `assemble` in the source finalizing committee's order.
-4. Run `verify` separately on every seat against its own originals. Retain
-   the local results. No phase issues signatures, changes a service, or
-   authorizes the first current-format decisions.
+Each validator runs the candidate's `--check-replay` on an isolated copy.
+The four reports must agree on the same history boundary that forbids
+required genesis replay, the same certified execution divergence, or the
+same missing definition or host profile in the original Taira selection.
+Original Taira replay needs its commissioned history and foundation
+checkpoint. A missing archive or an unreadable snapshot cannot establish
+incompatibility. The command leaves the services running in those cases.
 
-For routine installation use the v2 deployment record and set
-`APPROVED_SIGNER_FINGERPRINT` from the same independent selection used
-for preparation. Staging and apply both verify the signed commit and match
-its tree against the result before contacting a host. Supply the same option
-with `--plan-only` to perform that check offline. The signer authenticates
-source only. Release and ledger decisions remain separate.
+### Offline handoff for the original network
 
-From the `optimizations` checkout, supply an existing deployment record, the
+Continuing the original ledger across the [account ID cutover](../../status.md#deployment-state)
+requires a governed transition. [Check the archived decisions](stock_replay.md#check-the-original-taira-archive)
+and verify the [handoff](sumeragi_pq_archive.md#offline-monetary-migration-check)
+separately. These checks cannot issue signatures, change services or authorize
+the first two current-format decisions.
+
+Run `python3 scripts/taira_update.py handoff --help` to list the offline commands.
+Use absolute paths and the same independently pinned native verifier throughout.
+Copy a hard-linked Cargo binary into a private directory as a regular single-link
+file and verify its approved digest. Each command takes `--verifier`,
+`--verifier-sha256`, `--archive`, `--height`, `--block`, `--result` and
+`--receipts`. Use the phase's `--help` for the additional inputs.
+
+1. Run `stage` to reproduce the source inventory. Preserve the original
+   foundation at 5,527.
+2. On each validator, run `consensus` with a fresh output path for
+   `$LOCAL/pre-execution-npos.norito`. Keep the [original exports](sumeragi_pq_archive.md#certify-the-native-transition)
+   for both snapshots, Worlds, obligations, assets and release authorization
+   in the same private directory.
+3. Run `prepare` independently on each validator with the two certified
+   successors and local evidence. For `prepare`, `assemble` and `verify`, pass
+   `--target-history "$LOCAL/target-history.norito"` from independently
+   restored storage. The verifier reconstructs the evidence from the local
+   exports and compares the NPoS schedule with the authenticated archive.
+4. Once the authorized signing process has produced four signatures over
+   identical statements, pass them to `assemble` in the source finalizing committee's order.
+5. Run `verify` on each validator against its own originals. Retain the local results.
+
+### Lower-level updater and recovery
+
+Set `APPROVED_SIGNER_FINGERPRINT` to the independently approved key fingerprint
+used for preparation. The controller passes this pin automatically. The updater
+checks the signed commit and matches its tree to the preparation result before
+contacting a host for staging or installation. Supply `--expected-signer` with
+`--plan-only` to perform the same check offline.
+
+From the `optimizations` checkout, supply the v2 deployment record, the
 completed [preparation](#local-taira-release-preparation) result and a new output
 directory under a mode 0700 parent. One command stages and verifies the entire
 release, checks capacity again, then applies it to the four validators.

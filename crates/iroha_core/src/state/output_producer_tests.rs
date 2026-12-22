@@ -418,6 +418,70 @@ fn retained<'a>(block: &'a StateBlock<'_>) -> &'a RetainedExecutionOutputs {
 }
 
 #[test]
+fn output_children_borrow_frozen_contexts_and_leave_counter_storage_in_place() {
+    let state = state(16_384);
+    let (mut block, _recording) = recorded_component_block(&state, source(&state, 1).header());
+    let space = iroha_model_base::topology::DataSpaceId::UNIVERSAL;
+    block.axt_next_handle_counters.insert(space, 97);
+    let original = std::ptr::from_ref(&block.axt_next_handle_counters[&space]);
+    let frozen = std::ptr::from_ref(block.axt_block_start_snapshot());
+    let context = block.fastpq_source_context.as_ref().unwrap().clone();
+    let owners = std::sync::Arc::strong_count(&context);
+    for apply in [false, true, false] {
+        let attempt = OutputTransaction::new(&mut block).unwrap();
+        let tx = &attempt.transaction;
+        assert_eq!(std::ptr::from_ref(tx.axt_block_start_snapshot), frozen);
+        assert_eq!(
+            std::ptr::from_ref(&tx.axt_next_handle_counters[&space]),
+            original
+        );
+        assert!(std::sync::Arc::ptr_eq(tx.fastpq_source_context, &context));
+        assert_eq!(std::sync::Arc::strong_count(&context), owners);
+        if apply {
+            attempt.apply().unwrap();
+        } else {
+            drop(attempt);
+        }
+        assert_eq!(block.axt_next_handle_counters[&space], 97);
+        assert_eq!(
+            std::ptr::from_ref(&block.axt_next_handle_counters[&space]),
+            original
+        );
+    }
+}
+
+#[cfg(feature = "zk-preverify")]
+#[test]
+fn output_dedup_forks_on_first_edit_and_rolls_back_on_unwind() {
+    let state = state(16_384);
+    let (mut block, _recording) = recorded_component_block(&state, source(&state, 1).header());
+    let earlier = iroha_data_model::proof::ProofBox::new("output-fixture".into(), vec![1]);
+    // Ordinary preverification retains its original immediate block scope.
+    assert!(block.transaction().zk_dedup.check_and_insert(&earlier));
+    let cache = std::ptr::from_ref(&block.zk_dedup);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut attempt = OutputTransaction::new(&mut block).unwrap();
+        let child = &mut attempt.transaction.zk_dedup;
+        assert_eq!(std::ptr::from_ref(&**child), cache);
+        assert!(child.check_and_insert(&proof()));
+        assert_ne!(std::ptr::from_ref(&**child), cache);
+        assert!(!child.check_and_insert(&earlier));
+        panic!("discard output after preverification");
+    }));
+    assert_eq!(
+        unwound.unwrap_err().downcast_ref::<&str>().copied(),
+        Some("discard output after preverification")
+    );
+    let mut next = OutputTransaction::new(&mut block).unwrap();
+    assert_eq!(std::ptr::from_ref(&*next.transaction.zk_dedup), cache);
+    assert!(next.transaction.zk_dedup.check_and_insert(&proof()));
+    assert!(!next.transaction.zk_dedup.check_and_insert(&proof()));
+    next.apply().unwrap();
+    assert!(!block.zk_dedup.check_and_insert(&proof()));
+    assert!(!block.zk_dedup.check_and_insert(&earlier));
+}
+
+#[test]
 fn output_child_slot_rolls_back_before_an_ordinary_sibling_opens() {
     let state = state(16_384);
     let source = source(&state, 1);
@@ -426,7 +490,7 @@ fn output_child_slot_rolls_back_before_an_ordinary_sibling_opens() {
     let fragments = block.committed_fragment_count();
     {
         let mut attempt = OutputTransaction::new(&mut block).unwrap();
-        let child = attempt.transaction.as_mut().unwrap();
+        let child = &mut attempt.transaction;
         assert!(std::ptr::eq(
             child.world.payment_keys.unwrap(),
             child.prepared_transfer_digests
@@ -582,6 +646,63 @@ fn canonical_exact_row_limit_accepts_and_one_byte_less_rolls_back() {
 }
 
 #[test]
+fn network_row_slots_append_or_fill_only_skipped_positions_in_reserved_storage() {
+    for order in [[0, 1, 2, 3], [3, 2, 1, 0], [0, 2, 1, 3], [2, 3, 0, 1]] {
+        let mut rows = Vec::with_capacity(order.len());
+        let backing = (rows.as_ptr(), rows.capacity());
+        let mut resolved = [false; 4];
+        let mut expected = [false; 4];
+        let mut prefix = 0_usize;
+        for index in order {
+            let slot = NetworkRowSlot::prepare(&mut rows, &mut resolved, index).unwrap();
+            assert_eq!(slot.rows.len(), prefix.max(index));
+            slot.retain(ExecutionOutputV1::Network(row(
+                u32::try_from(index).unwrap(),
+                0,
+            )));
+            expected[index] = true;
+            prefix = prefix.max(index + 1);
+            assert_eq!(resolved, expected);
+            assert_eq!(rows.len(), prefix);
+            assert_eq!((rows.as_ptr(), rows.capacity()), backing);
+            for (position, output) in rows.iter().enumerate() {
+                assert_eq!(
+                    output.network_index(),
+                    Some(u32::try_from(position).unwrap())
+                );
+                assert_eq!(output.is_output_limit_rejection(), !expected[position]);
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    let mut resolved = [false; 2];
+    assert!(NetworkRowSlot::prepare(&mut rows, &mut resolved, 1).is_err());
+    assert_eq!(rows.capacity(), 0);
+    assert_eq!(resolved, [false; 2]);
+}
+
+#[test]
+fn unresolved_network_row_gaps_cannot_be_sealed_as_real_terminals() {
+    let state = state(16_384);
+    let source = source(&state, 3);
+    let (mut block, _recording) = recorded_component_block(&state, source.header());
+    block.reserve_ordinary_execution_outputs(&source).unwrap();
+    let result = block.produce_ordinary_execution_outputs(&source, |producer| {
+        assert!(producer.rows.is_empty());
+        assert!(producer.rows.capacity() >= 3);
+        producer.try_apply_network_success(2, |_, _| Ok(row(2, 0)))?;
+        assert_eq!(producer.rows.len(), 3);
+        assert_eq!(producer.network_resolved, [false, false, true]);
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(matches!(
+        block.execution_output_plan,
+        Some(ExecutionOutputPlanState::Poisoned)
+    ));
+}
+
+#[test]
 fn actual_execution_order_preserves_canonical_network_output_positions() {
     let state = state(16_384);
     let source = source(&state, 3);
@@ -589,11 +710,14 @@ fn actual_execution_order_preserves_canonical_network_output_positions() {
     block.reserve_ordinary_execution_outputs(&source).unwrap();
     block
         .produce_ordinary_execution_outputs(&source, |producer| {
+            let backing = (producer.rows.as_ptr(), producer.rows.capacity());
+            assert!(producer.rows.is_empty());
             for index in [2, 0, 1] {
                 assert_eq!(
                     producer.try_apply_network_success(index, |_, _| Ok(row(index, 0)))?,
                     NetworkSuccessDisposition::Applied
                 );
+                assert_eq!((producer.rows.as_ptr(), producer.rows.capacity()), backing);
             }
             finish_empty_internal(producer)
         })
@@ -1371,7 +1495,7 @@ fn refused_output_apply_keeps_state_witness_and_auxiliary_rollback_armed() {
         let events = block.world.external_event_buf.len();
         let fragments = block.committed_fragment_count();
         let mut attempt = OutputTransaction::new(&mut block).unwrap();
-        let tx = attempt.transaction.as_mut().unwrap();
+        let tx = &mut attempt.transaction;
         write_state(tx, 7);
         let expected = match refusal {
             0 => {

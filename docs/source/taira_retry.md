@@ -100,11 +100,10 @@ use, supply `-o IdentityAgent=none` on both routes. Agent forwarding stays off.
 
 The file pin must cover exactly the `UserKnownHostsFile`. Use an owner-private
 file with one newline-terminated Ed25519 entry for `[51.161.218.175]:2222`,
-without comments or extra whitespace. The public key must match the trusted
-fingerprint from `soramitsu/png2-deploy` commit
-`f560b66f9c4f4fbea98fa1bac53bd94e17757249`,
-`scripts/sogeri-poc/provision/ovh_known_hosts`. Both the file digest and that
-fingerprint are checked. Extra pins, aliases, proxies, duplicate options and
+without comments or extra whitespace. The retry coordinator checks the file
+digest and independently verifies the key against `OVH_HOST_KEY_FINGERPRINT`
+in [scripts/taira_retry.py](../../scripts/taira_retry.py).
+Extra pins, aliases, proxies, duplicate options and
 ambient SSH configuration are rejected.
 
 ### Guest inputs

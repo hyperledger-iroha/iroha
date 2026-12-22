@@ -126,6 +126,88 @@ fn ingress_admission_observes_its_own_earlier_pushes() {
 }
 
 #[test]
+fn ingress_admission_manifest_projection_tracks_route_and_exact_registry_owner() {
+    let fixture = view_counting_gossip_fixture();
+    let queue = &fixture.queue;
+    let view = fixture.state.view();
+    let mut access = EagerAdmissionStateAccess::new(&view, 1, 0);
+    let lane = LaneId::SINGLE;
+    let space = DataSpaceId::UNIVERSAL;
+    let read = |access: &mut EagerAdmissionStateAccess<'_, '_>| {
+        let eligible = access.manifest_authority_eligible_lanes(lane, space);
+        assert!(eligible.contains(&lane));
+        queue.lane_manifest_admission_snapshot(lane, space, eligible)
+    };
+    let (original, first, _) = read(&mut access).unwrap();
+    let first = first.unwrap();
+    let (_, again, _) = read(&mut access).unwrap();
+    assert!(Arc::ptr_eq(&first, &again.unwrap()));
+    assert!(
+        !access
+            .manifest_authority_eligible_lanes(lane, DataSpaceId::new(99))
+            .contains(&lane)
+    );
+    assert!(
+        !access
+            .manifest_authority_eligible_lanes(LaneId::new(99), space)
+            .contains(&lane)
+    );
+    let (_, revisited, _) = read(&mut access).unwrap();
+    assert!(!Arc::ptr_eq(&first, &revisited.unwrap()));
+    let budget = fixture.state.ivm_execution_budget();
+    queue
+        .install_lane_manifests_for_testing(&Arc::new(LaneManifestRegistry::default()), &budget)
+        .unwrap();
+    assert!(read(&mut access).is_err());
+    let mut replacement = original.status(lane).unwrap().clone();
+    replacement.alias = "reloaded".to_owned();
+    let owner = Arc::new(LaneManifestRegistry::from_statuses(BTreeMap::from([(
+        lane,
+        replacement,
+    )])));
+    queue
+        .install_lane_manifests_for_testing(&owner, &budget)
+        .unwrap();
+    let (observed, status, _) = read(&mut access).unwrap();
+    assert!(Arc::ptr_eq(&owner, &observed));
+    assert_eq!(status.unwrap().alias, "reloaded");
+}
+
+#[test]
+fn ingress_admission_manifest_reload_between_pushes_refuses_the_next_input() {
+    let fixture = view_counting_gossip_fixture();
+    let queue = &fixture.queue;
+    let signed = signed_ingress_inputs(2, &fixture.time_source);
+    let original = queue.lane_manifests.read().clone();
+    let budget = fixture.state.ivm_execution_budget();
+    let second = || accept_ingress_input(&signed[1], &fixture.time_source);
+    queue
+        .with_ingress_admission(&fixture.state, 3, |admission| {
+            admission
+                .push(
+                    accept_ingress_input(&signed[0], &fixture.time_source),
+                    single_default_plan(),
+                )
+                .unwrap();
+            queue
+                .install_lane_manifests_for_testing(
+                    &Arc::new(LaneManifestRegistry::default()),
+                    &budget,
+                )
+                .unwrap();
+            let failure = admission.push(second(), single_default_plan()).unwrap_err();
+            assert!(matches!(failure.err, Error::Governance(_)));
+            assert_eq!(queue.queued_len(), 1);
+            queue
+                .install_lane_manifests_for_testing(&original, &budget)
+                .unwrap();
+            admission.push(second(), single_default_plan()).unwrap();
+        })
+        .unwrap();
+    assert_eq!(queue.queued_len(), 2);
+}
+
+#[test]
 fn ingress_admission_resolves_each_route_authority_once_against_its_view() {
     let fixture = view_counting_gossip_fixture();
     let route = crate::state::LaneAuthorityRoute::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL);

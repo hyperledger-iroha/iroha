@@ -802,7 +802,13 @@ def test_native_release_jobs_build_and_require_the_bridge() -> None:
         'echo "MOBILE_SDK_PYTHON_BINARY=$mobile_python" >> "$GITHUB_ENV"'
     ) == 2
     assert 'java-version: "21"' in parity
-    assert 'echo "IROHA_NATIVE_LIBRARY_PATH=$native_dir" >> "$GITHUB_ENV"' in parity
+    assert (
+        '          {\n'
+        '            echo "IROHA_NATIVE_LIBRARY_PATH=$native_dir"\n'
+        '            echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen"\n'
+        '            echo "SORAFS_MOBILE_NATIVE_MANIFEST=$manifest"\n'
+        '          } >> "$GITHUB_ENV"\n'
+    ) in parity
     assert 'test ! -e "$native_root"' in parity
     assert '--target "$target" --target-dir "$native_root/cargo-target"' in parity
     assert "./gradlew --no-daemon --no-build-cache --rerun-tasks" in parity

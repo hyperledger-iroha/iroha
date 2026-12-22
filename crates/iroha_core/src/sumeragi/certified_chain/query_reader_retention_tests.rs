@@ -8,6 +8,23 @@ use crate::{
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::sumeragi::epoch::{MAX_VALIDATORS, ValidatorCommitteeMemberV1};
 
+#[test]
+fn query_payload_above_availability_limit_refuses_before_allocation_or_encoding() {
+    let maximum = usize::try_from(iroha_sumeragi::availability::MAX_DA_PAYLOAD_SIZE_BYTES).unwrap();
+    let pool = iroha_allocation::AllocationBudget::new(0);
+    let result = capture_payload_with(maximum + 1, maximum + 1, &pool, 2, |_| {
+        panic!("oversize payload reached the writer")
+    });
+    assert!(matches!(
+        result,
+        Err(ExecutionAttemptError::Rejected(ChainReadError::Malformed {
+            height: 2,
+            ..
+        }))
+    ));
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
 fn maximum_epoch() -> ValidatorEpochContextV1 {
     let mut config = TestChainConfig::new(World::new(), 10_000);
     config.validator_keys = Some(

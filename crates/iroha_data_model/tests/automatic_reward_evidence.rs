@@ -116,7 +116,7 @@ fn certified_automatic_rewards_verify_delayed_funding_sources_and_recovered_clai
     decoded.verify(&anchor).unwrap();
     // A separately pinned opening can begin after gross conversion but before
     // automatic accrual, and observes the same remaining allocation only once.
-    let (remaining, later_anchor) = after_conversion(&proof, &anchor);
+    let (remaining, later_anchor) = advance_opening(&proof, &anchor);
     remaining.verify(&later_anchor).unwrap();
 }
 
@@ -210,7 +210,7 @@ fn certified_claim_time_must_match_even_at_the_opening_checkpoint() {
     // The opening checkpoint already reflects these withdrawals. Repinning
     // skips their balance effects but must still validate the receipts.
     while proof.blocks.len() > 2 {
-        (proof, anchor) = after_conversion(&proof, &anchor);
+        (proof, anchor) = advance_opening(&proof, &anchor);
     }
     assert_eq!(proof.verify(&anchor).unwrap_err(), expected);
 }
@@ -222,9 +222,9 @@ fn certified_reward_pages_follow_archive_predecessors_across_checkpoints() {
     let records = two_page_vectors(&binding);
     let (proof, anchor) = prove(prefix.clone(), records.clone());
     proof.verify(&anchor).unwrap();
-    let (suffix, later) = after_conversion(&proof, &anchor);
+    let (suffix, later) = advance_opening(&proof, &anchor);
     suffix.verify(&later).unwrap();
-    let (tail, checkpoint) = after_conversion(&suffix, &later);
+    let (tail, checkpoint) = advance_opening(&suffix, &later);
     tail.verify(&checkpoint).unwrap();
 
     // Both pages still independently match their service and award amounts.
@@ -441,4 +441,85 @@ fn certified_automatic_rewards_reject_reassigned_missing_or_replayed_sources() {
         }
     }
     reject(recovery, "changes the original owner lineage");
+}
+
+#[test]
+fn certified_fee_history_preserves_enactments_and_exact_compaction_source() {
+    let prefix = prefix();
+    let original = binding(&prefix.network_id());
+    let mut amended = original.clone();
+    amended.code_hash[0] ^= 1;
+    let initial = registry(&original, 15);
+    let mut revision = registry(&amended, 17).payout_policies.entries.remove(0);
+    revision.revision = 2;
+    let mut enacted = initial.clone();
+    enacted.payout_policies.entries.push(revision);
+    let compacted = enacted.compacted_suffix(18, NOW, 18).unwrap().unwrap();
+    let certify = |registries: [iroha_data_model::validation_fee::ValidationFeePolicyRegistryV1;
+                       4]| {
+        let history = registries.into_iter().enumerate().map(|(index, registry)| {
+            let height = 16 + index as u64;
+            let selected = registry
+                .payout_policies
+                .effective_entry_at_height(height)
+                .unwrap();
+            let record = custody(&selected.payout_binding, height, Default::default());
+            (NOW + index as u64, registry, vec![record])
+        });
+        let (window, anchor) = prove_history(prefix.clone(), history, |chain, header| {
+            chain.block_with_submitted_work(header)
+        });
+        window.verify(&anchor)
+    };
+    certify([
+        initial.clone(),
+        enacted.clone(),
+        enacted.clone(),
+        compacted.clone(),
+    ])
+    .unwrap();
+    let mut wrong_source = compacted.clone();
+    wrong_source.history.as_mut().unwrap().registry_hash[0] ^= 1;
+    let error = certify([
+        initial.clone(),
+        enacted.clone(),
+        enacted.clone(),
+        wrong_source,
+    ])
+    .unwrap_err();
+    assert!(
+        error.contains("compaction differs from its parent"),
+        "{error}"
+    );
+    let mut simultaneous = compacted.clone();
+    let mut next_binding = amended.clone();
+    next_binding.code_hash[1] ^= 1;
+    let mut next = registry(&next_binding, 19)
+        .payout_policies
+        .entries
+        .remove(0);
+    next.revision = 3;
+    simultaneous.payout_policies.entries.push(next);
+    let error = certify([
+        initial.clone(),
+        enacted.clone(),
+        enacted.clone(),
+        simultaneous,
+    ])
+    .unwrap_err();
+    assert!(
+        error.contains("compaction differs from its parent"),
+        "{error}"
+    );
+    let replaced = registry(&amended, 15);
+    let error = certify([
+        initial.clone(),
+        replaced.clone(),
+        replaced.clone(),
+        replaced,
+    ])
+    .unwrap_err();
+    assert!(error.contains("rewrote an enacted revision"), "{error}");
+    let error = certify([initial.clone(), initial, enacted, compacted]).unwrap_err();
+    assert!(error.contains("first certified block"), "{error}");
 }

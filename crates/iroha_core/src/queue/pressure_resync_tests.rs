@@ -22,6 +22,69 @@ fn lane_limits_respect_typed_overrides() {
     assert_eq!(limits.teu_capacity, fallback.teu_capacity);
     assert_eq!(limits.starvation_bound_slots, 11);
 }
+#[test]
+fn queue_limits_match_rebuilt_sparse_catalog_in_either_iteration_order() {
+    let mut nexus = Nexus::default();
+    nexus.fusion.exit_teu = 6_301;
+    nexus.da.rotation.window_slots = nonzero!(120_u16);
+    let custom = LaneConfig {
+        id: LaneId::new(7),
+        alias: "custom".to_string(),
+        scheduler: Some(LaneSchedulerPolicy::new(Some(nonzero!(8_192_u64)), None)),
+        ..LaneConfig::default()
+    };
+    nexus.lane_catalog =
+        LaneCatalog::new(nonzero!(12_u32), vec![custom, LaneConfig::default()]).unwrap();
+    let lanes = nexus.lane_catalog.lanes();
+    let mut reversed = lanes.to_vec();
+    reversed.reverse();
+    let expected = QueueLimits::from_nexus(&nexus);
+    let fallback = LaneSchedulingLimits::new(6_301, 120);
+    assert_eq!(expected.fallback, fallback);
+    assert_eq!(
+        expected.per_lane[&LaneId::new(7)],
+        LaneSchedulingLimits::new(8_192, 120)
+    );
+    let check = |cached: &QueueLimits| {
+        for order in [lanes, reversed.as_slice()] {
+            assert_eq!(cached.matches_policy(fallback, order), cached == &expected);
+        }
+    };
+    check(&expected);
+    let mut stale = expected.clone();
+    stale.fallback.teu_capacity += 1;
+    check(&stale);
+    stale = expected.clone();
+    stale.per_lane.insert(LaneId::new(7), fallback);
+    check(&stale);
+    stale = expected.clone();
+    stale.per_lane.remove(&LaneId::SINGLE);
+    check(&stale);
+    // A missing lane with default limits must not match via the fallback.
+    stale.per_lane.insert(LaneId::new(3), fallback);
+    check(&stale);
+    stale.per_lane.insert(LaneId::SINGLE, fallback);
+    check(&stale);
+}
+#[test]
+fn queue_limits_routing_check_tracks_both_nexus_defaults() {
+    let (_, time_source) = TimeSource::new_mock(Duration::default());
+    let queue = Queue::test(config_factory(), &time_source);
+    let mut nexus = Nexus::default();
+    let check = |nexus: &Nexus| {
+        assert_eq!(
+            queue.nexus_routing_matches(nexus),
+            queue.queue_limits() == QueueLimits::from_nexus(nexus)
+        );
+    };
+    assert!(queue.nexus_routing_matches(&nexus));
+    let original_teu = nexus.fusion.exit_teu;
+    nexus.fusion.exit_teu += 1;
+    check(&nexus);
+    nexus.fusion.exit_teu = original_teu;
+    nexus.da.rotation.window_slots = nexus.da.rotation.window_slots.checked_add(1).unwrap();
+    check(&nexus);
+}
 #[tokio::test]
 async fn backpressure_state_tracks_queue_load() {
     let capacity = nonzero!(2_usize);

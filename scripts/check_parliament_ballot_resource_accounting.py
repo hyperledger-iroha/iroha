@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Recompute frozen standalone ballot sizes and bounded work components.
+"""Recompute canonical V1 and standalone ballot resource schedules.
 
 Requires Python 3.11+ and the repository fixtures, without environment variables
-or third-party packages. This read-only diagnostic is not a production envelope
-schema or a full allocation/work certificate. Missing production terms are
-explicit; --require-complete fails while any remain. Run --help for options.
+or third-party packages. This read-only diagnostic keeps conditional source
+bounds separate from a full physical certificate. --require-complete fails
+while any required evidence is missing. Run --help for options.
 """
 
 from __future__ import annotations
@@ -19,17 +19,17 @@ ROOT = Path(__file__).resolve().parents[1]
 ROWS = {"candidate": (33, 8, 229, 704), "comparator": (22, 6, 225, 696)}
 ROLES = {"registration": (35840, 72576), "vote": (53504, 108931)}
 OPEN_TERMS = (
-    "Production Norito envelope header/layout/flags and canonical field mappings",
-    "Chain binding, validity-window representation and admission work-stamp encoding",
-    "Registration transaction/signature framing and authenticated seal/list-context encoding",
-    "Complete verifier operation schedule, including framing, CRT and relation arithmetic",
-    "Complete allocation lifetimes, provider scratch, stack and allocator overhead",
+    "Verifier schedule correspondence for compiled providers and exceptional paths",
+    "All-input typed allocation correspondence and occupied prefix, native stack completion and TLS/direct-system storage",
 )
 
 RUST_REVISION = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 # Updating this pin requires reviewing the symbolic schedules against the new
 # implementation, not merely accepting changed hashes.
-REVIEWED_RUST_SOURCE_SHA256 = "324363393751f2276632aa4c080c8872351734c74fdbd315d2942879c2cac5b4"
+# See docs/validation/parliament_ballot_resource_bindings_20261221. The field
+# multiplier still takes one carry-less product per ordered pair of limbs.
+# clmul64_calls_upper_bound counts those logical products on both paths.
+REVIEWED_RUST_SOURCE_SHA256 = "7a9b4e45489c4aa1800f76ab2154838a45d85954bc788e7ac2ec91442feca06b"
 PROVIDER_LAYOUT_RECEIPT = Path(
     "docs/validation/parliament_ballot_resource_accounting_20261104/provider-layout.json"
 )
@@ -549,6 +549,65 @@ def work_components(row: str, role: str) -> dict[str, int]:
     }
 
 
+def production_inventory(repo: Path) -> dict:
+    """Join the five V1 obligations and cross-check their common boundaries."""
+    # Keep the standalone arithmetic importable by the separate request models.
+    if __package__ == "scripts":
+        from . import (parliament_ballot_envelope_accounting as wire,
+                       parliament_ballot_registration_accounting as registration,
+                       parliament_ballot_verifier_schedule as schedule,
+                       parliament_ballot_workspace_accounting as workspace)
+    else:
+        import parliament_ballot_envelope_accounting as wire
+        import parliament_ballot_registration_accounting as registration
+        import parliament_ballot_verifier_schedule as schedule
+        import parliament_ballot_workspace_accounting as workspace
+
+    envelope = wire.report(repo)
+    seals = registration.report(repo)
+    operations = schedule.report(repo)
+    storage = workspace.report(repo)
+    if any(component["profile_qualified"] is not False
+           for component in (envelope, seals, operations, storage)):
+        raise ValueError("unexpected qualification claim")
+    if (envelope["context_max_bytes"] != seals["context_max_bytes"]
+            or envelope["caps"]["context"] != seals["context_cap_bytes"]
+            or envelope["caps"]["pair"] != 425984
+            or envelope["envelope_decode"]["proof_copy_nominal_bytes"] != sum(proof_layout("candidate", "vote").values())
+            or seals["registration"]["proof_bytes"] != sum(proof_layout("candidate", "registration").values())):
+        raise ValueError("inconsistent V1 wire and proof bounds")
+    cases = {(case["row"], case["role"]): case for case in operations["cases"]}
+    expected = {(row, role) for row in ROWS for role in ROLES}
+    if set(cases) != expected or len(operations["cases"]) != len(expected):
+        raise ValueError("missing or duplicate verifier schedule")
+    for role in ROLES:
+        typed, = (path["adapter"] for path in cases["candidate", role]["paths"] if path["entry"] == "canonical_v1")
+        if role == "vote":
+            if (typed["norito_valid_input_bytes"] != [envelope["context_max_bytes"], envelope["envelope_bytes"]]
+                    or typed["norito_decode_input_caps"] != [envelope["caps"]["context"], envelope["caps"]["envelope"]]
+                    or typed["norito_enc_bytes"][-1] != envelope["authorization_bytes"]):
+                raise ValueError("vote schedule disagrees with wire inventory")
+        else:
+            reg = seals["registration"]
+            if typed["norito_enc_bytes"] != [reg["account_frame_bytes"], reg["body_context_frame_bytes"],
+                                              *reg["opaque_frames_bytes"].values()]:
+                raise ValueError("registration schedule disagrees with wire inventory")
+    pending = {(row, role, mode) for row, role in expected for mode in (False, True)}
+    for case in storage["cases"]:
+        row, role, mode = case["row"], case["role"], case["accel"]
+        if type(mode) is not bool or (row, role, mode) not in pending:
+            raise ValueError("duplicate or unexpected allocation schedule")
+        pending.remove((row, role, mode))
+        prg = cases[row, role]["backend"]["prg"]
+        if (case["with_frontend"]["provider_constructions_upper_bound"] != prg["aes256_box_allocations_upper_bound"]
+                or storage["simultaneous_provider_boxes"] != prg["simultaneously_live_provider_boxes"]):
+            raise ValueError("provider work disagrees with allocation lifetimes")
+    if pending:
+        raise ValueError("missing allocation schedule")
+    return {"wire_and_admission": envelope, "registration_and_seal": seals,
+            "verifier_schedule": operations, "workspace": storage}
+
+
 def report(repo: Path = ROOT) -> dict:
     """Cross-check all raw proof fixtures and retain unknown terms explicitly."""
     fixtures = repo / "crates/iroha_parliament_ballot_proof/tests/fixtures"
@@ -579,6 +638,10 @@ def report(repo: Path = ROOT) -> dict:
             cases.append(case)
     return {"schema": "parliament-ballot-b6-resource-accounting-v1", "profile_qualified": False,
             "complete_certificate": False, "production_terms_remaining": list(OPEN_TERMS),
+            "production_inventory": production_inventory(repo),
+            "cases_scope": "Standalone proof and test statement estimates. The 467-byte fixed "
+                           "field estimate does not describe the V1 wire. Use production_inventory."
+                           "wire_and_admission.envelope_headroom_bytes for canonical capacity.",
             "combined_input_cap": 262144 + 163840,
             "encoding_inventory": {str(n): encoding_inventory(n) for n in (3, 500, 1000)}, "cases": cases,
             "standalone_symbolic_bounds": standalone_inventory(repo)}

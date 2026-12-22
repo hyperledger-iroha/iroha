@@ -298,6 +298,10 @@ impl<'a> FundedExecutionAuthority<'a> {
         })
     }
 
+    pub(super) fn set_availability_pool(&mut self, pool: Option<Arc<rayon::ThreadPool>>) {
+        self.graph.set_availability_pool(pool);
+    }
+
     pub(super) fn projection(&self) -> AuthorityRef<'_> {
         self.graph.projection(self.material)
     }
@@ -313,6 +317,10 @@ impl<'a> FundedExecutionAuthority<'a> {
     }
 }
 impl FundedAuthorityGraph {
+    pub(super) fn set_availability_pool(&mut self, pool: Option<Arc<rayon::ThreadPool>>) {
+        self.crypto.set_availability_pool(pool);
+    }
+
     // Private source owner supplies only the exact epoch used for admission.
     pub(super) fn projection<'a>(
         &'a self,

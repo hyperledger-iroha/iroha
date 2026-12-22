@@ -1,5 +1,6 @@
 [package]
 name = "iroha_adoption_import"
+autobins = false
 description = "Offline adoption tools for Minamoto claims and Taira history and snapshot verification. Delete each import after adoption."
 publish = false
 
@@ -13,14 +14,50 @@ license.workspace = true
 workspace = true
 
 [features]
+adoption-tools = []
 # Only the offline successor builder links the full native execution engine.
-native-successor = ["dep:base64", "dep:iroha_core", "dep:iroha_core_privacy"]
+native-successor = ["adoption-tools", "dep:base64", "dep:iroha_core", "dep:iroha_core_privacy"]
+
+[[bin]]
+name = "taira-observe-boundary"
+path = "src/bin/taira-observe-boundary.rs"
+required-features = ["adoption-tools"]
+
+[[bin]]
+name = "taira-proof-export"
+path = "src/bin/taira-proof-export.rs"
+required-features = ["adoption-tools"]
+
+[[bin]]
+name = "taira-replay-parliament"
+path = "src/bin/taira-replay-parliament.rs"
+required-features = ["adoption-tools"]
+
+[[bin]]
+name = "taira-review-manifests"
+path = "src/bin/taira-review-manifests.rs"
+required-features = ["adoption-tools"]
+
+[[bin]]
+name = "taira-review-runtime"
+path = "src/bin/taira-review-runtime.rs"
+required-features = ["native-successor"]
+
+[[bin]]
+name = "taira-verify-history"
+path = "src/bin/taira-verify-history.rs"
+required-features = ["adoption-tools"]
+
+[[bin]]
+name = "taira-verify-snapshot"
+path = "src/bin/taira-verify-snapshot.rs"
+required-features = ["adoption-tools"]
 
 [dependencies]
 base64 = { workspace = true, features = ["alloc"], optional = true }
 iroha_claim_issuer = { workspace = true }
-iroha_core = { workspace = true, features = ["node", "simd"], optional = true }
-iroha_core_privacy = { workspace = true, optional = true }
+iroha_core = { workspace = true, default-features = false, features = ["node", "simd"], optional = true }
+iroha_core_privacy = { workspace = true, default-features = false, optional = true }
 iroha_fs = { workspace = true }
 iroha_model_base = { workspace = true }
 norito = { workspace = true, default-features = false, features = ["base-codec"] }

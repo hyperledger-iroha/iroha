@@ -456,6 +456,13 @@ pub fn fee_evidence_record_proof(
     Ok(fee_evidence_block_proof(view, height)?.record_proof(key))
 }
 
+/// Maximum canonical fee window accepted by the offline rewards evidence verifier.
+pub const MAX_FEE_EVIDENCE_WINDOW_BYTES: usize = 128 * 1024 * 1024;
+
+/// Encoded checkpoint and bounded network, closing height and block identity.
+pub const MAX_FEE_EVIDENCE_ANCHOR_BYTES: usize =
+    iroha_data_model::sumeragi_finality::MAX_FINALITY_CHECKPOINT_BYTES + 64 * 1024;
+
 /// Export a complete bounded accounting window from certified original writes.
 ///
 /// The caller must independently authenticate the anchor's opening checkpoint and closing
@@ -467,9 +474,26 @@ pub fn fee_evidence_window_proof(
     view: &impl StateReadOnly,
     anchor: &iroha_data_model::fee_evidence::FeeEvidenceTrustAnchorV1,
 ) -> Result<iroha_data_model::fee_evidence::FeeEvidenceWindowProofV1, String> {
+    fee_evidence_window_proof_bounded(view, anchor, MAX_FEE_EVIDENCE_WINDOW_BYTES)
+}
+
+/// Export a verified fee window under an additional canonical frame byte limit.
+///
+/// Each block consumes the remaining allowance before it can join the retained window.
+/// The final count also charges all sequence and frame overhead. No prefix is returned.
+///
+/// # Errors
+/// See [`fee_evidence_window_proof`]. Also fails if the complete frame exceeds `maximum`.
+pub fn fee_evidence_window_proof_bounded(
+    view: &impl StateReadOnly,
+    anchor: &iroha_data_model::fee_evidence::FeeEvidenceTrustAnchorV1,
+    maximum: usize,
+) -> Result<iroha_data_model::fee_evidence::FeeEvidenceWindowProofV1, String> {
     use iroha_data_model::fee_evidence::{FeeEvidenceFinalizedBlockV1, FeeEvidenceWindowProofV1};
+    let maximum = maximum.min(MAX_FEE_EVIDENCE_WINDOW_BYTES);
     let opening = anchor.opening_height();
-    if opening < 2
+    if maximum == 0
+        || opening < 2
         || anchor.closing_height <= opening
         || anchor.closing_height - opening
             >= u64::try_from(iroha_data_model::sumeragi::finality::NATIVE_FINALITY_MAX_BLOCK_COUNT)
@@ -477,21 +501,68 @@ pub fn fee_evidence_window_proof(
     {
         return Err("invalid or unbounded native fee window".into());
     }
-    let mut blocks = Vec::new();
-    for height in opening..=anchor.closing_height {
-        let source = original_source(view, height)?;
-        let evidence = fee_evidence_from_source(&source, height)?;
-        let (policy_witness, _) =
-            crate::receiver_snapshot::validation_fee_policy_witness_proof_v1(source.witness.get())?;
-        let registry = evidence.registry().cloned();
-        blocks.push(FeeEvidenceFinalizedBlockV1 {
-            finality: source.finality,
-            evidence,
-            policy_witness,
-            registry,
-        });
+    // Refuse a foreign or unavailable selection before walking its authenticated prefix.
+    // The final independent certificate check below still binds both decisions.
+    let local_hash = |height: u64| {
+        usize::try_from(height - 1)
+            .ok()
+            .and_then(|index| view.block_hashes().get(index))
+            .copied()
+    };
+    if anchor.network_id != *view.network_id()
+        || anchor.opening_checkpoint.network_id() != anchor.network_id
+        || anchor.opening_checkpoint.chain_id() != view.chain_id().as_str()
+        || local_hash(opening) != Some(anchor.opening_block_hash())
+        || local_hash(anchor.closing_height) != Some(anchor.closing_block_hash)
+    {
+        return Err("native fee anchor differs from the selected chain or committed bounds".into());
     }
-    let proof = FeeEvidenceWindowProofV1 { version: 1, blocks };
+    let scope = view
+        .native_execution_tip()
+        .ok_or("native execution scope is unavailable")?
+        .root_scope()
+        .into();
+    let mut proof = FeeEvidenceWindowProofV1 {
+        version: 1,
+        blocks: Vec::new(),
+    };
+    let mut remaining = maximum;
+    crate::sumeragi::finality::with_proof_reader(view, |reader| {
+        for height in opening..=anchor.closing_height {
+            let finality = reader.proof(height).map_err(|error| error.to_string())?;
+            let source = original_source_from_proof(view, height, scope, finality)?;
+            let evidence = fee_evidence_from_source(&source, height)?;
+            let (policy_witness, _) =
+                crate::receiver_snapshot::validation_fee_policy_witness_proof_v1(
+                    source.witness.get(),
+                )?;
+            let registry = evidence.registry().cloned();
+            let block = FeeEvidenceFinalizedBlockV1 {
+                finality: source.finality,
+                evidence,
+                policy_witness,
+                registry,
+            };
+            let _flags =
+                norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            let size = norito::core::encoded_payload_len_bounded(&block, remaining)
+                .map_err(|error| format!("fee window byte limit at height {height}: {error}"))?;
+            remaining = remaining
+                .checked_sub(size)
+                .ok_or("fee window exceeds byte limit")?;
+            proof
+                .blocks
+                .try_reserve(1)
+                .map_err(|error| error.to_string())?;
+            proof.blocks.push(block);
+        }
+        Ok::<_, String>(())
+    })?;
+    {
+        let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+        norito::core::encoded_frame_len_bounded(&proof, maximum)
+            .map_err(|error| format!("fee window frame byte limit: {error}"))?;
+    }
     proof.verify(anchor)?;
     Ok(proof)
 }

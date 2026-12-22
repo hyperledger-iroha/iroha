@@ -225,7 +225,7 @@ pub async fn assert_no_reward_entitlement(admin: &Client, recipient: &AccountId)
 }
 
 /// Recompute one authority-paid burn against the original signed intent and fee limit.
-fn paid_burn<'a>(
+pub(super) fn paid_burn<'a>(
     input: &TransactionEntrypoint,
     receipt: Option<&'a NexusFeeReceipt>,
     height: u64,
@@ -236,7 +236,10 @@ fn paid_burn<'a>(
         .validate_for_network_input(input, height)
         .map_err(|error| eyre!(error))?;
     ensure!(
-        receipt.fee_asset_id == *xor && matches!(&receipt.debit_source, FeeDebitSource::Account(_)),
+        receipt.lane_id == LaneId::SINGLE
+            && receipt.dataspace_id == iroha_model_base::topology::DataSpaceId::UNIVERSAL
+            && receipt.fee_asset_id == *xor
+            && matches!(&receipt.debit_source, FeeDebitSource::Account(_)),
         "paid progress requires the authority's original XOR burn"
     );
     Ok(&receipt.fee_amount)
@@ -560,6 +563,13 @@ mod tests {
         );
         assert!(paid_burn(&input, None, 4, &xor).is_err());
         assert!(paid_burn(&input, Some(&receipt), 5, &xor).is_err());
+        receipt.lane_id = LaneId::new(1);
+        assert!(paid_burn(&input, Some(&receipt), 4, &xor).is_err());
+        receipt.lane_id = LaneId::SINGLE;
+        receipt.dataspace_id = iroha_model_base::topology::DataSpaceId::new(1);
+        assert!(paid_burn(&input, Some(&receipt), 4, &xor).is_err());
+        receipt.dataspace_id = iroha_model_base::topology::DataSpaceId::UNIVERSAL;
+        assert!(paid_burn(&input, Some(&receipt), 4, &xor).is_ok());
         receipt.schedule.tx_bytes_len = payload_bytes;
         assert!(paid_burn(&input, Some(&receipt), 4, &xor).is_err());
         receipt.schedule.tx_bytes_len = tx_bytes_len;

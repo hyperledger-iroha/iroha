@@ -12,29 +12,37 @@ not present the local harness below as a public-network join procedure.
 
 ## Update an existing testnet
 
-**Check history compatibility first.** The [Taira decision](../../../specs/account_id_commitment.md#92-owner-decision-and-taira)
-requires preserving the signed genesis, full ledger, NPoS elections and historical
-signatures. The updater retains custody and the committed catalog. It can install
-a history-compatible release. The account change requires a separately authorized
-[migration](../../../docs/source/sumeragi_pq_archive.md#offline-monetary-migration-check).
-Keep the incumbent running until the transition and recovery have been verified.
-
-For a compatible candidate, [prepare the signed Linux release](../../../docs/source/taira_release.md)
-and run this from the `optimizations` checkout with a fresh output path under a
-private directory (mode 0700).
+The [Taira deployment decision](../../../specs/account_id_commitment.md#92-owner-decision-and-taira)
+allows this command to **start a new testnet** if all four validators confirm
+the same replay incompatibility.
 
 ```sh
-python3 scripts/taira_update.py --deploy \
-  --expected-signer "$APPROVED_SIGNER_FINGERPRINT" \
-  --deployment /absolute/private/taira/deployment.json \
-  --prepared-result /absolute/private/build/result.json \
-  --output /absolute/private/taira/update-output
+make deploy-taira
 ```
 
-The updater stages and verifies [all nine executables](../../../docs/source/taira_release_transfer.md)
-before changing validator services. Replace `--deploy` with `--plan-only` and
-use a new file path to preview without SSH. See [update and recovery](../../../docs/source/taira_release.md#updating-an-initialized-testnet)
-for the first installation observation, pinning a preview or splitting staging and apply.
+The [controller](../../../docs/source/taira_release.md#deploy-taira) discovers the
+installation, builds the complete signed Linux release and generates the deployment,
+observation and transfer records. It verifies all nine executables and checks
+replay on private ledger copies before stopping validators. Repeating an
+installed release verifies it. Compatible releases retain the existing chain.
+
+The controller generates a signed `full_inrou` genesis for a new testnet,
+including a provisioned empty installation. On replacement it archives the
+original signed history for BPNG recovery. Existing payments and balances
+stay on the old network. Probe errors, missing history and mixed results
+stop deployment.
+
+To keep the original network, use the [lower-level updater](../../../docs/source/taira_release.md#lower-level-updater-and-recovery)
+with the same `--expected-signer` used for preparation. It stops before
+changing services if replay fails. Continuing that ledger across the account
+change requires a separately governed [handoff](../../../docs/source/taira_release.md#offline-handoff-for-the-original-network).
+
+If the checkout's validator launcher has changed, pass
+`--retained-renderer /absolute/path/to/installed/taira_validator_unit.py`
+when previewing or applying a lower-level update. Supply the exact public
+source used to generate the installed units. Omit it during
+`--prepare-artifacts`. A binary update preserves the installed launcher
+and its recovery behavior.
 
 ## Feature coverage on a fresh network
 
@@ -60,7 +68,10 @@ scope explicitly omits the guest workload.
 
 ## Disposable four-validator guest rehearsal
 
-Run this local qualification harness with a prepared Inrou guest workspace.
+On first use, [prepare the x86_64 guest workspace](#prepare-the-x86_64-guest-workspace)
+before starting the local harness. The public OVH build target is
+`x86_64-unknown-linux-gnu`. The disposable harness builds for the native
+x86_64 Linux host and launches an x86_64 guest on each of four validators.
 
 ```bash
 python3 scripts/taira_devnet.py up \
@@ -252,10 +263,15 @@ identity and hardened options. The current runtime does not impose a 128 MiB
 volume multiple or a host-side fixed ext4 feature profile. The selected 64 MiB
 app-data volume must pass actual guest format, write and restart qualification.
 
-Every successful run must prove a real guest launch, four placements, and the
-public route. Prepare verified x86_64 assets, generate the exact deploy
-workspace with the same-revision compiled CLI, and pass that workspace to the
-devnet:
+### Prepare the x86_64 guest workspace
+
+Run the following from the checkout as uid 0. Use a direct, root-owned parent
+directory outside the repository, the managed devnet and its Cargo target.
+Each ancestor must be root-owned and deny group and other writes. Leave the
+canary output directory absent. After asset preparation, the same-revision
+`iroha taira inrou-workspace` runs offline before the first `client.toml` exists.
+The kernel, ext4 root filesystem and initrd must be three distinct, nonempty
+regular files with no symlinks.
 
 The asset preparer uses the fixed official HTTPS URL for the repository-pinned
 Debian build. It permits only the observed single HTTPS redirect to

@@ -193,7 +193,7 @@ impl RetailMaintenanceSource {
         if !transaction
             .fastpq_source_quota
             .matches_native_identity(&self.transaction)
-            || !std::sync::Arc::ptr_eq(&self.context, &transaction.fastpq_source_context)
+            || !std::sync::Arc::ptr_eq(&self.context, transaction.fastpq_source_context)
             || self.fragment != *transaction.committed_fragments
             || self.proposal != transaction._curr_block.hash()
         {
@@ -227,7 +227,7 @@ impl StateTransaction<'_, '_> {
         self.validate_retail_maintenance_scope()?;
         Ok(RetailMaintenanceSource {
             transaction: self.fastpq_source_quota.retain_native_identity()?,
-            context: std::sync::Arc::clone(&self.fastpq_source_context),
+            context: std::sync::Arc::clone(self.fastpq_source_context),
             fragment: *self.committed_fragments,
             proposal: self._curr_block.hash(),
         })

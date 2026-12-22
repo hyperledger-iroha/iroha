@@ -479,8 +479,8 @@ Twelve focused tests check independent bytes and decoder traces, including a
 actual input length. This closes a finite front-end inventory gap; backend,
 provider, allocator, stack and full charge semantics remain unqualified.
 
-The conditional allocation model pins Rust 1.93.1's requested-allocation
-policy and 81 source/build-identity files, separately from the older measured
+The [current conditional allocation model](parliament_ballot_resource_bindings_20261220/README.md)
+pins Rust 1.99.1's requested-allocation policy and 92 source/build inputs, separately from the older measured
 snapshot. Phase lifetimes retain live statement, VOLE, gate, mask and relation
 buffers. The [compile-only provider probe](parliament_ballot_b6/provider-layout.md)
 adds the 960-byte AES provider allocation for all eight target/mode pairs;
@@ -821,7 +821,8 @@ The three focused accounting suites passed 38 tests and six subtests before
 the later lock change ([transcript](parliament_ballot_b6/accounting-requirement-audit-tests.txt)),
 and repeat that result in the [frozen reconstruction](parliament_ballot_b6/frozen-accounting-tests.txt).
 All three reconstructed qualification/certificate checks refuse qualification
-as intended; current-tree resource/front-end checks separately refuse source drift.
+as intended. The [successor source comparison](parliament_ballot_resource_bindings_20261220/README.md)
+retains drift checks on the current inputs and keeps qualification closed.
 Runner helper tests, bridge host
 tests, strict standalone lint, formatting and codec checks are recorded with
 their respective artifacts. The earlier broader Python Parliament regression run

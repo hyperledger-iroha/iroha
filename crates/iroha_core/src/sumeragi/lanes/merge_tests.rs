@@ -1419,6 +1419,7 @@ fn a_proposal_carrying_merged_entrypoints_is_refused_before_its_prefix_is_hashed
                 &well_formed,
                 crate::block::ValidBlock::gate_inputs_before_validation(&well_formed, &view, None)
                     .as_ref(),
+                None,
             )
             .unwrap();
         let mut prepared = ParentServicePreparation::default();
@@ -1428,7 +1429,7 @@ fn a_proposal_carrying_merged_entrypoints_is_refused_before_its_prefix_is_hashed
                 .unwrap();
         assert!(!inputs.is_covered(0));
         let raw = Watch::new(denied.authority());
-        let outcome = prepared.prepare_original_proposal_qc(&view, &proposal, Some(&inputs));
+        let outcome = prepared.prepare_original_proposal_qc(&view, &proposal, Some(&inputs), None);
         assert_eq!(raw.hashes(), 0, "the projection hashed the refused prefix");
         let error = outcome
             .err()

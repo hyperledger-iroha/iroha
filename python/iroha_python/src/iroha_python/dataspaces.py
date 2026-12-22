@@ -1,19 +1,18 @@
-"""Dataspace planning helpers for SDK users.
-
-The helpers in this module are intentionally pure Python: they generate the
-manifest, config snippet, and rollout summary needed to add a Nexus dataspace,
-but they do not mutate a node or shell out to cargo.
-"""
+"""Offline Nexus data space and lane planning without native SDK dependencies."""
 
 from __future__ import annotations
 
 import json
-import math
+import os
 import re
+import stat
+import sys
+import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from tempfile import TemporaryDirectory
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
+from urllib.parse import urlsplit
 
 __all__ = [
     "RuntimeUpgradeHook",
@@ -26,6 +25,8 @@ __all__ = [
     "compute_dataspace_manifest_hash",
     "normalize_protected_namespaces",
     "slugify_alias",
+    "validate_lane_alias",
+    "validate_validator_bindings",
     "plan_dataspace",
     "write_dataspace_plan",
 ]
@@ -33,7 +34,7 @@ __all__ = [
 
 @dataclass(frozen=True)
 class RuntimeUpgradeHook:
-    """Optional runtime-upgrade hook metadata embedded in a dataspace manifest."""
+    """Optional governance hook metadata for a native lane manifest."""
 
     metadata_key: str
     require_metadata: bool = False
@@ -43,14 +44,14 @@ class RuntimeUpgradeHook:
 
 @dataclass(frozen=True)
 class DataspaceSpec:
-    """Developer-facing inputs for a Nexus dataspace/lane rollout."""
+    """Offline inputs for a data space and one lane bound to it."""
 
     dataspace_alias: str
     lane_alias: str
     lane_id: int
     governance_module: str
     settlement_handle: str
-    validators: List[str]
+    validators: List[Mapping[str, Optional[str]]]
     dataspace_id: Optional[int] = None
     dataspace_hash: Optional[str] = None
     dataspace_description: Optional[str] = None
@@ -67,12 +68,11 @@ class DataspaceSpec:
     manifest_name: Optional[str] = None
     catalog_name: Optional[str] = None
     summary_name: Optional[str] = None
-    space_directory_name: Optional[str] = None
 
 
 @dataclass(frozen=True)
 class DataspacePlan:
-    """Concrete dataspace artifacts ready to write or publish."""
+    """Local data space catalog, lane governance manifest and review summary."""
 
     slug: str
     kura_segment: str
@@ -83,7 +83,6 @@ class DataspacePlan:
     manifest_name: str
     catalog_name: str
     summary_name: str
-    space_directory_name: str
 
 
 @dataclass(frozen=True)
@@ -101,71 +100,87 @@ class DataspaceStatus:
     lane: Mapping[str, Any] = field(default_factory=dict)
 
 
-def _require_non_empty(value: str, context: str) -> str:
-    text = str(value or "").strip()
-    if not text:
-        raise ValueError(f"{context} must be non-empty")
-    return text
+def _identifier(value: str, context: str, limit: int = 128) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"{context} must be non-empty with no surrounding whitespace")
+    if len(value.encode("utf-8")) > limit or re.search(r"[\x00-\x1f\x7f-\x9f]", value):
+        raise ValueError(f"{context} must contain at most {limit} UTF-8 bytes without controls")
+    return value
 
 
-def _toml_string(value: Any) -> str:
-    return json.dumps(str(value), ensure_ascii=False)
+def _name(value: str, context: str, limit: int = 128) -> str:
+    _identifier(value, context, limit)
+    if re.search(r"[\s@#$\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]", value):
+        raise ValueError(f"{context} must be a valid name")
+    return value
+
+
+def _toml_string(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("TOML strings must be text")
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def _artifact_name(value: str, context: str) -> str:
-    text = _require_non_empty(value, context)
-    if "\\" in text:
+    _identifier(value, context, 255)
+    if value in {".", ".."} or "/" in value or "\\" in value or Path(value).name != value:
         raise ValueError(f"{context} must be a file name, not a path")
-    path = Path(text)
-    if path.is_absolute() or len(path.parts) != 1 or path.name != text:
-        raise ValueError(f"{context} must be a file name, not a path")
-    return text
+    return value
 
 
-def _dedupe(values: Iterable[str]) -> List[str]:
-    deduped: List[str] = []
-    for value in values:
-        text = str(value or "").strip()
-        if text and text not in deduped:
-            deduped.append(text)
-    return deduped
+def validate_lane_alias(alias: str) -> str:
+    """Check the case-sensitive registry alias before using it in a file name."""
+
+    return _artifact_name(_identifier(alias, "lane_alias"), "lane_alias")
+
+
+def _artifact_names(
+    manifest: str, catalog: str, summary: str, capability: Optional[str] = None
+) -> Dict[str, str]:
+    names = {
+        "manifest": _artifact_name(manifest, "manifest_name"),
+        "catalog": _artifact_name(catalog, "catalog_name"),
+    }
+    if capability is not None:
+        names["capability"] = _artifact_name(capability, "capability_name")
+    names["summary"] = _artifact_name(summary, "summary_name")
+    if len({unicodedata.normalize("NFC", name).casefold() for name in names.values()}) != len(names):
+        raise ValueError("artifact file names must be distinct")
+    return names
 
 
 def slugify_alias(alias: str, lane_id: int) -> str:
-    """Convert a human alias into a filesystem-friendly slug."""
+    """Match the ASCII slug used by the native lane storage configuration."""
 
-    normalized = re.sub(r"[^a-z0-9]+", "_", str(alias).lower()).strip("_")
-    return normalized or f"lane{int(lane_id):03d}"
+    normalized = re.sub(r"[^A-Za-z0-9]+", "_", alias).strip("_").lower()
+    return normalized or f"lane{lane_id}"
 
 
 def default_quorum(count: int) -> int:
-    """Return a simple-majority quorum for ``count`` validators."""
+    """Return the exact 2f + 1 quorum for a supported 3f + 1 committee."""
 
-    parsed = int(count)
-    if parsed < 1:
-        raise ValueError("validator count must be positive")
-    return math.floor(parsed / 2) + 1
+    if type(count) is not int or not 4 <= count <= 31 or (count - 1) % 3:
+        raise ValueError("validators must number 3f + 1 with 1 <= f <= 10")
+    return 2 * ((count - 1) // 3) + 1
 
 
 def normalize_protected_namespaces(namespaces: Iterable[str], alias: str) -> List[str]:
-    """Ensure at least one protected namespace entry is present."""
+    """Use the lane alias when no explicit protected namespace is supplied."""
 
-    cleaned = _dedupe(namespaces)
-    if not cleaned:
-        cleaned = [_require_non_empty(alias, "alias")]
-    return sorted(cleaned)
+    if isinstance(namespaces, str):
+        raise ValueError("protected_namespaces must be a collection of names")
+    entries = sorted({_name(value, "protected namespace") for value in namespaces})
+    if len(entries) > 512:
+        raise ValueError("at most 512 protected namespaces are supported")
+    return entries or [_name(alias, "protected namespace")]
 
 
 def normalize_dataspace_hash(raw_hash: str) -> str:
-    """Normalize a dataspace manifest hash to lowercase 32-byte hex."""
+    """Normalize a supplied 32-byte data space manifest hash."""
 
-    digest = str(raw_hash or "").strip().lower()
-    if digest.startswith("0x"):
-        digest = digest[2:]
-    if len(digest) != 64:
+    if not isinstance(raw_hash, str) or not re.fullmatch(r"(?:0x)?[0-9a-fA-F]{64}", raw_hash):
         raise ValueError("dataspace_hash must contain 32 bytes (64 hex chars)")
-    bytes.fromhex(digest)
-    return digest
+    return raw_hash.removeprefix("0x").lower()
 
 
 def compute_dataspace_id(
@@ -174,60 +189,111 @@ def compute_dataspace_id(
     dataspace_hash: Optional[str] = None,
     lane_id: int,
 ) -> int:
-    """Derive a dataspace id from an explicit id, manifest hash, or lane id."""
+    """Verify an explicit ID against the hash. Only ID zero can omit the hash."""
 
-    if dataspace_id is not None:
-        parsed = int(dataspace_id)
-        if parsed < 0:
-            raise ValueError("dataspace_id must be non-negative")
-        return parsed
-    if dataspace_hash:
-        data = bytes.fromhex(normalize_dataspace_hash(dataspace_hash))
-        return int.from_bytes(data[:8], "little")
-    parsed_lane_id = int(lane_id)
-    if parsed_lane_id < 0:
-        raise ValueError("lane_id must be non-negative")
-    return parsed_lane_id
+    if type(lane_id) is not int or not 0 <= lane_id < (1 << 32) - 1:
+        raise ValueError("lane_id must be below the exclusive u32 lane_count bound")
+    if dataspace_id is not None and (
+        type(dataspace_id) is not int or not 0 <= dataspace_id < 1 << 64
+    ):
+        raise ValueError("dataspace_id must be an unsigned 64-bit integer")
+    if dataspace_hash is None:
+        if dataspace_id != 0:
+            raise ValueError("dataspace_hash is required for non-universal data spaces")
+        return 0
+    digest = normalize_dataspace_hash(dataspace_hash)
+    derived = int.from_bytes(bytes.fromhex(digest[:16]), "little")
+    if dataspace_id is not None and dataspace_id != derived:
+        raise ValueError("dataspace_id does not match the supplied dataspace_hash")
+    return derived
 
 
 def compute_dataspace_manifest_hash(
     *,
     dataspace_hash: Optional[str] = None,
     dataspace_id: int,
-) -> str:
-    """Return the canonical 32-byte manifest hash for catalog snippets."""
+) -> Optional[str]:
+    """Return the supplied hash after checking its ID. Never synthesize a hash."""
 
-    if dataspace_hash:
-        return normalize_dataspace_hash(dataspace_hash)
-    parsed_id = int(dataspace_id)
-    if parsed_id < 0:
-        raise ValueError("dataspace_id must be non-negative")
-    return parsed_id.to_bytes(8, "little").hex() + ("00" * 24)
+    compute_dataspace_id(dataspace_id=dataspace_id, dataspace_hash=dataspace_hash, lane_id=0)
+    return None if dataspace_hash is None else normalize_dataspace_hash(dataspace_hash)
+
+
+def validate_validator_bindings(
+    entries: List[Mapping[str, Optional[str]]],
+) -> List[Dict[str, str]]:
+    """Check the native binding shape and source bounds independently of quorum."""
+
+    if not isinstance(entries, list) or len(entries) > 256:
+        raise ValueError("validators must be a list of at most 256 validator bindings")
+    seen: Dict[str, set[str]] = {"validator": set(), "peer_id": set()}
+    bindings = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, Mapping) or set(entry) - {"validator", "peer_id", "torii_url"}:
+            raise ValueError(f"validators[{index}] must be a validator and peer_id mapping")
+        binding = {}
+        for key, identities in seen.items():
+            value = _identifier(entry.get(key) or "", f"validators[{index}].{key}", 512)
+            if any(ch.isspace() for ch in value):
+                raise ValueError(f"{key} must not contain whitespace")
+            if "@" in value:
+                raise ValueError(f"{key} must be an encoded identity, not an alias")
+            if value in identities:
+                raise ValueError(f"duplicate {key} in validators")
+            identities.add(value)
+            binding[key] = value
+        url = entry.get("torii_url")
+        if url is not None:
+            _identifier(url, "torii_url", 4096)
+            try:
+                parsed = urlsplit(url)
+                valid = (
+                    parsed.scheme in {"http", "https"}
+                    and parsed.hostname
+                    and parsed.username is None
+                    and parsed.port != 0
+                    and url.isascii()
+                    and not re.search(r"[\s?#\\]", url)
+                )
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ValueError("torii_url must be an absolute public HTTP(S) base URL")
+            binding["torii_url"] = url
+        bindings.append(binding)
+    return bindings
 
 
 def _validate_spec(spec: DataspaceSpec) -> None:
-    _require_non_empty(spec.dataspace_alias, "dataspace_alias")
-    _require_non_empty(spec.lane_alias, "lane_alias")
-    _require_non_empty(spec.governance_module, "governance_module")
-    _require_non_empty(spec.settlement_handle, "settlement_handle")
-    if int(spec.lane_id) < 0:
-        raise ValueError("lane_id must be non-negative")
-    validators = _dedupe(spec.validators)
-    if not validators:
-        raise ValueError("validators must contain at least one account id")
-    for validator in validators:
-        if any(ch.isspace() for ch in validator):
-            raise ValueError(f"validator `{validator}` must not contain whitespace")
-        if "@" in validator:
-            raise ValueError(
-                f"validator `{validator}` must be an encoded account identifier"
-            )
-    quorum = spec.quorum if spec.quorum is not None else default_quorum(len(validators))
-    if quorum < 1 or quorum > len(validators):
-        raise ValueError("quorum must be between 1 and the number of validators")
+    _identifier(spec.dataspace_alias, "dataspace_alias")
+    validate_lane_alias(spec.lane_alias)
+    _identifier(spec.governance_module, "governance_module")
+    _identifier(spec.settlement_handle, "settlement_handle", 4096)
+    _identifier(spec.lane_type, "lane_type", 4096)
+    if spec.visibility not in ("public", "restricted"):
+        raise ValueError("visibility must be public or restricted")
+    if spec.dataspace_alias == "universal" and spec.visibility != "public":
+        raise ValueError("universal requires public visibility")
+    if spec.storage_profile != "full_replica":
+        raise ValueError("only full_replica is supported without privacy commitments")
+    for key, value in spec.metadata.items():
+        if not isinstance(key, str) or not key or key.strip() != key or not isinstance(value, str):
+            raise ValueError("metadata requires nonblank keys and string values")
+        if key.startswith(("confidential_", "scheduler.", "settlement.buffer_")) or key in {
+            "da_shard_id", "da_manifest_policy", "autoscale.managed", "autoscale.created_height",
+            "autoscale.drain_state", "autoscale.committee_v1",
+        }:
+            raise ValueError(f"metadata key {key!r} is reserved for native lane policy")
+    for routes in (spec.route_instructions, spec.route_accounts):
+        if not isinstance(routes, list):
+            raise ValueError("route matchers must be lists")
+        for route in routes:
+            _identifier(route, "route matcher", 4096)
 
 
-def _manifest(spec: DataspaceSpec, validators: List[str], quorum: int) -> Dict[str, Any]:
+def _manifest(
+    spec: DataspaceSpec, validators: List[Dict[str, str]], quorum: int
+) -> Dict[str, Any]:
     manifest: Dict[str, Any] = {
         "lane": spec.lane_alias,
         "governance": spec.governance_module,
@@ -235,36 +301,38 @@ def _manifest(spec: DataspaceSpec, validators: List[str], quorum: int) -> Dict[s
         "validators": validators,
         "quorum": quorum,
         "protected_namespaces": normalize_protected_namespaces(
-            spec.protected_namespaces,
-            spec.lane_alias,
+            spec.protected_namespaces, spec.lane_alias
         ),
     }
     if spec.runtime_upgrade is not None:
+        hook = spec.runtime_upgrade
+        if not isinstance(hook.allow, bool) or not isinstance(hook.require_metadata, bool):
+            raise ValueError("runtime_upgrade allow and require_metadata must be booleans")
         manifest["hooks"] = {
             "runtime_upgrade": {
-                "allow": bool(spec.runtime_upgrade.allow),
-                "require_metadata": bool(spec.runtime_upgrade.require_metadata),
-                "metadata_key": spec.runtime_upgrade.metadata_key,
-                "allowed_ids": sorted(_dedupe(spec.runtime_upgrade.allowed_ids)),
+                "allow": hook.allow,
+                "require_metadata": hook.require_metadata,
+                "metadata_key": _name(hook.metadata_key, "metadata_key", 255),
+                "allowed_ids": sorted({_identifier(v, "allowed_ids", 4096) for v in hook.allowed_ids}),
             }
         }
+    if len(_json_bytes(manifest)) > 256 * 1024:
+        raise ValueError("lane manifest exceeds the 256 KiB source limit")
     return manifest
 
 
 def _catalog_snippet(
     spec: DataspaceSpec,
     *,
-    slug: str,
+    fault_tolerance: int,
     dataspace_id: int,
-    manifest_hash: str,
+    manifest_hash: Optional[str],
 ) -> str:
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     lines: List[str] = [
-        f"# Generated by iroha_python.plan_dataspace on {timestamp}",
-        f"# Lane alias '{spec.lane_alias}' (id {int(spec.lane_id)})",
+        "# Offline Nexus catalog snippet from iroha_python.plan_dataspace",
         "",
         "[[nexus.lane_catalog]]",
-        f"index = {int(spec.lane_id)}",
+        f"index = {spec.lane_id}",
         f"alias = {_toml_string(spec.lane_alias)}",
         f"dataspace = {_toml_string(spec.dataspace_alias)}",
     ]
@@ -288,10 +356,14 @@ def _catalog_snippet(
             "",
             "[[nexus.dataspace_catalog]]",
             f"alias = {_toml_string(spec.dataspace_alias)}",
-            f"id = {dataspace_id}",
-            f"manifest_hash = {_toml_string(manifest_hash)}",
+            f"fault_tolerance = {fault_tolerance}",
         ]
     )
+    # TOML integers are signed. The hash already defines the entire u64 ID.
+    if dataspace_id < 1 << 63:
+        lines.append(f"id = {dataspace_id}")
+    if manifest_hash is not None:
+        lines.append(f"manifest_hash = {_toml_string(manifest_hash)}")
     if spec.dataspace_description:
         lines.append(f"description = {_toml_string(spec.dataspace_description)}")
     lines.append("")
@@ -299,7 +371,7 @@ def _catalog_snippet(
         lines.extend(
             [
                 "[[nexus.routing_policy.rules]]",
-                f"lane = {int(spec.lane_id)}",
+                f"lane = {spec.lane_id}",
                 f"dataspace = {_toml_string(spec.dataspace_alias)}",
                 "[nexus.routing_policy.rules.matcher]",
                 f"instruction = {_toml_string(instruction)}",
@@ -312,7 +384,7 @@ def _catalog_snippet(
         lines.extend(
             [
                 "[[nexus.routing_policy.rules]]",
-                f"lane = {int(spec.lane_id)}",
+                f"lane = {spec.lane_id}",
                 f"dataspace = {_toml_string(spec.dataspace_alias)}",
                 "[nexus.routing_policy.rules.matcher]",
                 f"account = {_toml_string(account)}",
@@ -324,46 +396,54 @@ def _catalog_snippet(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _summary(
-    spec: DataspaceSpec,
-    *,
-    slug: str,
-    dataspace_id: int,
-    manifest_hash: str,
-    manifest_name: str,
-    catalog_name: str,
-    summary_name: str,
-    space_directory_name: str,
-    validators: List[str],
-    quorum: int,
-) -> Dict[str, Any]:
-    encode_command = [
-        "cargo",
-        "xtask",
-        "space-directory",
-        "encode",
-        "--json",
-        manifest_name,
-        "--out",
-        space_directory_name,
-    ]
-    return {
-        "lane_id": int(spec.lane_id),
+def _json_bytes(value: Mapping[str, Any]) -> bytes:
+    return (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def plan_dataspace(spec: DataspaceSpec) -> DataspacePlan:
+    """Prepare offline data space and lane inputs without changing a node."""
+
+    _validate_spec(spec)
+    validators = validate_validator_bindings(spec.validators)
+    quorum = default_quorum(len(validators))
+    if spec.quorum is not None and (type(spec.quorum) is not int or spec.quorum != quorum):
+        raise ValueError(f"quorum must be exactly 2f + 1 ({quorum})")
+    fault_tolerance = (len(validators) - 1) // 3
+    universal = spec.dataspace_alias == "universal"
+    explicit_id = spec.dataspace_id
+    if universal and explicit_id is None:
+        explicit_id = 0
+    dataspace_id = compute_dataspace_id(
+        dataspace_id=explicit_id, dataspace_hash=spec.dataspace_hash, lane_id=spec.lane_id
+    )
+    if universal != (dataspace_id == 0):
+        raise ValueError("dataspace_id zero is reserved for the universal alias")
+    manifest_hash = compute_dataspace_manifest_hash(
+        dataspace_hash=spec.dataspace_hash, dataspace_id=dataspace_id
+    )
+    slug = slugify_alias(spec.lane_alias, spec.lane_id)
+    segment = f"lane_{spec.lane_id:03d}_{slug}"
+    registry_name = f"{spec.lane_alias}.manifest.json"
+    names = _artifact_names(
+        spec.manifest_name if spec.manifest_name is not None else registry_name,
+        spec.catalog_name if spec.catalog_name is not None else f"{slug}.catalog.toml",
+        spec.summary_name if spec.summary_name is not None else f"{slug}.summary.json",
+    )
+    manifest = _manifest(spec, validators, quorum)
+    summary = {
+        "lane_id": spec.lane_id,
         "lane_alias": spec.lane_alias,
         "dataspace_alias": spec.dataspace_alias,
         "dataspace_id": dataspace_id,
         "dataspace_manifest_hash": manifest_hash,
+        "fault_tolerance": fault_tolerance,
         "slug": slug,
-        "kura_segment": f"lane_{int(spec.lane_id):03d}_{slug}",
-        "merge_segment": f"lane_{int(spec.lane_id):03d}_merge",
-        "manifest_path": manifest_name,
-        "catalog_snippet_path": catalog_name,
-        "summary_path": summary_name,
-        "space_directory_manifest_to": space_directory_name,
-        "space_directory_encode": {
-            "command": encode_command,
-            "executed": False,
-        },
+        "kura_segment": segment,
+        "merge_segment": f"{segment}_merge",
+        "manifest_path": names["manifest"],
+        "registry_manifest_name": registry_name,
+        "catalog_snippet_path": names["catalog"],
+        "summary_path": names["summary"],
         "governance_module": spec.governance_module,
         "settlement_handle": spec.settlement_handle,
         "visibility": spec.visibility,
@@ -371,90 +451,34 @@ def _summary(
         "storage_profile": spec.storage_profile,
         "validators": validators,
         "quorum": quorum,
-        "protected_namespaces": normalize_protected_namespaces(
-            spec.protected_namespaces,
-            spec.lane_alias,
-        ),
+        "protected_namespaces": manifest["protected_namespaces"],
         "metadata": dict(spec.metadata),
         "routing": {
             "instructions": list(spec.route_instructions),
             "accounts": list(spec.route_accounts),
         },
-        "runtime_upgrade": None
-        if spec.runtime_upgrade is None
-        else {
-            "metadata_key": spec.runtime_upgrade.metadata_key,
-            "require_metadata": bool(spec.runtime_upgrade.require_metadata),
-            "allowed_ids": sorted(_dedupe(spec.runtime_upgrade.allowed_ids)),
-        },
+        "runtime_upgrade": manifest.get("hooks", {}).get("runtime_upgrade"),
         "next_steps": [
-            "Copy the manifest into the configured `nexus.registry.manifest_directory`.",
-            "Append the catalog snippet to your Nexus config and bump `[nexus] lane_count`.",
-            "Encode the manifest with the listed cargo command before publishing it.",
-            "Restart iroha3d with `--trace-config` and verify dataspace readiness.",
+            "Review these offline inputs against the selected node profile and validator identities.",
+            "For an existing data space, check its descriptor without adding a duplicate.",
+            "Check lane_count exceeds the lane index and review rule ordering in the candidate config.",
+            f"Use {registry_name} as the file name in the offline manifest directory.",
+            "Validate the selected profile with iroha3d --config <config> --check-config.",
         ],
     }
-
-
-def plan_dataspace(spec: DataspaceSpec) -> DataspacePlan:
-    """Build manifest/config artifacts for a dataspace without writing files."""
-
-    _validate_spec(spec)
-    validators = _dedupe(spec.validators)
-    quorum = spec.quorum if spec.quorum is not None else default_quorum(len(validators))
-    slug = slugify_alias(spec.lane_alias, spec.lane_id)
-    dataspace_id = compute_dataspace_id(
-        dataspace_id=spec.dataspace_id,
-        dataspace_hash=spec.dataspace_hash,
-        lane_id=spec.lane_id,
-    )
-    manifest_hash = compute_dataspace_manifest_hash(
-        dataspace_hash=spec.dataspace_hash,
-        dataspace_id=dataspace_id,
-    )
-    manifest_name = _artifact_name(
-        spec.manifest_name or f"{slug}.manifest.json",
-        "manifest_name",
-    )
-    catalog_name = _artifact_name(
-        spec.catalog_name or f"{slug}.catalog.toml",
-        "catalog_name",
-    )
-    summary_name = _artifact_name(
-        spec.summary_name or f"{slug}.summary.json",
-        "summary_name",
-    )
-    space_directory_name = _artifact_name(
-        spec.space_directory_name or f"{slug}.manifest.to",
-        "space_directory_name",
-    )
     return DataspacePlan(
         slug=slug,
-        kura_segment=f"lane_{int(spec.lane_id):03d}_{slug}",
-        merge_segment=f"lane_{int(spec.lane_id):03d}_merge",
-        manifest=_manifest(spec, validators, quorum),
+        kura_segment=segment,
+        merge_segment=f"{segment}_merge",
+        manifest=manifest,
         catalog_snippet=_catalog_snippet(
-            spec,
-            slug=slug,
-            dataspace_id=dataspace_id,
-            manifest_hash=manifest_hash,
+            spec, dataspace_id=dataspace_id, manifest_hash=manifest_hash,
+            fault_tolerance=fault_tolerance,
         ),
-        summary=_summary(
-            spec,
-            slug=slug,
-            dataspace_id=dataspace_id,
-            manifest_hash=manifest_hash,
-            manifest_name=manifest_name,
-            catalog_name=catalog_name,
-            summary_name=summary_name,
-            space_directory_name=space_directory_name,
-            validators=validators,
-            quorum=quorum,
-        ),
-        manifest_name=manifest_name,
-        catalog_name=catalog_name,
-        summary_name=summary_name,
-        space_directory_name=space_directory_name,
+        summary=summary,
+        manifest_name=names["manifest"],
+        catalog_name=names["catalog"],
+        summary_name=names["summary"],
     )
 
 
@@ -463,31 +487,70 @@ def write_dataspace_plan(
     output_dir: str | Path,
     *,
     force: bool = False,
+    capability: Optional[tuple[str, Callable[[Path], None]]] = None,
 ) -> Dict[str, Path]:
-    """Write a dataspace plan and return the generated paths."""
+    """Stage the plan and optional capability together and publish the summary last.
 
-    base = Path(output_dir).expanduser().resolve()
-    names = {
-        "manifest": _artifact_name(plan.manifest_name, "manifest_name"),
-        "catalog": _artifact_name(plan.catalog_name, "catalog_name"),
-        "summary": _artifact_name(plan.summary_name, "summary_name"),
-    }
-    outputs = {
-        "manifest": base / names["manifest"],
-        "catalog": base / names["catalog"],
-        "summary": base / names["summary"],
-    }
-    for path in outputs.values():
-        if path.exists() and not force:
+    The capability pair supplies a file name and an encoder that writes the
+    separate Space Directory payload to the supplied temporary path.
+    """
+
+    names = _artifact_names(
+        plan.manifest_name, plan.catalog_name, plan.summary_name,
+        capability[0] if capability is not None else None,
+    )
+    base = Path(output_dir).expanduser().absolute()
+    # macOS temporary directories normally start with /var or /tmp.
+    if sys.platform == "darwin" and len(base.parts) > 2 and base.parts[1] in {"var", "tmp"}:
+        root = Path("/", base.parts[1])
+        if root.is_symlink() and root.resolve() == Path("/private", root.name):
+            base = root.resolve().joinpath(*base.parts[2:])
+    if any(path.is_symlink() for path in (base, *base.parents)):
+        raise ValueError("output directory must not traverse a symlink")
+    outputs = {key: base / name for key, name in names.items()}
+    previous = {}
+    for key, path in outputs.items():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{path} must be a regular file, never a symlink")
+        if not force:
             raise FileExistsError(f"{path} already exists")
+        previous[key] = (info.st_dev, info.st_ino)
+    if len(set(previous.values())) != len(previous):
+        raise ValueError("existing artifact paths must identify distinct files")
+
     base.mkdir(parents=True, exist_ok=True)
-    outputs["manifest"].write_text(
-        json.dumps(plan.manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    outputs["catalog"].write_text(plan.catalog_snippet, encoding="utf-8")
-    outputs["summary"].write_text(
-        json.dumps(plan.summary, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    with TemporaryDirectory(dir=base) as staging:
+        stage = Path(staging)
+        (stage / "manifest").write_bytes(_json_bytes(plan.manifest))
+        (stage / "catalog").write_bytes(plan.catalog_snippet.encode("utf-8"))
+        if capability is not None:
+            encoded = stage / "capability"
+            capability[1](encoded)
+            info = encoded.lstat()
+            if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                raise ValueError("Space Directory encoder produced no regular, nonempty payload")
+        (stage / "summary").write_bytes(_json_bytes(plan.summary))
+
+        # Withdraw a previous summary first. Exclusive links cannot truncate an
+        # existing inode, including a concurrent writer's file or a hard link.
+        backups = {}
+        published = []
+        try:
+            for key in reversed(previous):
+                backup = stage / f"{key}.old"
+                outputs[key].replace(backup)
+                backups[key] = backup
+            for key, path in outputs.items():
+                os.link(stage / key, path)
+                published.append(path)
+        except BaseException:
+            for path in reversed(published):
+                path.unlink()
+            for key in reversed(backups):
+                backups[key].replace(outputs[key])
+            raise
     return outputs

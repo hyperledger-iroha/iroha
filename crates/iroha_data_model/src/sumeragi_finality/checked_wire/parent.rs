@@ -9,7 +9,7 @@ use crate::{
     isi::{InstructionRegistry, installed_instruction_registry, transfer::TransferBox},
     transaction::{Executable, TransactionEntrypoint},
 };
-use iroha_allocation::AllocationBudget;
+use iroha_allocation::{AllocationBudget, ChargedShared};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 // Small frames stay on the caller to avoid thread startup and scheduling
@@ -32,9 +32,18 @@ impl std::fmt::Debug for ParentWireCache {
     }
 }
 
-struct Witness {
+// The same immutable comparison bytes can outlive replacement of a cache
+// slot while an active reader writes its proposal. The shared control and
+// bytes stay charged to the optional process ceiling until the last use.
+pub(super) type Image = ChargedShared<ParentImage>;
+
+pub(super) struct ParentImage {
     wire: ChargedBuffer<u8>,
     registry: Registry,
+}
+
+struct Witness {
+    image: Image,
     identities: Identities,
     source_digest: Option<Hash>,
     ordinary: bool,
@@ -45,7 +54,7 @@ impl Witness {
     // Called only after this mode's strict decoder has accepted the complete
     // original frame. Its graph and all its charges stay with that reader.
     fn merge(&mut self, wire: &[u8], registry: &Registry, prepared: bool) -> bool {
-        if !self.registry.same_installation(registry) || self.wire.as_slice() != wire {
+        if !self.image.registry.same_installation(registry) || self.image.wire.as_slice() != wire {
             return false;
         }
         self.ordinary |= !prepared;
@@ -177,7 +186,9 @@ impl ParentWireCache {
         }
         let slot = self.0[(height & 1) as usize].try_lock().ok()?;
         let old = slot.as_ref()?;
-        (old.ordinary && old.registry.same_installation(registry) && old.wire.as_slice() == wire)
+        (old.ordinary
+            && old.image.registry.same_installation(registry)
+            && old.image.wire.as_slice() == wire)
             .then_some(ResultOverlap::Checked(wire, old.source_digest))
     }
 
@@ -241,27 +252,30 @@ impl ParentWireCache {
             && old.merge(wire, &registry, prepared)
         {
             let identities = old.identities.clone();
+            let image = old.image.clone();
             drop(slot);
             #[cfg(all(test, feature = "transparent_api"))]
             tests::PROJECTION_HITS.set(tests::PROJECTION_HITS.get() + 1);
             return MeasuredBlockWire {
                 block: shell.initialize(checked.block),
                 identities: Some(identities),
+                parent_image: Some(image),
             };
         }
         // Never hold a slot while hashing. Another reader can populate it
         // during the two projections, so merge again before replacing it.
-        let (measured, digest) = match provisional {
+        let (mut measured, digest) = match provisional {
             Some((identities, digest)) => (
                 MeasuredBlockWire {
                     block: shell.initialize(checked.block),
                     identities: Some(identities),
+                    parent_image: None,
                 },
                 digest,
             ),
             None => (checked.into_measured(shell), None),
         };
-        self.observe(&measured, wire, registry, prepared, digest);
+        measured.parent_image = self.observe(&measured, wire, registry, prepared, digest);
         measured
     }
 
@@ -272,20 +286,16 @@ impl ParentWireCache {
         registry: Registry,
         prepared: bool,
         source_digest: Option<Hash>,
-    ) {
-        let Some(ids) = measured.reusable() else {
-            return;
-        };
+    ) -> Option<Image> {
+        let ids = measured.reusable()?;
         if !eligible_context(wire.len()) || !registry.current() {
-            return;
+            return None;
         }
-        let Ok(mut slot) = self.slot(measured.block()).try_lock() else {
-            return;
-        };
+        let mut slot = self.slot(measured.block()).try_lock().ok()?;
         if let Some(old) = slot.as_mut()
             && old.merge(wire, &registry, prepared)
         {
-            return;
+            return Some(old.image.clone());
         }
 
         // All stores in this process share one optional ceiling. A busy
@@ -294,20 +304,25 @@ impl ParentWireCache {
         static BUDGET: OnceLock<AllocationBudget> = OnceLock::new();
         let pool = BUDGET.get_or_init(|| AllocationBudget::new(64 * 1024 * 1024));
         *slot = None;
-        let Ok(mut saved) = ChargedBuffer::new(wire.len(), pool) else {
-            return;
-        };
-        if saved.append(wire).is_err() {
-            return;
-        }
+        let mut control = pool.try_reserve(Image::allocation_layout()).ok()?;
+        let mut saved = ChargedBuffer::new(wire.len(), pool).ok()?;
+        saved.append(wire).ok()?;
+        let image = Image::from_reservation(
+            ParentImage {
+                wire: saved,
+                registry,
+            },
+            &mut control,
+        )
+        .ok()?;
         *slot = Some(Witness {
-            wire: saved,
-            registry,
+            image: image.clone(),
             identities: ids.clone(),
             source_digest,
             ordinary: !prepared,
             prepared,
         });
+        Some(image)
     }
 
     fn reuse(
@@ -324,17 +339,17 @@ impl ParentWireCache {
             return None;
         }
         let registry = Registry::capture();
-        let identities = {
+        let (identities, image) = {
             let slot = self.slot(&resident).try_lock().ok()?;
             let old = slot.as_ref()?;
             let accepted = if prepared { old.prepared } else { old.ordinary };
             if !accepted
-                || !old.registry.same_installation(&registry)
-                || old.wire.as_slice() != wire
+                || !old.image.registry.same_installation(&registry)
+                || old.image.wire.as_slice() != wire
             {
                 return None;
             }
-            old.identities.clone()
+            (old.identities.clone(), old.image.clone())
         };
         // A cold slot or another decoder mode cannot lend the graph. Only
         // traverse its entries when the whole input has a matching witness.
@@ -345,10 +360,11 @@ impl ParentWireCache {
         // This second equality binds the actual resident graph, including
         // signatures, results and the entire certificate, to the fresh source.
         let frame = wire.strip_prefix(&[SignedBlock::WIRE_VERSION])?;
-        norito::verify_exact_canonical_frame(resident.as_ref(), frame).ok()?;
+        crate::block::verify_ordinary_frame(resident.as_ref(), frame).ok()?;
         registry.current().then_some(MeasuredBlockWire {
             block: resident,
             identities: Some(identities),
+            parent_image: Some(image),
         })
     }
 
@@ -378,8 +394,10 @@ impl ParentWireCache {
             && eligible_context(wire.len())
             && wire.first() == Some(&SignedBlock::WIRE_VERSION)
             && candidate_slot.is_some_and(|slot| {
-                slot.try_lock()
-                    .is_ok_and(|slot| slot.as_ref().is_none_or(|old| old.wire.as_slice() != wire))
+                slot.try_lock().is_ok_and(|slot| {
+                    slot.as_ref()
+                        .is_none_or(|old| old.image.wire.as_slice() != wire)
+                })
             });
         let (checked, provisional) = if overlap {
             let candidate = resident.as_ref().filter(|body| eligible(body));
@@ -413,6 +431,51 @@ impl ParentWireCache {
             return None;
         }
         self.reuse(resident, source.as_slice(), pool, true)
+    }
+}
+
+impl MeasuredBlockWire {
+    /// Reframe a strictly checked parent's exact signatures and payload into
+    /// the availability verifier's own fully admitted proposal destination.
+    ///
+    /// Only a successful return makes the scratch contents valid. A miss
+    /// must use the ordinary writer. Neither the graph nor its input can be
+    /// substituted by a caller with an equal header or proposal hash.
+    #[must_use]
+    pub fn try_write_parent_proposal_into(
+        &self,
+        block: &SharedSignedBlock,
+        bytes: &mut [u8],
+    ) -> bool {
+        let Some(image) = &self.parent_image else {
+            return false;
+        };
+        let wire = image.wire.as_slice();
+        if !SharedSignedBlock::ptr_eq(&self.block, block)
+            || !eligible_context(wire.len())
+            || !image.registry.current()
+            || self
+                .proposal_identity()
+                .is_none_or(|(len, _)| len != bytes.len())
+        {
+            return false;
+        }
+        let Ok(proposal) = CheckedWire::projection(wire, false) else {
+            return false;
+        };
+        let Some((version, frame)) = bytes.split_first_mut() else {
+            return false;
+        };
+        // Only whole canonical fields are copied. Norito still emits the
+        // two absent options, header, length and checksum in the destination.
+        if !matches!(
+            core::try_canonical_frame_into_scratch(&proposal, frame),
+            Ok(Some(used)) if used == frame.len()
+        ) {
+            return false;
+        }
+        *version = SignedBlock::WIRE_VERSION;
+        true
     }
 }
 
@@ -753,6 +816,57 @@ pub(super) mod tests {
             assert_eq!(PROJECTION_HITS.get(), 1);
         }
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn parent_wire_reframes_only_its_exact_graph_and_live_codec_context() {
+        std::thread::spawn(|| {
+            set_instruction_registry(registry::default());
+            let cache = ParentWireCache::default();
+            let pool = AllocationBudget::new(4 * 1024 * 1024);
+            let block = transfer_parent(3);
+            let expected = proposal_wire(&block).unwrap();
+            let wire = block.encode_wire().unwrap();
+            let resident = SharedSignedBlock::try_new(block, &pool).unwrap();
+            let read = || {
+                cache
+                    .decode(
+                        SharedSignedBlock::reserve(&pool).unwrap(),
+                        &wire,
+                        &pool,
+                        Some(resident.clone()),
+                    )
+                    .unwrap()
+            };
+            let first = read();
+            let next = read();
+            let mut bytes = vec![0x55; expected.len()];
+            for original in [&first, &next] {
+                bytes.fill(0x55);
+                assert!(original.try_write_parent_proposal_into(original.block(), &mut bytes));
+                assert_eq!(bytes, expected);
+                assert!(
+                    !original.try_write_parent_proposal_into(original.block(), &mut bytes[1..])
+                );
+            }
+            assert!(!first.try_write_parent_proposal_into(next.block(), &mut bytes));
+            let plain = MeasuredBlockWire::from(resident.clone());
+            assert!(!plain.try_write_parent_proposal_into(&resident, &mut bytes));
+            {
+                let _flags = core::DecodeFlagsGuard::enter(core::default_encode_flags());
+                assert!(!next.try_write_parent_proposal_into(&resident, &mut bytes));
+            }
+            norito::with_decode_limits_scope(norito::canonical_decode_limits(wire.len()), || {
+                assert!(!next.try_write_parent_proposal_into(&resident, &mut bytes));
+            });
+            drop(cache);
+            assert!(next.try_write_parent_proposal_into(&resident, &mut bytes));
+            assert_eq!(bytes, expected);
+            set_instruction_registry(registry::default());
+            assert!(!next.try_write_parent_proposal_into(&resident, &mut bytes));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

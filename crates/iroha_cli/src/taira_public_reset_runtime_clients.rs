@@ -8,7 +8,7 @@
 //! the public reset retains its existing origins and storage selection.
 
 use super::*;
-use iroha::data_model::NetworkId;
+use iroha::{config::HttpTransportPolicy, data_model::NetworkId};
 use iroha_crypto::{ExposedPrivateKey, KeyPair};
 use zeroize::Zeroizing;
 
@@ -415,12 +415,17 @@ fn parse_private_text(bytes: &[u8], label: &str) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(key.to_owned()))
 }
 
-fn checked_key_pair(public: &str, private: &str, label: &str) -> Result<PublicKey> {
+fn checked_key_pair(
+    public: &str,
+    private: &str,
+    algorithm: Algorithm,
+    label: &str,
+) -> Result<PublicKey> {
     let public_key: PublicKey = public
         .parse()
         .map_err(|_| eyre!("{label} public key is invalid"))?;
-    if public_key.to_string() != public || public_key.try_algorithm()? != Algorithm::Ed25519 {
-        return Err(eyre!("{label} public key must be canonical Ed25519"));
+    if public_key.to_string() != public || public_key.try_algorithm()? != algorithm {
+        return Err(eyre!("{label} public key must be canonical {algorithm}"));
     }
     let private_key: ExposedPrivateKey = private
         .parse()
@@ -443,11 +448,15 @@ fn parse_base(bytes: &[u8], staging: Option<&StagedRuntimeLayout>) -> Result<tom
             .map(|layout| layout.local_origin(0))
             .transpose()?
             .unwrap_or_else(|| "http://127.0.0.1:8080/".into());
-        if table.len() != 6
+        if table.len() != 7
             || table.get("chain").and_then(toml::Value::as_str) != Some(CHAIN_ID)
             || table.get("network_id_file").and_then(toml::Value::as_str)
                 != Some("genesis.expected_hash")
             || table.get("torii_url").and_then(toml::Value::as_str) != Some(origin.as_str())
+            || table
+                .get("http_transport_policy")
+                .and_then(toml::Value::as_str)
+                != Some(HttpTransportPolicy::Ordinary.as_str())
         {
             return Err(eyre!(
                 "generated base client is not the exact selected localnet"
@@ -477,7 +486,14 @@ fn parse_base(bytes: &[u8], staging: Option<&StagedRuntimeLayout>) -> Result<tom
         }
         let admin_public = toml_text(account, "public_key")?;
         let admin_private = toml_text(account, "private_key")?;
-        checked_key_pair(admin_public, admin_private, "generated maintenance account")?;
+        // Kagami's ledger client also funds the faucet. Canary and runtime
+        // signers have independent Ed25519 keys and never inherit this key.
+        checked_key_pair(
+            admin_public,
+            admin_private,
+            Algorithm::MlDsa,
+            "generated maintenance account",
+        )?;
         let auth = toml_table(&table, &["basic_auth"])?;
         if auth.len() != 2 || !auth.contains_key("web_login") || !auth.contains_key("password") {
             return Err(eyre!("generated basic auth shape differs"));
@@ -508,6 +524,10 @@ fn render_client(
         toml::Value::String(network.to_string()),
     );
     root.insert("torii_url".into(), toml::Value::String(origin.into()));
+    root.insert(
+        "http_transport_policy".into(),
+        toml::Value::String(HttpTransportPolicy::Ordinary.as_str().into()),
+    );
     let mut transaction = toml::Table::new();
     for field in ["time_to_live_ms", "status_timeout_ms", "nonce"] {
         transaction.insert(
@@ -777,7 +797,12 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
             )?,
             "canary private key",
         )?;
-        let canary_public = checked_key_pair(&canary_public_text, &canary_private, "canary")?;
+        let canary_public = checked_key_pair(
+            &canary_public_text,
+            &canary_private,
+            Algorithm::Ed25519,
+            "canary",
+        )?;
         if canary_public != public.canary_public_key || canary_public.to_string() == admin {
             return Err(eyre!(
                 "canary identity differs from native public inputs or maintenance admin"
@@ -822,6 +847,7 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
             checked_key_pair(
                 &signer_public.to_string(),
                 &private,
+                Algorithm::Ed25519,
                 "validator runtime signer",
             )?;
             if signer_public == canary_public
@@ -1019,7 +1045,7 @@ mod tests {
         let _guard = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
         let peer = KeyPair::from_seed(b"peer-fixture".to_vec(), Algorithm::BlsNormal);
         let signer = KeyPair::from_seed(b"runtime-signer-fixture".to_vec(), Algorithm::Ed25519);
-        let faucet = KeyPair::from_seed(b"faucet-fixture".to_vec(), Algorithm::Ed25519);
+        let faucet = KeyPair::from_seed(b"faucet-fixture".to_vec(), Algorithm::MlDsa);
         let (_, bytes) = signer.public_key().try_to_bytes().unwrap();
         let account = AccountId::new(signer.public_key().clone()).to_string();
         let row = LaneManifestValidator {
@@ -1101,22 +1127,35 @@ mod tests {
 
     #[test]
     fn rendered_clients_bind_exact_identity_and_hide_input_secret_on_error() {
+        let admin = KeyPair::from_seed(b"generated-maintenance".to_vec(), Algorithm::MlDsa);
         let kp = KeyPair::from_seed(b"runtime-client-fixture".to_vec(), Algorithm::Ed25519);
+        let runtime_private = ExposedPrivateKey(kp.private_key().clone()).to_string();
+        let admin_private = ExposedPrivateKey(admin.private_key().clone()).to_string();
         let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
             Hash::new(b"runtime-client-test"),
         ));
         let base = format!(
-            "chain = {CHAIN_ID:?}\nnetwork_id_file = \"genesis.expected_hash\"\ntorii_url = \"http://127.0.0.1:8080/\"\n[transaction]\ntime_to_live_ms = 30000\nstatus_timeout_ms = 30000\nnonce = false\n[account]\nchain_discriminant = 369\npublic_key = {:?}\nprivate_key = \"fixture-secret-invalid\"\n[basic_auth]\nweb_login = \"fixture-user\"\npassword = \"fixture-password\"\n",
-            kp.public_key().to_string(),
+            r#"chain = {CHAIN_ID:?}
+network_id_file = "genesis.expected_hash"
+torii_url = "http://127.0.0.1:8080/"
+http_transport_policy = "ordinary"
+[transaction]
+time_to_live_ms = 600000
+status_timeout_ms = 300000
+nonce = false
+[account]
+chain_discriminant = 369
+public_key = {:?}
+private_key = "fixture-secret-invalid"
+[basic_auth]
+web_login = "fixture-user"
+password = "fixture-password"
+"#,
+            admin.public_key().to_string(),
         );
         let error = parse_base(base.as_bytes(), None).unwrap_err();
         assert!(!format!("{error:#}").contains("fixture-secret"));
-        let valid = base.replace(
-            "fixture-secret-invalid",
-            &iroha_crypto::ExposedPrivateKey(kp.private_key().clone())
-                .try_to_multihash_string()
-                .unwrap(),
-        );
+        let valid = base.replace("fixture-secret-invalid", &admin_private);
         let mut parsed = parse_base(valid.as_bytes(), None).unwrap();
         for foreign in [
             valid.replace(
@@ -1124,6 +1163,12 @@ mod tests {
                 &format!("network_id = {:?}", network.to_string()),
             ),
             valid.replace("genesis.expected_hash", "../foreign.expected_hash"),
+            valid.replace("http_transport_policy = \"ordinary\"\n", ""),
+            valid.replace("ordinary", "direct_loopback"),
+            valid.replace(&admin_private, &runtime_private).replace(
+                &admin.public_key().to_string(),
+                &kp.public_key().to_string(),
+            ),
         ] {
             assert!(parse_base(foreign.as_bytes(), None).is_err());
         }
@@ -1150,6 +1195,10 @@ mod tests {
             private_client["network_id"].as_str(),
             Some(network.to_string().as_str())
         );
+        assert_eq!(
+            private_client["http_transport_policy"].as_str(),
+            Some("ordinary")
+        );
         crate::soracloud::zeroize_taira_toml_table(&mut private_client);
         crate::soracloud::zeroize_taira_toml_table(&mut staged_base);
         let output = render_client(
@@ -1157,7 +1206,7 @@ mod tests {
             &network,
             "https://taira.sora.org/",
             kp.public_key(),
-            "fixture-secret-marker",
+            &runtime_private,
         )
         .unwrap();
         let rendered: toml::Table = toml::from_str(std::str::from_utf8(&output).unwrap()).unwrap();
@@ -1170,15 +1219,34 @@ mod tests {
             rendered.get("torii_url").and_then(toml::Value::as_str),
             Some("https://taira.sora.org/")
         );
-        assert_eq!(
-            toml_table(&rendered, &["account"])
-                .unwrap()
-                .get("private_key")
-                .and_then(toml::Value::as_str),
-            Some("fixture-secret-marker")
-        );
+        assert_eq!(rendered["http_transport_policy"].as_str(), Some("ordinary"));
+        let (loaded, _) = iroha::config::Config::load_bytes_with_musubi_publication(
+            "runtime-client.toml",
+            &output,
+        )
+        .unwrap();
+        assert_eq!(loaded.http_transport_policy, HttpTransportPolicy::Ordinary);
+        assert_eq!(loaded.key_pair.public_key(), kp.public_key());
+        assert_eq!(loaded.network_id, network);
         assert!(!rendered.contains_key("network_id_file"));
         crate::soracloud::zeroize_taira_toml_table(&mut parsed);
+    }
+
+    #[test]
+    fn runtime_keys_require_the_exact_algorithm_and_matching_private_key() {
+        for (expected, wrong) in [
+            (Algorithm::Ed25519, Algorithm::MlDsa),
+            (Algorithm::MlDsa, Algorithm::Ed25519),
+        ] {
+            let pair = KeyPair::from_seed(b"matching".to_vec(), expected);
+            let other = KeyPair::from_seed(b"different".to_vec(), expected);
+            let public = pair.public_key().to_string();
+            let private = ExposedPrivateKey(pair.private_key().clone()).to_string();
+            let different = ExposedPrivateKey(other.private_key().clone()).to_string();
+            assert!(checked_key_pair(&public, &private, expected, "fixture").is_ok());
+            assert!(checked_key_pair(&public, &private, wrong, "fixture").is_err());
+            assert!(checked_key_pair(&public, &different, expected, "fixture").is_err());
+        }
     }
 
     fn staged_selection(api: u16, p2p: u16) -> StagedRuntimeArgs {

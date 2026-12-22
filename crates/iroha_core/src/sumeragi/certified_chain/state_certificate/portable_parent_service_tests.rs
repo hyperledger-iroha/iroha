@@ -106,7 +106,9 @@ fn portable_resume_parent_service_preserves_exact_quorum_refusal_and_native_prod
                 prepared.native_current().unwrap().block_hash(),
                 parent.hash()
             );
-            prepared.prepare_producer_copy(&view, &parent).unwrap();
+            prepared
+                .prepare_producer_copy(&view, &parent, None)
+                .unwrap();
             assert_eq!(
                 &*prepared.proposal_original(&view, &parent).unwrap(),
                 parent.commit_certificate().unwrap().commit_qc()

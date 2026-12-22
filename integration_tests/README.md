@@ -227,6 +227,11 @@ Observers compare the complete signed wire digest as well as
 the transaction identifier and reject a second successful Prepare or Settle.
 The fee audit authenticates principal supply and checks the full inventory of
 asset keys for residual escrow or an unexpected holder.
+Both fee audits retry a signed definition read only for the exact HTTP 429
+responses for query admission or exhausted fanout memory. They keep the same
+certified cut and wait one second before signing a fresh read. The rotation
+audit shares one 60-second deadline across both definitions on each root.
+Size refusals, other errors and mismatched preimages fail the audit.
 
 Cases decided by votes (paid PvP, the ten crash cuts and both refusal cases)
 sign `VOTED_DECISION_EXPIRY_SECS`, which outlasts every phase deadline before
