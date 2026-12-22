@@ -1,6 +1,7 @@
-//! Offline preparation and all-four-validator signing of Taira's four certified runtime steps:
-//! the two keyed State steps, the host profile cutover and the anonymous Parliament activation
-//! (`specs/runtime/taira_keyed_state_v1.md`).
+//! Offline preparation and all-four-validator signing of Taira's certified runtime steps: the two
+//! keyed State steps, the host profile cutover, the anonymous Parliament activation
+//! (`specs/runtime/taira_keyed_state_v1.md`) and the restoration of the original host profile
+//! (`specs/runtime/taira_dual_host_profile.md`).
 //!
 //! The operator independently supplies the chain, authenticated selection, owner authorization,
 //! release evidence and ordered scheduled roster. This tool checks those inputs and the exact
@@ -119,7 +120,8 @@ pub struct ContextArgs {
     #[arg(long)]
     expires_at_unix_ms: u64,
     /// SHA-256 of the retained owner authorization that covers this step: both keyed State steps,
-    /// the host profile cutover, or the Parliament activation.
+    /// the host profile cutover, the Parliament activation, or the restoration of the original host
+    /// profile.
     #[arg(long, value_parser = parse_digest)]
     authorization_digest_hex: [u8; 32],
     /// Reviewed release evidence digest.
