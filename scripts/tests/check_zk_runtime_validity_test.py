@@ -499,6 +499,7 @@ def test_genesis_tools_handshake_and_cli_crates_are_scanned(tmp_path: Path) -> N
         "crates/iroha_cli/src/zk.rs": "ZK_CLI_FORCE",
         "crates/iroha_torii_shared/src/lib.rs": "ZK_SHARED_FORCE",
         "crates/connect_norito_bridge/src/lib.rs": "ZK_BRIDGE_FORCE",
+        "crates/iroha_mobile_payment/src/context.rs": "ZK_MOBILE_PAYMENT_FORCE",
         "crates/iroha_payment/src/mobile/http.rs": "ZK_PAYMENT_FORCE",
         "crates/iroha_js_host/src/lib.rs": "ZK_JS_FORCE",
         "crates/iroha_plonk/src/lib.rs": "ZK_PLONK_FORCE",

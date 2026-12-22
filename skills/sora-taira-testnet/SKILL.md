@@ -36,11 +36,11 @@ files or committed documentation.
 ## Public deployment
 
 For an explicitly authorized rollout use [`make deploy-taira`](../../docs/source/taira_release.md#deploy-taira)
-on the provisioned controller. It retains a compatible ledger and automatically
-creates new signed genesis after four matching native incompatibility reports.
-Verify the BPNG archive receipt after replacement. The prior transactions stay
-bound to their original network. Timeouts and incomplete checks never authorize
-a reset.
+on the provisioned controller. It retains a compatible ledger and stops on
+incompatibility. New genesis for an occupied network requires the separate
+[full-state cutover](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
+Keep prior transactions under their original identity. Never treat an
+incompatibility report as authority to reset.
 
 ## Disposable deployment
 

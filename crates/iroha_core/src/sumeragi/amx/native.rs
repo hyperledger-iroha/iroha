@@ -19,8 +19,8 @@ use iroha_data_model::{
         },
     },
     sumeragi_amx::{
-        AllocatedAmxTransferLegV1, AmxError, AmxEscrow, AmxLegDecodeErrorV1, AmxLegV1,
-        AmxOutcomeV1, AmxParticipantError, AmxRecordV1, MAX_AMX_DEADLINE_WINDOW,
+        AllocatedAmxTransferLegV1, AmxDebitApprovalV1, AmxError, AmxEscrow, AmxLegDecodeErrorV1,
+        AmxLegV1, AmxOutcomeV1, AmxParticipantError, AmxRecordV1, MAX_AMX_DEADLINE_WINDOW,
         NativeAmxParticipantStateV1, PendingAmxTransferLegDecodeV1,
     },
 };
@@ -666,29 +666,18 @@ fn has_exact_debit_approval(
     let Some(permissions) = state.world.account_permissions.get(authority) else {
         return Ok(false);
     };
+    // Use the same canonical bytes as grant admission and the relay's direct
+    // permission proof. Parsing a stored payload can accept alternate spellings.
+    let expected = AmxDebitApprovalV1 {
+        global_network: source.participant.global.current.network_id,
+        participant_network: *state.network_id(),
+        participant_instance: instance.0,
+        dataspace: source.participant.dataspace,
+        transaction_id: tx,
+        debited_asset: transfer.source.clone(),
+    };
     for permission in permissions {
-        if permission.name() != "CanPrepareAmx" {
-            continue;
-        }
-        let token = norito::core::classify_decode_attempt(|| {
-            permission
-                .payload()
-                .try_into_any::<iroha_executor_data_model::permission::amx::CanPrepareAmx>()
-        })
-        .map_err(|error| {
-            if error.kind() == norito::core::DecodeAttemptErrorKind::Invalid {
-                AmxError::State("native AMX stored approval is malformed")
-            } else {
-                AmxError::Resource(error)
-            }
-        })?;
-        if token.approval.transaction_id == tx
-            && token.approval.debited_asset == transfer.source
-            && token
-                .approval
-                .validate_root(*state.network_id(), scope, instance.0)
-                .is_ok()
-        {
+        if expected.matches_permission(permission)? {
             return Ok(true);
         }
     }

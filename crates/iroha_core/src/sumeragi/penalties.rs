@@ -78,6 +78,13 @@ struct ValidatorLocator {
     root_authority: bool,
 }
 impl ValidatorLocator {
+    /// The root offence clock and the retained registration use global heights.
+    fn covers_root_offence(&self, height: u64) -> bool {
+        self.root_authority
+            && self.activation_height <= height
+            && self.deactivation_height.is_none_or(|end| height < end)
+    }
+
     /// Borrow the original prepaid composite key while reading the current overlay.
     fn registration<'a>(
         &self,
@@ -749,11 +756,7 @@ impl<'a> PenaltyApplier<'a> {
                 {
                     for locator in locators {
                         if matches!(liability, ConsensusSlashLiability::Root(_))
-                            && (!locator.root_authority
-                                || *offence_height < locator.activation_height
-                                || locator
-                                    .deactivation_height
-                                    .is_some_and(|height| *offence_height >= height))
+                            && !locator.covers_root_offence(*offence_height)
                         {
                             continue;
                         }
@@ -4227,6 +4230,55 @@ mod tests {
                 .is_err(),
             "the exact retained peer is part of the original escrow binding"
         );
+    }
+
+    #[test]
+    fn penalty_demand_excludes_unrelated_registrations_of_the_same_peer() {
+        for bound in [false, true] {
+            let (state, key, validator) = lane_penalty_fixture(bound);
+            let peer = &roster()[1];
+            add_validator_record(&state, peer);
+            let budget = state.evidence_preparation_budget();
+            let before = budget.reserved_bytes();
+            let snapshot = PenaltyApplier::parent_snapshot(
+                &state.view(),
+                22,
+                budget,
+                state.stake_index_budget(),
+            )
+            .unwrap();
+            let locators = snapshot.validator_map.get(peer.public_key()).unwrap();
+            assert_eq!(locators.len(), 1 + usize::from(bound));
+            assert_eq!(
+                locators.iter().filter(|l| l.covers_root_offence(1)).count(),
+                1
+            );
+            assert!(locators.iter().all(|l| !l.covers_root_offence(0)));
+            let demand = funded_actions::ActionDemand::from_snapshot(&snapshot).unwrap();
+            assert_eq!(
+                demand.action_slots(),
+                1 + usize::from(bound),
+                "HC1041 unrelated registrations must not consume slash capacity"
+            );
+            let (actions, index) = PenaltyApplier::new(&state, None)
+                .derive_consensus_penalty_actions(&penalty_header(22), snapshot)
+                .unwrap();
+            assert_eq!(actions.len(), demand.action_slots());
+            assert!(actions.iter().any(|action| matches!(
+                action, NposPenaltyAction::MarkConsensusEvidenceApplied(mark)
+                    if mark.evidence_key == key && mark.height == 22
+            )));
+            if bound {
+                assert!(actions.iter().any(|action| matches!(
+                    action, NposPenaltyAction::ConsensusSlash(slash)
+                        if slash.evidence_key == key && slash.lane_id == LaneId::new(42)
+                            && slash.validator == validator && slash.amount == Quantity::from(1_000u64)
+                )));
+            }
+            assert!(budget.reserved_bytes() > before);
+            drop((actions, index));
+            assert_eq!(budget.reserved_bytes(), before);
+        }
     }
 
     #[test]

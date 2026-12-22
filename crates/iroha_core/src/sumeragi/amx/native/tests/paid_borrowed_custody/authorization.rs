@@ -77,6 +77,58 @@ fn native_amx_unrelated_begin_cannot_create_bank_debit_consent() {
 }
 
 #[test]
+fn native_amx_prepare_requires_canonical_direct_consent_without_decode_scratch() {
+    use iroha_data_model::{block::BlockHeader, permission::Permission};
+
+    let mut roots = Roots::new();
+    let transaction = roots.transaction(100, 0xDA);
+    let expected = roots.approval(0, &transaction);
+    let transfer: AmxTransferLegV1 =
+        norito::decode_canonical(&transaction.leg(FIRST).unwrap().payload).unwrap();
+    let relay = account(&receiver());
+    roots.approve(0, &transaction, relay.clone(), 2_200);
+    let bank = &roots.participants[0];
+    let source = native(bank);
+    let mut block = bank.state().block(BlockHeader::new(
+        (bank.height() + 1).try_into().unwrap(),
+        Some(bank.committed(bank.height()).block().hash()),
+        None,
+        3_000,
+        0,
+    ));
+    let mut state = block.transaction();
+    let check = |state: &StateTransaction<'_, '_>| {
+        has_exact_debit_approval(state, &relay, &source, &transfer, expected.transaction_id)
+    };
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+    let (matched, usage) = norito::core::with_decode_limits_measured(limits, || check(&state));
+    assert!(matched.unwrap());
+    assert_eq!(usage.total_allocated_bytes(), 0);
+
+    // Replace only the in-memory test row. The generic hex reader accepts a
+    // prefix, but the owner's exact permission and its certified proof do not.
+    let canonical = expected.permission().unwrap();
+    let digest = hex::encode(expected.transaction_id);
+    let payload = canonical
+        .payload()
+        .as_ref()
+        .replace(&digest, &format!("0x{digest}"));
+    let alternate = Permission::new(
+        "CanPrepareAmx".into(),
+        iroha_primitives::json::Json::from_str_norito(&payload).unwrap(),
+    );
+    let parsed: iroha_executor_data_model::permission::amx::CanPrepareAmx =
+        alternate.payload().try_into_any().unwrap();
+    assert_eq!(parsed.approval, expected);
+    assert!(!expected.matches_permission(&alternate).unwrap());
+    state
+        .world
+        .account_permissions
+        .insert(relay.clone(), std::collections::BTreeSet::from([alternate]));
+    assert!(!check(&state).unwrap());
+}
+
+#[test]
 fn native_amx_owner_grant_rejects_recertified_changed_terms_before_escrow() {
     let mut roots = Roots::new();
     let original = roots.transaction(100, 0xD9);

@@ -127,8 +127,8 @@ async fn run<H: Handler>(
         // Yield one turn to a waiting message after a tick or forward. A retained
         // source still owns the inbound slot until its periodic retry completes.
         let inbound_turn = pending.is_none()
-            && (outbound_last || cfg!(all(test, sumeragi_core_mutation = "HC1041")))
-            && !cfg!(all(test, sumeragi_core_mutation = "HC1040"))
+            && (outbound_last || cfg!(all(test, sumeragi_core_mutation = "HC1044")))
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1043"))
             && !messages.is_empty();
         let forward_due = async {
             // An already due deadline must beat a busy inbox on the outbound turn,

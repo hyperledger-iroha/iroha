@@ -53,7 +53,13 @@ def test_production_report_uses_conditional_prefix_and_replay():
             assert phase["typed_plus_backend_buddy_upper_bytes"] == 5_544_640
             assert phase["with_hooks_requested_upper_bytes"] == 4_694_771
             assert phase["with_hooks_buddy_upper_bytes"] == 5_544_832
-            assert phase["scattered_placement"]["initially_free_regions_required"] == 4
+            assert phase["scattered_placement"]["initially_free_regions_required"] == 3
+            bins = phase["frontend_bins_before_free_regions"]
+            assert bins["slots"] == 104 and bins["named_live_count_upper"] == 17
+            assert bins["excluded_live_count_allowed"] == 87
+            assert bins["prefix_bytes"] == 26 << 20
+            assert bins["bin_bytes"] == 262144
+            assert bins["premise"] == report["canonical_vote_phases"]["alternative_bin_bound"]["premise"]
         else:
             assert "canonical_backend_phase" not in case
 
@@ -101,6 +107,41 @@ def test_vote_frame_growth_covers_every_append_and_roster_size():
     assert reached == set(range(len(bounds)))
 
 
+def test_bond_backing_covers_sign_extension_and_all_digit_boundaries():
+    costs = storage.bond_storage()
+    peak = [0, 0, 0]
+    for bits in range(4096):
+        # Positive top bit may require a separate zero sign byte. Negative
+        # powers of two may instead use the high bit of the final byte.
+        for value in ((1 << bits) - 1, -(1 << bits)):
+            width = (max(0, value if value >= 0 else ~value).bit_length() + 8) // 8 if value else 0
+            signed = value.to_bytes(width, "little", signed=True)
+            magnitude = abs(int.from_bytes(signed, "little", signed=True))
+            limbs = 0
+            while magnitude:
+                magnitude >>= 64
+                limbs += 1
+            backing = 0 if limbs <= 1 else limbs * 8
+            assert len(range(0, width, 8)) <= costs["decode_chunks_upper"]
+            peak[0] = max(peak[0], backing)
+            if 0 <= value < (1 << 511):
+                assert limbs <= costs["divisibility_probe_limbs_upper"]
+                peak[1] = max(peak[1], backing)
+                if 0 < value < (1 << 128):
+                    peak[2] = max(peak[2], backing)
+    assert peak == [costs[k + "_backing_bytes"] for k in ("raw", "decoded", "valid")] == [512, 64, 16]
+    assert costs["decoded_and_limit_requested_bytes_upper"] == 80
+    assert costs["decoded_and_limit_buddy_bytes_upper"] == 128
+    assert costs["comparison_digit_copies_per_check_upper"] == [10, 4]
+    assert costs["comparison_multiply_steps_per_check"] == 20 and costs["decimal_shift_passes"] == 0
+    assert costs["comparison_product_limbs_per_operand"] == costs["comparison_aligned_limbs_per_operand"] + 1
+    assert costs["native_digits_inline_buffer_bytes"] == costs["serialize_inline_buffer_bytes_per_call"] == 512
+    retained = storage.typed_retained(ROOT)
+    retained["requested_upper_bytes"]["bond_digits"] = 24
+    with pytest.raises(ValueError, match="bond width"):
+        storage.canonical_phases(retained, storage.wire.report(ROOT))
+
+
 def test_prefix_accounting_separates_control_owners_and_releases_scratch():
     report = storage.report(ROOT)
     model = report["canonical_vote_phases"]
@@ -109,6 +150,15 @@ def test_prefix_accounting_separates_control_owners_and_releases_scratch():
         "original_hook_arc": 48, "forwarding_hook": 16, "decode_hook": 16,
     }
     assert stages["context_decode"]["scratch_requests_upper_bytes"] == [80, 80, 32000, 320]
+    for stage in ("decoded_policy_validation", "derived_policy_validation"):
+        assert stages[stage]["scratch_requests_upper_bytes"] == [16]
+        assert stages[stage]["new_owners"] == []
+    assert stages["decoded_policy_validation"]["including_prevalidation"]["requested_upper_bytes"] == (
+        262144 + 163840 + 128000 + 64000 + 64 + 80 + 16
+    )
+    assert stages["derived_policy_validation"]["including_prevalidation"]["requested_upper_bytes"] == (
+        262144 + 130995 + 128000 + 640 + 16 + 80 + 16
+    )
     assert stages["body_digest"]["scratch_requests_upper_bytes"] == [158, 158]
     assert stages["policy_hash"]["scratch_requests_upper_bytes"] == [535]
     assert stages["scope"]["scratch_requests_upper_bytes"] == [72, 79, 79] * 2
@@ -137,7 +187,8 @@ def test_prefix_accounting_separates_control_owners_and_releases_scratch():
     assert model["premises"] and model["exclusions"]
 
 
-def test_prevalidation_widths_and_bin_occupancy_across_all_phases():
+@pytest.mark.parametrize("extra, prefix_mib", [(51, 20), (87, 26)])
+def test_prevalidation_widths_and_bin_occupancy_across_all_phases(extra, prefix_mib):
     report = storage.report(ROOT)
     model = report["canonical_vote_phases"]
     stages = model["phases"]
@@ -161,13 +212,16 @@ def test_prevalidation_widths_and_bin_occupancy_across_all_phases():
     assert admission["excluded_live_count_allowed"] == 51
     assert admission["bin_bytes"] == 262144
     assert admission["prefix_bytes"] == 20 << 20
+    assert len(stages) == 20
+    for name, expected in (("context_profile", 12), ("vote_profile", 17), ("vote_message", 17)):
+        assert stages[name]["including_prevalidation"]["simultaneous_owner_count_upper"] == expected
 
     # Maximize occupancy by filling one entire bin per excluded owner and
     # per named request, even for tiny temporaries. Keep the new owners and
     # drop only scratch between stages. The most crowded phase fills the
     # prefix exactly. The backend has to fit without moving its inputs.
     arena = storage.Buddy()
-    for i in range(51):
+    for i in range(extra):
         arena.allocate(f"excluded.{i}", 262144, 16)
     peak = 0
     assert model["phase_order"] == list(stages)
@@ -178,14 +232,37 @@ def test_prevalidation_widths_and_bin_occupancy_across_all_phases():
             for accel in (False, True):
                 arena.replay(storage.backend.backend_trace("candidate", "vote", 1000, accel))
                 assert arena.state() == before
-        scratch = [f"scratch.{i}" for i in range(len(stage["scratch_requests_upper_bytes"]))]
-        for owner in scratch + stage["new_owners"]:
+        for owner in stage["new_owners"]:
             arena.allocate(owner, 262144, 16)
-        assert len(arena.live) == 51 + stage["including_prevalidation"]["owner_count_upper"]
+        if extra == 87 and name in ("context_profile", "vote_profile", "vote_message"):
+            if name == "vote_message":
+                writes = (2, 15, 2, 4, 64, 4, 64, 4, 64, 4, 2, 4, 128000,
+                          4, 128, 4, 64, 4, 1, 4, 64)
+                events, last, _ = storage.backend.vec_trace(writes, "frame", "test")
+                events = [{"op": "alloc", "id": "concat"}, *events, {"op": "free", "id": last},
+                          {"op": "free", "id": "concat"}]
+            else:
+                events = storage.backend.profile_trace("candidate")
+            before = arena.state()
+            high = len(arena.live)
+            for event in events:
+                if event["op"] == "alloc":
+                    arena.allocate(event["id"], 262144, 16)
+                else:
+                    arena.release(event["id"])
+                high = max(high, len(arena.live))
+                peak = max(peak, max(block.offset + block.block for block in arena.live.values()))
+            assert arena.state() == before
+            assert high == extra + stage["including_prevalidation"]["simultaneous_owner_count_upper"]
+            continue
+        scratch = [f"scratch.{i}" for i in range(len(stage["scratch_requests_upper_bytes"]))]
+        for owner in scratch:
+            arena.allocate(owner, 262144, 16)
+        assert len(arena.live) == extra + stage["including_prevalidation"]["owner_count_upper"]
         peak = max(peak, max(block.offset + block.block for block in arena.live.values()))
         for owner in scratch:
             arena.release(owner)
-    assert peak == 20 << 20
+    assert peak == prefix_mib << 20
 
 
 def test_prefix_accounting_rejects_owner_or_wire_drift():
@@ -200,20 +277,22 @@ def test_prefix_accounting_rejects_owner_or_wire_drift():
         storage.canonical_phases(retained, widths)
 
 
-def test_scattered_bound_survives_every_four_region_choice_and_partial_occupancy():
-    trace = storage.backend.backend_trace("candidate", "vote", 1000, True)
+@pytest.mark.parametrize("vacancies, accel", [(4, True), (3, False), (3, True)])
+def test_scattered_bound_survives_every_region_choice_and_partial_occupancy(vacancies, accel):
+    trace = storage.backend.backend_trace("candidate", "vote", 1000, accel)
     retained = list(storage.typed_retained(ROOT)["buddy_upper_bytes"].values())
     proof = storage.scattered_placement(trace, retained)
     region = 2 << 20
     assert proof["region_bytes"] == region
     assert proof["whole_region_allocations"] == ["backend.columns", "backend.lifted", "backend.q"]
     assert proof["small_trace_end_upper_bytes"] == 1_687_552
-    assert proof["initially_free_regions_required"] == 4
-    assert proof["typed_regions_upper"] == 11 and proof["additional_occupied_regions_allowed"] == 1
+    assert proof["initially_free_regions_required"] == proof["peak_regions_with_release_credit"] == 3
+    assert proof["intervals_charged_for_scratch"] == 2
+    assert proof["typed_regions_upper"] == 11 and proof["additional_occupied_regions_allowed"] == 2
     # Pre-fill all regions. In a subset of the layouts retain only a small
     # buddy in each occupied region, allowing small allocations outside the
     # projection and a final occupied block above the sufficient prefix.
-    for vacant in combinations(range(16), 4):
+    for vacant in combinations(range(16), vacancies):
         arena = storage.Buddy()
         filler = []
         for i in range(16):
@@ -235,9 +314,31 @@ def test_scattered_bound_survives_every_four_region_choice_and_partial_occupancy
         assert arena.state() == before
 
 
+def test_region_credit_needs_release_and_accounts_for_intervening_scratch():
+    trace = storage.backend.backend_trace("candidate", "vote", 1000)
+    arena = storage.Buddy()
+    for i in range(14):
+        arena.allocate(str(i), 2 << 20, 16)
+    with pytest.raises(ValueError, match=r"backend\.lifted"):
+        arena.replay(trace)
+
+    release = trace.index({"op": "free", "id": "backend.columns"})
+    delayed = trace.copy()
+    delayed[release], delayed[release + 1] = delayed[release + 1], delayed[release]
+    intervening = trace.copy()
+    intervening[release + 1:release + 1] = [
+        {"op": "alloc", "id": "extra", "size": 64, "align": 8},
+        {"op": "free", "id": "extra"},
+    ]
+    for changed in (delayed, intervening):
+        assert storage.scattered_placement(changed, [])["initially_free_regions_required"] == 4
+        with pytest.raises(ValueError, match="insufficient free regions"):
+            storage.scattered_placement(changed, [64] * 13)
+
+
 def test_scattered_proof_refuses_oversized_owners_or_uncovered_trace():
     trace = storage.backend.backend_trace("candidate", "vote", 1000)
-    for blocks in ([4 << 20], [65], [64] * 13):
+    for blocks in ([4 << 20], [65], [64] * 14):
         with pytest.raises(ValueError, match="scattered placement"):
             storage.scattered_placement(trace, blocks)
     # The small trace alone would need two regions.
@@ -331,6 +432,8 @@ def test_only_product_vector_varies_across_all_vote_rosters(row, accel):
     ends = {}
     for seats in range(3, 1001):
         actual = storage.backend.backend_trace(row, "vote", seats, accel)
+        if row == "candidate":
+            assert storage.scattered_placement(actual, [])["initially_free_regions_required"] == 3
         products["size"] = 40 * seats
         assert actual == trace
         block = storage.block_bytes(40 * seats, 8)

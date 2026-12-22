@@ -9,7 +9,7 @@ No secret files are read. Failed attempts are never overwritten.
 For staging and installation, use the same independently pinned --expected-signer
 as preparation. Use --failed-start-chain only with --plan-only for offline review.
 Exit 42 reports a confirmed incompatibility before any service stop.
-Only make deploy-taira handles the signed replacement and BPNG archive.
+The deployment controller also stops before replacing any occupied ledger.
 The OVH validator and unprivileged edge accounts must pin the same host. Storage admission runs
 before transfers and again before apply; no cleanup or alternate route is inferred.
 --bind-edge-route authors a new local deployment record from an explicit
@@ -565,6 +565,8 @@ def apply_plan(args, *, stage=False):
     admit_storage(plan, 'apply', args.output)
     verify_prepared_remote(plan, argv, args.output)
     guest_source = reviewed_guest_source(plan)
+    profile = read_public(HERE.parent / 'configs/soranexus/taira/inrou-ovh.apparmor.in')
+    guest_source += b'\nINROU_TEMPLATE = ' + repr(profile).encode() + b'\n'
     payload = guest_source + b'\napply_locked(' + repr(plan).encode() + b',' + repr(capacity_source(plan)).encode() + b')\n'
     started = time.monotonic()
     with (args.output / 'stdout.json').open('xb') as out, (args.output / 'stderr.log').open('xb') as err:

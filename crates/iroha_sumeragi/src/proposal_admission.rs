@@ -73,6 +73,13 @@ impl ProposalSigningRequest {
 
 /// Trusted nonblocking application check for the exact original fresh proposal source.
 pub trait ProposalAdmissionOwner: Send + Sync + core::fmt::Debug {
+    /// Has the application irrevocably superseded this selection during authoring?
+    /// This can only cancel unreserved work. Transient contention and clock waits
+    /// must keep their owner, and a negative answer never authorizes signing.
+    fn superseded(&self) -> bool {
+        false
+    }
+
     /// Check source binding and current local publication admission immediately before signing.
     ///
     /// # Errors
@@ -90,6 +97,11 @@ impl ProposalAdmission {
     ) -> Self {
         Self(owner)
     }
+    /// An irrevocably overtaken selection must not acquire a new reservation.
+    pub fn superseded(&self) -> bool {
+        self.0.superseded()
+    }
+
     /// Recheck the exact fresh source at the actual first-signing boundary.
     ///
     /// # Errors

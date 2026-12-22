@@ -13,8 +13,7 @@ not present the local harness below as a public-network join procedure.
 ## Update an existing testnet
 
 The [Taira deployment decision](../../../specs/account_id_commitment.md#92-owner-decision-and-taira)
-allows this command to **start a new testnet** if all four validators confirm
-the same replay incompatibility.
+requires the controller to retain occupied ledgers and stop on incompatibility.
 
 ```sh
 make deploy-taira
@@ -26,13 +25,12 @@ observation and transfer records. It verifies all nine executables and checks
 replay on private ledger copies before stopping validators. Repeating an
 installed release verifies it. Compatible releases retain the existing chain.
 
-The controller generates a signed `full_inrou` genesis for a new testnet,
-including a provisioned empty installation. On replacement it archives the
-original signed history for BPNG recovery. Existing payments and balances
-stay on the old network. Probe errors, missing history and mixed results
-stop deployment.
+The controller generates a signed `full_inrou` genesis only for four verified
+vacant seats. A new genesis for an occupied network requires separate
+authorization and proof of full State preservation. This command cannot
+install it.
 
-To keep the original network, use the [lower-level updater](../../../docs/source/taira_release.md#lower-level-updater-and-recovery)
+Use the [lower-level updater](../../../docs/source/taira_release.md#lower-level-updater-and-recovery)
 with the same `--expected-signer` used for preparation. It stops before
 changing services if replay fails. Continuing that ledger across the account
 change requires a separately governed [handoff](../../../docs/source/taira_release.md#offline-handoff-for-the-original-network).
@@ -866,9 +864,12 @@ fees of invitations, endorsements and ballots) and
 escrow is fresh for every network: the command generates an Ed25519 key,
 discards it without writing it anywhere, writes the account into every
 validator's `gov.citizenship_escrow_account` next to the other seating keys and
-registers it in the appended genesis transaction. No one ever needs that key:
-core locks the bond into the escrow on `RegisterCitizen` and releases it on
-unregistration itself. Kagami's default escrow is the governance account whose
+registers it before the first citizen. Core locks the bond into escrow on
+`RegisterCitizen` and releases it on unregistration. The default 16 citizens
+are seated in two transactions of eight. Each mint and bond transfer counts
+toward the FASTPQ limit of 16 quantity changes per transaction. The canonical
+profile uses all 11 bootstrap inputs. Seating checks that limit before
+publishing keys or replacing configuration. Kagami's default escrow is the governance account whose
 private key is published in `defaults/client.toml`, and the sample escrow in
 `config.toml` is an account with a published test key. The command grants the
 genesis-only `CanProposeSccpRouteGovernance` only to the account of

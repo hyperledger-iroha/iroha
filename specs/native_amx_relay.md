@@ -119,6 +119,11 @@ Before calling the signer, retained custody must be identity-free or authenticat
 the exact prior carrier's rejection. Resetting a decoded journal cannot obtain a
 new signature for an unknown or successful original. Retransmission continues to
 use the existing signed bytes; current source, fees and debit consent still apply.
+If an outage outlasts the signed carrier's transaction lifetime before inclusion,
+admission can refuse those bytes without a certified execution. The journal then
+remains unresolved. Elapsed time cannot authorize a replacement signature or
+release a bank's escrow. This carrier lifetime is distinct from the signed AMX
+deadline that authorizes Global expiry work.
 
 Restart rescans original authenticated heights and resumes the same workflows.
 The source scan repeats without requiring an additional payment or successor
@@ -232,8 +237,10 @@ can then admit a Settle for an earlier Yes. The original journal and live approv
 floor survive. A retry must reacquire capacity and verify the grant again. Signed
 or proven custody, including a rejected predecessor, cannot yield through this path.
 Read-only recovery of an already finalized carrier does
-not require a still-live grant. Permission comparison streams canonical original payloads
-with exact funded I105 scratch, without constructing another permission or parsed JSON graph.
+not require a still-live grant. Grant admission, relay proof verification and native
+Prepare use the same exact comparison. It streams the expected canonical payload,
+including the inline account identifier, against the stored bytes without allocating
+another permission or parsing the stored JSON. Alternate spellings do not confer consent.
 
 The same source scan discovers each authenticated final-epoch boundary before taking the
 zero-record fast path. Its original complete certified scheduling result determines the

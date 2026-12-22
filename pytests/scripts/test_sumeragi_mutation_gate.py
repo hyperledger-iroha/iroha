@@ -731,9 +731,9 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (1026, "gossiper.rs"),
     (1027, "gossiper/worker.rs"),
     (1028, "gossiper.rs"),
-    (1039, "gossiper.rs"),
-    (1040, "gossiper/worker.rs"),
-    (1041, "gossiper/worker.rs"),
+    (1042, "gossiper.rs"),
+    (1043, "gossiper/worker.rs"),
+    (1044, "gossiper/worker.rs"),
     (1018, "queue/pending_order.rs"),
     (1019, "queue/pending_order.rs"),
     (1020, "sumeragi/lanes/step.rs"),
@@ -841,6 +841,7 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC1018": {"queue/pending_order.rs"},
         "HC1019": {"queue/pending_order.rs"},
         "HC1020": {"sumeragi/lanes/step.rs"},
+        "HC1041": {"sumeragi/penalties/funded_actions.rs"},
     }
     registered = gate.index_mutations(gate.CORE_MUTATIONS)
     source = gate.REPO / "crates/iroha_core/src"
@@ -1680,6 +1681,19 @@ def test_current_network_xor_claim_control_owns_actual_public_fee_claim_and_orig
         assert current.tests[0].endswith("::" + leaf)
         assert "fn " + leaf + "()" in (core / "smartcontracts/isi/multisig/tests/proposal_attempt.rs").read_text()
         assert all("signed_xor_claim" not in name for name in current.tests)
+
+
+def test_penalty_demand_mutation_identifies_the_original_registration_control():
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC1041"]
+    name = "penalty_demand_excludes_unrelated_registrations_of_the_same_peer"
+    assert rule.tests == ("sumeragi::penalties::tests::" + name,)
+    path = "crates/iroha_core/src/sumeragi/penalties.rs"
+    marker = "HC1041 unrelated registrations must not consume slash capacity"
+    assert rule.causes == (gate.ExpectedFailure(marker, path),)
+    body = (ROOT / path).read_text().split("fn " + name + "()", 1)[1].split("#[test]", 1)[0]
+    assert marker in body
+    rows = (ROOT / "specs/sumeragi.md").read_text().splitlines()
+    assert sum(row.startswith("| HC1041 |") and rule.tests[0] in row for row in rows) == 1
 
 
 def test_inline_beacon_sender_is_bound_to_the_original_epoch_seat():
@@ -8072,6 +8086,9 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("comparison", "DecodeBudgetContext::try_new_owned(limits, pool)"),
     ("comparison", "pool.try_reserve(DecodeBudgetContext::allocation_layout())"),
     ("comparison", "norito::codec::verify_exact_payload(&Elements(last), bytes)"),
+    ("comparison", "source.external_entrypoints.iter().all(closed_transfer)"),
+    ("comparison", "Arc::ptr_eq(original, &current)"),
+    ("comparison", "Elements(first).serialize(writer)"),
     ("comparison", "charges.with(compare)"),
     ("comparison", "job.join().unwrap_or(false)"),
     ("comparison", "same_registry(&registry)"),

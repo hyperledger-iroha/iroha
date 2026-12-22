@@ -825,6 +825,110 @@ fn det_ct5_successful_prepare_signature_is_exact_durable_and_authenticated_on_re
     assert!(h.core.mine.prepare.is_none());
 }
 
+#[test]
+fn superseded_authoring_rebuilds_before_reserving_the_view() {
+    use crate::proposal_admission::{
+        ProposalAdmission, ProposalAdmissionOwner, ProposalSigningRequest,
+    };
+
+    #[derive(Debug)]
+    struct Superseded;
+    impl ProposalAdmissionOwner for Superseded {
+        fn superseded(&self) -> bool {
+            true
+        }
+
+        fn check(&self, _: &ProposalSigningRequest) -> Result<(), SigningError> {
+            Err(SigningError::Refused)
+        }
+    }
+
+    let mut h = H::new(4, pick::leader(0));
+    h.run_until(1_000);
+    let req = h.last_build.unwrap();
+    let mut built = h.payload(b"overtaken by global publication").unwrap();
+    let owner = iroha_allocation::shared::Shared::new(Superseded, ());
+    built.admission =
+        ProposalAdmission::from_owner(owner.project::<dyn ProposalAdmissionOwner>(|value| value));
+    let out = h.fire(Event::PayloadBuilt {
+        req,
+        payload: Some(built),
+    });
+    assert!(
+        h.core.safety.as_ref().unwrap().proposal.is_none(),
+        "superseded authoring must leave the view unreserved"
+    );
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::AuthorPayload { .. }))
+    );
+    assert!(!out.iter().any(|a| matches!(
+        a,
+        Action::LocalFault(_)
+            | Action::PersistSafety(_)
+            | Action::DisseminatePayload { .. }
+            | Action::BuildPayload { .. }
+    )));
+    assert!(h.core.fresh_build.is_none() && h.core.proposal_admission.is_none());
+    let retry = h.tick(h.core.cfg.params.payload_retry_interval);
+    assert!(
+        retry
+            .iter()
+            .any(|a| matches!(a, Action::BuildPayload { req: next, view: 0, .. } if *next != req))
+    );
+    assert_eq!(proposals(&h.built(b"current selection")).len(), 1);
+}
+
+#[test]
+fn publication_after_reservation_never_replaces_the_original_proposal() {
+    use crate::proposal_admission::{
+        ProposalAdmission, ProposalAdmissionOwner, ProposalSigningRequest,
+    };
+
+    #[derive(Debug)]
+    struct PublicationRace(Arc<Mutex<Vec<Hash32>>>);
+    impl ProposalAdmissionOwner for PublicationRace {
+        fn superseded(&self) -> bool {
+            !self.0.lock().unwrap().is_empty()
+        }
+
+        fn check(&self, request: &ProposalSigningRequest) -> Result<(), SigningError> {
+            // Publication begins between the earlier observation and actual signing.
+            self.0.lock().unwrap().push(request.block_hash());
+            Err(SigningError::Refused)
+        }
+    }
+
+    let mut h = H::new(4, pick::leader(0));
+    h.run_until(1_000);
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let mut built = h.payload(b"publication at signing").unwrap();
+    let owner = iroha_allocation::shared::Shared::new(PublicationRace(attempts.clone()), ());
+    built.admission =
+        ProposalAdmission::from_owner(owner.project::<dyn ProposalAdmissionOwner>(|value| value));
+    let first = h.fire(Event::PayloadBuilt {
+        req: h.last_build.unwrap(),
+        payload: Some(built),
+    });
+    assert_refused(&first, SigningKind::Proposal);
+    let reserved = h.core.safety.as_ref().unwrap().proposal.clone().unwrap();
+    let retry = h.tick(h.local.rebroadcast_interval);
+    assert_refused(&retry, SigningKind::Proposal);
+    assert_eq!(
+        attempts.lock().unwrap().as_slice(),
+        &[reserved.block_hash; 2]
+    );
+    assert_eq!(
+        h.core.safety.as_ref().unwrap().proposal.as_ref(),
+        Some(&reserved)
+    );
+    assert!(first.iter().chain(&retry).all(|action| !matches!(
+        action,
+        Action::BuildPayload { .. } | Action::DisseminatePayload { .. }
+    )));
+    assert!(proposals(&retry).is_empty());
+}
+
 #[derive(Debug)]
 struct ClockedProposalAdmission {
     context: crate::api::ControlWitnessContext,

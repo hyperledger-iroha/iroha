@@ -2174,6 +2174,36 @@ mod tests {
         extra: impl FnOnce(&[KeyPair]) -> Vec<Parameter>,
         world: impl FnOnce() -> World,
     ) -> NodeTestChain {
+        chain_with_opening(
+            validators,
+            payload_retry_interval_ms,
+            extra,
+            world,
+            ConsensusMode::Permissioned,
+            1_000,
+            |builder, fee_asset| {
+                builder
+                    .append_instruction(Mint::asset_quantity(
+                        1_000_000_u32,
+                        AssetId::new(fee_asset.clone(), ALICE_ID.clone()),
+                    ))
+                    .append_instruction(Mint::asset_quantity(
+                        1_000_000_u32,
+                        AssetId::new(fee_asset, second_shard_account()),
+                    ))
+            },
+        )
+    }
+
+    fn chain_with_opening(
+        validators: u8,
+        payload_retry_interval_ms: u64,
+        extra: impl FnOnce(&[KeyPair]) -> Vec<Parameter>,
+        world: impl FnOnce() -> World,
+        mode: ConsensusMode,
+        genesis_ms: u64,
+        opening: impl FnOnce(GenesisBuilder, AssetDefinitionId) -> GenesisBuilder,
+    ) -> NodeTestChain {
         // The global logger's actor must outlive each synchronous node fixture.
         // Keep its actual reactor alive even when this is the first selected test.
         static LOGGER_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> =
@@ -2211,7 +2241,7 @@ mod tests {
             iroha_config::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id;
         // Ordinary fixture work pays the committed fee policy. Establish its funds
         // in the original signed genesis so replay reconstructs the same supply.
-        let mut builder = GenesisBuilder::new_without_executor(
+        let builder = GenesisBuilder::new_without_executor(
             chain_id.clone(),
             ".",
             iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
@@ -2230,16 +2260,8 @@ mod tests {
             "node fixture fee",
             iroha_data_model::asset::AssetBalancePolicy::Global,
             Some(iroha_genesis::GENESIS_DOMAIN_ID.clone()),
-        )))
-        .append_instruction(Mint::asset_quantity(
-            1_000_000_u32,
-            AssetId::new(fee_asset.clone(), ALICE_ID.clone()),
-        ))
-        .append_instruction(Mint::asset_quantity(
-            1_000_000_u32,
-            AssetId::new(fee_asset, second_shard_account()),
-        ))
-        .append_parameter(Parameter::Sumeragi(
+        )));
+        let mut builder = opening(builder, fee_asset).append_parameter(Parameter::Sumeragi(
             SumeragiParameter::PayloadRetryIntervalMs(
                 NonZeroU64::new(payload_retry_interval_ms).expect("non-zero"),
             ),
@@ -2253,6 +2275,7 @@ mod tests {
             .with_sumeragi_context_parameters(SumeragiGenesisContextParameters::recommended())
             .build_raw()
             .expect("genesis manifest")
+            .with_consensus_mode(mode.into())
             .with_consensus_meta()
             .expect("valid fixture consensus parameters");
         let genesis = manifest
@@ -2261,7 +2284,7 @@ mod tests {
                 &SAMPLE_GENESIS_ACCOUNT_KEYPAIR,
                 None,
                 Some(crate::state::default_genesis_confidential_policy_hash()),
-                1_000,
+                genesis_ms,
             )
             .expect("genesis")
             .0;
@@ -2281,8 +2304,8 @@ mod tests {
             &custody,
             genesis,
             manifest,
-            iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned,
-            1_000,
+            mode.into(),
+            genesis_ms,
             &iroha_config::parameters::actual::Pipeline::default(),
             &iroha_config::parameters::actual::FraudMonitoring::default(),
             None,
@@ -2439,7 +2462,11 @@ mod tests {
             beacon_signer: None,
             genesis: Some(chain.genesis.clone()),
             genesis_account: SAMPLE_GENESIS_ACCOUNT_ID.clone(),
-            consensus_mode: ConsensusMode::Permissioned,
+            consensus_mode: super::super::epoch::authenticated_genesis(&chain.genesis)
+                .expect("signed fixture consensus mode")
+                .metadata()
+                .mode
+                .into(),
             config: NodeConfig {
                 records_dir: disk.dir.path().join("records"),
                 installation_log: disk.dir.path().join("keys").join("installation.log"),
@@ -2698,13 +2725,29 @@ mod tests {
         key: &KeyPair,
         instruction: InstructionBox,
     ) -> AcceptedTransaction<'static> {
+        accepted_executable(
+            chain,
+            view,
+            key,
+            iroha_data_model::transaction::Executable::Instructions(vec![instruction].into()),
+            None,
+        )
+    }
+
+    fn accepted_executable(
+        chain: &NodeTestChain,
+        view: &crate::state::StateView<'_>,
+        key: &KeyPair,
+        executable: iroha_data_model::transaction::Executable,
+        gas_limit: Option<NonZeroU64>,
+    ) -> AcceptedTransaction<'static> {
         let network_id = NetworkId::from_genesis_hash(chain.genesis.hash());
         let builder = TransactionBuilder::new(
             network_id,
             AccountId::new(key.public_key().clone()),
-            FeePaymentIntent::authority(Vec::new(), None),
+            FeePaymentIntent::authority(Vec::new(), gas_limit),
         )
-        .with_instructions([instruction]);
+        .with_executable(executable);
         // Quote the original payload against the actual committed parent, then put
         // its exact native bounds into the payload before the submitted signature.
         let draft = builder.clone().sign(key.private_key());

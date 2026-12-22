@@ -164,6 +164,13 @@ mod tests {
 
     #[test]
     fn full_gate_prepares_exact_identities_once_across_window_boundary() {
+        // A concurrent registry installation or archive-limit change correctly
+        // stops preparation after a window. Measure the stable-scope path alone.
+        if crate::unit_test_support::run_in_isolated_harness(
+            "sumeragi::certified_chain::state_certificate::parent_service_inputs::tests::full_gate_prepares_exact_identities_once_across_window_boundary",
+        ) {
+            return;
+        }
         let count = WINDOW + 1;
         let (block, payer, wire) = proposal(count, false);
         let gate = ValidBlock::inputs_checked_for_test(&block);

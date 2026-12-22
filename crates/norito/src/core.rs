@@ -3163,22 +3163,63 @@ where
 fn trace_sequence_decode(type_name: &'static str, len: usize) {
     eprintln!("Vec::<{type_name}>::decode len={len}");
 }
-fn decode_framed_sequence<T>(bytes: &[u8], byte_elements: bool) -> Result<(Vec<T>, usize), Error>
+// Validate the framing once for all element types. Only the destination
+// allocation and the field decoder depend on T. A canonical byte run already
+// owns its destination, so it never needs a separate span allocation.
+enum SequenceSource {
+    Bytes(Vec<u8>, usize),
+    Fields(SequencePlan),
+}
+
+#[derive(Clone, Copy)]
+enum SequenceEncoding {
+    RawBytes,
+    FramedBytes,
+    Fields,
+}
+
+fn read_sequence_source(
+    bytes: &[u8],
+    encoding: SequenceEncoding,
+    element_name: &'static str,
+) -> Result<SequenceSource, Error> {
+    if matches!(encoding, SequenceEncoding::RawBytes) {
+        let (raw, used) = byte_sequence::decode_raw_byte_sequence(bytes)?;
+        return Ok(SequenceSource::Bytes(raw, used));
+    }
+    let prefix = read_seq_len_slice(bytes)?;
+    if crate::debug_trace_enabled() {
+        trace_sequence_decode(element_name, prefix.0);
+    }
+    let header = SequenceHeader::checked(bytes, effective_layout_flags(), prefix, 1)?;
+    if matches!(encoding, SequenceEncoding::FramedBytes)
+        && let Some((raw, used)) = byte_sequence::decode_byte_element_sequence(&header)?
+    {
+        return Ok(SequenceSource::Bytes(raw, used));
+    }
+    // Validate all spans before charging for the destination.
+    header.plan().map(SequenceSource::Fields)
+}
+
+fn decode_sequence_values<T>(
+    bytes: &[u8],
+    encoding: SequenceEncoding,
+) -> Result<(Vec<T>, usize), Error>
 where
     T: for<'de> DeserializePayload<'de> + SerializePayload,
 {
-    let prefix = read_seq_len_slice(bytes)?;
-    if crate::debug_trace_enabled() {
-        trace_sequence_decode(core::any::type_name::<T>(), prefix.0);
-    }
-    let header = SequenceHeader::checked(bytes, effective_layout_flags(), prefix, 1)?;
-    if byte_elements
-        && let Some(decoded) = byte_sequence::decode_byte_element_sequence::<T>(&header)?
-    {
-        return Ok(decoded);
-    }
-    // Validate all spans before charging for the destination.
-    let plan = header.plan()?;
+    let plan = match read_sequence_source(bytes, encoding, core::any::type_name::<T>())? {
+        SequenceSource::Bytes(raw, used) => {
+            let values = T::__norito_from_byte_elements(raw).map_err(|_| Error::LengthMismatch)?;
+            // The framed reader records access before admitting the destination.
+            // Raw sequences do so only after reconstruction succeeds.
+            if matches!(encoding, SequenceEncoding::RawBytes) {
+                record_slice_access(bytes, used);
+            }
+            return Ok((values, used));
+        }
+        SequenceSource::Fields(plan) => plan,
+    };
     let mut out = try_decode_vec_with_capacity(plan.spans.len())?;
     let used = visit_sequence_plan(bytes, &plan, |value| {
         out.push(value);
@@ -3200,10 +3241,14 @@ where
 {
     let byte_elements =
         <T as DeserializePayload<'a>>::__norito_from_byte_elements(Vec::new()).is_ok();
-    if byte_elements && dense_layout_active() {
-        return byte_sequence::decode_raw_byte_sequence(bytes);
-    }
-    decode_framed_sequence(bytes, byte_elements)
+    let encoding = if !byte_elements {
+        SequenceEncoding::Fields
+    } else if dense_layout_active() {
+        SequenceEncoding::RawBytes
+    } else {
+        SequenceEncoding::FramedBytes
+    };
+    decode_sequence_values(bytes, encoding)
 }
 
 type ArrayDecoder<T, const N: usize> = fn(&[u8]) -> Result<([T; N], usize), Error>;
@@ -3259,10 +3304,12 @@ pub fn decode_vec_from_slice_serial<'a, T>(bytes: &'a [u8]) -> Result<(Vec<T>, u
 where
     T: for<'de> DeserializePayload<'de> + SerializePayload,
 {
-    if T::__norito_byte_elements(&[]).is_some() {
-        return byte_sequence::decode_raw_byte_sequence::<T>(bytes);
-    }
-    decode_framed_sequence(bytes, false)
+    let encoding = if T::__norito_byte_elements(&[]).is_some() {
+        SequenceEncoding::RawBytes
+    } else {
+        SequenceEncoding::Fields
+    };
+    decode_sequence_values(bytes, encoding)
 }
 impl SequenceHeader<'_> {
     fn decode_elements<T>(

@@ -2,7 +2,7 @@
 mod tests {
     use super::*;
     use iroha_data_model::privacy::{AnonymousPgcLimitsV1, PRIVACY_PGC_BOOTSTRAP_INITIAL_EPOCH_V1};
-    use iroha_schema::{Declaration, MetaMap, NamedFieldsMeta, TypeId};
+    use iroha_schema::TypeId;
     #[test]
     fn ironwood_profile_is_distinct_fixed_and_locally_validated() {
         let old =
@@ -77,113 +77,47 @@ mod tests {
         fn(&mut PrivacyCompiledProfileSnapshotV1),
     );
 
-    struct SchemaOrderAb;
-    impl TypeId for SchemaOrderAb {
-        fn id() -> String {
-            "privacy-test::CanonicalSchema".to_owned()
-        }
+    // Schema fixtures deliberately reuse stable names across different Rust types.
+    macro_rules! schema_record {
+        ($ty:ident, $name:literal, $($field:ident: $field_ty:ty),+ $(,)?) => {
+            struct $ty;
+
+            impl TypeId for $ty {
+                fn id() -> String {
+                    concat!("privacy-test::", $name).to_owned()
+                }
+            }
+
+            impl IntoSchema for $ty {
+                fn type_name() -> String {
+                    $name.to_owned()
+                }
+                fn update_schema_map(map: &mut MetaMap) {
+                    $(<$field_ty as IntoSchema>::update_schema_map(map);)+
+                    map.insert::<Self>(Metadata::named_fields(&[
+                        $((stringify!($field), core::any::TypeId::of::<$field_ty>())),+
+                    ]));
+                }
+            }
+        };
     }
-    impl IntoSchema for SchemaOrderAb {
-        fn type_name() -> String {
-            "CanonicalSchema".to_owned()
-        }
-        fn update_schema_map(map: &mut MetaMap) {
-            u32::update_schema_map(map);
-            u64::update_schema_map(map);
-            map.insert::<Self>(Metadata::Struct(NamedFieldsMeta {
-                declarations: vec![
-                    Declaration {
-                        name: "alpha".to_owned(),
-                        ty: core::any::TypeId::of::<u32>(),
-                    },
-                    Declaration {
-                        name: "beta".to_owned(),
-                        ty: core::any::TypeId::of::<u64>(),
-                    },
-                ],
-            }));
-        }
-    }
-    struct SchemaOrderBa;
-    impl TypeId for SchemaOrderBa {
-        fn id() -> String {
-            "privacy-test::CanonicalSchema".to_owned()
-        }
-    }
-    impl IntoSchema for SchemaOrderBa {
-        fn type_name() -> String {
-            "CanonicalSchema".to_owned()
-        }
-        fn update_schema_map(map: &mut MetaMap) {
-            u32::update_schema_map(map);
-            u64::update_schema_map(map);
-            map.insert::<Self>(Metadata::Struct(NamedFieldsMeta {
-                declarations: vec![
-                    Declaration {
-                        name: "beta".to_owned(),
-                        ty: core::any::TypeId::of::<u64>(),
-                    },
-                    Declaration {
-                        name: "alpha".to_owned(),
-                        ty: core::any::TypeId::of::<u32>(),
-                    },
-                ],
-            }));
-        }
-    }
-    struct SchemaRetyped;
-    impl TypeId for SchemaRetyped {
-        fn id() -> String {
-            "privacy-test::CanonicalSchema".to_owned()
-        }
-    }
-    impl IntoSchema for SchemaRetyped {
-        fn type_name() -> String {
-            "CanonicalSchema".to_owned()
-        }
-        fn update_schema_map(map: &mut MetaMap) {
-            u64::update_schema_map(map);
-            map.insert::<Self>(Metadata::Struct(NamedFieldsMeta {
-                declarations: vec![
-                    Declaration {
-                        name: "alpha".to_owned(),
-                        ty: core::any::TypeId::of::<u64>(),
-                    },
-                    Declaration {
-                        name: "beta".to_owned(),
-                        ty: core::any::TypeId::of::<u64>(),
-                    },
-                ],
-            }));
-        }
-    }
-    struct SchemaEquivalentAliases;
-    impl TypeId for SchemaEquivalentAliases {
-        fn id() -> String {
-            "privacy-test::EquivalentAliases".to_owned()
-        }
-    }
-    impl IntoSchema for SchemaEquivalentAliases {
-        fn type_name() -> String {
-            "EquivalentAliases".to_owned()
-        }
-        fn update_schema_map(map: &mut MetaMap) {
-            String::update_schema_map(map);
-            Box::<str>::update_schema_map(map);
-            map.insert::<Self>(Metadata::Struct(NamedFieldsMeta {
-                declarations: vec![
-                    Declaration {
-                        name: "owned".to_owned(),
-                        ty: core::any::TypeId::of::<String>(),
-                    },
-                    Declaration {
-                        name: "boxed".to_owned(),
-                        ty: core::any::TypeId::of::<Box<str>>(),
-                    },
-                ],
-            }));
-        }
-    }
+
+    schema_record!(SchemaOrderAb, "CanonicalSchema", alpha: u32, beta: u64);
+    schema_record!(SchemaOrderBa, "CanonicalSchema", beta: u64, alpha: u32);
+    schema_record!(SchemaRetyped, "CanonicalSchema", alpha: u64, beta: u64);
+    schema_record!(
+        SchemaEquivalentAliases,
+        "EquivalentAliases",
+        owned: String,
+        boxed: Box<str>,
+    );
+    schema_record!(
+        SchemaConflictingAliases,
+        "ConflictingAliases",
+        left: SchemaConflictLeft,
+        right: SchemaConflictRight,
+    );
+
     struct SchemaConflictLeft;
     impl TypeId for SchemaConflictLeft {
         fn id() -> String {
@@ -198,6 +132,7 @@ mod tests {
             map.insert::<Self>(Metadata::Int(IntMode::FixedWidth));
         }
     }
+
     struct SchemaConflictRight;
     impl TypeId for SchemaConflictRight {
         fn id() -> String {
@@ -212,33 +147,7 @@ mod tests {
             map.insert::<Self>(Metadata::Bool);
         }
     }
-    struct SchemaConflictingAliases;
-    impl TypeId for SchemaConflictingAliases {
-        fn id() -> String {
-            "privacy-test::ConflictingAliases".to_owned()
-        }
-    }
-    impl IntoSchema for SchemaConflictingAliases {
-        fn type_name() -> String {
-            "ConflictingAliases".to_owned()
-        }
-        fn update_schema_map(map: &mut MetaMap) {
-            SchemaConflictLeft::update_schema_map(map);
-            SchemaConflictRight::update_schema_map(map);
-            map.insert::<Self>(Metadata::Struct(NamedFieldsMeta {
-                declarations: vec![
-                    Declaration {
-                        name: "left".to_owned(),
-                        ty: core::any::TypeId::of::<SchemaConflictLeft>(),
-                    },
-                    Declaration {
-                        name: "right".to_owned(),
-                        ty: core::any::TypeId::of::<SchemaConflictRight>(),
-                    },
-                ],
-            }));
-        }
-    }
+
     fn verange_profile() -> PrivacyCompiledProfileSnapshotV1 {
         compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1)
             .expect("fixed VeRange parameters derive")
@@ -1326,6 +1235,10 @@ mod tests {
         let original = canonical_schema_digest_v1::<SchemaOrderAb>().expect("schema");
         let reordered = canonical_schema_digest_v1::<SchemaOrderBa>().expect("schema");
         let retyped = canonical_schema_digest_v1::<SchemaRetyped>().expect("schema");
+        assert_eq!(
+            hex::encode(original),
+            "71448d4bb67ec602d1e1546a1aa0793478b5dc21877ecc10ef9f311e5d66d3d2"
+        );
         assert_ne!(original, reordered);
         assert_ne!(original, retyped);
         assert_ne!(reordered, retyped);
@@ -1339,6 +1252,12 @@ mod tests {
         let equivalent =
             canonical_schema_digest_v1::<SchemaEquivalentAliases>().expect("equivalent aliases");
         assert_ne!(equivalent, [0; 32]);
+        let mut aliases = String::schema();
+        Box::<str>::update_schema_map(&mut aliases);
+        assert_eq!(
+            canonical_schema_map_digest_v1::<String>(aliases).unwrap(),
+            canonical_schema_digest_v1::<String>().unwrap()
+        );
         assert_eq!(
             canonical_schema_digest_v1::<SchemaEquivalentAliases>().expect("equivalent aliases"),
             equivalent
@@ -1348,6 +1267,39 @@ mod tests {
             Err(CanonicalSchemaDigestErrorV1::ConflictingStableTypeId)
         );
     }
+    #[test]
+    fn structural_schema_digest_requires_the_referenced_alias() {
+        let mut schema = SchemaEquivalentAliases::schema();
+        assert!(schema.remove::<Box<str>>());
+        assert!(schema.contains_key::<String>());
+        assert_eq!(
+            canonical_schema_map_digest_v1::<SchemaEquivalentAliases>(schema),
+            Err(CanonicalSchemaDigestErrorV1::MissingTypeReference)
+        );
+    }
+
+    #[test]
+    fn structural_schema_digest_rejects_same_shape_with_a_conflicting_name() {
+        struct RenamedString;
+        impl TypeId for RenamedString {
+            fn id() -> String {
+                String::id()
+            }
+        }
+        impl IntoSchema for RenamedString {
+            fn type_name() -> String {
+                "RenamedString".to_owned()
+            }
+            fn update_schema_map(map: &mut MetaMap) {
+                map.register_transparent::<Self, String>();
+            }
+        }
+        assert_eq!(
+            canonical_schema_digest_v1::<RenamedString>(),
+            Err(CanonicalSchemaDigestErrorV1::ConflictingStableTypeId)
+        );
+    }
+
     #[test]
     fn verange_profile_is_deterministic_and_uses_effective_global_cap() {
         let first =

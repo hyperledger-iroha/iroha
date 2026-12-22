@@ -86,7 +86,12 @@ plan reserves only the hashes due on the original cut. A carrier with no
 evidence can retire stale acquisitions without waiting for the cache. A stale
 caller cannot discard newer work. Retire obsolete reads before funding parent
 and pending frame arrays so a full pool can recover. Evidence refunds notify
-waiters after queue and cache unlock. Root, lane and SCCP penalties sum liable
+waiters after queue and cache unlock. Action sizing excludes root registrations
+outside their authority or tenure. A lane signer without a stake binding needs
+only the terminal marker. Bound signers reserve slash slots only for matching
+owner lanes and activation heights. Planning still verifies signer custody,
+account and escrow against the original obligation before debiting. Root,
+lane and SCCP penalties sum liable
 principal inline and charge the final slash exposure to the execution pool
 through debit verification. Whole lots debit inline. Splits use the original
 pool. Both observation amounts and the ordered list retain their charges until

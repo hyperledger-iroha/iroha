@@ -4,6 +4,7 @@
 //! can borrow only the original Block; publication requires a private transition
 //! of this owner after the aggregate has accepted the complete result.
 
+use iroha_world_tables::PublishTable;
 use mv::{BlockCapture, BlockPublication, BlockRetirement, CaptureCleanup, Key, Value};
 use norito::json;
 use std::ops::{Deref, DerefMut};
@@ -207,7 +208,7 @@ impl<B: OriginalPublicationBlock> BlockField<B> {
         }
     }
 
-    pub(crate) fn prepare_publication(&mut self) {
+    fn begin_attached_publication(&mut self) -> &mut B::Publication {
         assert!(!self.released, "field was terminally released");
         assert!(
             matches!(self.phase, Some(Phase::Executing(_))),
@@ -221,15 +222,38 @@ impl<B: OriginalPublicationBlock> BlockField<B> {
         let Some(Phase::Publishing(slot)) = self.phase.as_mut() else {
             unreachable!("original publication phase")
         };
-        slot.prepare_publication();
+        slot
     }
 
-    pub(crate) fn publish_prepared(&mut self) {
+    pub(crate) fn prepare_publication(&mut self) {
+        self.begin_attached_publication().prepare_publication();
+    }
+
+    fn publication_slot_mut(&mut self) -> &mut B::Publication {
         assert!(!self.released, "field was terminally released");
         let Some(Phase::Publishing(slot)) = self.phase.as_mut() else {
             panic!("original field was not prepared")
         };
-        slot.publish_prepared();
+        slot
+    }
+
+    pub(crate) fn publish_prepared(&mut self) {
+        self.publication_slot_mut().publish_prepared();
+    }
+}
+
+// Keep phase checks, original payloads and all release custody in this field.
+// Only the physical MV operation on the borrowed slot crosses the crate boundary.
+impl<B: OriginalPublicationBlock> BlockField<B>
+where
+    B::Publication: PublishTable,
+{
+    pub(super) fn prepare_attached_table(&mut self) {
+        self.begin_attached_publication().prepare_attached_table();
+    }
+
+    pub(super) fn publish_table(&mut self) {
+        self.publication_slot_mut().publish_table();
     }
 }
 

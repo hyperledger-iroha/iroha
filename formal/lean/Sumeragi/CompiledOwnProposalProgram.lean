@@ -194,11 +194,15 @@ structure AuthoredIn where
   otherResult : Bool
   /-- `fresh_build.admission.take()` is `Some`. -/
   admission : Bool
+  /-- The original owner reports that publication superseded the selection. -/
+  superseded : Bool
+  /-- The local retry wake computed by `wait_for_work(req, false, false)`. -/
+  retryWake : UInt64
   /-- The authored body. -/
   body : Nat
 
-/-- `on_payload_authored`: `propose_block(body, justify)` with the stored justification. -/
-def onPayloadAuthored (i : AuthoredIn) : Option (Nat × Option TcHead) :=
+/-- Exact authored source reaching the pre-reservation check. -/
+def authoredCandidate (i : AuthoredIn) : Option (Nat × Option TcHead) :=
   if i.awaiting || i.eligible.isNone || !i.admitted || i.otherInstance || i.otherConfig then none else
   match i.requested with
   | none => none
@@ -210,6 +214,10 @@ def onPayloadAuthored (i : AuthoredIn) : Option (Nat × Option TcHead) :=
       if i.otherHeader || (i.templateHeight != i.height) || (i.originView != i.view) ||
           i.otherEpoch || i.otherParent || i.otherResult then none else
       if !i.admission then none else some (i.body, justify)
+
+/-- Only a current candidate reaches `propose_block` with its stored justification. -/
+def onPayloadAuthored (i : AuthoredIn) : Option (Nat × Option TcHead) :=
+  if i.superseded then none else authoredCandidate i
 
 /-- `RecordedProposal`. -/
 structure Recorded where

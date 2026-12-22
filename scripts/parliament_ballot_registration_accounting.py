@@ -37,9 +37,13 @@ SOURCES = (
         "board_record", "bytes", "context", "digests", "framing", "outcome", "output",
         "policy", "registration_input",
     )),
+    "crates/norito/src/core/byte_sequence.rs",
+    "crates/norito/src/core/encoder.rs",
+    "crates/norito_derive/src/binary_decode.rs",
+    "crates/norito/src/core/encode_frames.rs",
 )
 # Review the corresponding field layout and admission rule before updating.
-REVIEWED_SOURCE_SHA256 = "fe8cb4f386c8459802ffc37738f4eff2784afbce20d5453d34505bff4093b574"
+REVIEWED_SOURCE_SHA256 = "477177546bf648fd83b258d1898263e69bcd77011fc0f59327742bec5b277efe"
 HEADER = 40
 COUNT = 8
 ENUM = 4

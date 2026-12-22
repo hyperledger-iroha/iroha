@@ -3,8 +3,8 @@
 
 The first invocation remembers the approved build signer, tools and SSH paths
 in a private directory outside Git. Later invocations need no options. Taira
-gets a new signed genesis on empty seats or a confirmed replay incompatibility.
-Retain the original signed history, including BPNG transactions, on reset.
+can initialize vacant seats. Incompatible occupied seats require a separately
+certified full-State transition and retain their original signed history.
 """
 from __future__ import annotations
 
@@ -114,13 +114,15 @@ def approve_settings(args, signer):
     pin = pin_ovh(args.known_hosts or Path(prior.get("known_hosts", default_hosts)), state)
     tools = build.inspect_build_tools()
     profile = dict(signer=signer, zig_sha256=tools["zig"][1], cargo_zigbuild_sha256=tools["cargo-zigbuild"][1],
-                   identity=str(identity), known_hosts=str(pin), edge_user=args.edge_user or prior.get("edge_user", "taira"),
-                   base_port=args.base_api_port if args.base_api_port is not None else prior.get("base_port", 8080))
+                   identity=str(identity), known_hosts=str(pin),
+                   edge_user=args.edge_user or prior.get("edge_user", "taira-edge"),
+                   base_port=args.base_api_port if args.base_api_port is not None else
+                   prior.get("base_port", host.OVH_BASE_PORT))
     if signer.startswith("SHA256:"):
         profile["controller_public_key"] = str(args.controller_public_key or
             prior.get("controller_public_key", ssh / "id_ed25519.pub"))
     need(identity.is_absolute() and identity.is_file(), "select an existing absolute SSH identity with --identity")
-    need(1 <= profile["base_port"] <= 65532, "four consecutive Torii ports are required")
+    host.api_ports(profile["base_port"])
     routes(profile)
     if prior != profile:
         progress("Check the release signer and tool hashes against your trusted copies.")
@@ -155,16 +157,26 @@ def routes(profile):
 def remote(transport, attempt, name, function, *args):
     """Execute the checked host controller over the existing fixed OVH SSH route."""
     need(function in ("inspect_host", "initialize", "verify_running"), "unsupported Taira host operation")
-    guest = retry.public_record(HERE / "taira_update_guest.py")
+    # Commissioning evidence is data only. Use the signed controller's
+    # verifier even when the installed release is an older revision.
+    names = ["taira_update_guest"]
+    if function == "inspect_host" and args[0] is None:
+        names.extend(("taira_constants", "taira_retry"))
+    modules = {name: retry.public_record(HERE / (name + ".py")) for name in names}
     worker = retry.public_record(HERE / "taira_deploy_host.py")
     code = f"""import os,sys,types,json
 os.umask(0o077)
 sys.dont_write_bytecode=True
-m=types.ModuleType('taira_update_guest')
-sys.modules[m.__name__]=m
-exec(compile({guest!r},'taira_update_guest.py','exec'),m.__dict__)
+for name, source in {modules!r}.items():
+    m=types.ModuleType(name)
+    sys.modules[name]=m
+    exec(compile(source,name+'.py','exec'),m.__dict__)
 exec(compile({worker!r},'taira_deploy_host.py','exec'))
-print(json.dumps({function}(*{args!r})))
+try:
+    result = {function}(*{args!r})
+except sys.modules["taira_update_guest"].PendingReset:
+    result = dict(action="reset-pending")
+print(json.dumps(result))
 """
     argv = retry.validate_ovh_guest(transport["guest_ssh"])
     result = attempt / (name + ".json")
@@ -175,7 +187,11 @@ print(json.dumps({function}(*{args!r})))
         child = subprocess.run(argv, input=code.encode(), stdout=out, stderr=err,
                                timeout={"inspect_host": 180, "verify_running": 900}.get(function))
     need(child.returncode == 0, f"{name} failed. Check {log} and the retained host attempt")
-    return read(result)
+    response = read(result)
+    need(response != {"action": "reset-pending"},
+         "An unfinished signed reset still owns the Taira validators. "
+         "Resume the original deployment before retrying. Keep its journal and owner record intact.")
+    return response
 
 
 def installation_record(observation, transport, attempt, network_id):
@@ -192,6 +208,12 @@ def installation_record(observation, transport, attempt, network_id):
         record = update.successor_deployment(plan, retry.public_record(attempt / "plan.json"), attempt)
     record.update(transport)
     update.validate_deployment(record)
+    if network_id is None:
+        proof = observation.get("commissioning", {})
+        need(proof.get("commit") == record["config_release"]
+             and re.fullmatch("[0-9a-f]{64}", proof.get("receipt_sha256", "")),
+             "missing completed Taira commissioning evidence")
+        network_id = constants.canonical_network_id(proof["network_id"])
     need(record["network_id"] == network_id and record["runtime_root"] == str(host.RUNTIME)
          and record["config_root"] == str(host.CONFIG) and record["state_root"] == str(host.STATE)
          and record["public_origin"] == host.ORIGIN, "Taira network or installation root changed")
@@ -279,7 +301,7 @@ def record_archive(attempt, operation, decision, network, archive):
         progress("Some block bodies were already absent at a checkpoint. See the receipt for counts by validator.")
 
 
-def initialize(candidate, profile, transport, attempt, decision=None):
+def initialize(candidate, profile, transport, attempt):
     """Transfer signed source and executables, then delegate fresh genesis to the native owner."""
     digest = update.sha(retry.public_record(candidate.result))
     plan = dict(schema="taira.release-transfer.v1", provider="ovh", runtime_root=str(host.RUNTIME),
@@ -294,19 +316,13 @@ def initialize(candidate, profile, transport, attempt, decision=None):
     progress("Transferring the complete signed release and source")
     local("taira_release_transfer.py", args, attempt, "transfer")
     operation = "cutover-" + secrets.token_hex(16)
-    name = "first-install" if decision is None else "replacement"
     progress(f"Generating signed genesis and installing full_inrou under {host.RUNTIME / operation}")
-    request = [candidate.commit, digest, operation, candidate.digests]
-    if decision is not None:
-        request.append(decision)
-    result = remote(transport, attempt, name, "initialize", *request)
-    need(result["completed"] is True and result["commit"] == candidate.commit
+    request = [candidate.commit, digest, operation, candidate.digests, None, profile["base_port"]]
+    result = remote(transport, attempt, "first-install", "initialize", *request)
+    need(isinstance(result, dict) and set(result) == {"completed", "commit", "qualification_scope", "network_id"}
+         and result["completed"] is True and result["commit"] == candidate.commit
          and result["qualification_scope"] == "full_inrou", "native deployment did not complete")
-    network = constants.canonical_network_id(result["network_id"])
-    if decision is not None:
-        need(result["previous_network_id"] == decision["network_id"], "unexpected Taira predecessor")
-        record_archive(attempt, operation, decision, network, result.get("bpng_archive"))
-    return network
+    return constants.canonical_network_id(result["network_id"])
 
 
 def deploy(args):
@@ -318,51 +334,43 @@ def deploy(args):
     profile = approve_settings(args, signer)
     transport = routes(profile)
     anchor = state / "network.json"
-    network = constants.canonical_network_id(read(anchor)["network_id"]) if anchor.exists() else constants.NETWORK_ID
+    network = constants.canonical_network_id(read(anchor)["network_id"]) if os.path.lexists(anchor) else None
     attempt = state / ("attempt-" + secrets.token_hex(12))
     attempt.mkdir(mode=0o700)
     progress(f"Checking four Taira seats. Private records in {attempt}")
-    inputs = (network, list(range(profile["base_port"], profile["base_port"] + 4)),
-              update.sha(retry.public_record(HERE / "taira_validator_unit.py")))
-    observed = remote(transport, attempt, "inspection", "inspect_host", *inputs, commit)
+    inputs = (host.api_ports(profile["base_port"]), update.sha(retry.public_record(HERE / "taira_validator_unit.py")))
+    observed = remote(transport, attempt, "inspection", "inspect_host", network, *inputs, commit)
     need(observed["action"] != "catalog8-occupied",
          "The BPNG catalog8 validators occupy Taira. An owner-authorized transition to "
          "the native reset guards is required before replacing this installation.")
     fresh = observed["action"] == "initialize"
     if fresh:
+        need(not args.preserve_ledger, "--preserve-ledger requires an existing Taira installation")
         need(not os.path.lexists(anchor), "this controller already has a Taira ledger. Refusing fresh genesis")
-        need(profile["base_port"] == 8080, "native first installation requires Torii ports 8080–8083")
     else:
         record = installation_record(observed, transport, attempt, network)
-        if not anchor.exists():
+        if network is None:
+            network = record["network_id"]
             retry.write_public(anchor, {"network_id": network})
+            progress("Recovered the Taira network identity from its completed commissioning")
     progress(f"Building all {len(release.BINARIES)} Linux programs for {commit[:12]}")
     candidate = build.build_release(ROOT, state / ("build-" + commit), commit=commit, signer=signer,
                                     zig_sha256=profile["zig_sha256"],
                                     cargo_zigbuild_sha256=profile["cargo_zigbuild_sha256"])
     signed_sources(commit)
-    decision = None
     if not fresh and record["current"]["commit"] == commit:
-        verified = remote(transport, attempt, "verify", "verify_running", *inputs, commit, candidate.digests)
+        verified = remote(transport, attempt, "verify", "verify_running", network, *inputs, commit, candidate.digests)
         need(verified == {"commit": commit, "network_id": network, "verified": True},
              "the running Taira release does not match this deployment")
         progress("This exact Taira release is already installed")
     elif not fresh:
         decision = update_existing(record, candidate, attempt, signer=profile["signer"])
-        if decision is not None:
-            progress(f"All four validators confirmed incompatible history ({decision['reason']}). "
-                     "Replacing the Taira testnet and retaining the old signed transactions.")
-            fresh = True
-    if fresh:
-        network = initialize(candidate, profile, transport, attempt, decision)
-        if decision is None:
-            retry.write_public(anchor, {"network_id": network})
-        else:
-            need(read(anchor)["network_id"] == decision["network_id"], "pinned network changed during deployment")
-            replacement = state / ("network-" + secrets.token_hex(8))
-            retry.write_public(replacement, {"network_id": network})
-            os.replace(replacement, anchor)
-            retry.sync_directory(state)
+        need(decision is None,
+             "Incompatible occupied Taira history requires a certified full-State genesis. "
+             "Retain all four stores and the existing network anchor.")
+    else:
+        network = initialize(candidate, profile, transport, attempt)
+        retry.write_public(anchor, {"network_id": network})
     retry.write_public(attempt / "completed.json", {"commit": commit, "network_id": network, "fresh_genesis": fresh})
     progress(f"Complete. Taira {commit[:12]} on {network}")
 
@@ -374,8 +382,11 @@ def parser():
     result.add_argument("--identity", type=Path, help="private SSH identity path for the provisioned OVH login")
     result.add_argument("--known-hosts", type=Path, help="public file containing the provisioned OVH Ed25519 key")
     result.add_argument("--controller-public-key", type=Path, help="public .pub file for SSH-signed Git commits")
-    result.add_argument("--edge-user", help="approved unprivileged edge service account (default taira)")
-    result.add_argument("--base-api-port", type=int, help="first of four consecutive loopback ports (default 8080)")
+    result.add_argument("--edge-user", help="approved unprivileged edge service account (default taira-edge)")
+    result.add_argument("--base-api-port", type=int,
+                        help=f"first of four consecutive Torii loopback ports (OVH default {host.OVH_BASE_PORT})")
+    result.add_argument("--preserve-ledger", action="store_true",
+                        help="update an existing compatible ledger only and never generate genesis")
     result.add_argument("--plan-only", action="store_true", help="print the local release scope without SSH or builds")
     return result
 
@@ -383,11 +394,15 @@ def parser():
 def main():
     args = parser().parse_args()
     if args.plan_only:
-        print("Taira OVH Linux x86_64  •  4 validators  •  full_inrou on fresh genesis")
+        scope = "same ledger only" if args.preserve_ledger else "full_inrou on fresh genesis"
+        print(f"Taira OVH Linux x86_64  •  4 validators  •  {scope}")
         print("Build and install", ", ".join(name for name, _ in release.BINARIES))
         print("Enable package defaults plus", ", ".join(release.TAIRA_RELEASE_FEATURES))
-        print("Keep compatible history. Generate genesis on empty seats or confirmed replay incompatibility.")
-        print("On reset archive original BPNG transactions with the signed ledger. Never resubmit payments.")
+        if args.preserve_ledger:
+            print("Stop on vacant seats or incompatible history. Never generate genesis.")
+        else:
+            print("Keep compatible history. Initialize vacant seats only. Stop on incompatible history.")
+        print("Preserve the full State and original BPNG history. Never resubmit payments.")
         return
     os.umask(0o077)
     with controller_lock(args.state_dir):

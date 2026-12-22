@@ -26,6 +26,16 @@ const RETIRED_LAYOUT_TOKENS: [&str; 17] = [
     "__packed_data_len",
     "__expected_bitset",
 ];
+
+#[test]
+fn tape_adapter_defers_specialization_and_keeps_the_checked_reader() {
+    let input = syn::parse_quote! { struct Envelope<T> { body: T } };
+    let adapter = compact(derive_fast_from_json_fallback(&input));
+    assert!(adapter.contains("#[inline]fnparse("));
+    assert!(adapter.contains("Self:norito::json::JsonDeserialize"));
+    assert!(adapter.contains("{w.deserialize_value()}"));
+}
+
 #[test]
 fn context_field_paths_delegate_copy_and_context_setup_to_core() {
     let struct_input: DeriveInput = syn::parse_quote! {
@@ -70,6 +80,9 @@ fn context_field_paths_delegate_copy_and_context_setup_to_core() {
         &enum_input.attrs,
     ));
     for expansion in [&struct_expansion, &tuple_expansion, &enum_expansion] {
+        assert!(expansion.contains("#[inline]fndeserialize("));
+        assert!(expansion.contains("::try_deserialize(archived)"));
+        assert!(!expansion.contains("#[inline]fntry_deserialize("));
         assert!(
             expansion.contains(
                 "norito::core::decode_context_field_canonical::<Opaque>(__archived,&mutoffset)"

@@ -19,6 +19,10 @@ use iroha_crypto::{Hash, KeyPair, PublicKey};
 use iroha_data_model::{
     consensus::GlobalThresholdBeaconDkgSessionV1,
     isi::consensus_keys::ThresholdKeyLifecycleCertificateV1,
+    sumeragi::finality::{
+        NATIVE_FINALITY_MAX_BLOCK_BYTES, NATIVE_FINALITY_MAX_JOURNAL_BYTES, NativeFinalityArtifact,
+        NativeFinalityJournal, NativeFinalityLimits,
+    },
     sumeragi_finality::{FinalityValidator, SumeragiFinalityProof, SumeragiFinalityVerifier},
 };
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -53,6 +57,14 @@ const BUNDLE_SCHEMA: &str = "iroha.global-beacon.bootstrap.bundle.v1";
 const MARKER_SCHEMA: &str = "iroha.taira.public-reset.beacon-ceremony-started.v1";
 const CREDENTIAL_FILE: &str = "iroha-global-beacon-partial-signer-v1.norito";
 const PUBLIC_LIMIT: u64 = 32 * 1024 * 1024;
+// The genesis ceremony ends at H4. Use the daemon's native finality transport
+// ceilings and its cumulative decode allocation limit for each original journal.
+const PHASE_LIMITS: NativeFinalityLimits = NativeFinalityLimits {
+    block_bytes: NATIVE_FINALITY_MAX_BLOCK_BYTES,
+    journal_bytes: NATIVE_FINALITY_MAX_JOURNAL_BYTES,
+    block_count: 4,
+    allocated_bytes: 128 * 1024 * 1024,
+};
 const CONFIG_LIMIT: u64 = 1024 * 1024;
 const PROVIDER_FIELDS: [&str; 3] = [
     "global_beacon_partial_signer_provider_handle",
@@ -96,6 +108,23 @@ fn beacon_native_args(memory: NonZeroUsize, subcommand: &str) -> Vec<OsString> {
         "--credential-max-memory-bytes".into(),
         memory.get().to_string().into(),
         subcommand.into(),
+    ]
+}
+
+fn beacon_network_args(inventory: &InventoryV1) -> [OsString; 6] {
+    [
+        "--chain-id".into(),
+        inventory.chain_id.as_str().into(),
+        "--network-id".into(),
+        inventory
+            .beacon_bootstrap
+            .request
+            .dkg_session
+            .network_id
+            .to_string()
+            .into(),
+        "--chain-discriminant".into(),
+        inventory.chain_discriminant.to_string().into(),
     ]
 }
 
@@ -147,7 +176,6 @@ struct GenesisProofV1 {
     manifest: iroha_genesis::RawGenesisTransaction,
     signed_wire: Vec<u8>,
     public_key: PublicKey,
-    first_finality: SumeragiFinalityProof,
 }
 
 #[derive(Clone, JsonSerialize, JsonDeserialize)]
@@ -156,7 +184,7 @@ struct PublicBundleV1 {
     schema: String,
     request: NativeRequestV1,
     genesis: GenesisProofV1,
-    phase_proofs: Vec<SumeragiFinalityProof>,
+    phase_proofs: Vec<NativeFinalityJournal>,
     finalized_observed_height: u64,
     record: FinalizedGlobalThresholdBeaconKeySessionRecordV1,
     finalization_draft: ThresholdKeyLifecycleCertificateV1,
@@ -595,6 +623,15 @@ struct StartedV1 {
     initial_evidence_sha256: String,
 }
 
+/// Persist a coordinator-generated record without applying a subprocess stdout bound.
+/// Return the exact bytes for the ceremony's immutable evidence digest.
+fn write_beacon_record(path: &Path, value: &json::Value, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = json::to_json(value)?.into_bytes();
+    bytes.push(b'\n');
+    reset::inputs::write_new_private_bounded(path, &bytes, limit)?;
+    Ok(bytes)
+}
+
 /// A retained marker is written before spawn. It never authorizes a new ceremony
 /// after process loss, even when no ordinary mutation was yet observed.
 fn mark_started(
@@ -608,8 +645,11 @@ fn mark_started(
             "beacon ceremony was already started; absent final bundle requires explicit fresh preparation"
         ));
     }
-    let evidence = canonical_json_report_bytes(&json::to_value(height)?)?;
-    reset::inputs::write_new_private(&root.join("height-initial.json"), &evidence)?;
+    let evidence = write_beacon_record(
+        &root.join("height-initial.json"),
+        &json::to_value(height)?,
+        MAX_HEIGHT_EVIDENCE_JSON_BYTES,
+    )?;
     let marker = StartedV1 {
         schema: MARKER_SCHEMA.into(),
         authorization_sha256: authorization.into(),
@@ -886,7 +926,12 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
         validate_plan(inventory)?;
         let root = ceremony_root(inventory);
         if root.join("complete.json").try_exists()? {
-            validate_completed_ceremony(inventory, &self.admitted.authorization_sha256, &root)?;
+            validate_completed_ceremony(
+                inventory,
+                &self.admitted.authorization_sha256,
+                &root,
+                self.beacon_coordinator_credential_memory()?,
+            )?;
             return Ok(());
         }
         require_new_ceremony(&root, next)?;
@@ -928,7 +973,11 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
             &root.join("genesis-manifest.json"),
             &inventory.beacon_bootstrap.genesis_manifest,
         )?;
-        reset::inputs::write_new_private(&root.join("genesis.signed.nrt"), &genesis_wire)?;
+        reset::inputs::write_new_private_bounded(
+            &root.join("genesis.signed.nrt"),
+            &genesis_wire,
+            PUBLIC_LIMIT,
+        )?;
         reset::inputs::write_new_private(
             &root.join("genesis.public-key"),
             format!("{}\n", inventory.beacon_bootstrap.genesis_public_key).as_bytes(),
@@ -942,15 +991,8 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
         let h1 = initial
             .proof_at(NonZeroU64::new(1).ok_or_else(|| eyre!("invalid genesis height"))?)
             .ok_or_else(|| eyre!("authenticated h1 finality is unavailable"))?;
-        reset::inputs::write_new_private(
-            &root.join("genesis-finality.norito"),
-            &norito::encode_canonical(h1)?,
-        )?;
-        let proof_args = vec![
-            "--network-id".into(),
-            request.dkg_session.network_id.to_string().into(),
-            "--chain-discriminant".into(),
-            inventory.chain_discriminant.to_string().into(),
+        let mut proof_args = Vec::from(beacon_network_args(inventory));
+        proof_args.extend([
             "--request".into(),
             root.join("request.json").into_os_string(),
             "--genesis-manifest".into(),
@@ -959,9 +1001,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
             root.join("genesis.signed.nrt").into_os_string(),
             "--genesis-public-key".into(),
             root.join("genesis.public-key").into_os_string(),
-            "--genesis-finality".into(),
-            root.join("genesis-finality.norito").into_os_string(),
-        ];
+        ]);
         let ceremony = root.join("ceremony");
         ensure_private_directory(&ceremony)?;
         let program = self.beacon_daemon()?;
@@ -1024,18 +1064,19 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
                     "genesis DKG missed an exact public-edge phase cutoff; retain this attempt"
                 ));
             }
-            reset::inputs::write_new_private(
+            write_beacon_record(
                 &root.join(format!("after-{kind}.json")),
-                &canonical_json_report_bytes(&json::to_value(&observation)?)?,
+                &json::to_value(&observation)?,
+                MAX_HEIGHT_EVIDENCE_JSON_BYTES,
             )?;
             let proof = observation
                 .proof_at(NonZeroU64::new(phase_height).ok_or_else(|| eyre!("invalid DKG phase"))?)
                 .ok_or_else(|| eyre!("required authenticated DKG phase finality is unavailable"))?;
-            reset::inputs::write_new_private(
+            relay.advance(
+                phase_height,
+                proof,
                 &ceremony.join(format!("phase-{phase_height}.norito")),
-                &norito::encode_canonical(proof)?,
             )?;
-            relay.advance(phase_height, proof)?;
             match phase_height {
                 2 => relay.deliveries()?,
                 3 => relay.acceptances()?,
@@ -1061,9 +1102,10 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
         }
         let (public_session, providers, phase_proofs) = relay.finish()?;
         let public_session_path = ceremony.join("public-session.norito");
-        reset::inputs::write_new_private(
+        reset::inputs::write_new_private_bounded(
             &public_session_path,
             &norito::encode_canonical(public_session.record())?,
+            PUBLIC_LIMIT,
         )?;
         let mut assemble_args = beacon_native_args(
             self.beacon_coordinator_credential_memory()?,
@@ -1102,10 +1144,12 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
             &root.join("ceremony/public-bundle.json"),
             "beacon public bundle",
         )?;
-        validate_bundle_identity(&self.admitted.inventory, &bundle)?;
-        if &bundle.record.session != public_session.record()
-            || bundle.phase_proofs != phase_proofs
-            || &bundle.genesis.first_finality != h1
+        validate_bundle_identity(
+            &self.admitted.inventory,
+            &bundle,
+            self.beacon_coordinator_credential_memory()?,
+        )?;
+        if &bundle.record.session != public_session.record() || bundle.phase_proofs != phase_proofs
         {
             return Err(eyre!(
                 "native beacon bundle differs from the per-seat signed public exchange"
@@ -1135,7 +1179,11 @@ struct CompletedV1 {
     seat_processes_exit_code: i32,
 }
 
-fn validate_bundle_identity(inventory: &InventoryV1, bundle: &PublicBundleV1) -> Result<()> {
+fn validate_bundle_identity(
+    inventory: &InventoryV1,
+    bundle: &PublicBundleV1,
+    credential_memory: NonZeroUsize,
+) -> Result<()> {
     let plan = &inventory.beacon_bootstrap;
     if bundle.schema != BUNDLE_SCHEMA
         || json::to_value(&bundle.request)? != json::to_value(&plan.request)?
@@ -1155,21 +1203,27 @@ fn validate_bundle_identity(inventory: &InventoryV1, bundle: &PublicBundleV1) ->
         ));
     }
     let genesis = plan_genesis(inventory, &bundle.genesis.signed_wire)?;
-    if bundle.genesis.first_finality.block_header.hash() != genesis.block().hash()
-        || bundle.genesis.first_finality.block_header.height().get() != 1
-    {
-        return Err(eyre!(
-            "native beacon bundle has another signed-genesis anchor"
-        ));
-    }
-    let mut verifier = genesis_verifier(&genesis, &inventory.chain_id)?;
-    verifier.verify(&bundle.genesis.first_finality)?;
+    // The signed H1 body anchors the network. H2 authenticates the H1 result.
+    // Reopen the actual cumulative journals with the same verifier as each seat.
+    let budget = iroha_core::state::AllocationBudget::new(credential_memory.get());
+    let mut verifier = iroha_core::sumeragi::native_journal::NativeJournalCursor::new(
+        inventory.chain_id.parse()?,
+        NetworkId::from_genesis_hash(genesis.expected_hash()),
+        iroha_data_model::block::consensus::SumeragiRootScope::Global,
+        PHASE_LIMITS,
+        &budget,
+    )?;
     for (offset, proof) in bundle.phase_proofs.iter().enumerate() {
         let height = u64::try_from(offset + 2)?;
-        if proof.block_header.height().get() != height {
+        if proof.blocks.len() != offset + 2
+            || (offset > 0
+                && !proof
+                    .blocks
+                    .starts_with(&bundle.phase_proofs[offset - 1].blocks))
+            || verifier.advance(proof.into())?.height() != height
+        {
             return Err(eyre!("beacon phase proof is not an immediate successor"));
         }
-        verifier.verify(proof)?;
     }
     for (index, provider) in bundle.providers.iter().enumerate() {
         if provider.signer_index != u16::try_from(index + 1)?
@@ -1189,6 +1243,7 @@ fn validate_completed_ceremony(
     inventory: &InventoryV1,
     authorization: &str,
     root: &Path,
+    credential_memory: NonZeroUsize,
 ) -> Result<PublicBundleV1> {
     let (completed, _) =
         read_public::<CompletedV1>(&root.join("complete.json"), "beacon completion")?;
@@ -1206,7 +1261,7 @@ fn validate_completed_ceremony(
             "retained beacon bundle lacks its exact successful process receipt"
         ));
     }
-    validate_bundle_identity(inventory, &bundle)?;
+    validate_bundle_identity(inventory, &bundle, credential_memory)?;
     Ok(bundle)
 }
 
@@ -1240,7 +1295,7 @@ fn verify_native_install(
     deadline: Instant,
     runner: &mut impl ProcessRunner,
 ) -> Result<VerifiedInstall> {
-    let bundle = validate_completed_ceremony(inventory, authorization, root)?;
+    let bundle = validate_completed_ceremony(inventory, authorization, root, credential_memory)?;
     let bundle_path = root.join("ceremony/public-bundle.json");
     let (_, before) = read_ceremony_json::<PublicBundleV1>(&bundle_path, "beacon bundle")?;
     let validator = &inventory.validators[0];
@@ -1248,20 +1303,8 @@ fn verify_native_install(
     let temporary = private_beacon_workdir(root, "native-bundle-check-")?;
     let output = temporary.path().join("instructions.json");
     let mut args = beacon_native_args(credential_memory, "assemble-genesis-install");
-    args.extend([
-        "--network-id".into(),
-        inventory
-            .beacon_bootstrap
-            .request
-            .dkg_session
-            .network_id
-            .to_string()
-            .into(),
-        "--chain-discriminant".into(),
-        inventory.chain_discriminant.to_string().into(),
-        "--bundle".into(),
-        bundle_path.clone().into_os_string(),
-    ]);
+    args.extend(beacon_network_args(inventory));
+    args.extend(["--bundle".into(), bundle_path.clone().into_os_string()]);
     let mut certificate = bundle.finalization_draft.clone();
     certificate.signatures.clear();
     for seat in 0..3 {
@@ -1457,22 +1500,8 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
                 ));
             }
             let mut args = beacon_native_args(credential_memory, "sign-genesis-install");
+            args.extend(beacon_network_args(&self.admitted.inventory));
             args.extend([
-                "--network-id".into(),
-                self.admitted
-                    .inventory
-                    .beacon_bootstrap
-                    .request
-                    .dkg_session
-                    .network_id
-                    .to_string()
-                    .into(),
-                "--chain-discriminant".into(),
-                self.admitted
-                    .inventory
-                    .chain_discriminant
-                    .to_string()
-                    .into(),
                 "--bundle".into(),
                 root.join("ceremony/public-bundle.json").into_os_string(),
                 "--signer-index".into(),
@@ -1569,10 +1598,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
                 &self.admitted.authorization_sha256,
                 &native,
             )?;
-            reset::inputs::write_new_private(
-                &path,
-                &canonical_json_report_bytes(&json::to_value(&retained)?)?,
-            )?;
+            write_beacon_record(&path, &json::to_value(&retained)?, PUBLIC_LIMIT)?;
         }
         let (retained, _) = read_public::<InstallEnvelopeV1>(&path, "beacon install envelope")?;
         let transaction = retained.verify(
@@ -1602,10 +1628,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
                 }
                 ensure_authorization_current(self.admitted)?;
                 // Global cohost custody, create-new and fsync precede the sole POST.
-                reset::inputs::write_new_private(
-                    &submitted,
-                    &canonical_json_report_bytes(&json::to_value(&retained)?)?,
-                )?;
+                write_beacon_record(&submitted, &json::to_value(&retained)?, PUBLIC_LIMIT)?;
                 let _accepted_or_ambiguous = blocking.submit_transaction(&transaction);
             }
             if root.join("install.applied.json").try_exists()? {
@@ -1713,10 +1736,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
                 "height_evidence": height_evidence
             });
             if !applied_path.try_exists()? {
-                reset::inputs::write_new_private(
-                    &applied_path,
-                    &canonical_json_report_bytes(&receipt)?,
-                )?;
+                write_beacon_record(&applied_path, &receipt, MAX_HEIGHT_EVIDENCE_JSON_BYTES)?;
             }
             let receipt = validate_installation_proof(
                 &root,
@@ -1751,9 +1771,10 @@ fn validate_installation_proof(
     )?;
     let transaction = envelope.verify(inventory, authorization, native)?;
     validate_install_lifetime(&transaction, claims, false)?;
-    let (receipt, _) = read_public::<json::Value>(
+    let (receipt, _) = read_public_bounded::<json::Value>(
         &root.join("install.applied.json"),
         "beacon installation proof",
+        MAX_HEIGHT_EVIDENCE_JSON_BYTES,
     )?;
     let object = receipt
         .as_object()
@@ -2448,6 +2469,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn beacon_commands_bind_the_signed_chain_network_and_discriminant() {
+        let inventory = reset::sample_inventory_fixture();
+        assert_eq!(
+            beacon_network_args(&inventory),
+            [
+                OsString::from("--chain-id"),
+                OsString::from(&inventory.chain_id),
+                OsString::from("--network-id"),
+                OsString::from(
+                    inventory
+                        .beacon_bootstrap
+                        .request
+                        .dkg_session
+                        .network_id
+                        .to_string()
+                ),
+                OsString::from("--chain-discriminant"),
+                OsString::from(inventory.chain_discriminant.to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn beacon_children_use_the_exact_typed_config_memory_bound_before_subcommand() {
         let base = include_str!("../../iroha_config/tests/fixtures/base.toml");
         let path = Path::new("signed-validator.toml");
@@ -2972,6 +3016,38 @@ mod tests {
         );
         assert!(derive_config(b"extends = '/untrusted'\n[sumeragi]\n", &provider).is_err());
         assert!(derive_config(b"private_key = 'fixture-only'\n", &provider).is_err());
+    }
+
+    #[test]
+    fn retained_beacon_height_can_exceed_child_and_release_input_limits() {
+        let directory = reset::private_custody_test_dir("beacon-evidence-");
+        let path = directory.path().join("height-initial.json");
+        let report = norito::json!({
+            "evidence": ("x".repeat(usize::try_from(reset::MAX_JSON_BYTES).unwrap()))
+        });
+        assert!(canonical_json_report_bytes(&report).is_err());
+        let written = write_beacon_record(&path, &report, MAX_HEIGHT_EVIDENCE_JSON_BYTES).unwrap();
+        assert_eq!(written.last(), Some(&b'\n'));
+        let (reopened, bytes) = read_public_bounded::<json::Value>(
+            &path,
+            "beacon evidence",
+            MAX_HEIGHT_EVIDENCE_JSON_BYTES,
+        )
+        .unwrap();
+        assert_eq!(reopened, report);
+        assert_eq!(written, bytes);
+        assert!(write_beacon_record(&path, &json::Value::Null, PUBLIC_LIMIT).is_err());
+        assert_eq!(fs::read(&path).unwrap(), written);
+        let ordinary = directory.path().join("inventory.json");
+        assert!(reset::inputs::write_new_private(&ordinary, &written).is_err());
+        assert!(!ordinary.exists());
+        // The newline counts toward the pre-publication bound.
+        assert!(write_beacon_record(&ordinary, &json::Value::Null, 4).is_err());
+        assert!(!ordinary.exists());
+        assert_eq!(
+            write_beacon_record(&ordinary, &json::Value::Null, 5).unwrap(),
+            b"null\n"
+        );
     }
 
     #[test]

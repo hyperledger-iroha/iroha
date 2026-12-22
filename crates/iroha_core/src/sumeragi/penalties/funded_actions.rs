@@ -91,28 +91,42 @@ impl ActionDemand {
         let mut demand = Self::default();
         let mut previous = None;
         for pending in snapshot.pending.as_slice() {
-            if previous != Some(pending.0.0) {
+            let (key, scope, offence_height, _, _, signer) = &pending.0;
+            if previous != Some(*key) {
                 demand.marker()?;
-                previous = Some(pending.0.0);
+                previous = Some(*key);
             }
-            if matches!(pending.0.1, EvidenceScope::SccpGeneration { .. }) {
+            if matches!(scope, EvidenceScope::SccpGeneration { .. }) {
                 // Planning's canonical refusal: sizing must not mask native metadata
                 // that claims an SCCP scope without its retained original record.
                 let original = snapshot
                     .sccp_pending
                     .as_slice()
                     .iter()
-                    .find(|row| row.key == pending.0.0)
+                    .find(|row| row.key == *key)
                     .ok_or_else(|| eyre!("SCCP evidence cannot use native penalty metadata"))?;
                 let material = sccp::material(&original.key, &original.record)?;
                 for _ in &material.offenders {
                     demand.slash()?;
                 }
-            } else if let Some((_, peer, _, _)) = &pending.0.5
+            } else if let Some((_, peer, binding, _)) = signer
                 && let Some(locators) = snapshot.validator_map.get(peer.public_key())
             {
-                for _ in locators {
-                    demand.slash()?;
+                // Only exclude impossible candidates using the immutable parent cut.
+                // Planning still checks original signer custody and the actual escrow
+                // against the scratch World before every monetary action.
+                for locator in locators {
+                    let candidate = if matches!(scope, EvidenceScope::Root) {
+                        locator.covers_root_offence(*offence_height)
+                    } else {
+                        binding.is_some_and(|stake| {
+                            stake.owner_lane == locator.lane_id()
+                                && stake.activation_height == locator.activation_height
+                        })
+                    };
+                    if candidate || cfg!(all(test, sumeragi_core_mutation = "HC1041")) {
+                        demand.slash()?;
+                    }
                 }
             }
         }

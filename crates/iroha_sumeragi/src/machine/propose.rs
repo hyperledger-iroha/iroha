@@ -359,6 +359,13 @@ impl Core {
         else {
             return;
         };
+        // A new Global publication can overtake lane authoring. Once we
+        // reserve this view, every retry must use the identical proposal.
+        // Discard only irrevocably superseded, still-unreserved work here.
+        if !cfg!(sumeragi_mutation = "ML42") && admission.superseded() {
+            self.wait_for_work(req, false, false);
+            return;
+        }
         self.proposal_admission = Some((body.hash(&*self.crypto), admission));
         self.propose_block(body, justify);
     }

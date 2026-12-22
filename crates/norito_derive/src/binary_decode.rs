@@ -64,6 +64,23 @@ fn decode_framed_field(generics: &mut Generics, ty: &syn::Type) -> TokenStream2 
     }
 }
 
+// Emit the panicking adapter on demand. The checked decoder remains the
+// single implementation of field parsing, consumption and validation.
+fn infallible_adapter(ident: &syn::Ident) -> TokenStream2 {
+    quote! {
+        #[inline]
+        fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
+            match <Self as norito::core::DeserializePayload<'de>>::try_deserialize(archived) {
+                Ok(value) => value,
+                Err(err) => panic!(
+                    concat!("norito: fallible deserialize failed for ", stringify!(#ident), ": {:?}"),
+                    err
+                ),
+            }
+        }
+    }
+}
+
 /// Generate payload reconstruction with optional validation and slice decoding.
 pub(super) fn derive_struct_deserialize(
     ident: &syn::Ident,
@@ -107,6 +124,7 @@ pub(super) fn derive_struct_deserialize(
         Fields::Unit => Vec::new(),
     };
 
+    let infallible = infallible_adapter(ident);
     let mut impl_gen = r#gen.clone();
     impl_gen.params.insert(0, syn::parse_quote!('de));
     let (impl_generics, _, where_clause) = impl_gen.split_for_impl();
@@ -123,19 +141,7 @@ pub(super) fn derive_struct_deserialize(
 
             quote! {
                 impl #impl_generics norito::core::DeserializePayload<'de> for #ident #ty_generics #where_clause {
-                    fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
-                        match <Self as norito::core::DeserializePayload<'de>>::try_deserialize(archived) {
-                            Ok(value) => value,
-                            Err(err) => panic!(
-                                concat!(
-                                    "norito: fallible deserialize failed for ",
-                                    stringify!(#ident),
-                                    ": {:?}"
-                                ),
-                                err
-                            ),
-                        }
-                    }
+                    #infallible
                     fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> ::core::result::Result<Self, norito::core::Error> {
                         // Fields may shadow `archived`; the codec reads through this name.
                         let __archived = archived;
@@ -163,19 +169,7 @@ pub(super) fn derive_struct_deserialize(
             );
             quote! {
                 impl #impl_generics norito::core::DeserializePayload<'de> for #ident #ty_generics #where_clause {
-                    fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
-                        match <Self as norito::core::DeserializePayload<'de>>::try_deserialize(archived) {
-                            Ok(value) => value,
-                            Err(err) => panic!(
-                                concat!(
-                                    "norito: fallible deserialize failed for ",
-                                    stringify!(#ident),
-                                    ": {:?}"
-                                ),
-                                err
-                            ),
-                        }
-                    }
+                    #infallible
                     fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> ::core::result::Result<Self, norito::core::Error> {
                         let __archived = archived;
                         let mut offset = 0usize;
@@ -266,6 +260,7 @@ pub(super) fn derive_enum_deserialize(
         });
     }
 
+    let infallible = infallible_adapter(ident);
     let mut impl_gen = r#gen.clone();
     impl_gen.params.insert(0, syn::parse_quote!('de));
     let (impl_generics, _, where_clause) = impl_gen.split_for_impl();
@@ -280,19 +275,7 @@ pub(super) fn derive_enum_deserialize(
     quote! {
         impl #impl_generics norito::core::DeserializePayload<'de> for #ident #ty_generics #where_clause {
 
-            fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
-                match <Self as norito::core::DeserializePayload<'de>>::try_deserialize(archived) {
-                    Ok(value) => value,
-                    Err(err) => panic!(
-                        concat!(
-                            "norito: fallible deserialize failed for ",
-                            stringify!(#ident),
-                            ": {:?}"
-                        ),
-                        err
-                    ),
-                }
-            }
+            #infallible
 
             fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> ::core::result::Result<Self, norito::core::Error> {
                 // Variant fields may shadow `archived`; the codec reads through this name.

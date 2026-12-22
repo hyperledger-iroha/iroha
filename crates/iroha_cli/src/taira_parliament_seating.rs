@@ -10,7 +10,8 @@
 //!   into every validator config, points `gov.citizenship_escrow_account` at a fresh escrow
 //!   account whose key it discards (core moves citizenship bonds itself), generates the citizen
 //!   keys as owner-only runtime secrets, and appends the escrow and each citizen's account, bond
-//!   plus fee float, and `RegisterCitizen` to the unsigned genesis manifest. Re-signing the
+//!   plus fee float, and `RegisterCitizen` to the unsigned genesis manifest in batches that
+//!   fit the bootstrap quantity limit. Re-signing the
 //!   manifest stays with `kagami genesis sign`;
 //! - the genesis citizen census that `iroha taira public-reset prepare-public-inputs` uses to
 //!   refuse an unseated network ([`require_seated_localnet`]).
@@ -60,6 +61,13 @@ pub const DEFAULT_GENESIS_CITIZENS: u32 = 16;
 pub const DEFAULT_FEE_FLOAT_XOR: &str = "1000";
 /// Upper bound on genesis citizens rendered by one seating run.
 const MAX_GENESIS_CITIZENS: u32 = 256;
+// A citizen's mint and bond transfer share one execution entry. Keep the
+// complete registration together under the policy in effect at height one.
+const CITIZENS_PER_TRANSACTION: usize =
+    iroha_data_model::parameter::FastpqSourcePolicyV1::bootstrap()
+        .intrinsic
+        .max_deltas as usize
+        / 2;
 /// Directory, relative to the generated network, holding the citizen runtime secrets.
 pub const CITIZEN_DIRECTORY: &str = "runtime/taira-parliament-citizens";
 /// Public citizen manifest written next to the citizen keys.
@@ -1376,15 +1384,19 @@ impl SeatParliament {
         {
             return Err(eyre!("a generated citizen collides with a genesis account"));
         }
-        let instructions = citizen_genesis_instructions(
-            &accounts,
-            &asset,
-            profile.citizenship_bond(),
-            &self.fee_float,
-            Some(&escrow),
-            sccp_proposer.as_ref(),
-        )?;
-        append_genesis_transaction(&mut document, &instructions)?;
+        let batches = accounts.chunks(CITIZENS_PER_TRANSACTION);
+        let batch_count = batches.len();
+        for (index, batch) in batches.enumerate() {
+            let instructions = citizen_genesis_instructions(
+                batch,
+                &asset,
+                profile.citizenship_bond(),
+                &self.fee_float,
+                (index == 0).then_some(&escrow),
+                sccp_proposer.as_ref().filter(|_| index + 1 == batch_count),
+            )?;
+            append_genesis_transaction(&mut document, &instructions)?;
+        }
         if !manifest
             .instructions()
             .any(|instruction| instruction.as_any().is::<InitializeSccpV1>())
@@ -1399,6 +1411,11 @@ impl SeatParliament {
         let reparsed: iroha_genesis::RawGenesisTransaction = json::from_str(&genesis_json)
             .wrap_err("seated genesis manifest does not round-trip")?;
         require_seated_genesis(&profile, reparsed.instructions())?;
+        // Count the actual signing inputs, including generated metadata and SCCP,
+        // before publishing any citizen keys or replacing the original files.
+        reparsed
+            .parse()
+            .wrap_err("validate seated genesis batches")?;
 
         let client_template = match fs::symlink_metadata(self.localnet_dir.join("client.toml")) {
             Ok(_) => Some(

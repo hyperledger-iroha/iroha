@@ -5,7 +5,10 @@ fn native_capture_funded_escrow_completes_through_executor_after_compiled_rebind
     use crate::runtime::{
         activate_additions_for_testing,
         catalog::additions::{NATIVE_ESCROW_CAPTURE, RESTRICTED_DATASPACE_READ},
+        change_set::PublishedDefinitions,
     };
+    use iroha_data_model::runtime::definition::RootSelectionV1;
+
     let seller = fixture_account("captured-seller");
     let buyer = fixture_account("captured-buyer");
     let court = fixture_account("captured-court");
@@ -26,48 +29,45 @@ fn native_capture_funded_escrow_completes_through_executor_after_compiled_rebind
         .unwrap();
     assert_eq!(balance(&tx, &seller, &asset), Quantity::from(60_u32));
     let capture = tx.world.runtime_escrow_captures.get(&id).unwrap().clone();
+    // Several permission bundles share a services profile. Only the successor
+    // of the installed bundle has the right dependencies for this selection.
     let catalog = crate::runtime::release_catalog().unwrap();
-    // A module and services profile can belong to multiple compiled permission bundles.
-    // Require a unique successor whose dependencies the funded root already retains.
     let current = tx.world.runtime_selection.canonical();
-    let mut candidates = catalog.definitions.iter().filter(|(id, descriptor)| {
-        catalog.native_module(id) == Some(RESTRICTED_DATASPACE_READ.module)
-            && descriptor
-                .typed_dependencies()
+    let published = PublishedDefinitions(&tx.world.runtime_definitions);
+    let change = catalog
+        .activation(
+            RESTRICTED_DATASPACE_READ.module,
+            current,
+            &published,
+            *tx.network_id(),
+            1,
+            [0; 32],
+        )
+        .unwrap();
+    let applied = change.apply(current, &published).unwrap();
+    let successor = applied.selection;
+    for wire in RESTRICTED_DATASPACE_READ.rebinds {
+        let bound = |selection: &RootSelectionV1| {
+            selection
+                .bindings
                 .iter()
-                .all(|(_, dependency)| {
-                    *dependency == current.services_profile
-                        || current.installed_storage.binary_search(dependency).is_ok()
-                        || current.active.binary_search(dependency).is_ok()
-                })
-    });
-    let (replacement, descriptor) = candidates
-        .next()
-        .expect("compiled permission successor for the native escrow family");
-    assert!(
-        candidates.next().is_none(),
-        "ambiguous permission successor for the funded root"
-    );
-    tx.world
-        .runtime_definitions
-        .insert(*replacement, descriptor.clone());
-    let selection = tx.world.runtime_selection.get_mut();
-    selection.active.push(*replacement);
-    selection.active.sort();
-    selection.active.dedup();
-    for binding in &mut selection.bindings {
-        if RESTRICTED_DATASPACE_READ
-            .rebinds
-            .contains(&binding.wire_id.as_str())
-        {
-            binding.implementation = *replacement;
-        }
+                .find(|binding| binding.wire_id == *wire)
+                .expect("compiled permission binding")
+                .implementation
+        };
+        let replacement = bound(&successor);
+        assert_ne!(bound(current), replacement);
+        assert_eq!(
+            catalog.native_module(&replacement),
+            Some(RESTRICTED_DATASPACE_READ.module)
+        );
     }
-    let successor = tx.world.runtime_selection.canonical().clone();
+    for (id, descriptor) in applied.published {
+        tx.world.runtime_definitions.insert(id, descriptor);
+    }
+    *tx.world.runtime_selection.get_mut() = successor.clone();
     successor
-        .check_closure(&crate::runtime::change_set::PublishedDefinitions(
-            &tx.world.runtime_definitions,
-        ))
+        .check_closure(&PublishedDefinitions(&tx.world.runtime_definitions))
         .unwrap();
     assert_eq!(catalog.unsupported(&successor), None);
     let cancel = CancelAssetEscrow { escrow_id: id };

@@ -38,9 +38,10 @@ repeat a completed reset.
 
 For [Taira](../account_id_commitment.md#92-owner-decision-and-taira),
 [`make deploy-taira`](../../docs/source/taira_release.md#deploy-taira) preserves
-compatible networks. Matching native evidence from all four validators starts
-a signed replacement on incompatibility. The reset retains the old ledger for
-BPNG transaction recovery. An inconclusive check leaves the network untouched.
+compatible networks. Occupied seats stop on incompatibility. A separately
+authorized new genesis must preserve the complete current State and retain
+the original history under its original identity. The deployment controller
+cannot perform that cutover.
 
 ## 1. Deployment policy and optional fault diagnostics
 

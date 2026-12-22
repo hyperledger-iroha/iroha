@@ -741,6 +741,34 @@ fn pair_construction_transfers_both_original_guards_without_early_release() {
 }
 
 #[test]
+fn deferred_release_snapshots_native_poison_at_unlock_and_signals_on_unwind() {
+    for (at_unlock, unwind) in [(false, false), (true, false), (true, true)] {
+        let source = ReleaseNotification::default();
+        let observed = source.observe();
+        let poison = AtomicBool::new(false);
+        let physical = Mutex::new(());
+        let guard = source.observed_guard(physical.lock().unwrap(), &poison);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            guard.release_deferred(|lock| {
+                drop(lock);
+                poison.store(at_unlock, Ordering::Release);
+                assert!(!unwind, "physical release unwound");
+                42
+            })
+        }));
+        assert!(physical.try_lock().is_ok());
+        assert_eq!(result.is_err(), unwind);
+        if let Ok((cleanup, deferred)) = result {
+            assert_eq!(cleanup, 42);
+            assert!(!observed.is_poisoned());
+            poison.store(!at_unlock, Ordering::Release);
+            drop(deferred);
+        }
+        assert_eq!(observed.is_poisoned(), at_unlock);
+    }
+}
+
+#[test]
 fn deferred_release_keeps_original_wait_and_ignores_later_cleanup_unwind() {
     let registration_budget =
         AllocationBudget::new(ReleaseRegistration::allocation_layout().size());

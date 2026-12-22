@@ -238,7 +238,7 @@ MODELED_CALLS = {
     "on_payload_ready": {"request_build"},
     "on_control_witness_built": {"request_authoring"},
     "request_authoring": set(),
-    "on_payload_authored": {"propose_block"},
+    "on_payload_authored": {"propose_block", "wait_for_work"},
     "try_repropose": {"propose_block"},
     "propose_block": {"advance_to", "commit_height", "on_verified_tc"},
     "commit_height": {"enter_height"},
@@ -256,7 +256,7 @@ LATE = {"propose_block", "on_verified_tc", "restore_round"}
 # Modeled functions inlined into their callers' models, with every call site.
 INLINED = {
     "request_build": ["build_tick", "build_tick", "on_payload_ready", "propose", "wait_for_work"],
-    "wait_for_work": ["build_tick", "on_payload_built", "on_payload_built"],
+    "wait_for_work": ["build_tick", "on_payload_authored", "on_payload_built", "on_payload_built"],
     "request_authoring": ["on_control_witness_built"],
     "reset_view": ["advance_to", "enter_height"],
     "restore_round": ["enter_height"],
@@ -620,7 +620,7 @@ build_tick | request_build wait_for_work
 commit_height | enter_height
 enter_height | propose reset_view restore_round
 on_control_witness_built | request_authoring
-on_payload_authored | propose_block
+on_payload_authored | propose_block wait_for_work
 on_payload_built | wait_for_work
 on_payload_ready | request_build
 on_verified_tc | advance_to commit_height
@@ -841,11 +841,18 @@ def reproposeEffect (i : ReproposeIn) (b : Option Me) (s : St) : St :=
   | some _ => blockEffect b s
   | none => s
 
-/-- `on_payload_authored` → `propose_block` (its `fresh_build` loans keep it `Some`). -/
+/-- An exact but superseded authoring returns to the bounded build wait before
+reservation. A different request or a late completion leaves the build alone. -/
 def authoredEffect (i : AuthoredIn) (b : Option Me) (s : St) : St :=
-  match onPayloadAuthored i with
-  | some _ => blockEffect b s
-  | none => s
+  match s.build with
+  | .requested req _ _ =>
+    if !s.fresh then s else
+    match authoredCandidate { i with requested := some req.toNat } with
+    | none => s
+    | some _ =>
+      if i.superseded then { s with build := .idleWait req i.retryWake, fresh := false }
+      else blockEffect b s
+  | _ => s
 
 /-- `commit_height` (bb35–bb36): `build = Build::Idle; fresh_build = None`. -/
 def commitClear (s : St) : St := { s with build := .idle, fresh := false }

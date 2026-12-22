@@ -18,7 +18,7 @@ import time
 from urllib.parse import urlsplit
 
 from kura_resource_metrics import (
-    AvailableObservation, ProjectionError, UnavailableObservation,
+    AvailableObservation, ProjectionError, UnavailableObservation, UnavailableReason,
     parse_kura_resource_metrics,
 )
 from resource_process import PinnedProcess, ProcessSample, sample_peers
@@ -35,6 +35,7 @@ MAX_HEADER_ROWS = 128
 MAX_CHUNKS = 4096
 MAX_JSON_DEPTH = 64
 MAX_STATUS_ATTEMPTS = 32
+MAX_METRICS_ATTEMPTS = 6
 _TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 
@@ -432,6 +433,27 @@ def _fresh_status(endpoint: Endpoint, deadline: _Deadline,
         delay = min(.1, delay * 2)
 
 
+def _fresh_metrics(endpoint: Endpoint, deadline: _Deadline,
+                   policy: CapturePolicy) -> tuple[HttpProvenance, AvailableObservation | UnavailableObservation]:
+    """Reacquire a busy physical inventory inside this sample's wire and time bounds."""
+    for attempt in range(1, MAX_METRICS_ATTEMPTS + 1):
+        deadline.remaining()
+        raw, metrics = _fetch(endpoint, "/metrics", deadline, policy)
+        try:
+            kura = parse_kura_resource_metrics(raw)
+        except ProjectionError:
+            raise ProbeError("kura_projection_invalid") from None
+        if (not isinstance(kura, UnavailableObservation)
+                or kura.reason is not UnavailableReason.BUSY or attempt == MAX_METRICS_ATTEMPTS):
+            return metrics, kura
+        # A physical mutation can span several hundred milliseconds. Spread
+        # these six reads across that interval without renewing the deadline
+        # or keeping an earlier body while receiving the next one.
+        del raw, metrics, kura
+        time.sleep(min(.005 * 3 ** (attempt - 1), deadline.remaining()))
+    raise ProbeError("metrics_attempts_invalid")
+
+
 def _status_queue(raw: bytes) -> int:
     """Read authoritative fresh /status queue_size, with bounded strict JSON framing."""
     _require(0 < len(raw) <= MAX_STATUS_BYTES, "status_size_invalid")
@@ -487,7 +509,7 @@ def _status_queue(raw: bytes) -> int:
 
 
 class Probe:
-    """Reuse already pinned process owners; one status and metrics request per peer."""
+    """Bracket fresh status and inventory reads with the original pinned process owners."""
     def __init__(self, peers: tuple[PeerTarget, ...], policy: CapturePolicy):
         self._policy_scope = _policy_values(policy)
         self.policy = self._admitted_policy = policy
@@ -527,11 +549,7 @@ class Probe:
             for admitted, endpoint in zip(scope, endpoints, strict=True):
                 raw_status, status = _fresh_status(endpoint, deadline, policy)
                 queue = _status_queue(raw_status)
-                raw_metrics, metrics = _fetch(endpoint, "/metrics", deadline, policy)
-                try:
-                    kura = parse_kura_resource_metrics(raw_metrics)
-                except ProjectionError:
-                    raise ProbeError("kura_projection_invalid") from None
+                metrics, kura = _fresh_metrics(endpoint, deadline, policy)
                 gathered.append((admitted.peer_id, queue, status, metrics, kura))
                 deadline.remaining()
             self._require_scope(scope)

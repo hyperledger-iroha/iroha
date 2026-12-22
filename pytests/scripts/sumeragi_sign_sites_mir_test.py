@@ -137,7 +137,7 @@ def test_inventory(gate, reducer_mir):
     # (5) answer_probe no longer signs through Core::sign.
     (ANSWER_PROBE, "_51 = Core::sign(", "_51 = Core::signing_outcome(", "Core::sign callers missing ['intake::answer_probe']"),
     # (5) The availability author no longer signs.
-    (AUTHOR_PREPARE, "_209 = <dyn Signer as Signer>::sign(copy _6, copy _210)", "_209 = Signer::fake(copy _6, copy _210)",
+    (AUTHOR_PREPARE, "<dyn Signer as Signer>::sign(copy _6, ", "Signer::fake(copy _6, ",
      "Signer signing calls missing"),
     # Core::sign signs something other than its preimage argument.
     (CORE_SIGN, "<dyn Signer as Signer>::sign(copy _19, copy _6)", "<dyn Signer as Signer>::sign(copy _19, copy _9)",

@@ -86,8 +86,7 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     # The hq check reports a different error (a dropped or merged check).
     (SIGNATURE, "_36 = CertError::HqAboveView;", "_36 = CertError::HighQcMismatch;"),
     # verify_timeout no longer verifies the carried QC.
-    (VERIFY_TIMEOUT, "map_or::<std::result::Result<(), CertError>, {closure@crates/iroha_sumeragi/src/crypto.rs:397:50: 397:54}>(move _7, move _9, move _10)",
-     "map_or::<std::result::Result<(), CertError>, {closure@crates/iroha_sumeragi/src/crypto.rs:397:50: 397:54}>(move _7, move _9, move _9)"),
+    (VERIFY_TIMEOUT, ">(move _7, move _9, move _10)", ">(move _7, move _9, move _9)"),
     # The formed TC is entered as a justify TC.
     (TRY_FORM, "on_verified_tc(copy _1, move _36, const false)", "on_verified_tc(copy _1, move _36, const true)"),
     # A changed verify_qc (reviewed by sumeragi_verifier_mir.py).

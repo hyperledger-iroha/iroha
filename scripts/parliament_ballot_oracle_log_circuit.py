@@ -13,12 +13,12 @@ import hashlib
 import json
 from pathlib import Path
 
-RECEIPT = "docs/validation/parliament_ballot_resource_bindings_20261221/optimized/ideal_sampler_accounting/receipt.json"
-REPORT = "docs/validation/parliament_ballot_resource_bindings_20261221/optimized/ideal_sampler_accounting/report.json"
+RECEIPT = "docs/validation/parliament_ballot_resource_bindings_20261222/ideal_sampler_accounting/receipt.json"
+REPORT = "docs/validation/parliament_ballot_resource_bindings_20261222/ideal_sampler_accounting/report.json"
 PINS = {
-    RECEIPT: "0b9a54992adda9430812d1ab576b34d7d4f667bd2c6991171a38d7699d272362",
-    REPORT: "ec23ab6d91b99d5631b96357d2e326bed7059e592e6d8ea7e85a6ea9e93508ca",
-    "scripts/parliament_ballot_ideal_sampler_accounting.py": "062a677ee7439e7526e6e910ad40d92248ee2b130c2616dcc81c72c416adbc5d",
+    RECEIPT: "6c61243c9f93d8e011b2b6a9d2adaf9c3a2b6fb54e8b890579fe892a198caf1e",
+    REPORT: "35c5a67dd819e2ff534ea35481ef491d09f98e8cffc883b4af20bb51d5429575",
+    "scripts/parliament_ballot_ideal_sampler_accounting.py": "f555aab3f32c73087fdaf92895c4047dae5157cb54ca81fb5fc0414b0edfb619",
     "specs/parliament_ballot_b6_ideal_sampler_accounting.md": "c022d1f76360dfe4bdd6934fe352d5d87e7b9f63df3828608230f759cb1e22c5",
     "specs/parliament_ballot_b6_ideal_public_sampler.md": "eeea377a3686fcd31c1c77b8ea576d6f72895789389ed4c2d99d9107a5f0ab74",
 }

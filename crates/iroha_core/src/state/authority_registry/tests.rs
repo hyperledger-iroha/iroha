@@ -277,7 +277,9 @@ fn semantic_cursors_and_mixed_configuration_are_not_physical_caches() {
     ));
     for id in [
         "world.external_event_buf",
+        "state.ivm",
         "state.trigger_ivm_cache",
+        "state.pipeline_ivm_prepared_cache",
         "state.native_pending_evidence",
         "state.view_generation",
     ] {

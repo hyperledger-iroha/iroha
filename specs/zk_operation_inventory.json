@@ -13856,6 +13856,12 @@
     },
     {
      "token": "execution_profile_registry",
+     "path": "crates/iroha_core/src/state/taira_successor/cold/reader.rs",
+     "count": 1,
+     "site": "race.source_hash_profile"
+    },
+    {
+     "token": "execution_profile_registry",
      "path": "crates/iroha_core_privacy/src/execution_proofs/registry.rs",
      "count": 1,
      "site": "race.source_hash_profile"

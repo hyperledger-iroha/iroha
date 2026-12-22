@@ -3965,7 +3965,18 @@ impl<'s> Worker<'s> {
         // guards before same-pool refund callbacks can reenter either owner.
         let budget = self.state.ivm_execution_budget();
         budget.with_deferred_refund_notifications(|_| {
-            self.build_with_original_refund_scope(height, view, max_bytes, exec_budget_ms)?
+            let payload =
+                self.build_with_original_refund_scope(height, view, max_bytes, exec_budget_ms)?;
+            // An empty response completes this offer. The next work notification can
+            // request a new one at exactly the same parent and view. Keep the storage
+            // interest, and never reset demand on a refusal or an encoded retry.
+            if payload.is_none()
+                && !cfg!(all(test, sumeragi_core_mutation = "HC1040"))
+                && let Some((_, reads)) = &mut self.proposal_reads
+            {
+                reads.direct_inputs = None;
+            }
+            payload
                 .map(|payload| self.admit_built_payload(payload, height, view))
                 .transpose()
         })
@@ -4049,14 +4060,11 @@ impl<'s> Worker<'s> {
             .as_mut()
             .expect("original build request")
             .1;
-        reads.reserve_direct_inputs(|| {
-            self.queue.as_ref().map_or(0, |queue| {
-                // A full mandatory prefix skips direct selection entirely.
-                // Retire due expirations before freezing the request's offer.
-                let _ = queue.cull_expired_entries_if_due();
-                queue.reserved_ballot_slots(current_view.world().parameters())
-            })
-        });
+        if let Some(queue) = &self.queue {
+            reads
+                .reserve_direct_inputs(queue, &current_view, height, self.context.time_source.now())
+                .map_err(|error| preparation::producer_deferral(error.into()))?;
+        }
         // The first certified frame keeps its full charge (§4.2).
         let merges =
             match lanes::merge::propose(&current_view, &*self.context.lane_blocks, height, reads) {

@@ -193,7 +193,12 @@ def test_report_is_diagnostic_and_rejects_source_drift(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="source missing"):
         M.report(tmp_path)
     original = Path.read_bytes
-    target = ROOT / M.BALLOT / "registration_input.rs"
-    monkeypatch.setattr(Path, "read_bytes", lambda p: original(p) + (b" " if p == target else b""))
-    with pytest.raises(ValueError, match="sources changed"):
-        M.report(ROOT)
+    for relative in (M.BALLOT + "registration_input.rs", M.MODEL + "isi/mod.rs",
+                     M.MODEL + "isi/registry/wire_ids.rs", "crates/iroha_core/src/tx.rs",
+                     "crates/norito/src/core/byte_sequence.rs", "crates/norito/src/core/encoder.rs",
+                     "crates/norito_derive/src/binary_decode.rs", "crates/norito/src/core/encode_frames.rs"):
+        target = ROOT / relative
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_bytes", lambda p: original(p) + (b" " if p == target else b""))
+            with pytest.raises(ValueError, match="sources changed"):
+                M.report(ROOT)

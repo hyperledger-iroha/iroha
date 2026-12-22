@@ -38,11 +38,11 @@ def _write(path: Path, payload: bytes, mode: int) -> Path:
     return path
 
 
-def _elf64(interpreter: bytes = b"/lib64/ld-linux-x86-64.so.2\0") -> bytes:
+def _elf64(interpreter: bytes = b"/lib64/ld-linux-x86-64.so.2\0", *, machine: int = 62) -> bytes:
     header = bytearray(64)
     header[:16] = b"\x7fELF\x02\x01\x01" + b"\0" * 9
     struct.pack_into("<H", header, 16, 3)
-    struct.pack_into("<H", header, 18, 62)
+    struct.pack_into("<H", header, 18, machine)
     struct.pack_into("<I", header, 20, 1)
     struct.pack_into("<Q", header, 32, 64)
     struct.pack_into("<H", header, 52, 64)
@@ -730,6 +730,78 @@ class QemuCapabilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(MODULE.PackagingError, "OSError") as error:
                     self.probe(record)
                 self.assertNotIn("sensitive", str(error.exception))
+
+    def _collect_fixture(self, root: Path, machine: int):
+        loader = "/lib/ld-linux-aarch64.so.1" if machine == 183 else "/lib64/ld-linux-x86-64.so.2"
+        executable = _elf64(loader.encode("ascii") + b"\0", machine=machine)
+        qemu = _write(root / "qemu", executable, 0o755)
+        setpriv = _write(root / "setpriv", executable, 0o755)
+        ldd = _write(root / "ldd", b"ldd", 0o755)
+        _write(root / Path(loader).name, b"loader", 0o755)
+        validate = MODULE.validate_regular_source
+
+        def resolve(path, **kwargs):
+            return validate(root / path.name, **kwargs)
+
+        with (
+            mock.patch.object(MODULE, "validate_regular_source", side_effect=resolve),
+            mock.patch.object(MODULE, "_run_ldd", return_value=()),
+            mock.patch.object(MODULE, "_qemu_parser_help", return_value=(1, self.HELP)),
+        ):
+            return MODULE.collect_runtime_files(
+                qemu, setpriv, ldd, owner_uid=os.getuid(), owner_gid=os.getgid()
+            )
+
+    def test_q35_firmware_is_copied_and_authenticated_at_distro_paths(self):
+        paths = (
+            "/usr/share/seabios/bios-256k.bin",
+            "/usr/share/qemu/linuxboot.bin",
+            "/usr/share/qemu/linuxboot_dma.bin",
+            "/usr/share/qemu/efi-virtio.rom",
+            "/usr/share/qemu/kvmvapic.bin",
+            "/usr/share/qemu/pvh.bin",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            for path in paths:
+                _write(root / Path(path).name, path.encode("ascii"), 0o644)
+            rom = root / "efi-virtio.rom"
+            rom.rename(root / "ipxe.rom")
+            rom.symlink_to("ipxe.rom")
+            files = self._collect_fixture(root, 62)
+            destination = root / "runtime"
+            try:
+                MODULE.install_runtime(
+                    destination, files, owner_uid=os.getuid(), owner_gid=os.getgid()
+                )
+                manifest = (destination / MODULE.MANIFEST_NAME).read_text("ascii").splitlines()
+                for path in paths:
+                    payload = path.encode("ascii")
+                    packaged = destination / MODULE.RUNTIME_ROOT_NAME / path.lstrip("/")
+                    self.assertFalse(packaged.is_symlink())
+                    self.assertEqual(packaged.read_bytes(), payload)
+                    self.assertEqual(stat.S_IMODE(packaged.stat().st_mode), 0o444)
+                    self.assertIn(
+                        f"f {hashlib.sha256(payload).hexdigest()} {len(payload)} 0444 {path}",
+                        manifest,
+                    )
+            finally:
+                if destination.exists():
+                    MODULE._remove_staging_directory(destination)
+
+    def test_q35_requires_custodied_firmware_but_arm_virt_needs_none(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            files = self._collect_fixture(root, 183)
+            self.assertEqual(
+                {record.target for record in files},
+                {MODULE.QEMU_TARGET, MODULE.SETPRIV_TARGET, PurePosixPath("/lib/ld-linux-aarch64.so.1")},
+            )
+            with self.assertRaisesRegex(MODULE.PackagingError, "q35 firmware .*bios-256k.bin"):
+                self._collect_fixture(root, 62)
+            _write(root / "bios-256k.bin", b"unsafe", 0o666)
+            with self.assertRaisesRegex(MODULE.PackagingError, "q35 firmware .*writable"):
+                self._collect_fixture(root, 62)
 
     def test_collect_qualifies_same_closure_before_install(self):
         with tempfile.TemporaryDirectory() as temporary:

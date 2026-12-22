@@ -943,19 +943,6 @@ pub(super) fn select_with_input_limit(
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     let inputs = routing.inputs(view.world());
-    // A transaction routed to a lane that has not carried it for `2A` global block times is
-    // rescued by the global chain itself (§6.4): a stalled lane cannot hold transactions, and
-    // the rescue is the committed load that closes it.
-    let rescue_before_ms = routing.policy().map_or(0, |policy| {
-        let cadence = view.world().parameters().sumeragi().block_cadence_ms.get();
-        let parent_ms = view.authenticated_query_ledger_time_ms().unwrap_or(0);
-        parent_ms.saturating_sub(
-            policy
-                .anchor_freshness
-                .saturating_mul(2)
-                .saturating_mul(cadence),
-        )
-    });
     let mut selected = Vec::<QueuedTransaction>::new();
     let mut bytes = 0usize;
     let mut wire_reserved = 0usize;
@@ -996,13 +983,9 @@ pub(super) fn select_with_input_limit(
         let Some(lane) = inputs.route(transaction.as_accepted(), height)? else {
             continue;
         };
-        if routing.has_lanes()
-            && lane != super::lanes::routing::GLOBAL_LANE
-            && transaction
-                .entrypoint()
-                .creation_time_ms()
-                .is_some_and(|created| created >= rescue_before_ms)
-        {
+        // Rescue after 2A global block times supplies the committed load
+        // that closes a stalled lane (§6.4).
+        if !inputs.global_candidate(lane, transaction.entrypoint().creation_time_ms()) {
             continue;
         }
         // The bounded offer precedes ordinary work. Debit its complete wire

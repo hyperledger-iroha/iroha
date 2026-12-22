@@ -559,6 +559,40 @@ fn lane_first_signature_rechecks_original_admission_after_signed_row_authoring()
 }
 
 #[test]
+fn superseded_lane_selection_releases_only_its_stranded_signing_owner() {
+    use crate::sumeragi::crypto::BlsCrypto;
+    use iroha_sumeragi::{crypto::SigningError, testing::proposal_signing_request};
+
+    let mut fixture = Fixture::new();
+    fixture.wait_for_clock();
+    fixture.lane_clock.set(Duration::from_millis(5_000));
+    let built = fixture.lane.finish_built_payload().unwrap().unwrap();
+    let body = block(
+        &fixture.lane,
+        1,
+        fixture.lane.applied.block_hash,
+        built.payload,
+    );
+    let request =
+        proposal_signing_request(&body, body.hash(&BlsCrypto::new()), 0, Hash32::ZERO, false);
+    assert!(!built.admission.superseded());
+    assert_eq!(built.admission.check(&request), Ok(()));
+    fixture.chain.commit_at(4_000, Vec::new());
+    assert!(
+        built.admission.superseded(),
+        "a new Global publication permanently supersedes unreserved lane work"
+    );
+    assert_eq!(built.admission.check(&request), Err(SigningError::Refused));
+    assert_eq!(fixture.queue.queued_len(), 1);
+    let budget = fixture.lane.budget.clone();
+    fixture.lane.payload_build = None;
+    let retained = budget.reserved_bytes();
+    drop(built.admission);
+    assert!(budget.reserved_bytes() < retained);
+    assert_eq!(fixture.queue.queued_len(), 1);
+}
+
+#[test]
 fn lane_signature_lease_retains_expiry_and_publication_through_authoring() {
     for advance in [false, true] {
         let mut fixture = Fixture::new();
@@ -568,12 +602,14 @@ fn lane_signature_lease_retains_expiry_and_publication_through_authoring() {
             .candidates(4, 1 << 20, &BTreeSet::new(), &fixture.lane.budget)
             .unwrap();
         assert!(lease.admits_first_proposal());
+        assert!(!lease.publication_changed());
         if advance {
             fixture.chain.commit_at(4_000, Vec::new());
         } else {
             fixture.queue_clock.advance(Duration::from_secs(4));
         }
         assert!(!lease.admits_first_proposal());
+        assert_eq!(lease.publication_changed(), advance);
         assert_eq!(fixture.queue.queued_len(), 1);
     }
 }

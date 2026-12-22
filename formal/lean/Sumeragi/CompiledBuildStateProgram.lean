@@ -198,11 +198,18 @@ def reproposeEffect (i : ReproposeIn) (b : Option Me) (s : St) : St :=
   | some _ => blockEffect b s
   | none => s
 
-/-- `on_payload_authored` → `propose_block` (its `fresh_build` loans keep it `Some`). -/
+/-- An exact but superseded authoring returns to the bounded build wait before
+reservation. A different request or a late completion leaves the build alone. -/
 def authoredEffect (i : AuthoredIn) (b : Option Me) (s : St) : St :=
-  match onPayloadAuthored i with
-  | some _ => blockEffect b s
-  | none => s
+  match s.build with
+  | .requested req _ _ =>
+    if !s.fresh then s else
+    match authoredCandidate { i with requested := some req.toNat } with
+    | none => s
+    | some _ =>
+      if i.superseded then { s with build := .idleWait req i.retryWake, fresh := false }
+      else blockEffect b s
+  | _ => s
 
 /-- `commit_height` (bb35–bb36): `build = Build::Idle; fresh_build = None`. -/
 def commitClear (s : St) : St := { s with build := .idle, fresh := false }
@@ -361,7 +368,7 @@ def modelCalls : List (String × List String) := [
   ("commit_height", ["enter_height"]),
   ("enter_height", ["propose", "reset_view", "restore_round"]),
   ("on_control_witness_built", ["request_authoring"]),
-  ("on_payload_authored", ["propose_block"]),
+  ("on_payload_authored", ["propose_block", "wait_for_work"]),
   ("on_payload_built", ["wait_for_work"]),
   ("on_payload_ready", ["request_build"]),
   ("on_verified_tc", ["advance_to", "commit_height"]),
@@ -380,6 +387,6 @@ def inlined : List (String × List String) := [
   ("request_build", ["build_tick", "build_tick", "on_payload_ready", "propose", "wait_for_work"]),
   ("reset_view", ["advance_to", "enter_height"]),
   ("restore_round", ["enter_height"]),
-  ("wait_for_work", ["build_tick", "on_payload_built", "on_payload_built"])]
+  ("wait_for_work", ["build_tick", "on_payload_authored", "on_payload_built", "on_payload_built"])]
 
 end Sumeragi.CompiledBuildStateProgram

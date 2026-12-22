@@ -357,6 +357,7 @@ mod trigger_lifecycle;
 use crate::smartcontracts::isi::sorafs_authority::{
     SorafsAuthorityHeadV1, SorafsAuthorityLeaseV1, SorafsAuthorityProposalRecordV1,
 };
+pub(crate) mod taira_opening;
 pub mod taira_successor;
 pub mod upgrade_checkpoint;
 #[cfg(test)]

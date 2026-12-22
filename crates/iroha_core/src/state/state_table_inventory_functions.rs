@@ -1615,6 +1615,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Roots(&["transaction_membership_root"]),
     ),
     function(
+        "crates/iroha_core/src/state/taira_opening.rs",
+        "original_root",
+        1,
+        UseOwner::Roots(&["world_state_root"]),
+    ),
+    function(
         "crates/iroha_core/src/state/taira_replay_membership.rs",
         "committed_prefix",
         1,

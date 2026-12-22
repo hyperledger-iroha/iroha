@@ -46,3 +46,37 @@ fn derived_field_descriptors_preserve_identifiers_and_generic_types() {
         [("r#type", id), ("café", id)]
     );
 }
+
+#[test]
+fn explicit_field_names_match_norito_json_in_either_attribute_order() {
+    #[derive(Debug, PartialEq, IntoSchema, norito::JsonSerialize, norito::JsonDeserialize)]
+    struct Record {
+        #[norito(default, rename = "wire-key")]
+        first: u16,
+        #[norito(rename = "display name", default)]
+        second: u16,
+    }
+
+    let record: Record = norito::json::from_str(r#"{"wire-key":7}"#).unwrap();
+    assert_eq!(
+        record,
+        Record {
+            first: 7,
+            second: 0
+        }
+    );
+    let json = norito::json::to_string(&record).unwrap();
+    assert_eq!(json, r#"{"wire-key":7,"display name":0}"#);
+    assert_eq!(norito::json::from_str::<Record>(&json).unwrap(), record);
+
+    let schema = Record::schema();
+    let Some(iroha_schema::Metadata::Struct(fields)) = schema.get::<Record>() else {
+        panic!("expected named fields");
+    };
+    let names: Vec<_> = fields
+        .declarations
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect();
+    assert_eq!(names, ["wire-key", "display name"]);
+}

@@ -167,9 +167,8 @@ theorem frame_reproposeEffect (i : ReproposeIn) (b : Option Me) (s : St) :
 theorem frame_authoredEffect (i : AuthoredIn) (b : Option Me) (s : St) :
     Frame s (authoredEffect i b s) := by
   unfold authoredEffect
-  split
-  · exact frame_blockEffect b s
-  · exact Frame.refl s
+  repeat' split
+  all_goals first | exact frame_blockEffect b s | exact ⟨rfl, rfl⟩
 
 theorem frame_proposeEffect (i : ProposeIn) (due : UInt64) (r : RequestIn) (b : Option Me) (s : St) :
     Frame s (proposeEffect i due r b s) := by
@@ -250,10 +249,11 @@ theorem grows_reproposeEffect (i : ReproposeIn) (e : Option Me) (s : St)
 
 theorem grows_authoredEffect (i : AuthoredIn) (e : Option Me) (s : St)
     (b : Busy (authoredEffect i e s)) : Busy s := by
-  unfold authoredEffect at b
-  split at b
-  · exact grows_blockEffect e s b
-  · exact b
+  cases h : s.build with
+  | idle => simpa only [authoredEffect, h] using b
+  | scheduled _ => exact busy_of_ne (by rw [h]; simp)
+  | requested _ _ _ => exact busy_of_ne (by rw [h]; simp)
+  | idleWait _ _ => exact busy_of_ne (by rw [h]; simp)
 
 /-- `propose` schedules only at view zero. -/
 theorem propose_schedule {i : ProposeIn} (h : propose i = .schedule) : i.view = 0 := by

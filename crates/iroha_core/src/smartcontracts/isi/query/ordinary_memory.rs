@@ -1839,6 +1839,59 @@ mod tests {
         );
     }
     #[test]
+    fn game_session_preflight_charges_the_selected_replay_row_before_materialization() {
+        use crate::{
+            kura::Kura,
+            query::store::LiveQueryStore,
+            state::{State, World, original_session_for_test},
+        };
+        use iroha_data_model::{
+            Registrable,
+            account::Account,
+            game::ReplayGameSessionV1,
+            query::game::{FindGameSessionById, FindReplayGameSessionById},
+        };
+
+        let session_id = iroha_crypto::Hash::new(b"singular replay admission");
+        let row = ReplayGameSessionV1::from(original_session_for_test(session_id));
+        let bytes = super::super::bounded_bare_encoded_len(&row, u64::MAX).unwrap();
+        let replay =
+            SingularQueryBox::FindReplayGameSessionById(FindReplayGameSessionById { session_id });
+        let ordinary = SingularQueryBox::FindGameSessionById(FindGameSessionById { session_id });
+        for selected in [false, true] {
+            let custody = Account::new(row.custody.clone()).build(&iroha_test_samples::ALICE_ID);
+            let mut world = World::with([], [custody], []);
+            if selected {
+                crate::runtime::stock_replay::install_for_test(&mut world);
+            }
+            world.replay_game_sessions = [(session_id, row.clone())].into_iter().collect();
+            let state = State::new_with_chain_and_network_id_for_testing(
+                world,
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+                "session-query".into(),
+                row.network_id,
+            );
+            let view = state.view();
+            for query in [&ordinary, &replay] {
+                let measure = |limit| {
+                    preflight_server_singular_source_materialization(
+                        query,
+                        &view,
+                        QueryExecutionBudget::from_weighted_limit(limit, 0, 1),
+                        true,
+                    )
+                };
+                if selected {
+                    assert_eq!(measure(bytes).unwrap(), bytes);
+                    assert!(matches!(measure(bytes - 1), Err(Error::GasBudgetExceeded)));
+                } else {
+                    assert_eq!(measure(0).unwrap(), 0, "staged rows must stay invisible");
+                }
+            }
+        }
+    }
+    #[test]
     fn validated_geometry_requires_two_exact_source_passes_and_response() {
         let max_page_items = 4_u64;
         let max_source_item_bytes = 1_024_u64;

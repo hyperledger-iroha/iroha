@@ -2539,7 +2539,7 @@
   "crates/iroha_core/src/sumeragi/amx/mod.rs::pub(crate) fn execute_relay_prepared_original": "05f774816b6d8689d83676f1e84e4b482defdbc68581cf01b9211630df7fb48f",
   "crates/iroha_core/src/sumeragi/amx/native.rs::fn authenticated_global_source": "cdc76cb23ca77b560963bb3612300099d5b3ce8f75512886aa2c629e0f6567e9",
   "crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_prepare_with_transfer": "d3e4b092d436342bf40050399bb400a60d433ed61a90e72f13dcf9431d7a0048",
-  "crates/iroha_core/src/sumeragi/amx/native.rs::fn has_exact_debit_approval": "81ebe851719597d9331eb7384d7a9a80022ea5ecdd6e8d3606f2609c84d975ae",
+  "crates/iroha_core/src/sumeragi/amx/native.rs::fn has_exact_debit_approval": "476cf944e8c8f585f743bf9f7dfafb9904ce2a2eab2d80c6eff5a3f45a958ce6",
   "crates/iroha_core/src/sumeragi/amx/native.rs::fn private_scope": "76548f9701dc830cfe7cf9acf2f3aa8d22b64f83baca261fe14076f0772338f7",
   "crates/iroha_core/src/sumeragi/amx/native.rs::impl Execute for PrepareAmxV1": "1f37b2e2362971dc3c15ee224f1b750b3147a2b79036c684801cdabaa9d6d779",
   "crates/iroha_core/src/sumeragi/amx/native.rs::impl Execute for RegisterAmxParticipantV1": "7ccdb2463d94bd8bd4929a0c6f6f19b2d4c3b6d88d90d8661e8c9e1cde57004e",
@@ -3072,6 +3072,11 @@
    "file": "crates/iroha_core/src/state/fastpq_source_inventory/native_capture_fixture.rs",
    "kind": "supply",
    "count": 1
+  },
+  {
+   "file": "crates/iroha_core/src/state/taira_opening.rs",
+   "kind": "balance",
+   "count": 2
   },
   {
    "file": "crates/iroha_core/src/sumeragi/certified_chain/state_certificate/authority_regressions.rs",
