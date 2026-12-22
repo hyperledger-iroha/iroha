@@ -78,7 +78,7 @@ fn replay_stopped(network: &Network, height: u64) -> Result<Arc<iroha_core::stat
 }
 
 /// Successfully consume every collection page before treating an absent balance as zero.
-fn account_snapshot(
+pub(super) fn account_snapshot(
     client: &iroha::blocking::Client,
     owner: &AccountId,
 ) -> Result<std::collections::BTreeMap<AssetId, Quantity>> {
