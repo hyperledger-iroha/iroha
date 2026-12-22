@@ -410,7 +410,7 @@ def test_inventory_refresh_is_bound_to_its_sources_and_retains_timing_failures(e
         # Preserve the binary run and its exact failed timings. The later
         # codec refactor and logical inventory have a separate source delta.
         raw = (folder / "model-update.json").read_bytes()
-        assert hashlib.sha256(raw).hexdigest() == "fe262fb676ac9590131ad9902a2bacdda3763ec4838409be85b2ebe836bd4c28"
+        assert hashlib.sha256(raw).hexdigest() == "b3ad049f0cdb6f4e29395cc2123dc3e5f1a64b8182f61c0b9d51f143038a299e"
         update = json.loads(raw)
         assert update["frozen_timing_receipt_sha256"] == hashlib.sha256((folder / "cold.json").read_bytes()).hexdigest()
         assert not update["production_qualified"] and not update["independent_review"]

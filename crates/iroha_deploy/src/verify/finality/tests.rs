@@ -172,7 +172,6 @@ impl Chain {
     fn constant(size: usize, tip: u64) -> Self {
         Self::new(&[(0..size, tip + 3)], tip)
     }
-<<<<<<< HEAD
     fn rotating(tip: u64) -> Self {
         // Height 3 prepares seven validators, 6 activates them and prepares four, 9 activates four.
         Self::new(&[(0..4, 3), (0..4, 6), (0..7, 9), (3..7, 12)], tip)
@@ -271,13 +270,6 @@ impl Chain {
         boundary
     }
 
-=======
-    // The first boundary freezes the election while retaining the incumbent.
-    // The next two boundaries activate the seven- and four-member committees.
-    fn rotating(tip: u64) -> Self {
-        Self::new(&[(0..4, 3), (0..4, 6), (0..7, 9), (3..7, 12)], tip)
-    }
->>>>>>> origin/optimizations
     fn new(ranges: &[(Range<usize>, u64)], tip: u64) -> Self {
         let keys = ordered_keys(ranges[0].0.clone());
         let authority = KeyPair::from_seed(vec![41; 32], Algorithm::Ed25519);
@@ -341,7 +333,6 @@ impl Chain {
             epochs,
             proofs: vec![],
         };
-        let mut frozen: Option<ValidatorCommitteePreparationV1> = None;
         for height in 1..=tip {
             let index = chain.epochs.len() - 1;
             let mut b = if height == 1 {
@@ -388,88 +379,8 @@ impl Chain {
                 )
                 .unwrap()
             });
-<<<<<<< HEAD
             let boundary = (height == context.authorization.last_height)
                 .then(|| chain.boundary(ranges, &eligibility));
-=======
-            let boundary = if height == context.authorization.last_height {
-                let pulse = result(parent.as_ref().unwrap(), chain.root_scope())
-                    .beacon
-                    .unwrap();
-                let selection_anchor = parent.as_ref().unwrap().block_header.hash();
-                let (range, end) = &ranges[index + 1];
-                let keys = ordered_keys(range.clone());
-                let mut next = context.clone();
-                let auth = &mut next.authorization;
-                auth.epoch += 1;
-                auth.first_height = height + 1;
-                auth.last_height = *end;
-                auth.previous_authorization_id = context.authorization.authorization_id().unwrap();
-                // Only a selection certified one whole epoch earlier can activate here.
-                let session_id = if let Some(selection) = frozen.take() {
-                    assert_eq!(selection.committee, committee_members(&keys));
-                    auth.decision = ValidatorEpochDecisionV1::Activate;
-                    auth.transition_id = selection.transition_id().unwrap();
-                    auth.authority_generation = selection.authority_generation;
-                    auth.authority_id = ValidatorGenerationV1::from_committee(
-                        network,
-                        auth.authority_generation,
-                        &selection.committee,
-                    )
-                    .generation_id()
-                    .unwrap();
-                    let session_id = selection.beacon_session_id().unwrap();
-                    next.committee = selection.committee;
-                    session_id
-                } else {
-                    assert_eq!(range, &ranges[index].0);
-                    auth.decision = ValidatorEpochDecisionV1::Retain;
-                    auth.transition_id = [0; 32];
-                    pulse.session_id
-                };
-                auth.beacon = BeaconEpochBindingV1::Installed(InstalledBeaconEpochBindingV1 {
-                    session_id,
-                    transcript_hash: pulse.transcript_hash,
-                });
-                next.leader_seed =
-                    global_threshold_beacon_npos_successor_seed_v1(&pulse, height, auth.epoch);
-                // The same boundary can select the following replacement independently
-                // of the decision it just made about the previous election.
-                frozen = ranges
-                    .get(index + 2)
-                    .filter(|(target, _)| target != range)
-                    .map(|(target, last_height)| ValidatorCommitteePreparationV1 {
-                        version: 1,
-                        network_id: network,
-                        selection_epoch: context.authorization.epoch,
-                        selection_height: height,
-                        selection_anchor,
-                        target_epoch: auth.epoch + 1,
-                        first_height: auth.last_height + 1,
-                        last_height: *last_height,
-                        authority_generation: auth.authority_generation + 1,
-                        preparing_authorization_id: auth.authorization_id().unwrap(),
-                        election_seed: election_seed(network, context.authorization.epoch, &pulse)
-                            .unwrap(),
-                        eligibility: eligibility.clone(),
-                        committee: committee_members(&ordered_keys(target.clone())),
-                    });
-                chain.epochs.push(Epoch {
-                    keys,
-                    context: next.clone(),
-                });
-                Some(ValidatorEpochBoundaryV1 {
-                    version: 1,
-                    height,
-                    predecessor_context_id: context.context_id().unwrap(),
-                    selection_anchor,
-                    next,
-                    preparation: frozen.clone(),
-                })
-            } else {
-                None
-            };
->>>>>>> origin/optimizations
             let authorized = boundary.as_ref().map_or(&context, |b| &b.next);
             let params = ChainParamsRecord::from_core(&ChainParams::default());
             let slot = |h| {
@@ -522,11 +433,7 @@ impl Chain {
                     seed: [0; 32],
                     pulse_id: [0; 32],
                 };
-<<<<<<< HEAD
                 if let BeaconEpochBindingV1::Installed(binding) = &context.authorization.beacon {
-=======
-                if let BeaconEpochBindingV1::Installed(binding) = context.authorization.beacon {
->>>>>>> origin/optimizations
                     pulse.session_id = binding.session_id;
                     pulse.transcript_hash = binding.transcript_hash;
                 }
@@ -818,12 +725,8 @@ fn forge_qc(qc: &mut Qc, members: usize, named: &[u32], signers: &[&KeyPair], me
         .collect();
     qc.agg_sig = AggregateSignature(consensus::aggregate(&signatures).unwrap());
 }
-<<<<<<< HEAD
 /// `context` with its equal-vote BLS signing generation replaced by `keys`.
 fn members(keys: &[KeyPair]) -> Vec<ValidatorCommitteeMemberV1> {
-=======
-fn committee_members(keys: &[KeyPair]) -> Vec<ValidatorCommitteeMemberV1> {
->>>>>>> origin/optimizations
     validators(keys)
         .into_iter()
         .map(|v| ValidatorCommitteeMemberV1 {
@@ -832,14 +735,8 @@ fn committee_members(keys: &[KeyPair]) -> Vec<ValidatorCommitteeMemberV1> {
         })
         .collect()
 }
-<<<<<<< HEAD
 fn with_committee(context: &ValidatorEpochContextV1, keys: &[KeyPair]) -> ValidatorEpochContextV1 {
     let committee = members(keys);
-=======
-/// `context` with its equal-vote BLS signing generation replaced by `keys`.
-fn with_committee(context: &ValidatorEpochContextV1, keys: &[KeyPair]) -> ValidatorEpochContextV1 {
-    let committee = committee_members(keys);
->>>>>>> origin/optimizations
     let generation = ValidatorGenerationV1::from_committee(
         context.network_id,
         context.authorization.authority_generation,
@@ -1106,13 +1003,7 @@ fn epoch_boundaries_use_exact_native_quorums_without_application_seals() {
 
 #[test]
 fn altered_boundary_cannot_select_a_foreign_committee_or_freshness_seed() {
-<<<<<<< HEAD
     let chain = Chain::new(&[(0..4, 3), (0..4, 6), (0..7, 9)], 6);
-=======
-    // Activate the prior election without opening another one. A simultaneous
-    // preparation would also bind the anchor and the next authorization ID.
-    let chain = Chain::new(&[(0..4, 3), (0..4, 6), (0..7, 9)], 8);
->>>>>>> origin/optimizations
     for mutation in 0..4 {
         let mut p = chain.proof(6).clone();
         let h = core(&p);
@@ -1126,12 +1017,6 @@ fn altered_boundary_cannot_select_a_foreign_committee_or_freshness_seed() {
             2 => b.predecessor_context_id[0] ^= 1,
             _ => b.next.authorization.transition_id[0] ^= 1,
         }
-        // Only the broken predecessor link is locally invalid. The other
-        // substitutions require the certified history to detect them.
-        assert_eq!(
-            b.validate_against(&r.schedule.current).is_ok(),
-            mutation != 2
-        );
         // Re-sign the entire changed result. A genuine incumbent quorum is still insufficient
         // to bypass deterministic epoch/parent/pulse bindings.
         if let Some(b) = &r.schedule.boundary {
@@ -1145,7 +1030,6 @@ fn altered_boundary_cannot_select_a_foreign_committee_or_freshness_seed() {
         sign_qc(&mut qc, &chain.epoch(6).keys, &[0, 1, 2]);
         replace_certificate(&mut p, &h, &qc, &r);
         let source = Source::new(&chain);
-<<<<<<< HEAD
         let mut verifier = chain.verifier();
         let cp = verifier.checkpoint().clone();
         let error = verifier.advance(&source, &p).unwrap_err();
@@ -1158,14 +1042,6 @@ fn altered_boundary_cannot_select_a_foreign_committee_or_freshness_seed() {
                 "{error:?}"
             );
         }
-=======
-        source.proofs.borrow_mut().insert(6, p.clone());
-        let mut verifier = chain.verifier_at(5);
-        let cp = verifier.checkpoint().clone();
-        assert!(verifier.advance(&source, &p).is_err());
-        assert_eq!(*verifier.checkpoint(), cp);
-        assert!(verifier.advance(&source, chain.proof(8)).is_err());
->>>>>>> origin/optimizations
         assert_eq!(*verifier.checkpoint(), cp);
     }
 }
@@ -1593,11 +1469,7 @@ fn native_result_decode_bounds_complete_committee_graphs_and_preserves_outer_lim
         Err(iroha_data_model::sumeragi_finality::CertifiedResultError::PreimageLength(_))
     ));
     // A boundary repeats complete target credentials in its exact atomic successor slots.
-<<<<<<< HEAD
     let chain = Chain::new(&[(0..4, 3), (0..4, 6), (0..31, 9)], 8);
-=======
-    let chain = Chain::new(&[(0..4, 3), (0..4, 6), (0..31, 9), (0..4, 12)], 8);
->>>>>>> origin/optimizations
     let mut verifier = chain.verifier();
     verifier
         .advance(&Source::new(&chain), chain.proof(8))

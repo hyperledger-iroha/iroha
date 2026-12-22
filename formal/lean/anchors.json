@@ -3074,6 +3074,11 @@
    "count": 1
   },
   {
+   "file": "crates/iroha_core/src/state/taira_opening.rs",
+   "kind": "balance",
+   "count": 2
+  },
+  {
    "file": "crates/iroha_core/src/sumeragi/certified_chain/state_certificate/authority_regressions.rs",
    "kind": "supply",
    "count": 1

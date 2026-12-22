@@ -7302,11 +7302,7 @@ def native_parent_sources():
         "parent": (model / "sumeragi_finality/checked_wire/parent.rs").read_text(),
         "signatures": (model / "block/prepared_signatures.rs").read_text(),
         "scheduler": (model / "block/prepared_signatures/parent_result.rs").read_text(),
-<<<<<<< HEAD
-        "comparison": (model / "block/prepared_signatures/payload_comparison.rs").read_text(),
-=======
         "context": (model / "block/prepared_signatures/parent_result/context.rs").read_text(),
->>>>>>> origin/optimizations
         "block": (model / "block/mod.rs").read_text(),
         "comparison": (model / "block/prepared_signatures/payload_comparison.rs").read_text(),
         "availability": (ROOT / "crates/iroha_core/src/sumeragi/certified_chain.rs").read_text(),
@@ -7424,11 +7420,7 @@ def assert_original_native_decoder(acquisition):
     assert_native_parent_witness(**native_parent_sources())
 
 
-<<<<<<< HEAD
-def assert_native_parent_witness(wire, parent, signatures, scheduler, block, comparison):
-=======
 def assert_native_parent_witness(wire, parent, signatures, scheduler, block, comparison, availability, context):
->>>>>>> origin/optimizations
     """Only exact bytes, original custody and the same registry authorize reuse."""
     checked = decoder_controls(wire)
     cache = decoder_controls(parent)
@@ -7562,24 +7554,13 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
             return checked.into_measured(shell);
         }
         if let Ok(mut slot) = self.slot(&checked.block).try_lock()
-<<<<<<< HEAD
-            && let Some(old) = slot.as_mut() && old.merge(wire, &registry, prepared)
-=======
             && let Some(old) = slot.as_mut()
             && old.merge(wire, &registry, prepared)
->>>>>>> origin/optimizations
         {
             let identities = old.identities.clone();
             let image = old.image.clone();
             drop(slot);
     """, """
-<<<<<<< HEAD
-        return MeasuredBlockWire {
-            block: shell.initialize(checked.block), identities: Some(identities), parent_image: Some(image),
-        };
-    """, """
-        None => (checked.into_measured(shell), None),
-=======
             return MeasuredBlockWire {
                 block: shell.initialize(checked.block),
                 identities: Some(identities), parent_image: Some(image),
@@ -7594,7 +7575,6 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
                 digest,
             ),
             None => (checked.into_measured(shell), None),
->>>>>>> origin/optimizations
         };
         measured.parent_image = self.observe(&measured, wire, registry, prepared, digest);
         measured
@@ -7628,20 +7608,6 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
         self.prepared |= prepared;
         true
     """)
-    cache("try_write_parent_proposal_into", """
-        let Some(image) = &self.parent_image else { return false; };
-        let wire = image.wire.as_slice();
-        if !SharedSignedBlock::ptr_eq(&self.block, block) || !eligible_context(wire.len())
-            || !image.registry.current() || self.proposal_identity().is_none_or(|(len, _)| len != bytes.len())
-        { return false; }
-        let Ok(proposal) = CheckedWire::projection(wire, false) else { return false; };
-        let Some((version, frame)) = bytes.split_first_mut() else { return false; };
-        if !matches!(core::try_canonical_frame_into_scratch(&proposal, frame),
-            Ok(Some(used)) if used == frame.len()) { return false; }
-        *version = SignedBlock::WIRE_VERSION;
-        true
-    """)
-    assert_native_parent_comparison(decoder_controls(comparison))
     assert_native_parent_scheduler(checked, cache, decoder_controls(scheduler), decoder_controls(block))
     assert_native_parent_comparison(decoder_controls(comparison))
     assert_native_parent_context(prepared, decoder_controls(context))
@@ -7835,55 +7801,6 @@ def assert_native_parent_context(prepared, context):
     """, "Some(self.value)")
 
 
-def assert_native_parent_comparison(comparison):
-    """The fast comparison must still authenticate the entire source and charge the suffix."""
-    comparison("verify_ordinary_frame", """
-        if payload.external_entrypoints.len() < MIN_ENTRIES || frame.len() < MIN_BYTES
-            || !core::unmetered_encode_root() || core::effective_decode_flags().is_some()
-            || core::default_encode_flags() != core::header_flags::COMPACT_LEN
-            || frame.get(core::Header::SIZE - 1) != Some(&core::header_flags::COMPACT_LEN)
-        { return norito::verify_exact_canonical_frame(block, frame); }
-        let Some(probe) = frame.get(core::Header::SIZE..).and_then(second_field)
-            .and_then(second_field).and_then(|entries| projected(payload, entries))
-        else { return norito::verify_exact_canonical_frame(block, frame); };
-        let stored = SignedBlockOutputCandidate {
-            signatures: OutputFieldRef(signatures), payload: OutputFieldRef(&probe),
-            result: result.as_ref().map(OutputFieldRef),
-            commit_certificate: commit_certificate.as_ref().map(OutputFieldRef),
-        };
-        norito::verify_exact_canonical_frame(&stored, frame)
-    """)
-    comparison("projected", "!source.external_entrypoints.iter().all(closed_transfer)",
-               "external_entrypoints: Entries { values: external_entrypoints, bytes, }")
-    comparison("same_registry", "(Some(original), Some(current)) => Arc::ptr_eq(original, &current)")
-    comparison("Entries::compare", """
-        let (charges, _slot) = if let Some(limits) = core::active_decode_limits_remaining() {
-            let Ok(charges) = DecodeBudgetContext::try_new_owned(limits, pool) else {
-                return self.values.serialize(writer);
-            };
-            (Some(charges), None)
-        } else {
-            let Ok(slot) = pool.try_reserve(DecodeBudgetContext::allocation_layout()) else {
-                return self.values.serialize(writer);
-            };
-            (None, Some(slot))
-        };
-    """, """
-        norito::codec::verify_exact_payload(&Elements(last), bytes)
-        };
-        same_registry(&registry) && match &charges {
-            Some(charges) => charges.with(compare), None => compare(),
-        }.is_ok() && same_registry(&registry)
-    """, """
-        Elements(first).serialize(writer)
-        })();
-        let matched = job.join().unwrap_or(false);
-        prefix?;
-        if matched && same_registry(&registry)
-            && charges.as_ref().is_none_or(|c| c.charge_to_active().is_ok())
-    """, "writer.write_all(bytes)?; Ok(()) } else { Elements(last).serialize(writer) }")
-
-
 def assert_native_parent_scheduler(checked, cache, scheduler, block):
     """Speculation can schedule a comparison, but cannot substitute a field or its charges."""
     checked("CheckedWire::decode", """
@@ -7936,15 +7853,11 @@ def assert_native_parent_scheduler(checked, cache, scheduler, block):
             { prepared_signatures::parent_result::decode_ordinary(view, resident)? }
             _ => view.decode::<SignedBlock>()?,
         };
-<<<<<<< HEAD
-    """, "verify_ordinary_frame(&block, frame)",
-=======
         let compare = || {
             let frame = source.strip_prefix(&[version]).ok_or(NoritoFrameError::NonCanonicalEncoding)?;
             verify_ordinary_frame(&block, frame)
         };
     """,
->>>>>>> origin/optimizations
         "exact.unwrap_or_else(compare)?; Ok(block)")
     scheduler("decode_ordinary", "view.decode_exact_with::<SignedBlock, _, _>(|bytes|",
               "SignedBlock::decode_fields(bytes, &mut destination)")
@@ -8138,22 +8051,6 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("parent", "if prepared { old.prepared } else { old.ordinary }"),
     ("parent", "old.image.registry.same_installation(&registry)"),
     ("parent", "old.image.wire.as_slice() != wire"),
-<<<<<<< HEAD
-    ("parent", "(old.identities.clone(), old.image.clone())"),
-    ("parent", "crate::block::verify_ordinary_frame(resident.as_ref(), frame)"),
-    ("parent", "cache.measure_checked(self, shell, registry, true, provisional)"),
-    ("parent", "self.observe(&measured, wire, registry, prepared, digest)"),
-    ("parent", "self.image.registry.same_installation(registry)"),
-    ("parent", "self.image.wire.as_slice() != wire"),
-    ("parent", "pool.try_reserve(Image::allocation_layout())"),
-    ("parent", "ChargedBuffer::new(wire.len(), pool)"),
-    ("parent", "saved.append(wire).ok()?"),
-    ("parent", "Image::from_reservation("),
-    ("parent", "SharedSignedBlock::ptr_eq(&self.block, block)"),
-    ("parent", "image.registry.current()"),
-    ("parent", "CheckedWire::projection(wire, false)"),
-    ("parent", "used == frame.len()"),
-=======
     ("parent", "crate::block::verify_ordinary_frame(resident.as_ref(), frame)"),
     ("parent", "cache.measure_checked(self, shell, registry, true, provisional)"),
     ("parent", "self.observe(&measured, wire, registry, prepared, digest)"),
@@ -8167,7 +8064,6 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("parent", "(old.identities.clone(), old.image.clone())"),
     ("parent", "self.image.registry.same_installation(registry)"),
     ("parent", "self.image.wire.as_slice() != wire"),
->>>>>>> origin/optimizations
     ("parent", "self.ordinary |= !prepared"),
     ("parent", "self.prepared |= prepared"),
     ("parent", "candidate.belongs_to(pool)"),
@@ -8179,19 +8075,6 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("block", "prepared_signatures::parent_result::decode_ordinary(view, resident)?"),
     ("block", "verify_ordinary_frame(&block, frame)"),
     ("comparison", "norito::verify_exact_canonical_frame(block, frame)"),
-<<<<<<< HEAD
-    ("comparison", "norito::verify_exact_canonical_frame(&stored, frame)"),
-    ("comparison", "commit_certificate.as_ref().map(OutputFieldRef)"),
-    ("comparison", "source.external_entrypoints.iter().all(closed_transfer)"),
-    ("comparison", "Arc::ptr_eq(original, &current)"),
-    ("comparison", "DecodeBudgetContext::try_new_owned(limits, pool)"),
-    ("comparison", "pool.try_reserve(DecodeBudgetContext::allocation_layout())"),
-    ("comparison", "norito::codec::verify_exact_payload(&Elements(last), bytes)"),
-    ("comparison", "same_registry(&registry)"),
-    ("comparison", "Elements(first).serialize(writer)"),
-    ("comparison", "c.charge_to_active().is_ok()"),
-    ("comparison", "Elements(last).serialize(writer)"),
-=======
     ("comparison", "frame_probe(payload, frame)"),
     ("comparison", "split_field(frame.get(core::Header::SIZE..)"),
     ("comparison", "projected(payload, second_field(body)?)"),
@@ -8203,6 +8086,9 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("comparison", "DecodeBudgetContext::try_new_owned(limits, pool)"),
     ("comparison", "pool.try_reserve(DecodeBudgetContext::allocation_layout())"),
     ("comparison", "norito::codec::verify_exact_payload(&Elements(last), bytes)"),
+    ("comparison", "source.external_entrypoints.iter().all(closed_transfer)"),
+    ("comparison", "Arc::ptr_eq(original, &current)"),
+    ("comparison", "Elements(first).serialize(writer)"),
     ("comparison", "charges.with(compare)"),
     ("comparison", "job.join().unwrap_or(false)"),
     ("comparison", "same_registry(&registry)"),
@@ -8220,7 +8106,6 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("availability", "payload.clear()"),
     ("availability", "super::payload::write_reserved_proposal(&committed.block, payload_len, &mut payload)"),
     ("availability", "verify_payload_availability_with_admission("),
->>>>>>> origin/optimizations
     ("scheduler", "SignedBlock::decode_fields(bytes, &mut destination)"),
     ("scheduler", "with_credit(tail.len(), workers, payload,"),
     ("scheduler", "ResultCredit::reserve(tail_len, limits, workers)"),
@@ -10331,25 +10216,6 @@ def test_native_append_physical_state_refusal_keeps_actual_driver_release_owner(
               if re.search(r'sumeragi_core_mutation\s*=\s*"HC275"', path.read_text())}
     assert owners == {"sumeragi/driver/mod.rs"}
     authority = (root / "sumeragi/runtime_availability.rs").read_text()
-<<<<<<< HEAD
-    compact = re.sub(r"\s+", "", authority)
-    # Each startup path takes its own non-blocking State view. A second read
-    # in one branch cannot substitute for the missing read in the other.
-    require = decoder_controls(authority)
-    read = "try_view_once().map_err(state_view_error)?"
-    require("NativeGlobalAvailability::new", f"let view = state.{read}")
-    require("resolve", f"let view = self.state.{read}")
-    checkpoint = require("checkpoint_headers", """
-        if self.state.kura().has_taira_archive() {
-            let view = self.state.try_view_once().map_err(state_view_error)?;
-    """, """
-        let view = self.state.try_view_once().map_err(state_view_error)?;
-        let tip = view.native_execution_tip()
-    """)
-    assert checkpoint.count(read) == 2 and compact.count(read) == 4
-    assert "letview=state.view();" not in compact and "letview=self.state.view();" not in compact
-    assert "io::Error::new(kind,error).into()" in compact
-=======
     # Construction, schedule resolution and each exclusive startup branch take one
     # non-blocking State view, preserving its typed release owner on contention.
     reads = decoder_controls(authority)
@@ -10368,7 +10234,6 @@ def test_native_append_physical_state_refusal_keeps_actual_driver_release_owner(
     assert compact.count(acquire) == 4
     assert "state.view()" not in compact
     reads("state_view_error", "io::Error::new(kind, error).into()")
->>>>>>> origin/optimizations
     driver = (root / "sumeragi/driver/mod.rs").read_text()
     assert "cause.downcast_ref::<crate::state::StateViewError>()" in driver
     assert "traits::PublicationDeferral::StateViewBusy(wait.clone())" in driver

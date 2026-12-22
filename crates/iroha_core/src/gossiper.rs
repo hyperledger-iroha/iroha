@@ -899,7 +899,7 @@ impl TransactionGossiper {
                         // batch, continuous admissions and no time for forwards between ticks.
                         GossipPass::Tick
                             if !self.gossip_tick.is_multiple_of(2)
-                                && !cfg!(all(test, sumeragi_core_mutation = "HC1039")) =>
+                                && !cfg!(all(test, sumeragi_core_mutation = "HC1042")) =>
                         {
                             self.queue.due_first_gossip_batch(size, view)
                         }

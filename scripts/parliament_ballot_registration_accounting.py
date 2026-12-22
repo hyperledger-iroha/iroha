@@ -43,7 +43,7 @@ SOURCES = (
     "crates/norito/src/core/encode_frames.rs",
 )
 # Review the corresponding field layout and admission rule before updating.
-REVIEWED_SOURCE_SHA256 = "ceea58db506c0d60166bfbfbc436c3bfd87a7c6af64e2ce69394c1caf5b2e2a6"
+REVIEWED_SOURCE_SHA256 = "477177546bf648fd83b258d1898263e69bcd77011fc0f59327742bec5b277efe"
 HEADER = 40
 COUNT = 8
 ENUM = 4

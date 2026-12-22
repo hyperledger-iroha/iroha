@@ -162,7 +162,7 @@ claim about call frequency, native storage or unmapped indirect calls.
 ## Logical inventory after the measurements
 
 The [source delta](model-update.json) binds the later accounting to the
-timed source list and analysis scripts. It changes five implementation
+timed source list and analysis scripts. It changes six implementation
 inputs and four accounting tools, and adds four codec sources to the
 inventory. The resulting 185 unique paths include the tools. The
 original timing receipt and its 176-file manifest remain unchanged.
@@ -173,7 +173,9 @@ destinations. The shared prefix helpers keep the work guard across both
 passes. The instruction prefix borrows the same name. The lifecycle work guard now wraps the
 registry dispatch after wire lookup. It still spans header and payload
 validation and comparison under the same limits. The derive changes
-preserve binary layout. These source observations preserve the widths and
+preserve binary layout. The transaction admission path borrows the same
+signed authority and reuses its account lookup. The authority binding,
+registration encoding and proof charge do not change. These observations preserve the widths and
 pass counts in the logical model. They do not transfer the compiled
 measurements to a new executable.
 

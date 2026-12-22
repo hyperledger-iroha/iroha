@@ -532,11 +532,12 @@ qualification](specs/sumeragi_pq_finality.md) remains open for the combined
 native and SDK release.
 
 On 20-core Apple silicon, the [seven-job local build](docs/profile_build.md#daemon-and-nexus-build-comparisons)
-reuses daemon dependencies for Nexus but still misses the 20-minute
-budget under contention. In three cold daemon and follow-on Nexus pairs
-on `8d2d821244`, the daemon stayed below 13 GiB per compiler. Core
-peaked at 17.82 GiB in one Nexus build. Both one-job `release` builds
-exceeded 20 minutes.
+reuses the daemon's data model and ordinary World tables for Nexus.
+On the measured `8d2d821244` working tree, all four follow-on Nexus builds
+and three of four cold daemon builds finished within 20 minutes under load.
+Every compiler unit stayed below 13 GiB across these pairs. Consistent
+daemon timing remains open. Both independent one-job `release` builds
+stayed below 13 GiB and exceeded 20 minutes.
 Other feature combinations and the complete release remain unqualified.
 Complete Core unit tests and fresh native network consumers still require
 the same repaired candidate.

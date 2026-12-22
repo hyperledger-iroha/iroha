@@ -1765,16 +1765,9 @@ class BasicReleaseQualificationTests(unittest.TestCase):
         ordinary = admission_source[:module_start] + admission_source[module_end:]
         checkpoint = names((root / "vendor/concread/src/internals/bptree/checkpoint_tests.rs").read_text())
         for leaf in (
-<<<<<<< ours
             "prepaid_reserved_apply_keeps_only_untouched_generation_advances",
             "prepaid_deferred_root_matches_eager_generations_and_nested_buffer_ownership",
             "prepaid_deferred_root_refuses_at_the_same_generation_before_and_after_a_nested_loan",
-||||||| base
-=======
-            "prepaid_deferred_root_matches_eager_generations_and_nested_buffer_ownership",
-            "prepaid_reserved_apply_keeps_only_untouched_generation_advances",
-            "prepaid_deferred_root_refuses_at_the_same_generation_before_and_after_a_nested_loan",
->>>>>>> theirs
             "deferred_checkpoint_refuses_the_same_final_generation_and_opens_at_first_edit",
             "untouched_deferred_checkpoint_applies_and_aborts_without_changing_the_writer",
             "deferred_checkpoint_edits_nesting_apply_and_abort_match_an_eager_checkpoint",
