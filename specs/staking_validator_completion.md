@@ -32,7 +32,7 @@ restoration and escrow conservation before adoption.
 | Monetary fees | Exact signed effects, bounded claims with retained dust, and principal distinct from assessed fees | Monetary plans and native effect checks are present. Required explicit fee-reward claim bindings and additive shared custody are implemented; canonical reward-currency admission, current-policy integration, multisig/proved execution and paid network coverage remain under validation |
 | Production progress | One funded original execution reaches durable Apply; native lane runner is the sole production owner | Native execution/context retention, deterministic history and Kura's fail-stop gate are integrated. Complete original-pool funding through World/DA/proof graphs, publication, replay and retained-generation reclamation remains open |
 | Operator/client delivery | Canonical signing, provisioning, status, SDK and fixture workflows | Candidate and credential commands and native evidence readers are present. Same-source native artifacts, regenerated fixtures, complete SDK consumers and operator network qualification remain open |
-| Unchanged network qualification | Real 4→7→4 network, faults, replay, restart, penalties and withdrawal, funded rewards on an aged network and maintained formal, DA, workspace and SDK gates | All six disposable scenarios pass with the harness, daemon, ceremony executable and broker built from a clean checkout of `8497accf5b`. The same revision passes the production-pool replay and signed claim checks with fixture funding. The broader release checks and the separate aged-network gate below remain open. |
+| Unchanged network qualification | Real 4→7→4 network, faults, replay, restart, penalties and withdrawal, funded rewards on an aged network and maintained formal, DA, workspace and SDK gates | All seven disposable scenarios pass on [the pinned staking candidate](../status.md#remaining-production-risks), including a separate gas asset, all-seat restart and two-store proof verification. The broader release checks, enacted retail payments and the aged-network reward gate below remain open. |
 
 Rewards automatically accrue from authenticated funded XOR conversion using
 historical validator and nominator exposure. Committee preparation
@@ -421,8 +421,9 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   record to its own operator. After withdrawal, all eight processes must report
   the same slash sink, escrow, reserves and supply at the certified restart tip
   and refuse to prepare the consumed nomination before any further transaction.
-  Each later liability-period boundary must
-  also have a paid first successor in the final authenticated prefix.
+  The final authenticated prefix must match the original signed first
+  successor of the return boundary and every later liability-period
+  boundary. Match by height even when the progress window ends mid-epoch.
   Each finalized monetary interval checks the signed fee limit, actual burn,
   balances, reserves and supply.
   The history reader joins each disposition to its preceding selection. It checks
@@ -430,9 +431,12 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   cancellation. Across peers the certified result ID and block hash must agree.
   The selecting certificate must match the reporting peer's verified history
   byte for byte, since exact quorums can have different signers. The first
-  paid successor remains a separate check. The SCCP key-change case checks
-  the same selection attachment and verifies actual XOR receipts at both
-  the preparation and activation successors. SCCP and AMX check the activated
+  paid successor remains a separate check. The rotation and SCCP fixtures
+  retain the signed transaction submitted for each preparation and activation
+  successor. A previous submission or a height already reached supplies no
+  receipt for that checkpoint. They compare the signed input and its actual
+  XOR debit with the certified block. The SCCP key-change case also checks
+  the same selection attachment. SCCP and AMX check the activated
   roster and beacon against the frozen target and actual DKG transcript.
   SCCP checks both generation records against the certified handoff, each
   ordered seat's staking registration and the liability clock replayed from

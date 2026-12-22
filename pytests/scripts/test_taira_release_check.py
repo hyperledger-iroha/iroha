@@ -1696,7 +1696,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                 self.assertEqual(len(library), 103)
                 for prefix, count in library_groups.items():
                     self.assertEqual(sum(name.startswith(prefix) for name in library), count)
-                for harness, count in (("allocation", 39), ("allocation-shared", 1), ("mv", 103), ("mv-ebr", 5), ("mv-map", 24), ("mv-admitted-map", 72), ("concread", 135)):
+                for harness, count in (("allocation", 39), ("allocation-shared", 1), ("mv", 103), ("mv-ebr", 5), ("mv-map", 24), ("mv-admitted-map", 72), ("concread", 138)):
                     names = [test for _, tests in selected[harness] for test in tests]
                     self.assertEqual(len(names), count)
                     self.assertEqual(len(set(names)), count)
@@ -1765,6 +1765,9 @@ class BasicReleaseQualificationTests(unittest.TestCase):
         ordinary = admission_source[:module_start] + admission_source[module_end:]
         checkpoint = names((root / "vendor/concread/src/internals/bptree/checkpoint_tests.rs").read_text())
         for leaf in (
+            "prepaid_reserved_apply_keeps_only_untouched_generation_advances",
+            "prepaid_deferred_root_matches_eager_generations_and_nested_buffer_ownership",
+            "prepaid_deferred_root_refuses_at_the_same_generation_before_and_after_a_nested_loan",
             "deferred_checkpoint_refuses_the_same_final_generation_and_opens_at_first_edit",
             "untouched_deferred_checkpoint_applies_and_aborts_without_changing_the_writer",
             "deferred_checkpoint_edits_nesting_apply_and_abort_match_an_eager_checkpoint",
@@ -1820,7 +1823,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                       (root / "vendor/concread/src/ebrcell/mod.rs").read_text())
         self.assertIn('#[cfg(test)]\nmod abandonment_tests;',
                       (root / "vendor/concread/src/bptree/mod.rs").read_text())
-        self.assertEqual((len(admitted), len(storage), len(mapped), len(names(ordinary)), len(names(writer)), len(checkpoint), len(paired), len(borrowed), len(clear)), (36, 30, 24, 46, 6, 13, 9, 7, 7))
+        self.assertEqual((len(admitted), len(storage), len(mapped), len(names(ordinary)), len(names(writer)), len(checkpoint), len(paired), len(borrowed), len(clear)), (36, 30, 24, 46, 6, 16, 9, 7, 7))
         self.assertIn('#[path = "admitted_map_custody/storage.rs"]\nmod storage_custody;',
                       (root / "crates/mv/tests/admitted_map_custody.rs").read_text())
         self.assertEqual(len(capture), 6)
@@ -3401,7 +3404,7 @@ class FocusedPrequalificationTests(unittest.TestCase):
             selected = gate.qualification_stages(scope)
             requested = tuple(harness + "=" + test for harness in gate.MV_OWNERSHIP_HARNESSES
                               for _, tests in selected[harness] for test in tests)
-            self.assertEqual(len(requested), 379)
+            self.assertEqual(len(requested), 382)
             copies = FixtureCopies({name: "/copies/" + name for name in gate.HARNESS_TARGETS})
             output = io.StringIO()
             with self.subTest(scope=scope), \

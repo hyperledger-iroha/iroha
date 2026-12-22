@@ -27,6 +27,8 @@ use super::*;
 
 #[path = "history_cutover_tests/observer.rs"]
 mod observer;
+#[path = "history_cutover_tests/taira_genesis.rs"]
+mod taira_genesis;
 
 /// The pinned history: frames written by an earlier build and the State they replay to.
 const PINNED_HISTORY: &str = "fixtures/core/first_release_history";

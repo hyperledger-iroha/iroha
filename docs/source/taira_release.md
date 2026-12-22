@@ -4,6 +4,9 @@
 make deploy-taira
 ```
 
+Run `make deploy-taira TAIRA_PRESERVE_LEDGER=1` to require an existing
+ledger even when all four seats are empty.
+
 Use a clean, signed `optimizations` checkout, Python 3.11+, Git, the pinned
 Rust toolchain, cached Cargo dependencies, Zig and cargo-zigbuild. The first
 run asks you to check the commit signer and tool digests against trusted
@@ -17,37 +20,38 @@ available identity in the controller directory (`ovh_ed25519`), then
 `~/.ssh/ovh_ed25519`, then `~/.ssh/id_ed25519`. The command
 checks the public host key in the controller's `ovh_known_hosts` or, on
 initial setup, `~/.ssh/known_hosts` against the provisioning fingerprint.
-The defaults are edge user `taira` and Torii ports 8080–8083. For different paths or accounts, run
+Each validator has an 8 GiB memory limit to accommodate startup and Inrou.
+Fresh OVH controllers use the `taira-edge` account, Torii ports 28880–28883
+and P2P ports 21337–21340. Installation checks all eight listeners before startup.
+The existing public TLS ports for peers 0 through 3 are 9442, 9444, 9443 and 9441,
+respectively. The native client rebasing command projects these routes without
+changing account or network identity. Existing profiles keep their selected ports.
+To update an existing profile, pass `--base-api-port 28880 --edge-user taira-edge`
+once to `scripts/deploy_taira.py`. For different paths or accounts, run
 `python3 scripts/deploy_taira.py --help` and supply the overrides once.
 SSH-signed releases use `~/.ssh/id_ed25519.pub` by default for transfer.
 `python3 scripts/deploy_taira.py --plan-only` prints the local build scope
 without contacting hosts or validating the installation.
 
 The BPNG installation uses `taira-public-catalog8-validator-*` units with
-separate state and storage roots. These units indicate occupied validators
-even when the native directories are absent. First commissioning requires
-an owner-authorized transition to the native reset guards.
+separate state and storage roots. While any of these units are installed or
+loaded, the controller refuses to initialize or replace a ledger. All four
+native `current` selectors allow the controller to verify a separately
+commissioned native network on its own ports under the deployment locks.
+First commissioning requires an owner-authorized transition to the native
+reset guards.
 
 - **Compatible release.** The controller discovers the four running validators,
   builds all nine executables and [checks replay](#updating-an-initialized-testnet)
   on private copies before stopping services. A compatible update retains the
   ledger. Repeating an installed release verifies all programs and readiness.
-- **Incompatible ledger.** When all four native checks agree on the same
-  incompatibility, the controller automatically starts a new Taira network
-  with a new NetworkId and fresh genesis. The signed reset binds the actual
-  occupied releases. The native coordinator moves each stopped state into
-  `/var/lib/taira/.public-reset-control-v1/<role>/rollback/<nonce>/state`.
-  The controller checks the original journal prefixes and the final archived
-  tips before replacing its saved NetworkId. Its private attempt contains
-  `bpng-archive.json` with both network identities, the prior daemon commit,
-  the relative Kura journal path and each validator's archived state path.
-  Keep those directories. BPNG data space `8648377547929788715` can participate
-  in cross-space transactions, so the archive retains the original signed
-  blocks across all data spaces. It records bodies already omitted at a
-  checkpoint. The new ledger starts without the old balances or transactions.
-  The command never resubmits old payments.
-- **Fresh genesis.** Both an incompatible installation and four verified
-  vacant seats use the [signed reset](../../configs/soranexus/taira/README.md#public-reset).
+- **Incompatible ledger.** Even unanimous incompatibility stops deployment
+  before any replacement. Keep the original network and the history of
+  every data space, including BPNG. The [full-state genesis policy](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
+  requires a separate signed decision on a verified stopped source and
+  destination. This controller cannot perform that handover.
+- **Fresh installation.** Only four verified vacant seats may enter the
+  [signed reset](../../configs/soranexus/taira/README.md#public-reset).
   The controller runs Kagami and the signed CLI to generate genesis, validator
   keys, clients, beacon inputs, units, inventory and authorization for
   `full_inrou`. The host needs its existing reset guards, KVM and Inrou assets,
@@ -58,11 +62,33 @@ an owner-authorized transition to the native reset guards.
 
 Missing inputs, a failed configuration check, unreadable history, a timeout
 or disagreement between validators stop deployment. None authorizes a reset.
-The archive stays on the OVH host. Use independent backup storage if it must
-survive loss of that host.
+Preserve an independent backup of the original ledger and custody evidence.
+
+On Ubuntu 26.04 the authenticated Inrou runtime includes the six q35
+firmware files listed in [the packager](../../scripts/ci/package_inrou_runtime_v1.py).
+Before commissioning or stopping a compatible predecessor, the controller
+checks the distribution's bubblewrap profiles, validates [the signed
+AppArmor template](../../configs/soranexus/taira/inrou-ovh.apparmor.in), and
+loads the release profile. Fresh installs bind the four native validator
+paths. Updates bind the exact executable path for that update. A mismatch
+with an existing profile stops deployment before the service switch.
+
+During commissioning the initial processes defer automatic Inrou host
+adverts until restart with the seated beacon provider. This reserves the
+signed bootstrap heights for the canary and beacon ceremony. Success
+sealing checks the installed files and the exact private `config/beacon.toml`
+derived from the authenticated installation. Staging accepts only the
+original inventory. Generated Taira configurations set
+`enforcement_mode = "reject"` under `[nts]`. On canonical Taira, `--sora` supplies
+this default when the setting is absent. Allow time for all three peer
+samples after a restart before checking `/v1/time/now`.
 
 An interrupted apply retains its journal. Reconcile the reported attempt before
-retrying. Separate service credentials and governance decisions still apply.
+retrying. If the local `network.json` is missing, a rerun can recover it from
+the completed native deployment after checking its retained proof, genesis,
+validator units, running binaries and the network identity on all four ports.
+An existing pin remains authoritative. Separate service credentials and
+governance decisions still apply.
 
 ## Local Taira release preparation
 
@@ -522,8 +548,8 @@ the native deployment workflow below.
 ## Preparing validator configuration for a public reset
 
 These steps apply only to an authorized fresh network. The
-[deployment controller](#deploy-taira) can create one after all four
-validators confirm the same replay incompatibility. To recover or upgrade
+[deployment controller](#deploy-taira) requires four verified vacant seats.
+To recover or upgrade
 the original ledger, follow the [retained-ledger requirements](#updating-an-initialized-testnet).
 
 Generate the fresh four-validator Taira bundle with the same-revision native Kagami
@@ -754,9 +780,8 @@ completed predecessor receipts. Keep the v2 record outside Git.
 
 The updater checks each ledger copy before stopping services. If all four
 validators confirm the same incompatibility, it leaves the installation
-running and exits with status 42. Only `make deploy-taira` proceeds to a
-signed replacement after rechecking the receipt, release, configuration
-and ledger identities. See the [Taira deployment decision](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
+running and exits with status 42. `make deploy-taira` also stops.
+See the [Taira deployment decision](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
 
 Each validator runs the candidate's `--check-replay` on an isolated copy.
 The four reports must agree on the same history boundary that forbids

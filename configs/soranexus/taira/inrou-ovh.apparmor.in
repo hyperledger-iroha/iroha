@@ -1,0 +1,40 @@
+# Ubuntu 26.04 on the Taira OVH host. Render @COMMIT@ only with the
+# verified, full lowercase Git object ID of the installed Linux release.
+# Load after the distro bwrap and unpriv_bwrap profiles. The child namespace
+# requires setpriv to drop root before the capability-free QEMU exec.
+abi <abi/5.0>,
+include <tunables/global>
+profile taira-inrou-@COMMIT@ /srv/taira/taira-validator-[1-4]/releases/@COMMIT@/bin/iroha3d_taira flags=(attach_disconnected,mediate_deleted) {
+  allow capability chown dac_override dac_read_search fowner fsetid kill setgid setuid setpcap sys_admin sys_resource sys_ptrace net_admin net_raw ipc_lock,
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  /srv/taira/taira-validator-[1-4]/releases/@COMMIT@/bin/iroha3d_taira rix,
+  /usr/sbin/xtables-nft-multi rix,
+  /usr/bin/qemu-img rix,
+  /usr/bin/bwrap rCx -> wrap,
+  profile wrap flags=(attach_disconnected,mediate_deleted) {
+    allow capability chown dac_override dac_read_search fowner fsetid kill setgid setuid setpcap sys_admin sys_chroot sys_ptrace mknod net_admin net_raw,
+    allow file rwlkm /{**,},
+    allow network,
+    allow unix,
+    allow signal,
+    allow ptrace,
+    allow mount,
+    allow umount,
+    allow pivot_root,
+    allow pix /inrou/bin/setpriv -> &taira-drop-@COMMIT@,
+    allow pix /inrou/bin/qemu -> &unpriv_bwrap,
+  }
+}
+profile taira-drop-@COMMIT@ flags=(attach_disconnected,mediate_deleted) {
+  allow capability setuid setgid setpcap,
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow pix /inrou/bin/qemu -> &unpriv_bwrap,
+}

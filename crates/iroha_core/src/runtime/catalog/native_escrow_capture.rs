@@ -30,6 +30,7 @@ impl ReleaseCatalog {
         };
         let original = self.definitions.clone();
         let storage = base.storage["world.runtime_escrow_captures"];
+        let mut restricted_reads = BTreeMap::new();
         for (profile, descriptor) in &original {
             let DefinitionDescriptorV1::ServicesProfile(mut services) = descriptor.clone() else {
                 continue;
@@ -79,6 +80,18 @@ impl ReleaseCatalog {
                     *id,
                     self.publish(DefinitionDescriptorV1::Implementation(implementation))?,
                 );
+            }
+            // Escrow replaces both sides of each compiled permission transition.
+            // Keep the exact pairing, since several bundles share a services profile.
+            for (predecessor, addition) in &self.restricted_read_compositions {
+                let Some(&captured) = replacements.get(predecessor) else {
+                    continue;
+                };
+                let mut successor = addition.clone();
+                successor.implementation = *replacements
+                    .get(&addition.implementation)
+                    .ok_or_else(|| failure("missing escrow-bound restricted-read successor"))?;
+                restricted_reads.insert(captured, successor);
             }
             let mut interfaces = BTreeMap::new();
             for (wire, id) in &base.interfaces {
@@ -144,6 +157,7 @@ impl ReleaseCatalog {
                 },
             );
         }
+        self.restricted_read_compositions.extend(restricted_reads);
         Ok(())
     }
 
@@ -339,6 +353,25 @@ mod tests {
             .apply(before, &catalog.definitions)
             .unwrap()
             .selection
+    }
+    #[test]
+    fn native_escrow_and_restricted_reads_select_the_same_bundle_in_both_orders() {
+        let catalog = release_catalog().unwrap();
+        let escrow = additions::NATIVE_ESCROW_CAPTURE.module;
+        let delegation = additions::RESTRICTED_DATASPACE_READ.module;
+        let ironwood = &catalog.ironwood.as_ref().unwrap().selection;
+        let lifecycle = catalog.clone().lifecycle_successor(ironwood).unwrap();
+        for family in [&catalog.baseline, &catalog.lifecycle, ironwood, &lifecycle] {
+            let native = select(catalog, family, escrow);
+            let after = select(catalog, &native, delegation);
+            assert_eq!(
+                after,
+                select(catalog, &select(catalog, family, delegation), escrow)
+            );
+            assert_eq!(catalog.unsupported(&after), None);
+            assert_eq!(after.installed_storage, native.installed_storage);
+            assert_eq!(after.services_profile, native.services_profile);
+        }
     }
     #[test]
     fn native_escrow_and_consent_services_compose_in_both_orders_without_changing_baseline() {

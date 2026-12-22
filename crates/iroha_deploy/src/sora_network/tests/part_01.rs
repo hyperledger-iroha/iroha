@@ -236,10 +236,9 @@ const EXPECTED_TAIRA_PARTICIPANTS: [(u32, &str, u64, bool); 5] = [
     (7, "is", 6_647_857_470_246_403_404, true),
 ];
 /// Instruction-only transactions `iroha taira seat-parliament` appends to the generated Taira
-/// genesis: only the citizen seating transaction, because the canonical profile already
-/// initializes SCCP (`append_genesis_transaction` in
-/// `crates/iroha_cli/src/taira_parliament_seating.rs`).
-const TAIRA_PARLIAMENT_SEATING_TRANSACTIONS: usize = 1;
+/// genesis. The canonical profile already initializes SCCP, leaving two batches
+/// of eight citizens with one mint and one bond transfer each.
+const TAIRA_PARLIAMENT_SEATING_TRANSACTIONS: usize = 2;
 
 fn canonical_taira_options(out_dir: &Path, seed: &str) -> NetworkOptions {
     NetworkOptions {
@@ -473,6 +472,25 @@ fn canonical_taira_seated_genesis_stays_within_bootstrap_network_inputs() {
     // bootstrap with universal validators; public test validator registrations; SCCP init;
     // alias setup. Seating appends citizens without repeating the existing SCCP initializer.
     assert_eq!(manifest.transactions().len(), 7);
+    // In particular the universal validator batch carries nine mints, one
+    // sponsor funding transfer and four stake transfers under one entry hash.
+    let funding = manifest.transactions()[3].instructions();
+    let movements = funding
+        .iter()
+        .filter(|item| {
+            let isi = item.as_any();
+            matches!(isi.downcast_ref::<MintBox>(), Some(MintBox::Asset(_)))
+                || isi.is::<FundFeeSponsorProgram>()
+                || isi.is::<RegisterPublicLaneValidator>()
+        })
+        .count();
+    assert_eq!(movements, 14);
+    assert!(
+        u32::try_from(movements).unwrap()
+            <= iroha_data_model::parameter::FastpqSourcePolicyV1::bootstrap()
+                .intrinsic
+                .max_deltas
+    );
     let generated_inputs = manifest
         .clone()
         .parse()
@@ -524,6 +542,11 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
         let parsed =
             parse_localnet_peer_config(std::str::from_utf8(&source).unwrap(), Some(&path)).unwrap();
         managed_puzzle::assert_public_profile(&parsed.network.soranet_handshake.pow);
+        assert_eq!(
+            parsed.nts.enforcement_mode,
+            actual::NtsEnforcementMode::Reject,
+            "each generated Taira validator must enforce network time before profile defaults"
+        );
         assert!(parsed.torii.zk_prover_enabled);
         assert!(parsed.torii.zk_attachments_enabled);
         assert_eq!(

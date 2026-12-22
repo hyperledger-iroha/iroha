@@ -335,6 +335,8 @@ pub mod complete_data_model {
 mod tests {
     use super::{IntoSchema, complete_data_model::*};
     use iroha_schema::{MetaMap, Metadata};
+    use std::sync::LazyLock;
+
     mod amx_approval;
     mod bond;
     mod crypto_admission_policy;
@@ -350,24 +352,57 @@ mod tests {
     mod topology_authority;
     mod uid_controlled_locks;
 
+    // Share only the read-only export. Each test builds its expected graph independently.
+    static EXPORTED: LazyLock<MetaMap> = LazyLock::new(super::build_schemas);
+
+    #[track_caller]
+    fn assert_exported(expected: &MetaMap) {
+        for (id, descriptor) in expected.iter() {
+            assert_eq!(
+                EXPORTED.get_entry(*id),
+                Some(descriptor),
+                "missing or substituted descriptor for {} ({})",
+                descriptor.type_name,
+                descriptor.type_id,
+            );
+        }
+        assert_closed(expected);
+    }
+
+    #[track_caller]
+    fn assert_exported_fields<T: IntoSchema>(names: &[&str]) {
+        let Some(Metadata::Struct(record)) = EXPORTED.get::<T>() else {
+            panic!("expected an exported named record for {}", T::type_name());
+        };
+        let actual: Vec<_> = record
+            .declarations
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect();
+        assert_eq!(actual, names, "fields of {}", T::type_name());
+    }
+
+    #[track_caller]
+    fn assert_closed(schemas: &MetaMap) {
+        let missing = find_missing_schema_references(schemas);
+        assert!(missing.is_empty(), "Missing schema references {missing:#?}");
+    }
+
     // Stored metadata edges determine schema closure. Nominal type parameters
     // can be phantom (HashOf<T>) or fully represented by leaf metadata (Compact<T>).
     fn find_missing_schema_references(schemas: &MetaMap) -> BTreeMap<&str, Vec<core::any::TypeId>> {
-        let mut missing = BTreeMap::new();
+        let mut missing = BTreeMap::<_, Vec<_>>::new();
         // Iterating registered nodes once also handles cycles without recursion.
         for (_, entry) in schemas.iter() {
-            let mut absent = Vec::new();
             entry.metadata.for_each_reference(|id, _| {
                 if schemas.get_entry(id).is_none() {
-                    absent.push(id);
+                    missing.entry(entry.type_id.as_str()).or_default().push(id);
                 }
             });
-            if !absent.is_empty() {
-                missing.insert(entry.type_id.as_str(), absent);
-            }
         }
         missing
     }
+
     #[test]
     fn native_reputation_delivery_schema_includes_exact_payload_and_signed_policy_origin() {
         use iroha_data_model::sorafs::reputation::{
@@ -377,21 +412,21 @@ mod tests {
                 StreamTokenReputationDeliveryTemplateV1,
             },
         };
-        let schemas = super::build_schemas();
-        assert!(schemas.contains_key::<StreamTokenReputationDeliveryIntentV1>());
-        assert!(schemas.contains_key::<StreamTokenReputationDeliveryDispositionV1>());
-        assert!(schemas.contains_key::<StreamTokenReputationDeliveryTemplateV1>());
-        assert!(schemas.contains_key::<ReputationJournalPolicyOriginV1>());
-        assert!(schemas.contains_key::<iroha_data_model::transaction::TransactionPayload>());
+        assert!(EXPORTED.contains_key::<StreamTokenReputationDeliveryIntentV1>());
+        assert!(EXPORTED.contains_key::<StreamTokenReputationDeliveryDispositionV1>());
+        assert!(EXPORTED.contains_key::<StreamTokenReputationDeliveryTemplateV1>());
+        assert!(EXPORTED.contains_key::<ReputationJournalPolicyOriginV1>());
+        assert!(EXPORTED.contains_key::<iroha_data_model::transaction::TransactionPayload>());
     }
+
     #[test]
     fn stored_da_receipt_schema_includes_its_receipt_payload() {
         use iroha_data_model::da::ingest::{DaIngestReceipt, StoredDaReceipt};
 
-        let schemas = super::build_schemas();
-        assert!(schemas.contains_key::<StoredDaReceipt>());
-        assert!(schemas.contains_key::<DaIngestReceipt>());
+        assert!(EXPORTED.contains_key::<StoredDaReceipt>());
+        assert!(EXPORTED.contains_key::<DaIngestReceipt>());
     }
+
     #[test]
     fn sorafs_repair_schema_includes_exact_plan_certificate_and_payload() {
         use iroha_data_model::{
@@ -399,12 +434,12 @@ mod tests {
             runtime::sorafs_repair::{SorafsRepairCertificateV1, SorafsRepairPlanV1},
             sorafs::bootstrap::SorafsBootstrapPayloadV1,
         };
-        let schemas = super::build_schemas();
-        assert!(schemas.contains_key::<ApplySorafsRepairV1>());
-        assert!(schemas.contains_key::<SorafsRepairCertificateV1>());
-        assert!(schemas.contains_key::<SorafsRepairPlanV1>());
-        assert!(schemas.contains_key::<SorafsBootstrapPayloadV1>());
+        assert!(EXPORTED.contains_key::<ApplySorafsRepairV1>());
+        assert!(EXPORTED.contains_key::<SorafsRepairCertificateV1>());
+        assert!(EXPORTED.contains_key::<SorafsRepairPlanV1>());
+        assert!(EXPORTED.contains_key::<SorafsBootstrapPayloadV1>());
     }
+
     #[test]
     fn parliament_candidate_activation_exports_the_complete_signed_plan() {
         use iroha_data_model::{
@@ -413,23 +448,22 @@ mod tests {
                 ParliamentCandidateActivationCertificateV1, ParliamentCandidateActivationPlanV1,
             },
         };
-        let schemas = super::build_schemas();
-        assert!(schemas.contains_key::<ScheduleParliamentCandidateActivationV1>());
-        assert!(schemas.contains_key::<ParliamentCandidateActivationCertificateV1>());
-        assert!(schemas.contains_key::<ParliamentCandidateActivationPlanV1>());
+        assert!(EXPORTED.contains_key::<ScheduleParliamentCandidateActivationV1>());
+        assert!(EXPORTED.contains_key::<ParliamentCandidateActivationCertificateV1>());
+        assert!(EXPORTED.contains_key::<ParliamentCandidateActivationPlanV1>());
     }
+
     #[test]
     fn no_extra_or_missing_schemas() {
         use iroha_executor_data_model::isi::multisig;
 
-        let schemas = super::build_schemas();
         let mut seen = BTreeSet::new();
         let mut missing_types = BTreeSet::new();
         macro_rules! require_type {
             ($ty:ty) => {{
                 let id = core::any::TypeId::of::<$ty>();
                 assert!(seen.insert(id), "Duplicate schema type {}", stringify!($ty));
-                if schemas.get_entry(id).is_none() {
+                if EXPORTED.get_entry(id).is_none() {
                     missing_types.insert(<$ty as iroha_schema::TypeId>::id());
                 }
             }};
@@ -446,15 +480,12 @@ mod tests {
             "Missing types: {missing_types:#?}",
         );
     }
+
     #[test]
     fn no_missing_referenced_types() {
-        let schemas = super::build_schemas();
-        let missing_schemas = find_missing_schema_references(&schemas);
-        assert!(
-            missing_schemas.is_empty(),
-            "Missing schemas: \n{missing_schemas:#?}"
-        );
+        assert_closed(&EXPORTED);
     }
+
     #[derive(IntoSchema)]
     struct ClosureRoot;
 
@@ -537,7 +568,7 @@ mod tests {
             assert_eq!(missing.get(owner.as_str()), Some(&expected));
             u8::update_schema_map(&mut schemas);
             u16::update_schema_map(&mut schemas);
-            assert!(find_missing_schema_references(&schemas).is_empty());
+            assert_closed(&schemas);
             // Each slot must be checked independently, including map values and errors.
             for missing_id in expected {
                 let mut incomplete = schemas.clone();
@@ -569,11 +600,25 @@ mod tests {
         ] {
             let mut schemas = MetaMap::new();
             schemas.insert::<ClosureRoot>(metadata);
-            assert!(find_missing_schema_references(&schemas).is_empty());
+            assert_closed(&schemas);
         }
         let compact = Compact::<u32>::schema();
         assert!(!compact.contains_key::<u32>());
-        assert!(find_missing_schema_references(&compact).is_empty());
+        assert_closed(&compact);
+    }
+
+    #[test]
+    fn metadata_closure_reports_missing_references_from_every_alias() {
+        use core::any::TypeId;
+
+        let byte = TypeId::of::<u8>();
+        let mut schemas = MetaMap::new();
+        schemas.insert::<String>(Metadata::Option(byte));
+        schemas.insert::<Box<str>>(Metadata::Option(byte));
+        assert_eq!(
+            find_missing_schema_references(&schemas),
+            BTreeMap::from([("String", vec![byte, byte])])
+        );
     }
 
     #[test]
@@ -585,7 +630,7 @@ mod tests {
         schemas.insert::<ClosurePeer>(Metadata::Tuple(UnnamedFieldsMeta {
             types: vec![TypeId::of::<ClosureRoot>()],
         }));
-        assert!(find_missing_schema_references(&schemas).is_empty());
+        assert_closed(&schemas);
         assert!(schemas.remove::<ClosurePeer>());
         let missing = find_missing_schema_references(&schemas);
         assert_eq!(missing.len(), 1);
@@ -612,7 +657,7 @@ mod tests {
     fn metadata_closure_checks_hash_storage_without_its_phantom_referent() {
         let mut schemas = HashOf::<PhantomReferent>::schema();
         assert!(!schemas.contains_key::<PhantomReferent>());
-        assert!(find_missing_schema_references(&schemas).is_empty());
+        assert_closed(&schemas);
         assert!(schemas.remove::<Hash>());
         let missing = find_missing_schema_references(&schemas);
         assert_eq!(missing.len(), 1);
@@ -621,14 +666,30 @@ mod tests {
             Some(&vec![core::any::TypeId::of::<Hash>()])
         );
     }
+
     #[test]
-    // NOTE: This test guards from incorrect implementation where
-    // `SortedVec<T>` and `Vec<T>` start stepping over each other
     fn no_schema_type_overlap() {
+        use core::any::TypeId;
+
+        fn check<T: IntoSchema>(schemas: &mut MetaMap) {
+            Vec::<T>::update_schema_map(schemas);
+            BTreeSet::<T>::update_schema_map(schemas);
+            let sequence = schemas.get_entry(TypeId::of::<Vec<T>>()).unwrap();
+            let sorted = schemas.get_entry(TypeId::of::<BTreeSet<T>>()).unwrap();
+            assert_ne!(sequence.type_id, sorted.type_id);
+            assert_ne!(sequence.type_name, sorted.type_name);
+            let elements = Metadata::Vec(iroha_schema::VecMeta {
+                ty: TypeId::of::<T>(),
+            });
+            assert_eq!(sequence.metadata, elements);
+            assert_eq!(sorted.metadata, elements);
+        }
+
         let mut schemas = super::build_schemas();
-        <Vec<PublicKey>>::update_schema_map(&mut schemas);
-        <BTreeSet<SignedTransaction>>::update_schema_map(&mut schemas);
+        check::<PublicKey>(&mut schemas);
+        check::<SignedTransaction>(&mut schemas);
     }
+
     #[test]
     fn current_finality_http_contracts_have_complete_schema_entries() {
         use iroha_data_model::{
@@ -639,12 +700,11 @@ mod tests {
                 SumeragiFinalityCheckpoint, SumeragiFinalityProof,
             },
         };
-        let schemas = super::build_schemas();
-        assert!(schemas.contains_key::<FinalityValidator>());
-        assert!(schemas.contains_key::<SumeragiFinalityBundle>());
-        assert!(schemas.contains_key::<ScheduleOutcome>());
-        assert!(schemas.contains_key::<ScheduledSlot>());
-        let decision = schemas
+        assert!(EXPORTED.contains_key::<FinalityValidator>());
+        assert!(EXPORTED.contains_key::<SumeragiFinalityBundle>());
+        assert!(EXPORTED.contains_key::<ScheduleOutcome>());
+        assert!(EXPORTED.contains_key::<ScheduledSlot>());
+        let decision = EXPORTED
             .iter()
             .find(|(_, entry)| entry.type_name == "CheckpointDecision")
             .expect("checkpoint decision is recursively registered");
@@ -659,71 +719,35 @@ mod tests {
         assert!(fields.contains(&"schedule"));
         assert!(fields.contains(&"beacon"));
         assert!(!fields.contains(&"next_committee_digest"));
-        let Some(Metadata::Struct(checkpoint)) = schemas.get::<SumeragiFinalityCheckpoint>() else {
-            panic!("current compact checkpoint is absent from the canonical schema");
-        };
-        assert_eq!(
-            checkpoint
-                .declarations
-                .iter()
-                .map(|field| field.name.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "network_id",
-                "chain_id",
-                "genesis_wire",
-                "genesis_committee",
-                "decisions",
-                "tip"
-            ]
-        );
-        assert!(schemas.contains_key::<SumeragiStatus>());
-        let Some(Metadata::Struct(proof)) = schemas.get::<SumeragiFinalityProof>() else {
-            panic!("current finality proof is absent from the canonical schema");
-        };
-        assert_eq!(
-            proof
-                .declarations
-                .iter()
-                .map(|field| field.name.as_str())
-                .collect::<Vec<_>>(),
-            ["block_header", "block_wire", "committee"]
-        );
-        let Some(Metadata::Struct(body)) = schemas.get::<SumeragiFinalityAttestationBody>() else {
-            panic!("current finality attestation body is absent from the canonical schema");
-        };
-        assert_eq!(
-            body.declarations
-                .iter()
-                .map(|field| field.name.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "challenge",
-                "observed_at_unix_ms",
-                "network_id",
-                "node_id",
-                "node_fingerprint",
-                "build_fingerprint",
-                "config_fingerprint",
-                "genesis_block_hash",
-                "genesis_finality_proof",
-                "status",
-                "finality_proof"
-            ]
-        );
-        let Some(Metadata::Struct(attestation)) = schemas.get::<SumeragiFinalityAttestation>()
-        else {
-            panic!("current finality attestation is absent from the canonical schema");
-        };
-        assert_eq!(
-            attestation
-                .declarations
-                .iter()
-                .map(|field| field.name.as_str())
-                .collect::<Vec<_>>(),
-            ["body", "signature"]
-        );
-        assert!(find_missing_schema_references(&schemas).is_empty());
+        assert_exported_fields::<SumeragiFinalityCheckpoint>(&[
+            "network_id",
+            "chain_id",
+            "genesis_wire",
+            "genesis_committee",
+            "decisions",
+            "tip",
+        ]);
+        assert!(EXPORTED.contains_key::<SumeragiStatus>());
+        assert_exported_fields::<SumeragiFinalityProof>(&[
+            "block_header",
+            "block_wire",
+            "committee",
+        ]);
+        assert_exported_fields::<SumeragiFinalityAttestationBody>(&[
+            "challenge",
+            "observed_at_unix_ms",
+            "network_id",
+            "node_id",
+            "node_fingerprint",
+            "build_fingerprint",
+            "config_fingerprint",
+            "genesis_block_hash",
+            "genesis_finality_proof",
+            "status",
+            "finality_proof",
+        ]);
+        assert_exported_fields::<SumeragiFinalityAttestation>(&["body", "signature"]);
+        assert_closed(&EXPORTED);
     }
 
     #[test]
@@ -732,32 +756,21 @@ mod tests {
             PlainConvictionPolicyV1, PlainVotingContextV1, PlainVotingDecisionV1,
             PlainVotingResultV1,
         };
-        let schemas = super::build_schemas();
-        assert!(schemas.contains_key::<PlainVotingContextV1>());
-        assert!(schemas.contains_key::<PlainVotingResultV1>());
-        assert!(schemas.contains_key::<PlainVotingDecisionV1>());
-        let Some(Metadata::Struct(policy)) = schemas.get::<PlainConvictionPolicyV1>() else {
-            panic!("frozen public conviction policy is absent from the canonical schema");
-        };
-        assert_eq!(
-            policy
-                .declarations
-                .iter()
-                .map(|field| field.name.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "asset_definition_id",
-                "asset_scale",
-                "conviction_step_blocks",
-                "max_conviction",
-                "approval_threshold_numerator",
-                "approval_threshold_denominator",
-                "minimum_turnout",
-                "minimum_bond",
-                "bond_escrow_account",
-                "slash_receiver_account",
-            ]
-        );
+        assert!(EXPORTED.contains_key::<PlainVotingContextV1>());
+        assert!(EXPORTED.contains_key::<PlainVotingResultV1>());
+        assert!(EXPORTED.contains_key::<PlainVotingDecisionV1>());
+        assert_exported_fields::<PlainConvictionPolicyV1>(&[
+            "asset_definition_id",
+            "asset_scale",
+            "conviction_step_blocks",
+            "max_conviction",
+            "approval_threshold_numerator",
+            "approval_threshold_denominator",
+            "minimum_turnout",
+            "minimum_bond",
+            "bond_escrow_account",
+            "slash_receiver_account",
+        ]);
     }
 
     #[test]
@@ -766,32 +779,11 @@ mod tests {
             ParliamentCandidateTestingPolicyV1, ProofProfileIdV1,
         };
         let expected = ParliamentCandidateTestingPolicyV1::schema();
-        let schemas = super::build_schemas();
-        let exported: std::collections::BTreeMap<_, _> = schemas.iter().collect();
-        for (id, descriptor) in expected.iter() {
-            assert_eq!(
-                exported.get(id).copied(),
-                Some(descriptor),
-                "missing or substituted candidate policy descriptor: {}",
-                descriptor.type_name,
-            );
-        }
-        let Some(Metadata::Struct(policy)) = schemas.get::<ParliamentCandidateTestingPolicyV1>()
-        else {
-            panic!("candidate policy must retain its exact public struct schema");
-        };
-        assert_eq!(
-            policy
-                .declarations
-                .iter()
-                .map(|field| field.name.as_str())
-                .collect::<Vec<_>>(),
-            ["version", "profile"]
-        );
-        assert!(schemas.contains_key::<ProofProfileIdV1>());
-        assert!(find_missing_schema_references(&expected).is_empty());
+        assert_exported(&expected);
+        assert_exported_fields::<ParliamentCandidateTestingPolicyV1>(&["version", "profile"]);
+        assert!(EXPORTED.contains_key::<ProofProfileIdV1>());
         assert!(
-            schemas.iter().all(|(_, descriptor)| {
+            EXPORTED.iter().all(|(_, descriptor)| {
                 !descriptor
                     .type_name
                     .contains("AuthenticatedParliamentCandidateTestingV1")
@@ -802,62 +794,29 @@ mod tests {
 
     #[test]
     fn fastpq_types_have_schema_entries() {
-        use iroha_data_model::fastpq::{
-            FastpqBalanceKeyV1, FastpqTransitionBatch, TransferTranscript, TransferTranscriptBundle,
-        };
-        let schemas = super::build_schemas();
-        let has_transcript = schemas.contains_key::<TransferTranscript>();
-        let has_bundle = schemas.contains_key::<TransferTranscriptBundle>();
-        let has_batch = schemas.contains_key::<FastpqTransitionBatch>();
-        assert!(has_transcript, "TransferTranscript missing from schema map");
-        assert!(
-            has_bundle,
-            "TransferTranscriptBundle missing from schema map"
-        );
-        assert!(has_batch, "FastpqTransitionBatch missing from schema map");
-        assert!(
-            schemas.contains_key::<FastpqBalanceKeyV1>(),
-            "FastpqBalanceKeyV1 missing from schema map"
-        );
-        assert!(
-            schemas.contains_key::<iroha_data_model::fastpq::FastpqOrdinaryCompactArtifactV1>()
-        );
-        assert!(schemas.contains_key::<iroha_data_model::fastpq::FastpqAxtCompactArtifactV1>());
-        assert!(
-            schemas.contains_key::<iroha_data_model::fastpq::FastpqArtifactIdentityDescriptionV1>()
-        );
-        assert!(
-            schemas.contains_key::<iroha_data_model::fastpq::FastpqPublicTransferStatementV1>()
-        );
-        assert!(
-            schemas.contains_key::<iroha_data_model::fastpq::FastpqExecutionEffectStatementV1>()
-        );
-        assert!(schemas.contains_key::<iroha_data_model::fastpq::FastpqExecutionQuantityKeyV1>());
-        assert!(
-            schemas
-                .contains_key::<iroha_data_model::fastpq::FastpqOrdinarySourceStatementOpeningV1>()
-        );
-        assert!(
-            schemas.contains_key::<iroha_data_model::fastpq::FastpqOrdinarySourceStatementLeafV1>()
-        );
-        assert!(
-            schemas
-                .contains_key::<iroha_data_model::fastpq::FastpqOrdinarySourceStatementManifestV1>(
-                )
-        );
-        assert!(
-            schemas
-                .contains_key::<iroha_data_model::fastpq::FastpqOrdinarySourceStatementArchiveV1>()
-        );
-        assert!(schemas.contains_key::<iroha_data_model::fastpq::FastpqSourceStatementContextV1>());
-        assert!(schemas.contains_key::<iroha_data_model::fastpq::FastpqSourceRouteV1>());
-        assert!(schemas.contains_key::<iroha_data_model::fastpq::FastpqSourceLaneV1>());
-        assert!(schemas.contains_key::<iroha_data_model::fastpq::FastpqSourceExecutionKindV1>());
-        assert!(schemas.contains_key::<iroha_data_model::fastpq::FastpqSourceExecutionEntryV1>());
-        assert!(schemas.contains_key::<iroha_data_model::parameter::FastpqSourcePolicyV1>());
-        assert!(schemas.contains_key::<iroha_data_model::parameter::FastpqSourceLimitsV1>());
-        assert!(
-            schemas.contains_key::<iroha_data_model::parameter::FastpqMandatorySourcePolicyV1>()
-        );
+        use iroha_data_model::{fastpq, parameter};
+
+        assert!(EXPORTED.contains_key::<fastpq::TransferTranscript>());
+        assert!(EXPORTED.contains_key::<fastpq::TransferTranscriptBundle>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqTransitionBatch>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqBalanceKeyV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqOrdinaryCompactArtifactV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqAxtCompactArtifactV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqArtifactIdentityDescriptionV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqPublicTransferStatementV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqExecutionEffectStatementV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqExecutionQuantityKeyV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqOrdinarySourceStatementOpeningV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqOrdinarySourceStatementLeafV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqOrdinarySourceStatementManifestV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqOrdinarySourceStatementArchiveV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqSourceStatementContextV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqSourceRouteV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqSourceLaneV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqSourceExecutionKindV1>());
+        assert!(EXPORTED.contains_key::<fastpq::FastpqSourceExecutionEntryV1>());
+        assert!(EXPORTED.contains_key::<parameter::FastpqSourcePolicyV1>());
+        assert!(EXPORTED.contains_key::<parameter::FastpqSourceLimitsV1>());
+        assert!(EXPORTED.contains_key::<parameter::FastpqMandatorySourcePolicyV1>());
     }
 }

@@ -36,8 +36,11 @@ SOURCES = (
     *(f"crates/iroha_parliament_ballot/src/{name}.rs"
       for name in ("ballot", "ballot/admission", "ballot/block", "board", "context", "corpus", "inputs")),
     *(f"crates/iroha_parliament_ballot_proof/src/{name}.rs" for name in ("credential", "framing", "profile")),
+    "crates/norito/src/core/byte_sequence.rs",
+    "crates/norito/src/core/encoder.rs",
+    "crates/norito_derive/src/binary_decode.rs",
 )
-SOURCE_SHA256 = "979828cd965939ad1e07296b910fa236ea7a9ee91fbcbce8a98a41c1b883f4ee"
+SOURCE_SHA256 = "1e022024d7859b59fdc4e120977d0414c4ffe90c915c5783bf6bc3fff9c63176"
 HEADER = 40
 PROOF = 233_012
 ENVELOPE_CAP = 262_144

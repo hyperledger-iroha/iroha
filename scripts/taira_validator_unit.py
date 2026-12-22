@@ -503,7 +503,7 @@ def render(role, runtime_key, global_beacon_credential=None, *, config_file="con
     return (f"[Unit]\nDescription=Taira {role}\nAfter=network.target\n\n"
             "[Service]\nType=exec\nUser=root\nGroup=root\nUMask=0077\n"
             f"WorkingDirectory={validator_state_root(role)}\n"
-            "CPUQuota=100%\nMemoryMax=2147483648\nRestart=on-failure\nRestartSec=5s\n"
+            "CPUQuota=100%\nMemoryMax=8589934592\nRestart=on-failure\nRestartSec=5s\n"
             f"ExecStart=/usr/bin/python3 -c {systemd_argument(code)}\n"
             "\n[Install]\nWantedBy=multi-user.target\n")
 

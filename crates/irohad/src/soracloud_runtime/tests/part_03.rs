@@ -1387,6 +1387,56 @@ fn inrou_host_capability_refresh_candidate_respects_authoritative_state() {
     );
 }
 #[test]
+fn taira_inrou_adverts_wait_for_a_seated_beacon_provider_without_fencing_hosting() {
+    let (active, peer, observer, deps) =
+        crate::threshold_signer_startup_tests::attested_taira_beacon_fixture();
+    let active = Arc::new(active);
+    let fresh = Arc::new(State::new_with_chain_for_testing(
+        World::new(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+        active.chain_id_ref().clone(),
+    ));
+    {
+        let mut topology = fresh.commit_topology.block();
+        *topology.get_mut() = active.commit_topology_snapshot();
+        topology.commit();
+    }
+    let signer = deps.sumeragi_global_beacon_partial_signer.as_deref();
+    let other = test_state();
+    for (state, local_peer, provider, expected) in [
+        (&fresh, &peer, None, 0),
+        (&fresh, &peer, signer, 0),
+        (&active, &peer, None, 0),
+        (&active, &observer, signer, 0),
+        (&active, &peer, signer, 1),
+        (&other, &peer, None, 1),
+    ] {
+        let config = test_runtime_manager_config(PathBuf::from("/tmp/test-inrou-beacon-startup"))
+            .with_local_host_identity(ALICE_ID.clone(), local_peer.to_string());
+        let sink = Arc::new(RecordingRuntimeMutationSink::default());
+        let manager = inrou_capability_unit_test_manager(config, Arc::clone(state))
+            .with_startup_beacon_provider(local_peer, provider)
+            .with_mutation_sink(sink.clone());
+        assert_eq!(manager.hosted_http_concurrency_limit(), 1);
+        assert!(
+            manager
+                .build_local_inrou_host_capability_record(123)
+                .is_some()
+        );
+        // The synchronous startup pass and the first timer tick both reconcile.
+        for _ in 0..2 {
+            let candidate = manager.local_inrou_host_capability_refresh_candidate(&state.view());
+            manager.refresh_local_inrou_host_capability_if_needed(candidate);
+        }
+        assert_eq!(sink.submitted_inrou_host_capabilities().len(), expected);
+        assert_eq!(
+            manager.last_inrou_host_advert_attempt_ms.lock().is_some(),
+            expected == 1
+        );
+    }
+}
+#[test]
 fn refresh_local_inrou_host_capability_submits_candidate() {
     let config =
         test_runtime_manager_config(PathBuf::from("/tmp/test-soracloud-runtime-host-refresh"));

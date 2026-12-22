@@ -411,6 +411,55 @@ pub(super) struct MergeBudget {
 }
 
 impl MergeBudget {
+    /// Bound extra routing work to four block widths, even on a saturated
+    /// lane-only page. The ordinary candidate scan keeps its full lookahead.
+    pub(super) fn direct_scan_limit(self) -> std::num::NonZeroUsize {
+        crate::sumeragi::payload::queue_scan_limit(self.capacity).min(
+            std::num::NonZeroUsize::new(self.capacity.saturating_mul(4))
+                .unwrap_or(std::num::NonZeroUsize::MIN),
+        )
+    }
+
+    /// A local packing hint for ordinary Global work sharing a block with
+    /// certified lanes. Count only ready, directly routed inputs on this page.
+    /// A hint neither authorizes execution nor advances the Global FIFO cursor.
+    pub(super) fn direct_share(
+        self,
+        inputs: &super::routing::RoutingInputs<'_, impl WorldReadOnly>,
+        height: u64,
+        pending: &[crate::queue::QueuedTransaction],
+        now: Duration,
+    ) -> Result<usize, crate::execution_attempt::ExecutionDeferred> {
+        let lanes = inputs
+            .lanes
+            .lanes
+            .iter()
+            .filter(|record| record.admits_anchor(height.saturating_sub(1)))
+            .count();
+        if lanes == 0 || self.capacity < 2 || cfg!(all(test, sumeragi_core_mutation = "HC1039")) {
+            return Ok(0);
+        }
+        let share = self.capacity.div_ceil(lanes.saturating_add(1));
+        let mut direct = 0;
+        for tx in pending.iter().take(self.direct_scan_limit().get()) {
+            let created = tx.entrypoint().creation_time_ms();
+            if matches!(tx.entrypoint(), TransactionEntrypoint::AnonymousBallot(_))
+                || created.is_some_and(|ms| Duration::from_millis(ms) > now)
+            {
+                continue;
+            }
+            if let Some(lane) = inputs.route(tx.as_accepted(), height)?
+                && inputs.global_candidate(lane, created)
+            {
+                direct += 1;
+                if direct == share {
+                    break;
+                }
+            }
+        }
+        Ok(direct)
+    }
+
     /// The budget of the global block at `height` over the committed `world`: the
     /// executed-wire room ([`ExecutionOutputPolicyV1::merged_wire_budget`] at the block's
     /// scheduled `max_block_bytes`) divided evenly among [`block_capacity`] slots. `None`
@@ -947,7 +996,7 @@ pub fn propose<V: StateReadOnly>(
         return Ok(MergeProposal::default());
     };
     let capacity = budget.capacity;
-    let fresh_capacity = budget.fresh_capacity(request.direct_inputs.unwrap_or_default());
+    let fresh_capacity = capacity.saturating_sub(request.direct_inputs.unwrap_or_default());
     request.admit(&view.execution_budget())?;
     let start = usize::try_from(height % u64::try_from(active.len()).unwrap_or(1)).unwrap_or(0);
     // Each authenticated frame costs a read even when its inputs have gone stale.

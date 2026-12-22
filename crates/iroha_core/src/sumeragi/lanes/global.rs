@@ -291,6 +291,19 @@ pub struct QueueLaneLease {
 }
 
 impl super::executor::LaneLease for Option<QueueLaneLease> {
+    fn publication_changed(&self) -> bool {
+        // A writer changes the even generation to odd before publishing. Even
+        // on unwind it advances to the next even generation and never wraps.
+        self.as_ref().is_none_or(|lease| {
+            lease.state.upgrade().is_none_or(|state| {
+                !crate::state::is_stable_state_view_generation(
+                    lease.generation,
+                    state.state_view_generation(),
+                )
+            })
+        })
+    }
+
     fn admits_first_proposal(&self) -> bool {
         let Some(lease) = self else { return false };
         let (Some(queue), Some(state)) = (lease.queue.upgrade(), lease.state.upgrade()) else {
@@ -390,9 +403,11 @@ impl QueueLaneTransactions {
         let mut selected = Vec::new();
         let mut bytes = 0usize;
         let wall_time = self.time_source.now();
+        let direct = merge_budget.direct_share(&inputs, height, &pending, wall_time)?;
+        let target = fresh_capacity.min(merge_budget.capacity.saturating_sub(direct));
         let mut future = scan.saw_future;
         for transaction in pending {
-            if selected.len() == fresh_capacity {
+            if selected.len() == target {
                 break;
             }
             if skip.contains(&transaction.hash_as_entrypoint()) {
@@ -421,9 +436,16 @@ impl QueueLaneTransactions {
                 continue;
             }
             let count = selected.len().saturating_add(1);
+            // A singleton larger than the ordinary fair share still gets a
+            // turn under the original ballot and executed-wire limits.
+            let allowed = if selected.is_empty() {
+                fresh_capacity
+            } else {
+                target
+            };
             // SPEC: §13.4 HC819 — lane selection bounds a frame by its merged slot cost.
             if !cfg!(all(test, sumeragi_core_mutation = "HC819"))
-                && merge_budget.frame_cost(count, lane_payload_bound(next, count)) > fresh_capacity
+                && merge_budget.frame_cost(count, lane_payload_bound(next, count)) > allowed
             {
                 continue;
             }

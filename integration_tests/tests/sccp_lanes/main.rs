@@ -1224,7 +1224,7 @@ fn sccp_original_block_proof_requires_native_hash_result_and_canonical_frame() -
 
 #[test]
 fn sccp_original_block_proof_binds_genuinely_certified_distinct_results() -> Result<()> {
-    use iroha::data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
+    use iroha_core::sumeragi::test_chain::NativeFinalityFixture;
 
     init_instruction_registry();
     let mut first = NativeFinalityFixture::start("sccp-reader-same-proposal-result");
@@ -1288,9 +1288,8 @@ fn sccp_original_block_proof_binds_genuinely_certified_distinct_results() -> Res
 #[test]
 fn sccp_original_block_proof_accepts_alternate_valid_qc_witness() -> Result<()> {
     use iroha::crypto::bls::consensus;
-    use iroha::data_model::{
-        block::CommitCertificate, sumeragi_finality::test_fixtures::NativeFinalityFixture,
-    };
+    use iroha::data_model::block::CommitCertificate;
+    use iroha_core::sumeragi::test_chain::NativeFinalityFixture;
     use iroha_sumeragi::{
         message::Qc,
         types::{AggregateSignature, Bitmap},

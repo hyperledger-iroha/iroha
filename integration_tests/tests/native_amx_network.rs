@@ -1,6 +1,6 @@
 //! Paid autonomous independent-bank acceptance using the shared real-root harness.
 use eyre::{Result, ensure, eyre};
-use iroha_data_model::sumeragi_amx::AmxOutcomeV1;
+use iroha_data_model::{sumeragi_amx::AmxOutcomeV1, transaction::TransactionEntrypoint::External};
 #[cfg(unix)]
 #[path = "native_amx_network/crashes.rs"]
 mod crashes;
@@ -186,7 +186,25 @@ fn run_silent_bank_lifecycle(exchange: &Exchange) -> Result<()> {
     let recovered = exchange.observe(&transaction, &approvals, AmxOutcomeV1::Abort, [true; 2])?;
     ensure!(
         recovered == resumed,
-        "restart must preserve the original expiry, refund and late bank delivery"
+        "restart must preserve the certified Abort, refund and late bank delivery"
+    );
+    // The bank receipts bind the Global decision, but the Global carrier
+    // also has its own authorization witnesses, execution output and fee.
+    let replay = exchange.global_progress(&transaction, GlobalProgress::Expiry)?;
+    let original = proofs::evidence(expiry.block(), 0)?;
+    let restored = proofs::evidence(replay.block(), 0)?;
+    let (External(signed), External(replayed)) = (&original.entrypoint, &restored.entrypoint)
+    else {
+        return Err(eyre!("expiry must be a signed Global network input"));
+    };
+    ensure!(
+        replay.height() == expiry.height()
+            && restored.block_hash == original.block_hash
+            && signed.encode_wire_v1()? == replayed.encode_wire_v1()?
+            && restored.output_hash == original.output_hash
+            && restored.output.result().nexus_fee_receipt()
+                == original.output.result().nexus_fee_receipt(),
+        "restart must preserve the exact funded Global expiry and its execution receipt"
     );
     exchange.audit_fees(after)?;
     exchange.assert_no_background_blocks(after)

@@ -3735,6 +3735,12 @@ impl Iroha {
                     ),
                     Arc::clone(&state),
                 )
+                // Capture the pre-consensus session. The manager starts only after
+                // threshold-signer preflight attests the same local seat below.
+                .with_startup_beacon_provider(
+                    config.common.trusted_peers.value().myself.id(),
+                    runtime_deps.sumeragi_global_beacon_partial_signer.as_deref(),
+                )
                 .preflight_startup(&sorafs_storage_config)
                 .map_err(|error| {
                     Report::new(StartError::StartTorii).attach(format!(

@@ -8,6 +8,11 @@ from pathlib import Path
 
 import pytest
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.9/3.10
+    import tomli as tomllib
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -49,10 +54,37 @@ def test_daemon_and_nexus_share_dependency_features(product_graphs, crate, requi
     assert any(required <= features for _, features in daemon[crate])
 
 
+def test_bundle_sha2_shares_digest_io_with_daemon(product_graphs):
+    """The bundle uses SHA-2 0.10 alongside a distinct 0.11 dependency."""
+    for graph in product_graphs:
+        (sha2,) = [flags for version, flags in graph["sha2"] if version.startswith("v0.10.")]
+        (digest,) = [flags for version, flags in graph["digest"] if version.startswith("v0.10.")]
+        assert "std" not in sha2
+        assert "std" in digest
+
+
+def test_nexus_uses_the_daemon_model_without_adversarial_constructors(product_graphs):
+    """Core supplies the signed test chain without rebuilding the model graph."""
+    daemon, nexus = product_graphs
+    assert daemon["iroha_data_model"] == nexus["iroha_data_model"]
+    (_, flags), = nexus["iroha_data_model"]
+    assert {"application-model", "http", "transparent_api"} <= flags
+    assert "test-fixtures" not in flags
+
+
+@pytest.mark.parametrize("owner", ["iroha_sccp", "iroha_torii", "iroha_core"])
+def test_local_model_probes_have_explicit_dev_edges(owner):
+    """Native fixtures and DA counters must also work in isolated owner suites."""
+    manifest = ROOT / "crates" / owner / "Cargo.toml"
+    with manifest.open("rb") as source:
+        model = tomllib.load(source)["dev-dependencies"]["iroha_data_model"]
+    assert "test-fixtures" in model["features"]
+
+
 @pytest.mark.parametrize(
     ("crate", "fixture"),
     [
-        ("iroha_data_model", "test-fixtures"),
+        ("iroha_sccp", "test-fixtures"),
         ("iroha_core", "iroha-core-tests"),
         ("iroha_torii", "ws_integration_tests"),
     ],

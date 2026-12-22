@@ -2131,6 +2131,12 @@ fn render_peer_config(
         ),
     );
     if taira {
+        let mut nts = Table::new();
+        nts.insert(
+            "enforcement_mode".into(),
+            Value::String(actual::NtsEnforcementMode::Reject.as_str().into()),
+        );
+        root.insert("nts".into(), Value::Table(nts));
         soracloud_runtime.insert("production_mode".into(), Value::Boolean(true));
         soracloud_runtime.insert(
             "hydration_concurrency".into(),

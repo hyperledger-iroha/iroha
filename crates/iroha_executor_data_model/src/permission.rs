@@ -11,7 +11,7 @@ pub use iroha_executor_data_model_derive::Permission;
 use iroha_model_base::name::Name;
 use iroha_schema::{Ident, IntoSchema};
 use norito::json::{JsonDeserializeOwned, JsonSerialize};
-use std::{format, string::String, vec::Vec};
+use std::{format, string::String};
 /// Used to check if the permission token is owned by the account.
 pub trait Permission: JsonSerialize + JsonDeserializeOwned + IntoSchema {
     /// Permission id, according to [`IntoSchema`].

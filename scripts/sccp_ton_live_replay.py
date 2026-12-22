@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import ton_sccp_builder as ton
+from norito_fixture_validation import parse_json_strict, validate_network_id
 from sccp_reference.common import MAX_VALIDITY_MS, U64_MAX, h_iroha
 from sccp_reference.finality import (
     FinalityHeader,
@@ -95,6 +96,56 @@ class Bundle:
     until_ms: int
     certificates: tuple[Certificate, ...]
     latch: Certificate | None = None
+
+
+def check_key_change_preparation(
+    transition: dict[str, Any], network: bytes, certificates: list[Certificate]
+) -> None:
+    """Join the fixed-length native election export to its three checkpoint roles.
+
+    The native prefix verifier owns the selection proof and each possession proof.
+    The SCCP registry generation has a separate clock from the voting authority.
+    """
+    preparation = transition.get("preparation")
+    require(isinstance(preparation, dict), "original key-change preparation required")
+    require(uint(preparation.get("version"), "preparation version") == 1, "expected BLS preparation")
+    literal = validate_network_id(preparation.get("network_id"), "preparation")
+    require(bytes.fromhex(literal[5:69]) == network, "preparation network mismatch")
+    require(uint(preparation.get("authority_generation"), "authority generation") > 0,
+            "preparation must name a successor authority")
+    selection = uint(preparation.get("selection_height"), "selection height")
+    epoch = uint(preparation.get("selection_epoch"), "selection epoch")
+    target = uint(preparation.get("target_epoch"), "target epoch")
+    require(selection > 0 and selection == uint(transition.get("selection_height"), "transition selection"),
+            "transition selection height mismatch")
+    require(epoch + 2 == target == uint(transition.get("target_epoch"), "transition target"),
+            "transition must freeze the E+2 target")
+    previous_qc, boundary_qc, successor_qc = (parse_qc_fixed(cert.qc) for cert in certificates)
+    require((previous_qc.epoch, boundary_qc.epoch, successor_qc.epoch) == (epoch + 1, epoch + 1, target),
+            "checkpoint epochs differ from preparation and activation")
+    # Every quorum in E+1 signs the same scheduling identity. The certified
+    # boundary installs a different complete context for the E+2 committee.
+    require(previous_qc.epoch_context == boundary_qc.epoch_context != successor_qc.epoch_context,
+            "checkpoint epoch context differs within preparation or repeats at activation")
+    _, boundary, successor = certificates
+    policy = preparation.get("eligibility")
+    require(isinstance(policy, dict), "frozen eligibility required")
+    length = uint(policy.get("epoch_length_blocks"), "frozen epoch length")
+    first = uint(preparation.get("first_height"), "activation height")
+    last = uint(preparation.get("last_height"), "target end height")
+    require(length >= 3 and selection + length == boundary.parsed.height
+            and first == successor.parsed.height and last == first + length - 1,
+            "preparation or target height interval mismatch")
+    seats = preparation.get("committee")
+    require(isinstance(seats, list) and len(seats) == len(successor.committee),
+            "frozen committee size mismatch")
+    ceiling = uint(policy.get("max_validators"), "frozen validator ceiling")
+    require(ton.is_committee_size(ceiling) and len(seats) <= ceiling,
+            "frozen validator ceiling cannot authorize this committee")
+    for seat, key in zip(seats, successor.committee, strict=True):
+        # PeerId uses lowercase multicodec and length, then uppercase key bytes.
+        require(isinstance(seat, dict) and seat.get("validator") == "ea0130" + key.hex().upper(),
+                "frozen committee differs from the ordered successor")
 
 
 def decode_bundle(source: dict[str, Any]) -> Bundle:
@@ -226,6 +277,8 @@ def decode_bundle(source: dict[str, Any]) -> Bundle:
         require(uint(ended.get("start_timestamp_ms"), "ended start timestamp") == start_time and uint(ended.get("validity_ms"), "ended validity") == validity, "ended generation time or validity mismatch")
         boundary = certificates[1].parsed
         require(boundary.height == certificates[0].parsed.height + 1, "missing predecessor before handoff")
+        if transition is not None:
+            check_key_change_preparation(transition, network, certificates)
         if roles == ROLES:
             beat = source.get("heartbeat")
             require("transition" not in source and isinstance(beat, dict), "heartbeat metadata required")
@@ -463,7 +516,8 @@ def source_snapshot() -> dict[str, str]:
     paths = []
     for directory in (ton.PROJECT / "contracts", ton.PROJECT / "wrappers", ton.PROJECT / "tests", ton.PROJECT / ".acton", ROOT / "scripts/sccp_reference"):
         paths.extend(path for path in directory.rglob("*") if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc")
-    paths.extend([ton.PROJECT / "Acton.toml", Path(__file__), ROOT / "scripts/ton_sccp_builder.py", ROOT / "scripts/tests/sccp_ton_live_replay_test.py"])
+    paths.extend([ton.PROJECT / "Acton.toml", Path(__file__), ROOT / "scripts/ton_sccp_builder.py",
+                  ROOT / "scripts/norito_fixture_validation.py", ROOT / "scripts/tests/sccp_ton_live_replay_test.py"])
     return {str(path.relative_to(ROOT)): sha256(path) for path in sorted(set(paths))}
 
 
@@ -485,7 +539,7 @@ def replay(source_path: Path, output: Path, acton: Path) -> dict[str, Any]:
         "use a new output directory under target; prior receipts are immutable",
     )
     raw = source_path.read_bytes()
-    source = json.loads(raw)
+    source = parse_json_strict(raw.decode("utf-8"), "native SCCP export")
     bundle = decode_bundle(source)
     output.mkdir(parents=True)
     before = source_snapshot()

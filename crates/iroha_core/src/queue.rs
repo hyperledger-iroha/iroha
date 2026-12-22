@@ -4135,10 +4135,18 @@ impl Queue {
         fill_slots: usize,
     ) -> Option<PendingInputWindow<'q, 'state>> {
         let queue_guard = self.begin_selection()?;
+        // A suffix long enough to fill the remaining slots can consist entirely
+        // of lane work. Include the older prefix within the same bounded scan
+        // so a prior offer cannot hide ready direct inputs behind that suffix.
+        let wrap_to = if fill_slots != 0 && !state_view.world().sumeragi_lanes().lanes.is_empty() {
+            max_scan.get()
+        } else {
+            fill_slots
+        };
         let (window, more, transfers_only) = self
             .pending_order
             .lock()
-            .next_window(max_scan.get(), fill_slots);
+            .next_window(max_scan.get(), wrap_to);
         let initial = if transfers_only
             && fill_slots != 0
             && fill_slots < window.len()

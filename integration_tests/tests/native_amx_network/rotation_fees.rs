@@ -396,7 +396,7 @@ pub(super) fn audit(
 #[test]
 fn final_global_cut_requires_all_three_original_handoffs_and_exact_successor_authority()
 -> Result<()> {
-    use iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
+    use iroha_core::sumeragi::test_chain::NativeFinalityFixture;
 
     init_instruction_registry();
     let fixture = NativeFinalityFixture::start("rotation-global-handoff-order");

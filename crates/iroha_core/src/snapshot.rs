@@ -52,6 +52,7 @@ mod errors;
 mod startup_recovery;
 /// Offline extraction of the certified first current Taira State, before commissioning.
 pub mod taira_candidate;
+pub mod taira_genesis;
 /// Transfer retained checkpoint bytes with body-independent certified history.
 pub mod transfer;
 pub use startup_recovery::StartupRecovery;

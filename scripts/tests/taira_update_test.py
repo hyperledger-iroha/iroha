@@ -205,6 +205,70 @@ def cli_argv(deployment_path,build_path,output):
             '--plan-only']
 
 
+class InrouPolicyTests(unittest.TestCase):
+    """Exercise the exact signed paths without accessing a real security profile."""
+
+    def setUp(self):
+        self.guest = fresh_guest()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.guest.APPARMOR_DIR = root
+        self.profiles = self.guest.APPARMOR_PROFILES = root / 'profiles'
+        self.distro = 'bwrap (enforce)\nunpriv_bwrap (enforce)\n'
+        self.profiles.write_text(self.distro)
+        self.template = (ROOT / 'configs/soranexus/taira/inrou-ovh.apparmor.in').read_bytes()
+        self.commit = 'a' * 40
+        self.enterContext(patch.object(self.guest, 'stamp', side_effect=lambda p, *_: self.guest.metadata(p.stat())))
+        self.run = self.enterContext(patch.object(self.guest.subprocess, 'run', side_effect=self.parse))
+
+    def parse(self, cmd, **kw):
+        self.assertEqual(cmd[:2], ['/usr/sbin/apparmor_parser', '-K'])
+        body = Path(cmd[3]).read_text()
+        self.assertNotIn('@COMMIT@', body)
+        if cmd[2] == '-Q':
+            return
+        self.assertEqual(cmd[2], '-a')
+        parts = Path(cmd[3]).name.removeprefix('taira-inrou-')
+        self.profiles.write_text(self.distro + f'taira-inrou-{parts} (enforce)\n'
+                                 f'taira-inrou-{parts}//wrap (enforce)\ntaira-drop-{parts} (enforce)\n')
+
+    def test_exact_fresh_and_update_bindings_are_idempotent(self):
+        for op in (None, OPERATION):
+            self.profiles.write_text(self.distro)
+            self.run.reset_mock()
+            self.guest.install_inrou_profile(self.template, self.commit, op)
+            suffix = self.commit + ('-' + op if op else '')
+            dst = self.guest.APPARMOR_DIR / ('taira-inrou-' + suffix)
+            exe = (f'/private/runtime/taira-public-reset/release-{suffix}/bin/iroha3d_taira' if op else
+                   f'/srv/taira/taira-validator-[1-4]/releases/{suffix}/bin/iroha3d_taira')
+            self.assertEqual(dst.read_text().count(exe), 2)
+            self.guest.install_inrou_profile(self.template, self.commit, op)
+            self.assertEqual(self.run.call_count, 2)
+            dst.write_bytes(b'foreign')
+            with self.assertRaisesRegex(RuntimeError, 'profile differs'):
+                self.guest.install_inrou_profile(self.template, self.commit, op)
+            self.assertEqual(dst.read_bytes(), b'foreign')
+
+    def test_untrusted_inputs_and_missing_confinement_are_rejected(self):
+        for template, commit, op in [(self.template + b' ', self.commit, None), (self.template, '*', None),
+                                     (self.template, self.commit, 'update-*')]:
+            with self.assertRaises(RuntimeError):
+                self.guest.install_inrou_profile(template, commit, op)
+        self.profiles.write_text(self.distro + 'taira-inrou-' + self.commit + ' (enforce)\n')
+        with self.assertRaisesRegex(RuntimeError, 'already loaded'):
+            self.guest.install_inrou_profile(self.template, self.commit)
+        self.profiles.write_text('')
+        with self.assertRaisesRegex(RuntimeError, 'bubblewrap'):
+            self.guest.install_inrou_profile(self.template, self.commit)
+        self.run.assert_not_called()
+
+    def test_parser_failure_preserves_existing_profiles(self):
+        self.run.side_effect = subprocess.CalledProcessError(1, 'apparmor_parser')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.guest.install_inrou_profile(self.template, self.commit)
+        self.assertEqual(list(self.guest.APPARMOR_DIR.iterdir()), [self.profiles])
+        self.assertEqual(self.profiles.read_text(), self.distro)
+
+
 class CanonicalUpdateContractTests(unittest.TestCase):
     def test_updater_installs_every_binary_from_the_release_builder(self):
         import taira_release
@@ -1149,7 +1213,7 @@ class CoordinatorTests(unittest.TestCase):
                 self.assertEqual(contents, {str(path): path.read_bytes() for path in root.rglob('*.json')})
 
     def simulate(self, failure=None, *, recovery=False, same_artifacts=False, failed_chain_depth=1,
-                 retirement_changed=True, modern=True, replay=None):
+                 retirement_changed=True, modern=True, replay=None, cleared_invocation=False):
         build, metadata = fixture()
         if recovery:
             with tempfile.TemporaryDirectory() as temporary:
@@ -1172,8 +1236,10 @@ class CoordinatorTests(unittest.TestCase):
         original_config = [1, 4, 0o100600, 0, 0, 1, 100, 90, 90]
         configs = {role: list(original_config) for role in guest.ROLES}
 
-        def running(role):
+        def running(role, *, predecessor=False):
             index = guest.ROLES.index(role) + 1
+            if predecessor:
+                index += 4
             props = {'ActiveState': 'active', 'SubState': 'running', 'ControlPID': '0',
                      'MainPID': str(100 + index), 'InvocationID': str(index) * 32,
                      'NRestarts': '0', 'Job': ''}
@@ -1199,7 +1265,7 @@ class CoordinatorTests(unittest.TestCase):
             return {'role': row['role'], 'unit_stamp': [1, 2, 0o100600, 0, 0, 1, 3, 4, 5],
                     'config_stamp': list(configs[row['role']]), 'config_sha256': 'same', 'state_root_identity': [1, 8],
                     'current_target': 'unchanged',
-                    'systemd': running(row['role']),
+                    'systemd': running(row['role'], predecessor=not after),
                     'executable': str(guest.DAEMON if after else guest.PREVIOUS_DAEMON),
                     'public': {'commit': plan['commit'] if after else guest.PREDECESSOR['commit'],
                                'network_id': guest.NETWORK,
@@ -1341,17 +1407,30 @@ class CoordinatorTests(unittest.TestCase):
                       'ControlPID': '0', 'Job': '', 'InvocationID': 'f' * 32}
             def systemd(unit):
                 events.append('systemd-' + unit)
+                if 'stop-all' not in events:
+                    props = running(guest.ROLES[guest.UNITS.index(unit)], predecessor=True)
+                    if failure == 'pre-stop-invocation':
+                        props['InvocationID'] = 'a' * 32
+                    if failure == 'pre-stop-pid':
+                        props['MainPID'] = '999'
+                    return props
                 return (running(unit.removeprefix('iroha3d-').removesuffix('.service'))
                         if 'start' in events and 'failed-start-stop' not in events else paused)
             stack.enter_context(patch.object(guest, 'systemd', side_effect=systemd))
             def stop_cohort():
                 events.append('stop-all')
                 if failure == 'partial-stop': raise RuntimeError('injected partial validator stop')
+                if plan['schema'].endswith('.v2'):
+                    return [{'unit': unit, 'systemd': dict(paused, InvocationID=(
+                        'a' * 32 if failure == 'stopped-invocation' else
+                        '' if cleared_invocation else str(index + 5) * 32))}
+                        for index, unit in enumerate(guest.UNITS)]
                 return [{'unit': unit, 'systemd': paused} for unit in guest.UNITS]
             stack.enter_context(patch.object(guest, 'stop_all', side_effect=stop_cohort))
             def checkpoint(row, *, stopped, prior):
                 self.assertTrue(stopped)
-                self.assertEqual(row['systemd']['InvocationID'], 'f' * 32)
+                expected = str(guest.ROLES.index(row['role']) + 5) if plan['schema'].endswith('.v2') else 'f'
+                self.assertEqual(row['systemd']['InvocationID'], expected * 32)
                 if recovery:
                     self.assertEqual(prior, failed_records['checkpoint-stopped.json'][guest.ROLES.index(row['role'])])
                 return {'role': row['role'], 'selection': 'selected', 'checkpoint_height': 199,
@@ -1368,6 +1447,7 @@ class CoordinatorTests(unittest.TestCase):
             stack.enter_context(patch.object(guest, 'native_kura_hash', side_effect=kura_hash))
             stack.enter_context(patch.object(guest, 'verify_restored_checkpoint', side_effect=lambda row, cp, **kwargs:
                 {'role': row['role'], 'restored_height': 199, 'native_strict_checkpoint_verified': True}))
+            stack.enter_context(patch.object(guest, 'install_inrou_profile'))
             stack.enter_context(patch.object(guest, 'install_unit', side_effect=install))
             stack.enter_context(patch.object(Path, 'read_bytes', read))
             with redirect_stdout(io.StringIO()):
@@ -1508,8 +1588,31 @@ class CoordinatorTests(unittest.TestCase):
         self.assertIn('start', events)
         self.assertTrue(records['result.json']['state_preserved'])
         self.assertEqual(records['intent.json']['schema'], 'taira.daemon-update.plan.v2')
-        self.assertEqual(records['before.json'][0]['systemd']['InvocationID'], 'f' * 32)
+        self.assertEqual(records['before.json'][0]['systemd']['InvocationID'], '5' * 32)
         self.assertEqual(len(records['stopped.json']['observations']), 4)
+
+    def test_cleared_stopped_invocation_preserves_each_verified_shutdown_journal(self):
+        events, records, _, _ = self.simulate(cleared_invocation=True)
+        self.assertTrue(records['result.json']['state_preserved'])
+        for index, unit in enumerate(guest.UNITS):
+            self.assertLess(events.index('systemd-' + unit), events.index('stop-all'))
+            terminal = records['stopped.json']['observations'][index]['systemd']
+            self.assertEqual((terminal['ActiveState'], terminal['InvocationID']), ('inactive', ''))
+            source = records['retained-entry.json'][index]['systemd']
+            self.assertEqual(records['before.json'][index]['systemd'], source)
+            self.assertEqual(records['checkpoint-stopped.json'][index]['invocation_id'],
+                             source['InvocationID'])
+
+    def test_changed_invocation_or_process_never_authorizes_a_checkpoint(self):
+        for failure in ('pre-stop-invocation', 'pre-stop-pid', 'stopped-invocation'):
+            with self.subTest(failure=failure):
+                events, records, _, _ = self.simulate(failure)
+                self.assertEqual('stop-all' in events, failure == 'stopped-invocation')
+                self.assertNotIn('checkpoint-stopped.json', records)
+                self.assertNotIn('stopped-owner-maintenance', events)
+                self.assertNotIn('start', events)
+                if failure == 'stopped-invocation':
+                    self.assertTrue(records['rollback.json']['restored_previous_stopped_cohort'])
 
     def test_failure_after_start_never_blindly_rolls_back_execution_rules(self):
         events, records, _, _ = self.simulate('final-observation-http')

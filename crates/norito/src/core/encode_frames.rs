@@ -131,21 +131,15 @@ where
     T: NoritoSerialize,
     F: for<'w> FnOnce(&mut Encoder<'w>, usize) -> Result<(), Error>,
 {
-    let _work = super::encode_work::ValueGuard::enter()?;
-    let (payload_len, first_flags) = counted_payload(value, base_flags)?;
     let padding = payload_padding_for::<T>(base_flags);
-    let header_len = Header::SIZE
-        .checked_add(padding)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let frame_len = header_len
-        .checked_add(payload_len)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    prefix(writer, frame_len)?;
-    let Some(expected_payload) = writer.compare_upcoming(header_len, payload_len) else {
+    let (_work, expected, first_flags) =
+        compare_prefix(value, writer, base_flags, padding, prefix)?;
+    let Some(expected_payload) = expected else {
         // The expected bytes end before this frame's payload would.
         writer.mark_compare_mismatch();
         return Err(Error::NonCanonicalEncoding);
     };
+    let payload_len = expected_payload.len();
     let mut header = Header::new(
         crate::schema::identity::frame_hash::<T>(),
         u64::try_from(payload_len).map_err(|_| Error::LengthMismatch)?,
@@ -165,6 +159,35 @@ where
         return Err(Error::NonCanonicalEncoding);
     }
     Ok(())
+}
+
+// The existing counting pass takes a borrowed payload. Keep the prefix and
+// checked window calculation at that same boundary so they compile once per
+// prefix, while the second pass still calls the concrete serializer directly.
+fn compare_prefix<'a, F>(
+    value: &dyn SerializePayload,
+    writer: &'a mut Encoder<'_>,
+    base_flags: u8,
+    padding: usize,
+    prefix: F,
+) -> Result<(super::encode_work::ValueGuard, Option<&'a [u8]>, u8), Error>
+where
+    F: for<'w> FnOnce(&mut Encoder<'w>, usize) -> Result<(), Error>,
+{
+    let work = super::encode_work::ValueGuard::enter()?;
+    let (payload_len, first_flags) = counted_payload(value, base_flags)?;
+    let header_len = Header::SIZE
+        .checked_add(padding)
+        .ok_or_else(|| Error::LengthMismatch)?;
+    let frame_len = header_len
+        .checked_add(payload_len)
+        .ok_or_else(|| Error::LengthMismatch)?;
+    prefix(writer, frame_len)?;
+    Ok((
+        work,
+        writer.compare_upcoming(header_len, payload_len),
+        first_flags,
+    ))
 }
 
 /// Count `value`'s payload once under `base_flags`, returning its length and
@@ -343,7 +366,12 @@ where
     P: super::SerializePayload + ?Sized,
     W: Write + ?Sized,
 {
-    write_typed_payload_frame_with_prefix::<T, P, _, _>(value, writer, base_flags, |_, _| Ok(()))
+    write_typed_payload_frame_with_prefix::<T, P, _, _>(value, writer, base_flags, no_prefix)
+}
+
+// A single function item per destination, independent of nominal and payload types.
+fn no_prefix<W: Write + ?Sized>(_: &mut W, _: usize) -> Result<(), Error> {
+    Ok(())
 }
 
 pub(super) fn write_typed_payload_frame_with_prefix<T, P, W, F>(
@@ -400,7 +428,7 @@ where
         writer,
         default_encode_flags(),
         Some(identity),
-        |_, _| Ok(()),
+        no_prefix,
     )
 }
 
@@ -417,22 +445,48 @@ where
     W: Write + ?Sized,
     F: FnOnce(&mut W, usize) -> Result<(), Error>,
 {
-    let _work = super::encode_work::ValueGuard::enter()?;
     // Keep the work guard around both passes and the caller's prefix. The
     // prefix can consume captured state and need not be repeatable.
-    let measured = measure_payload(&value, base_flags, identity, T::static_frame_name)?;
     let padding = payload_padding_for::<T>(base_flags);
-    let frame_len = Header::SIZE
-        .checked_add(padding)
-        .and_then(|size| size.checked_add(measured.payload_len))
-        .ok_or_else(|| Error::LengthMismatch)?;
-    prefix(writer, frame_len)?;
+    let (_work, measured) = measure_prefixed_frame(
+        &value,
+        writer,
+        base_flags,
+        identity,
+        T::static_frame_name,
+        padding,
+        prefix,
+    )?;
 
     // Only an unbounded, successfully prefixed frame may compute a dynamic identity.
     let schema = measured
         .bounded_schema
         .unwrap_or_else(crate::schema::identity::frame_hash::<T>);
     write_measured_frame(writer, &value, base_flags, measured, schema, padding)
+}
+
+fn measure_prefixed_frame<W: Write + ?Sized, F>(
+    payload: &dyn PayloadPass,
+    writer: &mut W,
+    base_flags: u8,
+    identity: Option<&'static str>,
+    static_name: fn() -> Option<&'static str>,
+    padding: usize,
+    prefix: F,
+) -> Result<(super::encode_work::ValueGuard, MeasuredFrame), Error>
+where
+    F: FnOnce(&mut W, usize) -> Result<(), Error>,
+{
+    // If measurement fails, retire this depth before the uncalled prefix
+    // drops its captures. On success the caller retains it through emission.
+    let work = super::encode_work::ValueGuard::enter()?;
+    let measured = measure_payload(payload, base_flags, identity, static_name)?;
+    let frame_len = Header::SIZE
+        .checked_add(padding)
+        .and_then(|size| size.checked_add(measured.payload_len))
+        .ok_or_else(|| Error::LengthMismatch)?;
+    prefix(writer, frame_len)?;
+    Ok((work, measured))
 }
 
 // Borrow a reference so even an unsized P can supply one shared entry point
@@ -594,6 +648,76 @@ mod tests {
         (0..=supported_header_flags())
             .filter(|flags| crate::core::validate_header_flags(*flags).is_ok())
             .chain([crate::core::WireLayout::Dense.code()])
+    }
+
+    #[test]
+    fn measurement_error_releases_depth_before_dropping_an_uncalled_prefix() {
+        use crate::core::{BoundedEncodeWorkError, EncodeWorkLimits, with_bounded_encode_work};
+        struct Probe<'a>(&'a Cell<bool>);
+        impl Drop for Probe<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .set(super::super::encode_work::ValueGuard::enter().is_ok());
+            }
+        }
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 4096,
+            max_byte_visits: 4096,
+            max_operations: 4096,
+            max_depth: 1,
+        };
+        let dropped = Cell::new(false);
+        let mut bytes = Vec::new();
+        let result = with_bounded_encode_work(limits, || {
+            let probe = Probe(&dropped);
+            write_typed_payload_frame_with_prefix::<u8, _, _, _>(
+                &1_u8,
+                &mut bytes,
+                u8::MAX,
+                move |_, _| {
+                    drop(probe);
+                    panic!("invalid layout must precede the prefix")
+                },
+            )
+        });
+        assert!(matches!(result, Err(BoundedEncodeWorkError::Codec(_))));
+        assert!(dropped.get());
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn shared_prefix_checks_the_complete_comparison_window_before_replay() {
+        for flags in layouts() {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            let visits = Cell::new(0);
+            let value = Leaf(&visits);
+            let mut frame = Vec::new();
+            write_typed_payload_frame::<Leaf<'_>, _, _>(&value, &mut frame, flags).unwrap();
+            assert_eq!(visits.get(), 2);
+            let mut expected = frame.len().to_le_bytes().to_vec();
+            expected.extend_from_slice(&frame);
+            for truncated in [true, false] {
+                visits.set(0);
+                let end = expected.len() - usize::from(truncated);
+                let (result, exact) = Encoder::compare_against(&expected[..end], |writer| {
+                    write_frame_with_prefix(&value, writer, |writer, length| {
+                        assert_eq!(visits.get(), 1);
+                        assert_eq!(length, frame.len());
+                        writer.write_all(&length.to_le_bytes())?;
+                        Ok(())
+                    })
+                });
+                if truncated {
+                    assert!(matches!(result, Err(Error::NonCanonicalEncoding)));
+                    assert!(exact.mismatched());
+                    assert_eq!(visits.get(), 1);
+                } else {
+                    result.unwrap();
+                    assert!(exact.is_complete());
+                    assert_eq!(visits.get(), 2);
+                }
+            }
+        }
     }
 
     #[test]

@@ -241,6 +241,50 @@ def test_provider_receipt_and_workspace_dependency_edges(monkeypatch):
             schedule._provider_inputs(ROOT)
 
 
+@pytest.mark.parametrize("count", [0, 1, 3, 8])
+def test_key_expansion_uses_constructions_and_counts_interior_keys(count):
+    modes = schedule._provider_dispatch([1] * 8, count)
+    costs = {k: v["key_expansion"] for k, v in modes.items()}
+    # Replay each hardware key from the original two 128-bit blocks.
+    words = range(8, 60)
+    transformed = sum(i % 8 in (0, 4) for i in words)
+    rotated = sum(i % 8 == 0 for i in words)
+    common = {"forward_array_bytes": 240 * count, "inverse_array_bytes": 240 * count,
+              "inverse_mix_columns": len(range(1, 14)) * count}
+    assert costs["aarch64_aes"] == {
+        **common, "le_u32_loads": 8 * count, "generated_words": len(words) * count,
+        "column_xors": len(words) * count, "sub_word_aese": transformed * count,
+        "rotate_right": rotated * count, "round_constant_xors": rotated * count,
+    }
+    assists = sum(min(2, 15 - pos) for pos in range(2, 15, 2)) * count
+    for name in ("x86_aes", "x86_vaes256", "x86_vaes512"):
+        assert costs[name] == {
+            **common, "block_loads": 2 * count, "keygen_assists": assists,
+            "shuffles": assists, "byte_shifts": 3 * assists, "vector_xors": 4 * assists,
+        }
+    halves = sum(1 + int(i < 7) for i in range(1, 8)) * count
+    assert costs["soft_u64"] == {
+        "round_key_array_bytes": 960 * count, "broadcasts": 2 * count, "bitslices": 2 * count,
+        "memshift32": halves, "sub_bytes": halves, "sub_bytes_nots": halves + 14 * count,
+        "xor_columns": halves, "add_round_constant_bit": 7 * count,
+        "inverse_row_shifts_default": (3 * len(range(8, 104, 32)) + 1) * count,
+        "inverse_row_shifts_compact": len(range(8, 120, 16)) * count,
+    }
+    assert costs == {k: v["key_expansion"] for k, v in
+                     schedule._provider_dispatch([0] * 7 + [count], count).items()}
+
+
+def test_candidate_key_totals_and_invalid_provider_refusal(cases):
+    providers = cases["candidate", "vote"]["backend"]["prg_detail"]["alternative_provider_paths"]
+    assert providers["aarch64_aes"]["key_expansion"]["generated_words"] == 994_916
+    assert providers["x86_vaes512"]["key_expansion"]["inverse_mix_columns"] == 248_729
+    for bad in (True, -1, 1.5):
+        with pytest.raises(ValueError, match="key count"):
+            schedule._key_expansion("soft_u64", bad)
+    with pytest.raises(ValueError, match="provider"):
+        schedule._key_expansion("other", 1)
+
+
 def test_each_provider_slice_starts_a_new_tail():
     for size in range(1, 9):
         modes = schedule._provider_dispatch([int(size == n) for n in range(1, 9)], 1)
@@ -320,6 +364,37 @@ def test_tree_work_bounds_all_backend_refusal_prefixes(cases, row, role):
         schedule._arena_costs(row, role, constructors - 1, 960)
     with pytest.raises(ValueError, match="layout"):
         schedule._arena_costs(row, role, constructors, 959)
+
+
+@pytest.mark.parametrize("role,encoded,decoded", [
+    ("registration", [63, 87, 58, 92, 68, 75, 77, 70], []),
+    ("vote", [87, 88, 58, 75, 70, 96, 98], [96, 93]),
+])
+def test_outer_schema_hashes_charge_each_independent_frame(cases, role, encoded, decoded):
+    result = cases["candidate", role]["paths"][1]["adapter"]["norito"]
+    costs = result["schema_identity_without_cache_discount"]
+    declarations = "\n".join((ROOT / name).read_text() for name in schedule.DEPENDENCIES
+                             if name.startswith(schedule.DATA))
+    for op, widths in (("encoded", encoded), ("decoded", decoded)):
+        roots = costs[op + "_roots"]
+        assert [len(b"norito:v1:type-name\0" + name.encode()) for name in roots] == widths
+        for name in roots:
+            assert f'"{name}"' in declarations
+    inputs = encoded * 2 + decoded * 3
+    assert costs["sha256_calls"] == result["schema_identity_requests_without_cache_discount"] == len(inputs)
+    assert costs["sha256_input_bytes"] == sum(inputs)
+    # Each independent padded message consumes exactly two blocks.
+    assert all(55 < n <= 119 for n in inputs)
+    assert costs["sha256_compression_blocks"] == 2 * len(inputs)
+    assert costs["digest_prefix_bytes"] == 16 * len(inputs)
+    assert costs["memo_slot_read_upper"] == costs["memo_slot_write_upper"] == len(inputs)
+    assert costs["dynamic_root_name_allocations"] == 0
+    with pytest.raises(ValueError, match="frame count"):
+        schedule._schema_work(role, len(encoded) - 1, len(decoded))
+    with pytest.raises(ValueError, match="frame count"):
+        schedule._schema_work(role, len(encoded), len(decoded) + 1)
+    with pytest.raises(ValueError, match="unknown schema"):
+        schedule._schema_work("other", 0, 0)
 
 
 def test_canonical_vote_outer_norito_passes(cases):
@@ -496,6 +571,11 @@ def test_inconsistent_work_and_non_candidate_adapters_refused(cases):
     "crates/iroha_parliament_ballot_proof/examples/resource_contract/arena.rs",
     "crates/iroha_parliament_ballot/examples/canonical_resource_probe/hook_scope.rs",
     "vendor/aes/src/backends/soft.rs", "crates/iroha_zkp_vole/src/prg.rs",
+    "vendor/aes/src/backends/fixslice/aes256.rs",
+    "vendor/aes/src/backends/x86_aes/expand.rs", "vendor/aes/src/backends/aarch64_aes/expand.rs",
+    "crates/norito/src/core/encoder.rs", "crates/norito/src/core/byte_sequence.rs",
+    "crates/norito_derive/src/binary_decode.rs",
+    "crates/norito_derive/src/schema_identity.rs",
 ])
 def test_refuses_changed_implementation_or_formula(path, monkeypatch):
     original = Path.read_bytes

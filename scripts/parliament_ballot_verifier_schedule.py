@@ -39,6 +39,10 @@ DEPENDENCIES = (
       for name in ("budget", "workspace")),
     *(f"crates/iroha_parliament_ballot/examples/canonical_resource_probe/{name}.rs"
       for name in ("budget", "workspace", "verify")),
+    "crates/norito/src/core/byte_sequence.rs",
+    "crates/norito/src/core/encoder.rs",
+    "crates/norito_derive/src/binary_decode.rs",
+    "crates/norito_derive/src/schema_identity.rs",
 )
 # Bind the shared calculations independently of the driver's output formatting.
 SHARED = {
@@ -46,7 +50,7 @@ SHARED = {
     "sponge_permutations", "parse_rust_array", "matrix_weight", "table_inventory",
     "relation_operations", "backend_schedule", "proof_layout",
 }
-REVIEWED = "c13dc703886dce295e2bc2fce79cb9e7d9f49360e3a62354e4a646b44cdeae5f"
+REVIEWED = "f31f3f3245dc4d3487670c70d91c4ea961ce02b2b8a67df076659157e0c736b5"
 
 
 def _module(relative: str):
@@ -178,6 +182,48 @@ def _field_costs(backend: dict, ell: int, constraints: int) -> dict:
     }
 
 
+def _key_expansion(provider: str, keys: int) -> dict:
+    """Charge the pinned AES-256 constructor once per key, independent of slice count.
+
+    Aes256 builds both directions on hardware. The inverse consumes the
+    forward schedule in reverse order, mixing only the 13 interior blocks.
+    Fixslice shares one schedule across directions. Its two representation
+    adjustments are alternatives. Counts are source operations and array
+    widths, independent of optimization or actual stack placement.
+    """
+    if type(keys) is not int or keys < 0:
+        raise ValueError("invalid AES key count")
+    if provider == "soft_u64":
+        # Seven first halves and six second halves. One extra correction
+        # for each round from 1 through 14 follows the representation shift.
+        return {
+            "round_key_array_bytes": 120 * 8 * keys,
+            "broadcasts": 2 * keys, "bitslices": 2 * keys,
+            "memshift32": 13 * keys, "sub_bytes": 13 * keys,
+            "sub_bytes_nots": (13 + 14) * keys, "xor_columns": 13 * keys,
+            "add_round_constant_bit": 7 * keys,
+            "inverse_row_shifts_default": (3 * 3 + 1) * keys,
+            "inverse_row_shifts_compact": 7 * keys,
+        }
+    hardware = {
+        "forward_array_bytes": 15 * 16 * keys,
+        "inverse_array_bytes": 15 * 16 * keys,
+        "inverse_mix_columns": 13 * keys,
+    }
+    if provider == "aarch64_aes":
+        # Words 8..60. Every fourth uses one AESE, every eighth
+        # additionally rotates and adds the round constant.
+        return {**hardware, "le_u32_loads": 8 * keys, "generated_words": 52 * keys,
+                "column_xors": 52 * keys, "sub_word_aese": 13 * keys,
+                "rotate_right": 7 * keys, "round_constant_xors": 7 * keys}
+    if provider in ("x86_aes", "x86_vaes256", "x86_vaes512"):
+        # Six double steps and one final single step. VAES selects
+        # encryption after construction and uses the same round keys.
+        return {**hardware, "block_loads": 2 * keys, "keygen_assists": 13 * keys,
+                "shuffles": 13 * keys, "byte_shifts": 39 * keys, "vector_xors": 52 * keys}
+    raise ValueError("unknown AES provider")
+
+
 def _provider_dispatch(batches: list[int], constructions: int) -> dict:
     """Expand cipher 0.5.2 BlocksCtx and default encrypt_tail_blocks.
 
@@ -202,6 +248,7 @@ def _provider_dispatch(batches: list[int], constructions: int) -> dict:
             "lane_rounds": 14 * (parallel * width + singles * (4 if soft else 1)),
             "forward_key_schedule_calls": constructions,
             "inverse_key_schedule_calls": 0 if soft else constructions,
+            "key_expansion": _key_expansion(name, constructions),
             "key_broadcast_output_bytes": 15 * broadcast * sum(batches),
         }
     return modes
@@ -469,7 +516,47 @@ def _worker(valid_lengths: tuple[int, ...], caps: tuple[int, ...]) -> dict:
     }
 
 
-def _norito(adapter: dict) -> dict:
+def _schema_work(role: str, encodes: int, decodes: int) -> dict:
+    """Charge each outer schema request as a miss, including exact re-encoding.
+
+    Both the bounded direct identity path and frame_hash use the same literal
+    root names. The latter may consult a fixed TLS array. Its backing belongs
+    to the image's TLS inventory and is never multiplied by the request count.
+    """
+    ballot = "iroha_data_model::governance::anonymous_ballot::"
+    parliament = "iroha_data_model::parliament_types::"
+    network = "iroha_data_model::id::model::NetworkId"
+    body = ballot + "BallotBodyContextV1"
+    attempt = parliament + "GovernanceAttemptId"
+    if role == "registration":
+        encode = ["iroha_data_model::account::model::AccountId", body, network,
+                  ballot + "BallotAuthorityBindingV1", parliament + "AssignmentId", attempt,
+                  parliament + "BodyElectionAttemptId", parliament + "ParliamentBody"]
+        decode = []
+    elif role == "vote":
+        context = ballot + "AuthenticatedBallotContextV1"
+        encode = [body, ballot + "FrozenBallotPolicyV1", network, attempt, parliament + "BodyInstanceId",
+                  context, ballot + "AnonymousBallotAuthorizationV1"]
+        decode = [context, ballot + "AnonymousBallotEnvelopeV1"]
+    else:
+        raise ValueError("unknown schema role")
+    if (len(encode), len(decode)) != (encodes, decodes):
+        raise ValueError("schema requests disagree with outer frame count")
+    # Header construction and adapter check on write. Adapter check, typed
+    # header check and comparison header on read. SHA padding is per call.
+    inputs = [len(b"norito:v1:type-name\0") + len(name.encode("ascii"))
+              for name in encode * 2 + decode * 3]
+    return {
+        "encoded_roots": encode, "decoded_roots": decode,
+        "sha256_calls": len(inputs), "sha256_input_bytes": sum(inputs),
+        "sha256_compression_blocks": sum((n + 9 + 63) // 64 for n in inputs),
+        "digest_prefix_bytes": 16 * len(inputs),
+        "memo_slot_read_upper": len(inputs), "memo_slot_write_upper": len(inputs),
+        "dynamic_root_name_allocations": 0,
+    }
+
+
+def _norito(role: str, adapter: dict) -> dict:
     """Outer V1 frame passes, excluding nested serializer and provider internals.
 
     to_bytes_bounded measures, writes and checksums. An admission decode
@@ -486,6 +573,7 @@ def _norito(adapter: dict) -> dict:
     return {
         "adapter_header_checks": len(encoded) + len(decoded),
         "schema_identity_requests_without_cache_discount": 2 * len(encoded) + 3 * len(decoded),
+        "schema_identity_without_cache_discount": _schema_work(role, len(encoded), len(decoded)),
         "encode_measure_and_write_payload_bytes_each": written,
         "encode_header_zero_init_bytes": 40 * len(encoded),
         "validation_count_only_payload_bytes": sum(size - 40 for size in measured),
@@ -633,7 +721,7 @@ def _path(row: str, role: str, seats: int, path: str, backend: dict) -> dict:
         if row != "candidate":
             raise ValueError("V1 has no comparator path")
         frames, model_frames, adapter = _canonical(role, seats)
-        adapter["norito"] = _norito(adapter)
+        adapter["norito"] = _norito(role, adapter)
         if role == "vote":
             # Copy order is envelope then context, opposite the decode order.
             worker = _worker(tuple(reversed(adapter["norito_valid_input_bytes"])),
@@ -749,7 +837,9 @@ def report(repo: Path = ROOT) -> dict:
             "buffer operations are source interfaces. Logical zeroization covers named payloads only. "
             "Compiled evidence covers provider layout only. Source batching assumes the pinned cipher "
             "and vendor backends on 64-bit targets. A hardware-capable build can also select software. "
-            "Actual dispatch, compiler lowering, key expansion internals and CPU detection remain open.",
+            "Key expansion counts source operations per construction. Default and compact fixslice "
+            "row shifts are alternatives. Array bytes are cumulative logical widths. Actual dispatch, "
+            "compiler lowering, helper internals and CPU detection remain open.",
             "Arena counts cover the backend trace only. Smallest lists bound tree depth. Charge one "
             "prefix through refusal including its failed request, then fatal publication once. State "
             "3 and exit 73 require an intact shared page. Refusal does not guarantee cleanup.",

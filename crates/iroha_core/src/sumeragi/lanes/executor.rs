@@ -76,12 +76,19 @@ pub enum LaneSelectionError {
 
 /// Original lane selection retained through the first proposal signature.
 pub trait LaneLease: Send + Sync + 'static {
+    /// A publication change irreversibly invalidates an unreserved selection.
+    fn publication_changed(&self) -> bool;
+
     /// Recheck the exact source without waiting on a Queue writer or a publication.
     fn admits_first_proposal(&self) -> bool;
 }
 
 #[cfg(test)]
 impl LaneLease for () {
+    fn publication_changed(&self) -> bool {
+        false
+    }
+
     fn admits_first_proposal(&self) -> bool {
         true
     }

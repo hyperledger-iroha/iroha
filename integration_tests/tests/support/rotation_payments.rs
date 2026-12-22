@@ -243,10 +243,10 @@ pub async fn customer_payment_at_height(
 #[test]
 fn customer_successor_requires_the_original_receipt_alone_and_exact_certified_result() -> Result<()>
 {
+    use iroha_core::sumeragi::test_chain::NativeFinalityFixture;
     use iroha_data_model::{
         block::{BlockSignatures, builder::BlockBuilder},
         isi::{InstructionBox, SettlementInstructionBox},
-        sumeragi_finality::test_fixtures::NativeFinalityFixture,
         transaction::TransactionBuilder,
     };
     use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};

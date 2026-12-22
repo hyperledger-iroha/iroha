@@ -2436,6 +2436,43 @@ mod tests {
     }
 
     #[test]
+    fn empty_offer_resamples_direct_demand_in_the_same_view() {
+        lanes::merge::with_original_lane_merge_fixture(|chain, stores, certify, [first, _]| {
+            super::super::publication_tests::with_worker_chain(
+                chain,
+                ConsensusMode::Permissioned,
+                stores,
+                |chain, worker, _blocks, _events| {
+                    let height = chain.height() + 1;
+                    let (queue, _clock, time) = attach_queue(chain, worker);
+                    queue.clear_all();
+                    assert!(worker.build(height, 0, 1 << 20, 100).unwrap().is_none());
+                    let observed = worker
+                        .proposal_reads
+                        .as_ref()
+                        .unwrap()
+                        .1
+                        .observation_for_test();
+                    queue_work(chain, 2_000, &queue, &time);
+                    certify(1, chain.height(), vec![first]);
+                    advance_custody_fixture_clock(chain, worker, time.now());
+                    let built = worker.build(height, 0, 1 << 20, 100).unwrap().unwrap();
+                    let reads = &worker.proposal_reads.as_ref().unwrap().1;
+                    assert!(observed.matches(reads));
+                    assert_eq!(
+                        reads.direct_inputs,
+                        Some(1),
+                        "an empty response must release its sampled demand"
+                    );
+                    let decoded = payload::decode(built.payload.as_slice()).unwrap();
+                    assert_eq!(decoded.network_entrypoint_count(), 1);
+                    assert!(decoded.lane_merge().is_some());
+                },
+            );
+        });
+    }
+
+    #[test]
     fn fresh_replacement_bounds_certified_backlog_and_reuses_its_original_prefix() {
         lanes::merge::with_original_lane_merge_fixture(
             |chain, lane_blocks, certify, [first, second]| {

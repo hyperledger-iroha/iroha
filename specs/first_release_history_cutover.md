@@ -420,11 +420,11 @@ chain. Until the commit that changes them, the pinned history and
 them as before; the commit that changes the ABI hash regenerates every carrier
 the `abi` surface lists.
 
-Two networks take the cutover. Taira takes a fresh genesis and enters the
-live-upgrade foundation by genesis, the one exception to its no-reset rule
-(`live_runtime_upgrades.md` §13, `account_id_commitment.md` section 9.2). Its
-current history, adoption record and checkpoint become an obsolete history kept
-as evidence, never as input.
+Taira retains its original history. A separately authorized new genesis must
+bind the stopped source and preserve the full current State under the
+[Taira cutover policy](account_id_commitment.md#92-owner-decision-and-taira).
+Retain original signatures, checkpoint and adoption evidence under the old
+identity. The synthetic fixture below grants no deployment authority.
 
 Minamoto adopts the foundation and this layout together at one governed
 checkpoint without resetting its chain (`account_id_commitment.md` section

@@ -840,6 +840,52 @@ fn seat_parliament_seats_a_generated_network_once() {
 
     let seated: iroha_genesis::RawGenesisTransaction =
         json::from_slice(&fs::read(localnet.join("genesis.json")).unwrap()).unwrap();
+    let [first, second, sccp] = &seated.transactions()[genesis.transactions().len()..] else {
+        panic!("expected two seating batches and the missing SCCP initializer");
+    };
+    assert_eq!(
+        registered_account(&first.instructions()[0]),
+        Some(fresh_escrow.clone())
+    );
+    assert!(
+        second
+            .instructions()
+            .last()
+            .unwrap()
+            .as_any()
+            .is::<GrantBox>()
+    );
+    assert_eq!(sccp.instructions().len(), 1);
+    assert!(sccp.instructions()[0].as_any().is::<InitializeSccpV1>());
+    for (instructions, citizens) in [
+        (&first.instructions()[1..], &manifest.citizens[..8]),
+        (
+            &second.instructions()[..second.instructions().len() - 1],
+            &manifest.citizens[8..],
+        ),
+    ] {
+        assert_eq!(instructions.len(), citizens.len() * 3);
+        for (group, citizen) in instructions.chunks_exact(3).zip(citizens) {
+            let owner = parse_account(&citizen.account_id, "citizen").unwrap();
+            assert_eq!(registered_account(&group[0]), Some(owner.clone()));
+            let Some(iroha::data_model::isi::MintBox::Asset(mint)) =
+                group[1]
+                    .as_any()
+                    .downcast_ref::<iroha::data_model::isi::MintBox>()
+            else {
+                panic!("expected citizen funding before bond registration");
+            };
+            assert_eq!(mint.destination().account(), &owner);
+            assert_eq!(
+                group[2]
+                    .as_any()
+                    .downcast_ref::<RegisterCitizen>()
+                    .unwrap()
+                    .owner,
+                owner
+            );
+        }
+    }
     let census = require_seated_localnet(&localnet, &seated).unwrap();
     assert_eq!(census.eligible.len(), 16);
     assert!(census.registered_accounts.contains(&fresh_escrow));
@@ -916,6 +962,84 @@ fn seat_parliament_seats_a_generated_network_once() {
         require_seated_localnet(&localnet, &seated).unwrap_err()
     );
     assert!(error.contains("citizenship_escrow_is_custodial"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn seat_parliament_fits_canonical_genesis_and_refuses_overflow_before_publication() {
+    use iroha_data_model::parameter::FastpqSourcePolicyV1;
+    use iroha_deploy::sora_network::{NetworkOptions, SoraProfile, generate_network_with_chain};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = iroha_fs::PrivateDirectory::open_or_create(temp.path().join("private")).unwrap();
+    let network = root.path().join("network");
+    generate_network_with_chain(
+        &NetworkOptions {
+            sora_profile: SoraProfile::Nexus,
+            peers: std::num::NonZeroU16::new(4).unwrap(),
+            seed: Some("taira-seating-budget".into()),
+            bind_host: "127.0.0.1".into(),
+            public_host: "127.0.0.1".into(),
+            base_api_port: 28880,
+            base_p2p_port: 21337,
+            out_dir: network.clone(),
+            block_cadence_ms: None,
+        },
+        &mut std::io::BufWriter::new(Vec::new()),
+        Some(TAIRA_CHAIN_ID),
+        None,
+    )
+    .unwrap();
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
+    let genesis = network.join("genesis.json");
+    let original = fs::read(&genesis).unwrap();
+    let peer = fs::read(network.join("peer0.toml")).unwrap();
+    let seat = |citizens| {
+        SeatParliament {
+            localnet_dir: network.clone(),
+            citizens,
+            fee_float: DEFAULT_FEE_FLOAT_XOR.parse().unwrap(),
+            sccp_proposer_public_key: None,
+            sccp_operator_public_key: None,
+            citizen_dir: None,
+        }
+        .run_with_writer(&mut Vec::new())
+    };
+    let error = seat(DEFAULT_GENESIS_CITIZENS + 1).unwrap_err();
+    assert!(format!("{error:#}").contains("exceeding the FASTPQ bootstrap limit"));
+    assert_eq!(fs::read(&genesis).unwrap(), original);
+    assert_eq!(fs::read(network.join("peer0.toml")).unwrap(), peer);
+    assert!(!network.join(CITIZEN_DIRECTORY).exists());
+
+    seat(DEFAULT_GENESIS_CITIZENS).unwrap();
+    let before: iroha_genesis::RawGenesisTransaction = json::from_slice(&original).unwrap();
+    let after = iroha_genesis::RawGenesisTransaction::from_path(&genesis).unwrap();
+    assert_eq!(before.transactions().len(), 7);
+    assert_eq!(after.transactions().len(), 9);
+    for (original, retained) in before.transactions().iter().zip(after.transactions()) {
+        assert_eq!(
+            json::to_value(original).unwrap(),
+            json::to_value(retained).unwrap()
+        );
+    }
+    for batch in &after.transactions()[7..] {
+        let deltas = batch
+            .instructions()
+            .iter()
+            .filter(|instruction| {
+                let isi = instruction.as_any();
+                isi.is::<iroha::data_model::isi::MintBox>() || isi.is::<RegisterCitizen>()
+            })
+            .count();
+        assert_eq!(
+            u32::try_from(deltas).unwrap(),
+            FastpqSourcePolicyV1::bootstrap().intrinsic.max_deltas
+        );
+    }
+    assert_eq!(
+        u32::try_from(after.parse().unwrap().len()).unwrap(),
+        FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS
+    );
 }
 
 #[test]

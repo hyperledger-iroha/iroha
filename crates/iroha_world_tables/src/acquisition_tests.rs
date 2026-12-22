@@ -1,7 +1,7 @@
 //! Original-slot acquisition for ordinary, replacement and abandoned World operations.
 
 use super::*;
-use mv::{BlockMode, storage::StorageReadOnly};
+use mv::{BlockCapture, BlockMode, BlockResumption, BlockSuspension, storage::StorageReadOnly};
 
 #[test]
 fn ordinary_and_replacement_transfer_the_same_generation_and_undo() {
@@ -62,6 +62,32 @@ macro_rules! exercise_tables {
                 assert!(block.belongs_to(&storage));
                 assert_eq!(block.mode(), BlockMode::Ordinary);
                 assert!(!slot.is_initialized());
+
+                let mut suspension = block.suspension_slot();
+                suspension.suspend();
+                let (original, cleanup) = suspension.into_suspended();
+                drop(cleanup);
+                let mut resumed = original.resumption_slot(&storage);
+                resumed.try_resume_table().unwrap();
+                let original = resumed.recover_suspended();
+                drop(resumed);
+                let mut resumed = original.resumption_slot(&storage);
+                resumed.try_resume_table().unwrap();
+                let mut capture = resumed.take_block().capture_slot();
+                capture.try_capture(|_| Ok::<_, ()>(())).unwrap();
+                let (journal, cleanup) = capture.into_detached();
+                drop((cleanup, resumed));
+                let mut frozen = mv::storage::BlockPublicationSlot::from_frozen(journal, &storage);
+                frozen.try_prepare_frozen_table().unwrap();
+                let journal = frozen.recover_frozen_table();
+                drop(frozen);
+                let mut frozen = mv::storage::BlockPublicationSlot::from_frozen(journal, &storage);
+                frozen.try_prepare_frozen_table().unwrap();
+                frozen.publish_table();
+                drop(frozen);
+                let mut attached = storage.block().publication_slot();
+                attached.prepare_attached_table();
+                attached.publish_table();
             }
         )*
     };

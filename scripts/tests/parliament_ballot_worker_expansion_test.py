@@ -1,0 +1,127 @@
+"""Control mutations and source cross-checks for the retained ARM64 expansion paths."""
+
+import hashlib
+import json
+from pathlib import Path
+import struct
+
+import pytest
+
+import parliament_ballot_worker_expansion as audit
+
+ROOT = Path(__file__).resolve().parents[2]
+DATA = ROOT / "docs/validation/parliament_ballot_resource_bindings_20261222"
+
+
+def test_arm_table_address_and_all_counter_branches(monkeypatch):
+    # The only masked fields must reproduce this exact constant region,
+    # even when the ADRP has a negative displacement.
+    words = [0] * 206
+    words[23:25] = [0xf0ffffea, 0x9102014a]
+    words[29] = words[49] = 0x4e284801
+    words[180:193] = [0x4e287802] * 13
+    body = struct.pack("<206I", *words)
+    words[23:25] = [0x9000000a, 0x9100014a]
+    monkeypatch.setattr(audit, "ARM_PATH", audit.digest(struct.pack("<90I", *words[:54], *words[170:])))
+    constants = struct.pack("<10I", *audit.CONSTANTS)
+    section = {"address": 0x1080, "offset": 0, "size": 40, "zerofill": False}
+    result = audit.arm_expansion(body, 0x2000, section, constants)
+    assert result == {"instruction_visits": 15 + 52 * 12 + 6 * 3 + 7 * 11 + 39 + 36,
+                      "sub_word_aese": 13, "inverse_mix_columns": 13}
+    for index in (12, 29, 36, 42, 47, 52, 170, 205):
+        changed = bytearray(body)
+        changed[4 * index] ^= 1
+        with pytest.raises(ValueError, match="instructions"):
+            audit.arm_expansion(changed, 0x2000, section, constants)
+    for altered in ({"size": 39}, {"offset": 1}, {"address": 0x1084}, {"zerofill": True}):
+        with pytest.raises(ValueError, match="constant table"):
+            audit.arm_expansion(body, 0x2000, {**section, **altered}, constants)
+    for altered in (bytes(40), constants[:-1]):
+        with pytest.raises(ValueError, match="constant table"):
+            audit.arm_expansion(body, 0x2000, section, altered)
+    with pytest.raises(ValueError, match="short"):
+        audit.arm_expansion(body[:-1], 0x2000, section, constants)
+
+
+def test_normalized_portable_body_rejects_retargeted_call(monkeypatch):
+    normalized = struct.pack("<3I", 0x94000000, 0x94000000, 0xd65f03c0)
+    monkeypatch.setitem(audit.PORTABLE, "fixture", (3, audit.digest(normalized)))
+    monkeypatch.setitem(audit.CALLS, "fixture", {0: "before", 1: "after"})
+    addr = {"fixture": 100, "before": 92, "after": 116}
+    words = struct.pack("<3I", 0x97fffffe, 0x94000003, 0xd65f03c0)
+    audit.check_portable_body("fixture", words, addr)
+    for key in ("before", "after"):
+        with pytest.raises(ValueError, match="target"):
+            audit.check_portable_body("fixture", words, {**addr, key: addr[key] + 4})
+    with pytest.raises(ValueError, match="instructions"):
+        audit.check_portable_body("fixture", words[:-4] + bytes(4), addr)
+    with pytest.raises(ValueError, match="size"):
+        audit.check_portable_body("fixture", words[:-4], addr)
+
+
+def test_portable_helpers_and_source_dispatch():
+    result = audit.portable_expansion()
+    schedule = 32 + len(range(0x80, 0x3b0, 0x88)) * 47 + 25 + 13
+    schedule += len(range(0xf0, 0x3f0, 0x100)) * 124 + 156
+    assert schedule == 880
+    assert result["instruction_visits"] == 2 + schedule + 350 + 13 * (47 + 149 + 174)
+    assert result["native_bzero_bytes"] == result["native_memcpy_bytes"] == 960
+    paths = audit.provider.schedule._provider_dispatch([3] * 8, 2)
+    detail = {"alternative_provider_paths": paths, "provider_drops": 2}
+    assert audit.compose("portable", result, detail)["instruction_visits"] == 12_084
+    for k in ("sub_bytes", "xor_columns", "bitslices", "memshift32"):
+        with pytest.raises(ValueError, match="operation"):
+            audit.compose("portable", {**result, k: result[k] - 1}, detail)
+    with pytest.raises(ValueError, match="constructor"):
+        audit.compose("portable", result, {**detail, "provider_drops": 1})
+
+
+def test_refuse_ambiguous_or_truncated_routines(monkeypatch):
+    binary = bytes(16)
+    label = "00000010 <aes::backends::soft::fixslice::aes256::key_schedule::<u64>>:\n"
+    record = {"binary_sha256": audit.digest(binary), "disassembly_sha256": audit.digest((label * 2).encode()),
+              "entries": {"ctor": "0x10"}}
+    image = {"sections": {("__TEXT", "__text"): {"address": 16, "size": 16, "offset": 0},
+                          ("__TEXT", "__const"): {}}, "function_starts": [16]}
+    monkeypatch.setattr(audit, "parse_macho", lambda _: image)
+    for b, dis in ((b"", label * 2), (binary, label)):
+        with pytest.raises(ValueError, match="unexpected"):
+            audit.inspect(b, dis, "", record, "portable")
+    with pytest.raises(ValueError, match="ambiguous"):
+        audit.inspect(binary, label * 2, "", record, "portable")
+    with pytest.raises(ValueError, match="outside"):
+        audit.inspect(binary, label * 2, "", record, "accel")
+
+
+def test_measured_cases_and_analysis_sources_match():
+    result = json.loads((DATA / "worker-expansion.json").read_bytes())
+    original = json.loads((DATA / "worker-provider.json").read_bytes())
+    assert result["proof_and_provider_sha256"] == original["proof_and_provider_sha256"]
+    assert not any(result[field] for field in ("worker_executed", "actual_dispatch_verified", "independent_review",
+                                               "production_qualified", "complete_workspace_certificate",
+                                               "complete_native_cost_certificate"))
+    for name in (*audit.provider.TOOLS, Path(audit.__file__).name):
+        assert result["tool_sha256"][name] == hashlib.sha256((ROOT / "scripts" / name).read_bytes()).hexdigest()
+    cases = {c["row"] + "/" + c["role"]: c["backend"]["prg_detail"]
+             for c in audit.provider.schedule.report()["cases"]}
+    assert len(result["workers"]) == 4
+    for key, record in result["workers"].items():
+        family, mode = key.split("/")
+        baseline = original["workers"][key]
+        assert record["binary_sha256"] == baseline["binary_sha256"]
+        totals = record["ordinary_case_ceilings"]
+        assert totals.keys() == baseline["ordinary_case_ceilings"].keys()
+        assert len(totals) == (4 if family == "charged" else 1)
+        for label, case in totals.items():
+            assert case == audit.compose(mode, record["per_key"], cases[label])
+            assert case["instruction_visits"] == (809 if mode == "accel" else 6042) * case["keys"]
+        assert totals["candidate/vote"]["keys"] == 19_133
+
+
+def test_refuse_absent_images_and_preserve_output(tmp_path):
+    output = tmp_path / "existing"
+    output.write_bytes(b"existing")
+    with pytest.raises(OSError):
+        audit.report(tmp_path)
+    assert audit.main(["--root", str(tmp_path), "--output", str(output)]) == 1
+    assert output.read_bytes() == b"existing"

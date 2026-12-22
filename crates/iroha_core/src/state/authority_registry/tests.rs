@@ -76,7 +76,7 @@ fn authority_registry_declares_every_owner_and_typed_canonical_schema() {
     assert_eq!(super::runtime::RUNTIME_FIELDS.len(), 10);
     assert_eq!(
         STATE_FIELDS.len(),
-        66 + usize::from(cfg!(feature = "telemetry"))
+        67 + usize::from(cfg!(feature = "telemetry"))
     );
     assert_eq!(
         fields().contains_key("state.telemetry"),
@@ -277,7 +277,9 @@ fn semantic_cursors_and_mixed_configuration_are_not_physical_caches() {
     ));
     for id in [
         "world.external_event_buf",
+        "state.ivm",
         "state.trigger_ivm_cache",
+        "state.pipeline_ivm_prepared_cache",
         "state.native_pending_evidence",
         "state.view_generation",
     ] {

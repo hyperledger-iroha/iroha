@@ -45,10 +45,21 @@ theorem certifiedHeight {h : Height} (service : Live h) : ∃ x, Installed h x :
   boundedFinality service.rules h.rotation service.execution service.observations
     service.entry service.load
 
-/-- `MergeBudget::fresh_capacity` leaves room for a positive ballot sample plus
-one direct input. A fresh request retains the same demand over its storage retries. -/
-def freshCapacity (capacity demand : Nat) : Nat :=
-  if demand = 0 then capacity else capacity - (demand + 1)
+/-- The Global request samples ordinary direct demand and verified ballots once.
+A positive ballot partition keeps one more direct opportunity. The two hints
+share the same slots, so only their maximum reduces the optional prefix. -/
+def directReservation (ballots ordinary : Nat) : Nat :=
+  max (if ballots = 0 then 0 else ballots + 1) ordinary
+
+/-- The remaining target for optional positive frames after the first. -/
+def freshCapacity (capacity demand : Nat) : Nat := capacity - demand
+
+/-- Reserving ordinary work can never take slots back from the ballot partition. -/
+theorem keepsBallotPartition (capacity ballots ordinary : Nat) :
+    freshCapacity capacity (directReservation ballots ordinary) ≤
+      freshCapacity capacity (directReservation ballots 0) := by
+  unfold freshCapacity directReservation
+  omega
 
 /-- Length of the next contiguous prefix chosen by the per-lane inner loop of
 `merge::propose`. The list ends at the readable certified tip, the first
@@ -85,7 +96,7 @@ theorem firstWithinRotation (base offset : Nat) {lanes slot : Nat} (index : slot
   split <;> split <;> omega
 
 /-- Provenance of the target lane's reference in a global value. A rotated
-build supplies the already charged slots and its request's ballot demand.
+build supplies the already charged slots and its request's total direct reservation.
 Other valid proposals may reference any admissible prefix, including the empty one. -/
 inductive Selection where
   | rotated (usedBefore demand : Nat) (costs : List Nat)

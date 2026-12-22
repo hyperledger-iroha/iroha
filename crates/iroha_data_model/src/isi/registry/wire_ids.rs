@@ -27,7 +27,7 @@ pub(super) struct BuiltInWireId {
     #[cfg(test)]
     pub(super) static_frame_identity: fn() -> Option<&'static str>,
     register: Registrar,
-    validate: fn(&[u8], norito::core::EncodeWorkLimits) -> Result<(), norito::Error>,
+    validate: fn(&[u8]) -> Result<(), norito::Error>,
     decode: fn(&[u8]) -> Result<InstructionBox, norito::Error>,
 }
 macro_rules! built_in_wire_id_with_scope {
@@ -691,7 +691,16 @@ pub(super) fn validate_lifecycle_frame(
             .ok_or(norito::Error::InvalidValue {
                 context: "instruction wire identifier",
             })?;
-    (entry.validate)(frame, limits)
+    // Admit work after wire lookup and before any typed decode. One scope at
+    // dispatch covers every registered validator, including its exact re-encode.
+    norito::core::with_bounded_encode_work(limits, || (entry.validate)(frame)).map_err(|error| {
+        match error {
+            norito::core::BoundedEncodeWorkError::Codec(error) => error,
+            norito::core::BoundedEncodeWorkError::Refused(_) => norito::Error::InvalidValue {
+                context: "instruction canonical comparison work limit",
+            },
+        }
+    })
 }
 
 pub(super) fn decode_lifecycle_frame(

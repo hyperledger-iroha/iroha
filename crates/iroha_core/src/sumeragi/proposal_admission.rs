@@ -98,6 +98,10 @@ impl core::fmt::Debug for NativeProposalAdmission {
     }
 }
 impl ProposalAdmissionOwner for NativeProposalAdmission {
+    fn superseded(&self) -> bool {
+        matches!(&self.inputs, Some(SigningInputs::Lane(lease)) if lease.publication_changed())
+    }
+
     fn check(&self, request: &ProposalSigningRequest) -> Result<(), SigningError> {
         let source = self.source;
         // Fresh RS16 authoring moves the builder's nonempty, immutable allocation.

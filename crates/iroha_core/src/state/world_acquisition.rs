@@ -8,6 +8,7 @@ use super::{
     WorldBlock,
     block_field::{BlockField, OriginalPublicationBlock},
 };
+use iroha_world_tables::world_field_operation;
 use mv::storage::AdmittedStorageError;
 use mv::{BlockAcquisition, BlockMode, BlockRetirement};
 
@@ -297,9 +298,9 @@ macro_rules! declare_world_acquisition {
             }
             pub(super) fn try_resume(&mut self) -> Result<(), mv::PublicationPreparationError<core::convert::Infallible>> {
                 let fields = self.fields.as_mut().expect("original World block fields");
-                $(fields.$prefix.try_resume()?;)*
-                $(fields.$privacy.try_resume()?;)*
-                $(fields.$suffix.try_resume()?;)*
+                $(world_field_operation!(fields.$prefix, try_resume_table, try_resume)?;)*
+                $(world_field_operation!(fields.$privacy, try_resume_table, try_resume)?;)*
+                $(world_field_operation!(fields.$suffix, try_resume_table, try_resume)?;)*
                 Ok(())
             }
             pub(super) fn finish_resumption(&mut self) {
@@ -350,17 +351,17 @@ macro_rules! declare_world_acquisition {
             pub(super) fn try_prepare_frozen_publication(&mut self)
                 -> Result<(), mv::PublicationPreparationError<core::convert::Infallible>> {
                 let fields = self.fields.as_mut().expect("original World block fields");
-                $(fields.$prefix.try_prepare_frozen_publication()?;)*
-                $(fields.$privacy.try_prepare_frozen_publication()?;)*
-                $(fields.$suffix.try_prepare_frozen_publication()?;)*
+                $(world_field_operation!(fields.$prefix, try_prepare_frozen_table, try_prepare_frozen_publication)?;)*
+                $(world_field_operation!(fields.$privacy, try_prepare_frozen_table, try_prepare_frozen_publication)?;)*
+                $(world_field_operation!(fields.$suffix, try_prepare_frozen_table, try_prepare_frozen_publication)?;)*
                 self.publication.finish_reacquisition();
                 Ok(())
             }
             pub(super) fn recover_installed_frozen_publication(&mut self) {
                 let fields = self.fields.as_mut().expect("original World block fields");
-                $(fields.$prefix.recover_installed_frozen_publication();)*
-                $(fields.$privacy.recover_installed_frozen_publication();)*
-                $(fields.$suffix.recover_installed_frozen_publication();)*
+                $(world_field_operation!(fields.$prefix, recover_installed_table, recover_installed_frozen_publication);)*
+                $(world_field_operation!(fields.$privacy, recover_installed_table, recover_installed_frozen_publication);)*
+                $(world_field_operation!(fields.$suffix, recover_installed_table, recover_installed_frozen_publication);)*
                 self.publication.recover_reacquisition();
             }
             /// Call only after all State participants and fences are unlocked.
@@ -374,17 +375,17 @@ macro_rules! declare_world_acquisition {
             pub(super) fn prepare_publication(&mut self) {
                 self.publication.begin_preparation();
                 let fields = self.fields.as_mut().expect("original World block fields");
-                $(fields.$prefix.prepare_publication();)*
-                $(fields.$privacy.prepare_publication();)*
-                $(fields.$suffix.prepare_publication();)*
+                $(world_field_operation!(fields.$prefix, prepare_attached_table, prepare_publication);)*
+                $(world_field_operation!(fields.$privacy, prepare_attached_table, prepare_publication);)*
+                $(world_field_operation!(fields.$suffix, prepare_attached_table, prepare_publication);)*
                 self.publication.finish_preparation();
             }
             pub(super) fn publish_prepared(&mut self) {
                 self.publication.begin_publication();
                 let fields = self.fields.as_mut().expect("original World block fields");
-                $(fields.$prefix.publish_prepared();)*
-                $(fields.$privacy.publish_prepared();)*
-                $(fields.$suffix.publish_prepared();)*
+                $(world_field_operation!(fields.$prefix, publish_table, publish_prepared);)*
+                $(world_field_operation!(fields.$privacy, publish_table, publish_prepared);)*
+                $(world_field_operation!(fields.$suffix, publish_table, publish_prepared);)*
                 self.publication.finish_publication();
             }
         }

@@ -238,7 +238,11 @@ fn finalized_verification_retries_the_original_state_owned_check_without_resigni
     let pending = prepared.bind_signed_transaction(signed.clone()).unwrap();
     let deadline = pending.deadline();
     assert!(fixture.commit_signed(signed.clone(), NOW + 1));
-    let pool = fixture.state.ivm_execution_budget();
+    // The executor can still refund publication scratch after acknowledging
+    // the commit. Join it before measuring the pending Check's retained bytes.
+    let state = fixture.state.clone();
+    drop(fixture);
+    let pool = state.ivm_execution_budget();
     let limit = pool.limit_bytes();
     let retained = pool.reserved_bytes();
     let samples = Cell::new(0);

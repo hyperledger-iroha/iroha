@@ -302,6 +302,21 @@
   ],
   "loader_classified_definitions": [
     {
+      "path": "crates/iroha_core/src/kura/taira_history.rs",
+      "name": "verify_taira_migration_snapshot",
+      "classification": "checks the committed height, tip and current snapshot digest against the signed Taira commission without decoding any predecessor bytes"
+    },
+    {
+      "path": "crates/iroha_core/src/kura/taira_history.rs",
+      "name": "verify_taira_migration_source",
+      "classification": "verifies signatures under the authenticated source electorate supplied by the archive walk, without importing State"
+    },
+    {
+      "path": "crates/iroha_core/src/kura/taira_history.rs",
+      "name": "verify_taira_migration_publication",
+      "classification": "checks the commission against an already verified Sumeragi publication without changing block decoding or execution"
+    },
+    {
       "path": "crates/iroha_core/src/kura/bound_progress_and_retained_support.rs",
       "name": "prepend_old_layout",
       "classification": "reads the index image a bound-progress prepend intent recorded before it rewrote the same sidecar; `old` is the pre-mutation state of the current layout during crash recovery, not an earlier layout version"
@@ -1237,7 +1252,7 @@
         {
           "network": "Taira",
           "path": "fresh_genesis",
-          "statement": "Taira takes a fresh genesis and enters the live-upgrade foundation by genesis, the one exception to its no-reset rule (specs/live_runtime_upgrades.md section 13; specs/account_id_commitment.md section 9.2). Its current history, adoption record and checkpoint become an obsolete history kept as evidence, never as input."
+          "statement": "Taira permits a separately authorized new genesis preserving the full current State and binding the stopped source. Retain the original signed history and checkpoint under their original identity (specs/live_runtime_upgrades.md section 13 and specs/account_id_commitment.md section 9.2)."
         },
         {
           "network": "Minamoto",

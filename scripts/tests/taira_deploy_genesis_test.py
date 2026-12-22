@@ -13,11 +13,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import taira_constants as constants
 import taira_deploy_genesis as genesis
 
+OVH_ORIGINS = tuple(f"https://taira.sora.org:{port}/" for port in (9442, 9444, 9443, 9441))
+
 
 # Run the real subprocess boundary, including umask, argv, separate credentials
 # and read-only inherited descriptors. The fixtures have no networking code.
 NATIVE = r'''
-import json, os, sys
+import fcntl, json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 def arg(name):
@@ -32,6 +34,9 @@ def identity(digit):
     return identities[digit]
 assert os.umask(0o077) == 0o077
 assert "--seed" not in args and "--seed-hex" not in args
+alternate = Path("alternate-ports").exists()
+base, p2p = (28880, 21337) if alternate else (8080, 1337)
+assert "prepare-runtime-clients" in args or "--staging-root" not in args
 with Path("commands").open("a") as lines:
     print(json.dumps(args), file=lines)
 if args[:2] == ["taira", "inrou-workspace"]:
@@ -45,7 +50,7 @@ elif args[:2] == ["sora-network", "generate"]:
     network = path("--out-dir")
     assert arg("--profile") == "nexus" and arg("--peers") == "4"
     assert arg("--bind-host") == arg("--public-host") == "127.0.0.1"
-    assert arg("--base-api-port") == "8080"
+    assert int(arg("--base-api-port")) == base and int(arg("--base-p2p-port")) == p2p
     touch(network / "genesis.expected_hash", identity("1") + "\n")
     touch(network / "runtime/onboarding.token", "private-token")
     for i in range(4):
@@ -78,15 +83,38 @@ elif "prepare-runtime-clients" in args:
     assert (path("--public-inputs-dir") / "public-inputs.json").is_file()
     assert (path("--canary-key-dir") / "private.key").is_file()
     directory = path("--output-dir")
+    if alternate:
+        assert path("--staging-root") == Path.cwd()
+        assert int(arg("--staging-api-base-port")) == base and int(arg("--staging-p2p-base-port")) == p2p
+    else:
+        assert "--staging-root" not in args
     rows = []
     for i in range(1, 5):
-        touch(directory / f"validator-client-{i}.toml")
-        rows.append(dict(slug=f"taira-validator-{i}", peer_id=f"peer{i}", account_id=f"validator{i}"))
+        probe = f"http://127.0.0.1:{base + i - 1}/"
+        origin = probe if alternate else f"https://taira-validator-{i}.sora.org/"
+        touch(directory / f"validator-client-{i}.toml", "private-client-" + origin)
+        rows.append(dict(slug=f"taira-validator-{i}", peer_id=f"peer{i}", account_id=f"validator{i}",
+                         probe_origin=probe, torii_origin=origin))
     if Path("duplicate").exists():
         rows[-1]["peer_id"] = "peer1"
+    if Path("wrong-probe").exists():
+        rows[-1]["probe_origin"] = rows[0]["probe_origin"]
     touch(directory / "validator-clients.json", json.dumps(rows))
-    touch(directory / "runtime-client.toml")
+    touch(directory / "runtime-client.toml", "private-client-" + (
+        rows[0]["probe_origin"] if alternate else "https://taira.sora.org/"))
     touch(directory / "faucet-policy.json")
+elif "client-config-rebase" in args:
+    assert arg("--expected-network-id") == arg("--network-id") == identity("3")
+    source, target = path("--config-source-path"), path("--output")
+    assert source.parent == Path.cwd() / "clients"
+    assert target == Path.cwd() / "public-clients" / source.name and not target.exists()
+    fd = int(arg("--config-fd"))
+    assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+    assert os.path.samestat(os.fstat(fd), source.stat())
+    assert os.read(fd, 1024) == ("private-client-" + arg("--expected-torii-url")).encode()
+    if Path("fail-rebase").exists():
+        sys.exit("private-client-detail")
+    touch(target, "private-client-" + arg("--torii-url"))
 elif "operator-keygen" in args:
     touch(path("--private-key-file"), "private-operator")
     print(json.dumps({"schema":"iroha.taira.public-reset.operator-key.v1",
@@ -95,13 +123,15 @@ elif "materialize-validator-config" in args:
     index = int(arg("--validator")[-1]) - 1
     assert os.read(int(arg("--config-fd")), 128) == f"private-peer-{index}".encode()
     assert arg("--network-id") == identity("3")
-    assert arg("--torii-bind-address") == f"127.0.0.1:{8080 + index}"
+    assert arg("--torii-bind-address") == f"127.0.0.1:{base + index}"
     assert arg("--operator-public-key") == "public-operator"
     assert arg("--genesis-file") == f"/srv/taira/taira-validator-{index+1}/releases/{'a'*40}/genesis/genesis.json"
     touch(path("--output"))
 elif "inrou-stage" in args:
     assert arg("--mode") == "deploy" and "--json" in args
-    assert arg("--config") == str(Path.cwd() / "clients/runtime-client.toml")
+    expected = "public-clients" if alternate else "clients"
+    assert path("--config") == Path.cwd() / expected / "runtime-client.toml"
+    assert path("--config").read_text() == "private-client-https://taira.sora.org/"
     assert [args[i+1] for i, a in enumerate(args) if a == "--placement-target"] == [
         f"validator{i},peer{i}" for i in range(1,5)]
     assert sorted(p.name for p in path("--bind-validator-config-dir").iterdir()) == [
@@ -157,8 +187,9 @@ class FreshGenesisTests(unittest.TestCase):
         self.enterContext(patch.multiple(genesis, RUNTIME_ROOT=runtime, INROU_CANARY=self.workspace,
                                          INROU_ASSETS=self.assets))
 
-    def prepare(self):
-        return genesis.prepare_genesis(self.out, self.bins, self.commit, self.workspace, self.manifest)
+    def prepare(self, **options):
+        return genesis.prepare_genesis(self.out, self.bins, self.commit, self.workspace, self.manifest,
+                                       **options)
 
     def test_signed_native_flow_and_beacon_handoff(self):
         bundle = self.prepare()
@@ -178,10 +209,79 @@ class FreshGenesisTests(unittest.TestCase):
             self.assertTrue(all(stat.S_IMODE(Path(unit).stat().st_mode) == 0o644 for unit in units))
         self.assertEqual(Path(beacon["beacon_inputs"]), self.out / "beacon-inputs.json")
         calls = [json.loads(line) for line in (self.out / "commands").read_text().splitlines()]
+        self.assertFalse(any("client-config-rebase" in call for call in calls))
+        self.assertFalse((self.out / "public-clients").exists())
         self.assertEqual(calls[0][:2], ["taira", "inrou-workspace"])
         self.assertEqual(calls[1][calls[1].index("--chain-id") + 1], constants.CHAIN_ID)
         with self.assertRaisesRegex(ValueError, "new runtime directory"):
             self.prepare()
+
+    def test_ovh_slots_rebase_public_clients_without_mutating_native_bundle(self):
+        (self.out / "alternate-ports").touch()
+        with patch.object(genesis, "_stage_inrou", wraps=genesis._stage_inrou) as stage:
+            bundle = self.prepare(base_port=28880, public_origins=OVH_ORIGINS)
+        original, projected = self.out / "clients", self.out / "public-clients"
+        manifest = Path(bundle["validator_clients_file"])
+        runtime = Path(bundle["runtime_client"])
+        self.assertEqual(manifest, projected / "validator-clients.json")
+        self.assertEqual(runtime, projected / "runtime-client.toml")
+        stage.assert_called_once_with(self.out, self.bins / "iroha", self.workspace, runtime, manifest)
+        self.assertEqual(stat.S_IMODE(projected.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(manifest.stat().st_mode), 0o600)
+        self.assertEqual((original / runtime.name).read_text(), "private-client-http://127.0.0.1:28880/")
+        rows = json.loads(manifest.read_bytes())
+        source_rows = json.loads((original / manifest.name).read_bytes())
+        for i, origin in enumerate(OVH_ORIGINS):
+            probe = f"http://127.0.0.1:{28880 + i}/"
+            self.assertEqual(source_rows[i]["torii_origin"], probe)
+            self.assertEqual(source_rows[i]["probe_origin"], probe)
+            self.assertEqual(rows[i], dict(source_rows[i], torii_origin=origin))
+            client = Path(bundle["validator_clients"][i])
+            self.assertEqual(client, projected / f"validator-client-{i+1}.toml")
+            self.assertEqual(client.read_text(), "private-client-" + origin)
+            self.assertEqual((original / client.name).read_text(), "private-client-" + probe)
+        commands = (self.out / "commands").read_text()
+        self.assertEqual(commands.count('"client-config-rebase"'), 5)
+        self.assertNotIn("private-client-", commands + json.dumps(bundle))
+
+    def test_route_only_change_retains_public_runtime_client(self):
+        bundle = self.prepare(public_origins=list(OVH_ORIGINS))
+        self.assertEqual(Path(bundle["runtime_client"]), self.out / "clients/runtime-client.toml")
+        self.assertEqual((self.out / "commands").read_text().count('"client-config-rebase"'), 4)
+        rows = json.loads(Path(bundle["validator_clients_file"]).read_bytes())
+        self.assertEqual([row["torii_origin"] for row in rows], list(OVH_ORIGINS))
+        self.assertEqual(rows[3]["probe_origin"], "http://127.0.0.1:8083/")
+
+    def test_alternate_slots_default_to_native_public_origins(self):
+        (self.out / "alternate-ports").touch()
+        bundle = self.prepare(base_port=28880)
+        rows = json.loads(Path(bundle["validator_clients_file"]).read_bytes())
+        self.assertEqual(tuple(row["torii_origin"] for row in rows), genesis.DEFAULT_ORIGINS)
+
+    def test_invalid_slots_or_public_origins_fail_before_generation(self):
+        for port in (0, True, 65533, 1334, 8081, 8085, 21337):
+            with self.subTest(port=port), self.assertRaisesRegex(ValueError, "Torii ports"):
+                self.prepare(base_port=port)
+        for origins in (OVH_ORIGINS[:3], OVH_ORIGINS[:2] * 2,
+                        (*OVH_ORIGINS[:3], "http://127.0.0.1:28883/"),
+                        (*OVH_ORIGINS[:3], "https://user@taira.sora.org/")):
+            with self.subTest(origins=origins), self.assertRaisesRegex(ValueError, "public HTTPS"):
+                self.prepare(public_origins=origins)
+        self.assertFalse((self.out / "commands").exists())
+
+    def test_inconsistent_generated_probe_never_rebases(self):
+        (self.out / "wrong-probe").touch()
+        with self.assertRaisesRegex(ValueError, "client routes"):
+            self.prepare(public_origins=OVH_ORIGINS)
+        self.assertFalse((self.out / "public-clients").exists())
+
+    def test_rebase_failure_stops_before_manifest_or_stage(self):
+        (self.out / "fail-rebase").touch()
+        with self.assertRaisesRegex(RuntimeError, "rebase-validator-client-1 failed") as error:
+            self.prepare(public_origins=OVH_ORIGINS)
+        self.assertNotIn("private-client-detail", str(error.exception))
+        self.assertFalse((self.out / "public-clients/validator-clients.json").exists())
+        self.assertFalse((self.out / "inrou-stage").exists())
 
     def test_existing_workspace_is_untouched_without_asset_sources(self):
         genesis._workspace(self.out, self.bins / "iroha", self.workspace)

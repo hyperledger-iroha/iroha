@@ -515,6 +515,8 @@ MODELS = {
             "fn merge_window_closed(",
             "fn propose<", "fn block_capacity(", "impl MergeBudget {", "fn load(",
         ),
+        "crates/iroha_core/src/sumeragi/lanes/routing.rs": ("fn global_candidate(",),
+        "crates/iroha_core/src/sumeragi/lanes/proposal_reads.rs": ("fn reserve_direct_inputs(",),
         "crates/iroha_core/src/sumeragi/lanes/step.rs": ("fn apply_merges(",),
         "crates/iroha_data_model/src/sumeragi_lanes.rs": (
             "fn validate(&self) -> Result<(), SumeragiLanePolicyError>", "fn is_stale(",

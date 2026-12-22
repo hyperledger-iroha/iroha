@@ -1022,6 +1022,13 @@ def _retire_mount_rows(raw):
         major, minor = map(int, fields[2].split(":"))
         paths = [Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value))
                  for value in fields[3:5]]
+        # nsfs roots identify a pinned Linux namespace, such as a snapd mount
+        # namespace. Keep the target in the census and constrain this spelling
+        # to the kernel pseudo-device, never an ordinary filesystem.
+        separator = fields.index("-", 6)
+        if (major == 0 and fields[separator + 1:separator + 2] == ["nsfs"]
+                and re.fullmatch(r"(?:mnt|net|uts|ipc|pid|user|cgroup|time):\[[0-9]+\]", fields[3])):
+            paths[0] = Path("/") / fields[3]
         _retire_need(all(path.is_absolute() and str(path) == os.path.normpath(path)
                          for path in paths), "mount path evidence malformed")
         rows.append((os.makedev(major, minor), *paths))

@@ -421,8 +421,9 @@ Exceeding the slots makes the `G` block `Invalid`. The slots bound the merged by
 governed parameter change and snapshot restore refuse a successor `max_block_bytes` with
 `M + O + C_fixed > W` (`ExecutionOutputPolicyV1::validate_block_bytes`). FASTPQ transfer transcripts and AXT envelopes, which also grow with
 executed inputs, are not yet inside `O` or `C_fixed` (a `TODO` with the resource owner).
-The leader reserves slots for lane blocks first, lanes taking turns (rotating by height) so
-none starves, and fills the rest with lane-0 transactions. A block with merges and no
+The leader rotates the first certified lane by height. It budgets optional merges
+alongside directly routed work and fills the remaining slots from the Global FIFO.
+A block with merges and no
 transactions of its own is work: lanes never wait for lane-0 traffic.
 
 A fresh builder samples the number of verified ballot carriers in its local
@@ -430,10 +431,22 @@ admission index, capped at `b0 = min(B_work, floor(B_bytes / 425,984))` under th
 parent's input policy. The global request runs the bounded expiry check before
 sampling once and keeps the result on storage retries. A lane samples after
 its bounded queue scan retires due entries, so that scan can use the released
-slots. Without a local offer the full capacity applies.
-For a positive count `d`, fresh lane frames and the optional global merge prefix
-target `max(0, capacity − d − 1)` slots under the same cost formula. The last
-slot gives direct work an opportunity where the hard limits permit it.
+slots. For a positive ballot count `d`, the reserved amount is at least `d + 1`.
+The extra slot gives other direct work an opportunity.
+
+With `L` lanes admitting the current anchor and at least two input slots, the
+builder also counts ready direct inputs up to `ceil(capacity / (L + 1))`.
+These include lane-0 work and transactions already eligible for rescue (§5.1).
+Future timestamps and ballots do not count. The hint inspects at most four
+block widths within the bounded FIFO page. Global samples the head without
+advancing its selection cursor. Its final selection can wrap a lane-only suffix
+within the same scan limit. An empty response ends that offer, so the next
+request samples again even at the same height and view. Refusals retain the
+original sample. The lane builder uses its current page. The larger of this count and the ballot
+reservation reduces the optional merge and fresh frame target, down to zero.
+With no demand the full capacity applies. One indivisible lane input may exceed
+the ordinary target within the original ballot and wire limits. The hint confers
+no admission, alters no expiry or rescue time and never changes certified cost.
 The first positive-cost certified frame still has the full capacity. This can
 temporarily reduce direct capacity. Zero-cost frames retain their original
 treatment. A lane input that no longer fits stays queued under the existing
@@ -1114,8 +1127,12 @@ During State publication, a fully framed HTTP 503 on `/status` with one
 `x-iroha-reject-code: status_state_busy` permits another read of that same peer
 within the original sample, up to 32 attempts. The absolute deadline, wire
 budget and process identity bracket cover every attempt. Only a fresh success
-can supply the queue size. An exhausted refusal, any other HTTP failure or an
-unavailable Kura observation leaves the sample incomplete.
+can supply the queue size. A fully parsed HTTP 200 Kura projection reporting
+`busy` allows up to six total reads of that peer's `/metrics` within the same
+deadline, byte budget and process bracket. Delays triple from 5 through 405 ms.
+The final body alone supplies that peer's inventory and provenance. An exhausted
+refusal, any other HTTP failure or an unavailable final Kura observation leaves
+the sample incomplete.
 
 The restricted-route STARK fixture waits for execution of the original signed
 hash within the submitter's transaction finality budget. Signed custody can

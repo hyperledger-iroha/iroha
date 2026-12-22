@@ -4,7 +4,8 @@
 payment requests, original carrier checks, verified receipts, inbox credit and returns.
 It also owns the signing and response checks used by the two network adapters.
 The Rust SDK supplies its configured account, dispatch and query transport.
-The C and JNI bridge enables the `mobile` adapter and supplies an explicit
+[`iroha_mobile_payment`](../iroha_mobile_payment/src/lib.rs) owns the C and JNI
+payment sessions and enables the `mobile` adapter. It supplies an explicit
 endpoint, direct signer and listener token. Neither adapter can record a
 business completion from a transaction status alone.
 
@@ -21,5 +22,6 @@ The same account, network, terms and fees yield the same workflow identity
 through either adapter.
 
 Run `cargo test -p iroha_payment --features mobile` for the shared engine and
-mobile transport. The cross-adapter tests live in `iroha` and the C and JNI
-boundary tests in `connect_norito_bridge`.
+mobile transport. Cross-adapter tests live in `iroha`, session and handle
+tests in `iroha_mobile_payment`, and C and JNI boundary tests in
+`connect_norito_bridge`.

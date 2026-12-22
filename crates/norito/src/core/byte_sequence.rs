@@ -173,12 +173,9 @@ pub(super) fn decode_canonical_byte_array<const N: usize>(
 /// exact minor-0 run, preserve span, field, destination and depth charges in
 /// order. Other inputs use the ordinary planner with the same admitted count.
 #[inline(never)]
-pub(super) fn decode_byte_element_sequence<'a, T>(
+pub(super) fn decode_byte_element_sequence(
     header: &SequenceHeader<'_>,
-) -> Result<Option<(Vec<T>, usize)>, Error>
-where
-    T: DeserializePayload<'a>,
-{
+) -> Result<Option<(Vec<u8>, usize)>, Error> {
     let SequenceHeader {
         bytes,
         count,
@@ -203,7 +200,9 @@ where
         reserve_decode_allocation_units(count)?;
     }
     note_payload_access(bytes, used);
-    let storage = reserve_decode_sequence_storage::<T>(count)?;
+    // The caller selects this path only for u8. Keep the same storage
+    // admission before allocating the vector that the caller takes over.
+    let storage = reserve_decode_sequence_storage::<u8>(count)?;
     let mut values = Vec::new();
     values
         .try_reserve(count)
@@ -215,22 +214,15 @@ where
         drop(DecodeDepthGuard::enter()?);
     }
     values.extend(byte_element_values(body, flags));
-    T::__norito_from_byte_elements(values)
-        .map(|values| Some((values, used)))
-        .map_err(|_| Error::LengthMismatch)
+    Ok(Some((values, used)))
 }
 
 /// Decode the raw layout shared by `Vec<u8>` and dense byte sequences.
-pub(super) fn decode_raw_byte_sequence<'a, T>(bytes: &[u8]) -> Result<(Vec<T>, usize), Error>
-where
-    T: DeserializePayload<'a>,
-{
+pub(super) fn decode_raw_byte_sequence(bytes: &[u8]) -> Result<(Vec<u8>, usize), Error> {
     let (slice, end) = take_prefixed_slice(bytes, 0, read_seq_len_slice)?;
     let mut raw = try_decode_vec_with_capacity::<u8>(slice.len())?;
     raw.extend_from_slice(slice);
-    let values = T::__norito_from_byte_elements(raw).map_err(|_| Error::LengthMismatch)?;
-    record_slice_access(bytes, end);
-    Ok((values, end))
+    Ok((raw, end))
 }
 
 /// Only `u8` implements the byte reconstruction hook. Scalar width alone
@@ -262,6 +254,76 @@ mod tests {
         write_element_sequence::<u8, _>(&mut Encoder::for_buffer(&mut bytes), values.iter())
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn byte_sequence_sources_keep_access_and_destination_charges_in_order() {
+        for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            let values = [0x01, 0xff];
+            let mut vector = Vec::new();
+            write_seq_len(&mut vector, values.len() as u64).unwrap();
+            vector.extend_from_slice(&values);
+            for (mut bytes, is_vector) in [(vector, true), (encode(&values), false)] {
+                let raw = is_vector || flags == DENSE_LAYOUT_CODE;
+                let used = bytes.len();
+                bytes.push(0xee);
+                let read = || {
+                    if is_vector {
+                        decode_vec_from_slice_serial::<u8>(&bytes)
+                    } else {
+                        decode_element_sequence_from_slice_serial::<u8>(&bytes)
+                    }
+                };
+                // The count and output cost one byte each per element.
+                // Framed elements also incur a span and a one-byte field.
+                let cost = values.len()
+                    * if raw {
+                        2
+                    } else {
+                        3 + size_of::<SequenceSpan>()
+                    };
+                for limit in [cost - 1, cost] {
+                    let _payload = PayloadCtxGuard::enter(&bytes);
+                    let limits = DecodeLimits::new(2, 1, 2, limit, 1);
+                    let (result, usage) = with_decode_limits_measured(limits, read);
+                    assert_eq!(usage.total_elements(), 2);
+                    if limit == cost {
+                        assert_eq!(result.unwrap(), (values.to_vec(), used));
+                        assert_eq!(usage.total_allocated_bytes(), cost);
+                        assert_eq!(payload_ctx_max_access(), Some(used));
+                    } else {
+                        assert!(matches!(result, Err(Error::TotalAllocationExceeded { .. })));
+                        assert_eq!(usage.total_allocated_bytes(), cost - values.len());
+                        let accessed = if raw { used - values.len() } else { used };
+                        assert_eq!(payload_ctx_max_access(), Some(accessed));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_byte_non_byte_types_keep_field_framing_and_validation() {
+        for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            let mut bytes = Vec::new();
+            write_seq_len(&mut bytes, 1).unwrap();
+            write_len_to_vec_with_flags(&mut bytes, 1, flags);
+            bytes.push(0xff);
+            let used = bytes.len();
+            bytes.push(0xee);
+            assert_eq!(
+                decode_element_sequence_from_slice_serial::<i8>(&bytes).unwrap(),
+                (vec![-1], used)
+            );
+            assert_eq!(
+                decode_vec_from_slice_serial::<i8>(&bytes).unwrap(),
+                (vec![-1], used)
+            );
+            assert!(decode_element_sequence_from_slice_serial::<bool>(&bytes).is_err());
+            assert!(decode_vec_from_slice_serial::<bool>(&bytes).is_err());
+        }
     }
 
     #[test]

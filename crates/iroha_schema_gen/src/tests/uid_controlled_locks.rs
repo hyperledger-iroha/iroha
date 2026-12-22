@@ -1,6 +1,6 @@
 //! Native UID, FI and controlled-lock wire payloads retain complete public schemas.
 
-use super::{IntoSchema, find_missing_schema_references};
+use super::{IntoSchema, assert_exported};
 use iroha_data_model::{
     asset::{
         fi_link::{AssetFiLinkV1, AssetFiRelationshipViewV1},
@@ -62,16 +62,7 @@ fn uid_fi_and_controlled_lock_export_contains_exact_public_schema_closure() {
         iroha_data_model::escrow::scoped::AssetEscrowScopeV1,
         iroha_data_model::escrow::scoped::AssetEscrowScopeOriginalV1,
     );
-    let exported = crate::build_schemas();
-    let exported: std::collections::BTreeMap<_, _> = exported.iter().collect();
-    for (id, descriptor) in expected.iter() {
-        assert_eq!(
-            exported.get(id).copied(),
-            Some(descriptor),
-            "missing or substituted UID/FI/controlled-lock descriptor: {}",
-            descriptor.type_name,
-        );
-    }
+    assert_exported(&expected);
     assert!(expected.contains_key::<AssetUidPolicyV1>());
     assert!(expected.contains_key::<AssetUidBindingV1>());
     assert!(expected.contains_key::<AssetUidUsageV1>());
@@ -80,5 +71,4 @@ fn uid_fi_and_controlled_lock_export_contains_exact_public_schema_closure() {
     assert!(expected.contains_key::<AssetFiLinkV1>());
     assert!(expected.contains_key::<AssetLockControlV1>());
     assert!(expected.contains_key::<Option<AssetLockWaterfallSettlementV1>>());
-    assert!(find_missing_schema_references(&expected).is_empty());
 }

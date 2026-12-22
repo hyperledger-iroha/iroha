@@ -111,23 +111,30 @@ where
         }
     }
 
+    fn frozen_slot_mut(&mut self) -> &mut B::Publication {
+        assert!(!self.released, "field was terminally released");
+        let Some(Phase::Publishing(slot)) = self.phase.as_mut() else {
+            panic!("original frozen publication slot was not installed");
+        };
+        slot
+    }
+
     /// Reacquire this field's exact current/undo pair; never a fresh read view.
     pub(crate) fn try_prepare_frozen_publication(
         &mut self,
     ) -> Result<(), mv::PublicationPreparationError<core::convert::Infallible>> {
         use mv::FrozenBlockPublication as _;
-        assert!(!self.released, "field was terminally released");
-        let Some(Phase::Publishing(slot)) = self.phase.as_mut() else {
-            panic!("original frozen publication slot was not installed");
-        };
-        slot.try_prepare_frozen()
+        self.frozen_slot_mut().try_prepare_frozen()
     }
 
     /// Recover the identical original payload after normal refusal or abort.
     /// Every sibling must be recovered before any cleanup is retired. An unwind
     /// remains in the caller-owned slot and permits terminal release only.
     pub(crate) fn recover_frozen_publication(&mut self) {
-        use mv::FrozenBlockPublication as _;
+        self.recover_frozen_with(mv::FrozenBlockPublication::recover_frozen);
+    }
+
+    fn recover_frozen_with(&mut self, recover: impl FnOnce(&mut B::Publication) -> B::Frozen) {
         assert!(!self.released, "field was terminally released");
         assert!(
             self.retry_cleanup.is_none(),
@@ -136,7 +143,7 @@ where
         let Some(Phase::Publishing(slot)) = self.phase.as_mut() else {
             panic!("original frozen publication slot was not installed");
         };
-        let original = slot.recover_frozen();
+        let original = recover(slot);
         let Some(Phase::Publishing(slot)) = self.phase.take() else {
             unreachable!()
         };
@@ -147,10 +154,16 @@ where
     /// Recover only installed slots after a partially completed aggregate install.
     /// Frozen siblings already retain their exact original and need no transition.
     pub(crate) fn recover_installed_frozen_publication(&mut self) {
+        if self.needs_frozen_recovery() {
+            self.recover_frozen_publication();
+        }
+    }
+
+    fn needs_frozen_recovery(&self) -> bool {
         assert!(!self.released, "field was terminally released");
         match self.phase.as_ref() {
-            Some(Phase::Frozen(_) | Phase::Reading(_)) => {}
-            Some(Phase::Publishing(_)) => self.recover_frozen_publication(),
+            Some(Phase::Frozen(_) | Phase::Reading(_)) => false,
+            Some(Phase::Publishing(_)) => true,
             _ => panic!("original frozen or reacquiring field required"),
         }
     }
@@ -166,6 +179,23 @@ where
         self.retire_suspension_cleanup();
         drop(self.retry_cleanup.take());
         drop(std::mem::take(&mut self.freeze_cleanup));
+    }
+}
+
+impl<B: OriginalPublicationBlock> BlockField<B>
+where
+    B::Publication: PublishTable<Frozen = B::Frozen>,
+{
+    pub(in crate::state) fn try_prepare_frozen_table(
+        &mut self,
+    ) -> Result<(), mv::PublicationPreparationError<core::convert::Infallible>> {
+        self.frozen_slot_mut().try_prepare_frozen_table()
+    }
+
+    pub(in crate::state) fn recover_installed_table(&mut self) {
+        if self.needs_frozen_recovery() {
+            self.recover_frozen_with(PublishTable::recover_frozen_table);
+        }
     }
 }
 

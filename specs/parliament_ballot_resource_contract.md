@@ -218,6 +218,26 @@ directly in the output and 19,133 use scratch for a short tail. The latter
 copy at most 778,822 output bytes. The lift transposes 214,016 eight-by-eight
 bit tiles. Counter order and transcript inputs stay unchanged.
 
+The schedule counts each key expansion once per provider construction.
+For the candidate vote the 19,133 hardware constructors include 248,729
+inverse column mixes. ARM generates 994,916 new words. x86 issues
+248,729 key generation assists in either AES or VAES mode. The portable
+64-bit provider builds one 960-byte schedule per constructor and reuses
+it for all slices under that key. These are cumulative source operations.
+They do not multiply the peak number of simultaneous schedules.
+The [compiled key schedule audit](../scripts/parliament_ballot_worker_expansion.py)
+checks the ordinary 32-byte paths against the retained ARM64 images.
+It covers the local expansion loops and Rust helpers between key-length
+dispatch and allocation. Native zeroing and copying are charged by byte
+count only. Provider selection and exceptional exits remain open.
+
+Charging every outer schema request as a cache miss gives 1,180 bytes
+across 16 SHA-256 inputs for registration and 1,711 bytes across 20
+inputs for voting. Padding each input separately gives 32 and 40
+compression blocks respectively. The root names are literals. A memo
+lookup uses fixed thread-local storage already included in the native
+image inventory. Nested serializer costs remain separate.
+
 The backend makes at most 19,237 allocation attempts. The bounds for the
 buddy tree are 1,460,392 byte reads and 614,936 byte writes. The smallest
 seat count bounds the tree depth and the largest bounds product storage.
@@ -243,8 +263,17 @@ changes size. Its ten rounded block sizes yield the same sufficient prefix
 for each row. The 65,536-byte block first appears at 820 seats and raises
 the maximum end bound by 65,536 bytes at the stated retained prefixes.
 
-The model also charges named owners at 18 stages before and after proof
-verification. It enumerates frame growth at all 998 roster sizes, allowing
+The model also charges named owners at 20 stages before and after proof
+verification. Each of the two frozen policy checks can materialize the bond
+ceiling as two 64-bit limbs in a 16-byte vector. The limit drops before the
+next stage. The signed decoder can materialize 512 bytes of native digits.
+The decimal width check reduces that limit to 64 bytes before the first
+policy check. At that comparison the two vectors need at most 80 requested
+bytes, rounded to 128 bytes. Once the policy accepts a positive integral
+bond, at most 16 bytes remain. Both comparisons have scale zero and use
+two ten-limb inputs and two eleven-limb products inline. These widths
+do not establish native stack depth.
+The model enumerates frame growth at all 998 roster sizes, allowing
 the old and new buffers to overlap. Under the stated layout and allocation
 assumptions, these owners use at most 1,756,080 requested bytes and
 1,839,424 rounded bytes outside the backend on the canonical path.
@@ -261,17 +290,36 @@ from outside the backend during its trace.
   the first 80 bins is vacant before each frontend allocation. Leftmost
   placement keeps the owners within 20 MiB. Reallocations, diagnostics
   and cleanup must satisfy the same premise.
-- For the backend alone, four free aligned 2 MiB regions anywhere in the
-  arena suffice. At most three whole regions are requested. The smaller
-  trace fits in one further region. Eleven typed owners occupy at most
-  eleven regions. All remaining owners, including hooks, must occupy at
-  most one additional region in this argument.
+- For the backend alone, three free aligned 2 MiB regions anywhere in the
+  arena suffice. Within each interval between whole-region releases, project
+  onto the initially vacant regions in address order. Remove any region
+  used by a whole request. Removing a vacant region preserves alignment
+  and only lowers projected addresses. The end recurrence on all smaller
+  requests bounds their projected ends by 1,687,552 bytes. At most one
+  projected region can therefore hold small blocks in that interval.
+  Reserve one such region and two for columns and lifted columns. Releasing
+  columns supplies a region for the row buffer before another small request.
+  Releasing lifted columns then supplies another region for scratch. Neither
+  step depends on recovering the first scratch region. Eleven typed owners
+  occupy at most eleven regions. Other owners, including hooks, may occupy
+  at most two additional regions under this sufficient condition.
+- The same bin argument can reserve the final three regions by keeping
+  frontend owners within the first 26 MiB. This allows 104 bins. Replaying
+  profile lifetimes gives four simultaneous scratch owners. Frame growth
+  retains the list concatenation, the previous frame and its replacement
+  together. Under those lifetimes the maximum simultaneous named count is
+  17, allowing 87 other live blocks of at most one bin each, including
+  overlap during growth and errors. Byte totals still charge all scratch
+  allocations in each stage together.
 
 The actual excluded allocations still require evidence. The
-[worker measurements](../docs/validation/parliament_ballot_resource_bindings_20261221/optimized/README.md)
+[worker measurements](../docs/validation/parliament_ballot_resource_bindings_20261222/README.md)
 separate executable TLS from loader, destructor registration and runtime
-storage. The compiled stack analysis leaves unresolved calls and exceptional
-paths. None of the subtotals proves whole-call completion.
+storage. The [exception audit](../scripts/parliament_ballot_worker_exceptions.py)
+adds the landing pads of reached functions and checks direct branch
+destinations against the four ARM64 images. The analysis leaves indirect
+calls, unwind state, stack depth and native costs open. None of the
+subtotals proves whole-call completion.
 
 The worker records the greatest routed buddy-block end over the charged
 interval. That includes backend allocations. A larger observed end alone

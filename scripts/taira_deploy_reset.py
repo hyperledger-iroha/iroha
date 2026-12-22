@@ -42,6 +42,21 @@ def _directory(path: Path, *, private: bool = True) -> int:
     return info.st_dev
 
 
+def _prepare_journal_root() -> Path:
+    """Provision only the private root. The native executor owns all journal entries."""
+    require(os.geteuid() == OWNER, "native Taira deployment requires the root controller")
+    _directory(RUNTIME)
+    journal = RUNTIME / "journal-v1"
+    try:
+        journal.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    _directory(journal)
+    # Also seal a prior creation interrupted between mkdir and the parent sync.
+    native.sync_directory(RUNTIME)
+    return journal
+
+
 def _public(path: Path, *, limit: int = 1024**2) -> dict | list:
     return native.decode(native.public_record(path, limit=limit))
 
@@ -419,9 +434,11 @@ def _check_inventory(value: dict, intent: dict, commit: str, genesis_hash: str) 
 
 def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source_manifest: Path,
                  custody: Path, *, apply: bool, deployment: dict | None = None) -> dict:
-    """Prepare a full signed-CLI deployment, or stop before authorization in preview mode."""
+    """Preview a checked inventory. Only vacant seats can authorize fresh genesis."""
     from taira_deploy_genesis import prepare_beacon
 
+    require(deployment is None or not apply,
+            "occupied Taira seats require a certified full-State transition and permit preview only")
     _directory(output)
     require(output.parent == RUNTIME and re.fullmatch("[0-9a-f]{40}", commit)
             and bin_dir.parents[2] == RUNTIME
@@ -460,24 +477,20 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
     if not apply:
         return result
 
+    journal = _prepare_journal_root()
     trusted = custody / "trusted-public-key.json"
     native.authorize_native(cli, assembly, local, {"signing_key": custody / "owner-signing-key",
                                                   "trusted_public_key": trusted}, logs / "authorize")
     authentication = ["--inventory", inventory, "--authorization", authorization,
                       "--trusted-public-key", trusted, "--ssh-identity", custody / "id_ed25519",
                       "--known-hosts", custody / "known_hosts"]
-    if deployment is None:
-        require(check_vacant(custody) == (capability, guards), "Taira first-install custody changed")
-    else:
-        require(check_occupied(custody, deployment) == (capability, guards, releases),
-                "Taira predecessor or custody changed")
+    require(check_vacant(custody) == (capability, guards), "Taira first-install custody changed")
     native.public_record(inventory, hashlib.sha256(raw).hexdigest(), private=True)
+    template = bin_dir.parents[1] / 'source/source/configs/soranexus/taira/inrou-ovh.apparmor.in'
+    guest.install_inrou_profile(native.public_record(template, limit=16384), commit)
     created = {}
     try:
-        # On occupied seats only the native coordinator may archive state,
-        # stop services, swap units or roll back the signed predecessor.
-        if deployment is None:
-            _provision_units(assembled, created)
+        _provision_units(assembled, created)
         native.run_native([*cli, "preflight", *authentication], logs / "preflight", phase="preflight")
         frontier = native.preflight_identity(output, assembled)
         require(frontier["inventory_sha256"] == hashlib.sha256(raw).hexdigest(),
@@ -488,6 +501,6 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
         raise
     # From this point the durable native journal exclusively owns recovery.
     native.run_native([*cli, "apply", *authentication, *runtime], logs / "apply", phase="apply",
-                      journal_path=RUNTIME / "journal-v1" / (intent["deployment_id"] + ".journal.json"))
+                      journal_path=journal / (intent["deployment_id"] + ".journal.json"))
     proof = native.completed_attempt({"runtime_root": str(RUNTIME)}, output, required=True)
     return dict(result, completed=True, receipt=proof["path"], receipt_sha256=proof["sha256"])

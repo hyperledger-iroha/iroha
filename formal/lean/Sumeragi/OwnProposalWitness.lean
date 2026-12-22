@@ -170,7 +170,7 @@ theorem authored_sent :
     Sent (fun tc => tc = tcNoLock) ⟨40, some tcNoLock, fun x => x, none, some 9, 1, none⟩ :=
   .authored ⟨some me, 1, some tcNoLock⟩ (some tcNoLock) rfl
     ⟨false, some me, true, false, false, some 3, 3, some (some tcNoLock), false, 5, 5, 1, 1,
-      false, false, false, true, 40⟩ rfl rfl
+      false, false, false, true, false, 0, 40⟩ rfl rfl
     ⟨some me, 40, some tcNoLock, fun x => x, 1, true⟩
     ⟨me, 40, some tcNoLock, some ⟨1, 40, some tcNoLock⟩⟩ rfl rfl rfl rfl rfl
     (fun tc h _ => by cases h; rfl) (fun tc h => by cases h; rfl)

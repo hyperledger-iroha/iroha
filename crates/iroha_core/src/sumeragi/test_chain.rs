@@ -12,6 +12,10 @@
 //! block time with a `Log` transaction of its own clock account when the block's transactions do
 //! not.
 
+mod native_fixture;
+/// Genuine native signatures over synthetic execution results for integration tests.
+pub use native_fixture::NativeFinalityFixture;
+
 #[path = "test_chain/native_publication.rs"]
 mod native_publication;
 /// Original funded native publication owner for certified lane fixtures.
