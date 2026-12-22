@@ -253,6 +253,69 @@ pub fn host_profile_cutover(
     Ok(change)
 }
 
+/// Draft the restoration of Taira's original host profile beside the one this release executes:
+/// publish its descriptor unless it is published, and activate it. Nothing else changes: no kernel,
+/// commitment profile, services profile, storage, binding, restriction or other definition. In
+/// the successor the contracts admitted under the original profile execute again, on the frozen
+/// baseline engine ([`super::retired_host_profile::restored`]).
+///
+/// This only composes a change set for its owner to review. It is **not** one of Taira's certified
+/// steps: [`taira_next_change_set`] names no such step and every validator refuses to schedule it
+/// (`specs/runtime/taira_keyed_state_v1.md` authorizes no fifth change set). Accepting it needs the
+/// network owner's own authorization and a release that carries it
+/// (`specs/runtime/taira_dual_host_profile.md`).
+///
+/// # Errors
+/// `previous` is not a keyed selection this release supports, does not activate the profile this
+/// release executes or already activates the original one, qualification or height is missing, or
+/// the change does not apply.
+pub fn draft_baseline_host_profile_restoration(
+    network: NetworkId,
+    previous: &RootSelectionV1,
+    published: &impl DefinitionLookup,
+    effective_height: u64,
+    qualification: [u8; 32],
+) -> Result<ChangeSetV1, String> {
+    if effective_height < 2 || qualification == [0; 32] {
+        return Err("a qualified successor height is required".into());
+    }
+    let original = super::retired_host_profile::ID;
+    let catalog = super::release_catalog().map_err(|e| e.to_string())?;
+    let own = super::retired_host_profile::executable(catalog).map_err(|e| e.to_string())?;
+    if !selected(previous)
+        || catalog.unsupported(previous).is_some()
+        || !previous.active.contains(&own)
+        || super::retired_host_profile::selected(previous)
+    {
+        return Err(
+            "the restoration requires a supported keyed selection after the host profile cutover"
+                .into(),
+        );
+    }
+    let publish = if published.definition(&original).is_some() {
+        Vec::new()
+    } else {
+        vec![super::retired_host_profile::descriptor()]
+    };
+    let mut successor = previous.clone();
+    successor.active.push(original);
+    successor.active.sort_unstable();
+    let change = ChangeSetV1 {
+        network,
+        root: RootScopeV1::Universal,
+        predecessor: previous.id().map_err(|e| e.to_string())?,
+        successor: successor.id().map_err(|e| e.to_string())?,
+        effective_height,
+        publish,
+        transitions: vec![SelectionTransitionV1::Activate(original)],
+        qualification,
+    };
+    change
+        .apply(previous, published)
+        .map_err(|e| e.to_string())?;
+    Ok(change)
+}
+
 /// Draft one of the two governed transitions using the caller's authenticated
 /// selection and published definitions. The first installs the adoption kernel.
 /// The second imports the complete original State during the commitment switch.

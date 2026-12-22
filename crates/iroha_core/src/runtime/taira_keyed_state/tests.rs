@@ -289,6 +289,57 @@ fn the_two_steps_are_the_exact_kernel_adoption_then_the_exact_profile_cutover() 
         keyed_state::taira_next_change_set(network(), &parliament, &published, 500, [0x65; 32])
             .is_err()
     );
+
+    // The restoration of the original host profile is a draft for its owner: it composes from
+    // Taira's last certified selection, adds that one definition and is no certified step.
+    use crate::runtime::retired_host_profile::{restored, selected as original_selected};
+    let draft = keyed_state::draft_baseline_host_profile_restoration(
+        network(),
+        &parliament,
+        &published,
+        500,
+        [0x65; 32],
+    )
+    .expect("restoration draft");
+    assert_eq!(draft.transitions, [SelectionTransitionV1::Activate(retired)]);
+    assert!(draft.publish.is_empty(), "Taira published it at genesis");
+    let dual = draft
+        .apply(&parliament, &published)
+        .expect("applies")
+        .selection;
+    let mut expected = parliament.clone();
+    expected.active.push(retired);
+    expected.active.sort_unstable();
+    assert_eq!(dual, expected, "the draft adds the original profile alone");
+    assert!(restored(&dual) && !restored(&parliament));
+    assert_eq!(catalog.unsupported(&dual), None);
+    dual.check_closure(&published).expect("closed successor");
+    keyed_state::validate_transition(&parliament, &dual).expect("supported");
+    assert_eq!(
+        crate::runtime::obligations::stranded(&parliament, &dual, &published, &escrow),
+        None
+    );
+    for predecessor in [&parliament, &dual] {
+        assert!(
+            keyed_state::taira_next_change_set(network(), predecessor, &published, 500, [0x65; 32])
+                .is_err(),
+            "no certified step leads to or from the restoration"
+        );
+    }
+    // It is drafted neither before the cutover nor twice.
+    assert!(!original_selected(&parliament));
+    for previous in [&selection, &adopted, &dual] {
+        assert!(
+            keyed_state::draft_baseline_host_profile_restoration(
+                network(),
+                previous,
+                &published,
+                500,
+                [0x65; 32],
+            )
+            .is_err()
+        );
+    }
 }
 
 #[test]
