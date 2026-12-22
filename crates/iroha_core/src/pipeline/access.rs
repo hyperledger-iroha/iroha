@@ -2414,6 +2414,13 @@ fn derive_from_ivm_dynamic_with_source<R>(
 where
     R: StateReadOnly + QueryStateSource,
 {
+    // Under Taira's retired host profile not even the prepass runs; the conservative access
+    // set stands in for it and execution refuses the program.
+    if crate::smartcontracts::ivm::retired_host_profile_selected(state_ro.world()) {
+        return Err(crate::runtime::retired_host_profile::REFUSAL
+            .to_owned()
+            .into());
+    }
     // Execute VM with CoreHost to collect queued ISIs; do not apply.
     if let DynamicIvmProgram::Raw(bytecode) = program {
         ivm::ProgramMetadata::parse(bytecode)

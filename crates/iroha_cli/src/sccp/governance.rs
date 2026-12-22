@@ -1,17 +1,21 @@
 //! `iroha sccp governance`: SCCP proposals to the SORA Parliament (`specs/sccp.md` §4.14.3).
 //!
-//! The Parliament is the only SCCP governance authority. `propose` builds an
+//! The Parliament governs production SCCP routes. `propose` builds an
 //! `SccpGovernanceProposalV1` whose `base_revisions` are Taira's current per-subject revisions,
-//! runs the static checks and submits `ProposeSccpRouteGovernance`; attempts and lifecycle
-//! transitions are permissionless (`iroha gov parliament`).
+//! runs the static checks and submits `ProposeSccpRouteGovernance`. The binding anonymous
+//! Parliament family decides it; its attempts and sortition registrations are permissionless
+//! and members act through `iroha app gov anonymous-ballot`.
 //!
 //! `drive` is the Parliament driver of §4.14.5 item 4. It has no discretion: it creates the
-//! first attempt of every admissible open proposal, oldest first, and submits the five
-//! permissionless manager intents advised by Core's attempt plan. Shared block-start work and
-//! keepalives advance the clock. The driver has no ballot, exact-height or tick authority.
-//! Several drivers are harmless: a duplicate transition fails and pays its fee.
+//! first anonymous attempt of every admissible open proposal, oldest first, and submits the
+//! permissionless sortition registrations each active attempt awaits in its committed state.
+//! Shared block-start work advances the clock. The driver has no seat, ballot or tick
+//! authority. Several drivers are harmless: a duplicate transition fails and pays its fee.
 //!
 //! `show` returns the proposal body, current-revision verdict, deployment checks and attempts.
+//!
+//! On a test network whose genesis fixed `sccp_test_network_operator` (§4.14.8), the same `propose`
+//! signed by that operator is enacted at once instead of being put before the Parliament.
 
 use std::{
     collections::BTreeMap,
@@ -24,24 +28,24 @@ use iroha::{
     client::Client,
     data_model::{
         NetworkId,
-        governance::types::{
-            GovernanceAttemptId, GovernanceAttemptStatusV1, ProposalKind,
-            SccpRouteGovernanceProposal,
-        },
-        isi::{
-            InstructionBox,
-            governance::{
-                CreateParliamentGovernanceAttemptV1, ParliamentLifecycleTransitionV1,
-                ProposeSccpRouteGovernance, SubmitParliamentLifecycleTransitionV1,
+        governance::{
+            anonymous_ballot::{
+                AnonymousParliamentTransitionV1, CreateAnonymousParliamentAttemptV1,
+                SubmitAnonymousParliamentTransitionV1,
+            },
+            types::{
+                GovernanceAttemptId, GovernanceAttemptStatusV1, ProposalKind,
+                SccpRouteGovernanceProposal,
             },
         },
+        isi::{InstructionBox, governance::ProposeSccpRouteGovernance},
         sccp::governance::{
             SccpGovernanceActionV1, SccpGovernanceBaseRevisionV1, SccpGovernanceProposalV1,
         },
     },
 };
+use iroha_core::governance::parliament_anonymous::AnonymousParliamentAttemptStateV1;
 use iroha_sccp::api::SccpGovernanceProposalStatusV1;
-use iroha_torii_shared::parliament_api::ParliamentAttemptPlanResponseV1;
 
 use crate::{Run, RunContext};
 
@@ -84,10 +88,10 @@ pub struct DriveArgs {
 /// One driver submission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DriveStep {
-    /// Create the first attempt of an admissible proposal.
+    /// Create the first anonymous attempt of an admissible proposal.
     CreateAttempt(Box<ProposalKind>),
-    /// Permissionless manager intents advised for one candidate, in one transaction.
-    Due(GovernanceAttemptId, Vec<ParliamentLifecycleTransitionV1>),
+    /// Permissionless sortition registrations one attempt awaits, in one transaction.
+    Due(GovernanceAttemptId, Vec<AnonymousParliamentTransitionV1>),
 }
 
 impl DriveStep {
@@ -107,11 +111,22 @@ impl DriveStep {
                 attempt.to_hex(),
                 transitions
                     .iter()
-                    .map(|transition| hex::encode(transition.digest_v1()))
+                    .map(|transition| format!("{transition:?}"))
                     .collect::<Vec<_>>()
                     .join(",")
             ),
         }
+    }
+}
+
+/// The first anonymous attempt of `proposal`: its content id and attempt id are the ones the
+/// chain derives, so participants can be started before the attempt exists.
+fn first_attempt(proposal: &SccpGovernanceProposalV1) -> CreateAnonymousParliamentAttemptV1 {
+    CreateAnonymousParliamentAttemptV1 {
+        proposal: ProposalKind::SccpRouteGovernance(SccpRouteGovernanceProposal {
+            proposal: Box::new(proposal.clone()),
+        }),
+        attempt_sequence: 0,
     }
 }
 
@@ -132,37 +147,19 @@ fn proposals_to_attempt(proposals: &[SccpGovernanceProposalStatusV1]) -> Vec<Pro
         .collect()
 }
 
-/// Manager intents are the only account-submitted lifecycle work of this driver (§4.14.5).
-fn manager_intent(transition: &ParliamentLifecycleTransitionV1) -> bool {
-    matches!(
-        transition,
-        ParliamentLifecycleTransitionV1::CompleteQualification
-            | ParliamentLifecycleTransitionV1::RegisterInitialSortition
-            | ParliamentLifecycleTransitionV1::RegisterSortitionRequest(_)
-            | ParliamentLifecycleTransitionV1::AdvanceBodyPhase(_)
-            | ParliamentLifecycleTransitionV1::EscalateRisk(_)
-    )
-}
-
-/// Plan DATA is advice; exact-height and retired ballot actions never become driver instructions.
-fn plan_steps(plan: &ParliamentAttemptPlanResponseV1) -> Vec<DriveStep> {
-    let transitions: Vec<_> = plan
-        .due
-        .iter()
-        .filter(|transition| manager_intent(transition))
-        .cloned()
-        .collect();
-    if transitions.is_empty() {
-        Vec::new()
-    } else {
-        vec![DriveStep::Due(plan.governance_attempt_id, transitions)]
-    }
+/// The step of the permissionless transitions `attempt` awaits in its committed state.
+fn attempt_step(
+    governance_attempt_id: GovernanceAttemptId,
+    attempt: &AnonymousParliamentAttemptStateV1,
+) -> Option<DriveStep> {
+    let transitions = attempt.permissionless_due();
+    (!transitions.is_empty()).then_some(DriveStep::Due(governance_attempt_id, transitions))
 }
 
 fn step_instructions(step: &DriveStep) -> Vec<InstructionBox> {
     match step {
         DriveStep::CreateAttempt(kind) => vec![
-            CreateParliamentGovernanceAttemptV1 {
+            CreateAnonymousParliamentAttemptV1 {
                 proposal: kind.as_ref().clone(),
                 attempt_sequence: 0,
             }
@@ -171,9 +168,9 @@ fn step_instructions(step: &DriveStep) -> Vec<InstructionBox> {
         DriveStep::Due(attempt, transitions) => transitions
             .iter()
             .map(|transition| {
-                SubmitParliamentLifecycleTransitionV1 {
+                SubmitAnonymousParliamentTransitionV1 {
                     governance_attempt_id: *attempt,
-                    transition: transition.clone(),
+                    transition: *transition,
                 }
                 .into()
             })
@@ -207,16 +204,44 @@ fn validate_drive_source(
     }
     if !binding_available {
         return Err(eyre!(
-            "the qualified Parliament ballot is unavailable; SCCP governance remains closed"
+            "no binding Parliament ballot is available; SCCP governance remains closed"
         ));
     }
     Ok(())
 }
 
+/// Each distinct failure of consecutive polls, reported once.
+#[derive(Debug, Default)]
+struct RepeatedFailure(Option<String>);
+
+impl RepeatedFailure {
+    /// `message` when it differs from the previous failure's, `None` when it repeats it.
+    fn note(&mut self, message: String) -> Option<String> {
+        if self.0.as_ref() == Some(&message) {
+            return None;
+        }
+        self.0 = Some(message.clone());
+        Some(message)
+    }
+
+    /// A poll succeeded: the next failure is reported again.
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// Run the Parliament driver until `args.polls` polls (0: until interrupted).
+///
+/// A busy node is asked again after its `Retry-After` (bounded, [`crate::busy_retry`]); a
+/// poll whose reads still fail is reported and skipped, so the driver outlives a slow or
+/// restarting node on its own. Only the first capability check and the last of `args.polls`
+/// polls end it with an error.
 fn drive<C: RunContext>(context: &mut C, args: &DriveArgs) -> Result<()> {
+    use crate::busy_retry::{Call, retry};
     let client = super::blocking(context)?;
-    let capabilities = client.sccp().capabilities()?;
+    let capabilities = retry(Call::Read, "read the SCCP capabilities", || {
+        client.sccp().capabilities()
+    })?;
     validate_drive_source(
         context.config().network_id,
         capabilities.network_id,
@@ -228,15 +253,33 @@ fn drive<C: RunContext>(context: &mut C, args: &DriveArgs) -> Result<()> {
     // Every retry re-reads the committed plan; a prior submit never grants authority.
     let mut sent: BTreeMap<String, (u64, Instant)> = BTreeMap::new();
     let mut polls = 0_u64;
+    let mut failure = RepeatedFailure::default();
     loop {
         polls = polls.saturating_add(1);
-        let tip = client.status().get()?.blocks;
+        let last_poll = args.polls != 0 && polls >= args.polls;
+        let read = retry(Call::Read, "read the tip", || client.status().get()).and_then(|status| {
+            retry(Call::Read, "read the SCCP proposals", || {
+                client.sccp().governance_proposals()
+            })
+            .map(|proposals| (status.blocks, proposals))
+        });
+        let (tip, proposals) = match read {
+            Ok(read) => read,
+            Err(error) if last_poll => return Err(error),
+            Err(error) => {
+                if let Some(message) = failure.note(format!("{error:#}")) {
+                    context.println(format_args!("poll skipped: {message}"))?;
+                }
+                std::thread::sleep(poll_interval);
+                continue;
+            }
+        };
         retire_submissions(&mut sent, tip, Instant::now(), retry_interval);
-        let proposals = client.sccp().governance_proposals()?;
         let mut steps: Vec<_> = proposals_to_attempt(&proposals)
             .into_iter()
             .map(|kind| DriveStep::CreateAttempt(Box::new(kind)))
             .collect();
+        let mut attempts_read = true;
         for attempt in proposals
             .iter()
             .filter_map(|proposal| proposal.latest_attempt)
@@ -244,13 +287,27 @@ fn drive<C: RunContext>(context: &mut C, args: &DriveArgs) -> Result<()> {
             if attempt.status != GovernanceAttemptStatusV1::Active {
                 continue;
             }
-            match parliament.get_parliament_attempt_plan(attempt.id) {
-                Ok(plan) => steps.extend(plan_steps(&plan)),
-                Err(error) => context.println(format_args!(
-                    "plan of attempt {}: {error:#}",
-                    attempt.id.to_hex()
-                ))?,
+            let state = retry(Call::Read, "read the anonymous attempt", || {
+                parliament.anonymous_parliament_attempt(&attempt.id)
+            })
+            .and_then(|bytes| {
+                norito::decode_from_bytes::<AnonymousParliamentAttemptStateV1>(&bytes)
+                    .map_err(|error| eyre!("undecodable anonymous attempt: {error}"))
+            });
+            match state {
+                Ok(state) => steps.extend(attempt_step(attempt.id, &state)),
+                Err(error) => {
+                    attempts_read = false;
+                    if let Some(message) =
+                        failure.note(format!("attempt {}: {error:#}", attempt.id.to_hex()))
+                    {
+                        context.println(format_args!("{message}"))?;
+                    }
+                }
             }
+        }
+        if attempts_read {
+            failure.clear();
         }
         for step in steps {
             let key = step.key();
@@ -281,7 +338,7 @@ pub struct ProposeArgs {
     /// JSON file with the array of `SccpGovernanceActionV1` to apply in order.
     #[arg(long)]
     pub actions: PathBuf,
-    /// Print the proposal instead of submitting it.
+    /// Print the proposal with its content id and first attempt id instead of submitting it.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -340,9 +397,20 @@ impl Run for Command {
                     .map_err(|error| eyre!("actions file is not SCCP actions JSON: {error}"))?;
                 let revisions = client.sccp().governance_revisions()?;
                 let proposal = build_proposal(context.config().network_id, &revisions, actions)?;
+                let first = first_attempt(&proposal);
+                let content_id = first.proposal_content_id().to_hex();
+                let governance_attempt_id = first.governance_attempt_id().to_hex();
                 if args.dry_run {
-                    return context.print_data(&proposal);
+                    return context.print_data(&norito::json!({
+                        "content_id": (content_id),
+                        "governance_attempt_id": (governance_attempt_id),
+                        "proposal": (norito::json::to_value(&proposal)?),
+                    }));
                 }
+                context.print_data(&norito::json!({
+                    "content_id": (content_id),
+                    "governance_attempt_id": (governance_attempt_id),
+                }))?;
                 context.finish(vec![InstructionBox::from(ProposeSccpRouteGovernance {
                     proposal,
                 })])
@@ -424,7 +492,7 @@ mod tests {
             .pop()
             .expect("one proposal");
         let expected_key = format!("create:{}", hex::encode(kind.fingerprint()));
-        let expected: InstructionBox = CreateParliamentGovernanceAttemptV1 {
+        let expected: InstructionBox = CreateAnonymousParliamentAttemptV1 {
             proposal: kind.clone(),
             attempt_sequence: 0,
         }
@@ -436,58 +504,26 @@ mod tests {
     }
 
     #[test]
-    fn driver_uses_manager_intents_without_exact_height_or_ballot_authority() {
-        use iroha::data_model::{
-            governance::types::BallotAttemptId,
-            isi::governance::ParliamentCloseBallotRegistrationV1,
-        };
-        use iroha_torii_shared::parliament_api::ParliamentExactTransitionProjectionV1;
+    fn driver_submits_only_permissionless_sortition_registrations() {
         let attempt_id = attempt(GovernanceAttemptStatusV1::Active).id;
-        let ballot = BallotAttemptId::new([9; 32]);
-        let retired = ParliamentLifecycleTransitionV1::CloseBallotRegistration(
-            ParliamentCloseBallotRegistrationV1 {
-                ballot_attempt_id: ballot,
-            },
+        let step = DriveStep::Due(
+            attempt_id,
+            vec![AnonymousParliamentTransitionV1::RegisterInitialSortition],
         );
-        let mut plan = ParliamentAttemptPlanResponseV1 {
-            version: 1,
+        let instructions = step_instructions(&step);
+        let expected: InstructionBox = SubmitAnonymousParliamentTransitionV1 {
             governance_attempt_id: attempt_id,
-            current_height: 40,
-            execution_height: 41,
-            due: vec![
-                ParliamentLifecycleTransitionV1::CompleteQualification,
-                retired.clone(),
-                ParliamentLifecycleTransitionV1::RegisterInitialSortition,
-            ],
-            exact: vec![ParliamentExactTransitionProjectionV1 {
-                height: 41,
-                transition: retired,
-            }],
-        };
-        let steps = plan_steps(&plan);
-        assert_eq!(
-            steps,
-            vec![DriveStep::Due(
-                attempt_id,
-                vec![
-                    ParliamentLifecycleTransitionV1::CompleteQualification,
-                    ParliamentLifecycleTransitionV1::RegisterInitialSortition
-                ]
-            )]
-        );
-        assert_eq!(step_instructions(&steps[0]).len(), 2);
-        plan.due.clear();
-        assert!(
-            plan_steps(&plan).is_empty(),
-            "clock and ballot work never creates driver transactions"
-        );
+            transition: AnonymousParliamentTransitionV1::RegisterInitialSortition,
+        }
+        .into();
+        assert_eq!(instructions, vec![expected]);
     }
 
     #[test]
     fn retry_suppression_tracks_actual_native_candidate_boundaries() {
         let step = DriveStep::Due(
             attempt(GovernanceAttemptStatusV1::Active).id,
-            vec![ParliamentLifecycleTransitionV1::CompleteQualification],
+            vec![AnonymousParliamentTransitionV1::RegisterSortitionRetry],
         );
         assert_eq!(DriveStep::candidate_height(40), Some(41));
         assert_eq!(DriveStep::candidate_height(u64::MAX), None);
@@ -533,6 +569,22 @@ mod tests {
     }
 
     #[test]
+    fn driver_reports_each_distinct_failure_once_per_outage() {
+        let mut failure = RepeatedFailure::default();
+        let busy = "read the tip: the node stayed busy through 60 attempts".to_owned();
+        assert_eq!(failure.note(busy.clone()), Some(busy.clone()));
+        assert_eq!(failure.note(busy.clone()), None, "a repeat stays quiet");
+        let refused = "connection refused".to_owned();
+        assert_eq!(failure.note(refused.clone()), Some(refused));
+        failure.clear();
+        assert_eq!(
+            failure.note(busy.clone()),
+            Some(busy),
+            "reported again after a good poll"
+        );
+    }
+
+    #[test]
     fn driver_arguments_reject_retired_ballot_and_tick_modes() {
         use clap::Parser as _;
         #[derive(clap::Parser)]
@@ -570,5 +622,31 @@ mod tests {
         let fresh = build_proposal(network_id(), &[], actions).expect("valid");
         assert_eq!(fresh.base_revisions[0].revision, 0);
         assert!(build_proposal(network_id(), &[], Vec::new()).is_err());
+    }
+
+    #[test]
+    fn the_printed_identity_is_the_one_the_driver_creates() {
+        let proposal = build_proposal(
+            network_id(),
+            &[],
+            vec![SccpGovernanceActionV1::SetParameters(
+                SccpSetParametersActionV1 {
+                    next: SccpParametersV1::taira_default(),
+                },
+            )],
+        )
+        .expect("valid");
+        let first = first_attempt(&proposal);
+        let kind = ProposalKind::SccpRouteGovernance(SccpRouteGovernanceProposal {
+            proposal: Box::new(proposal),
+        });
+        let content = iroha::data_model::governance::types::ProposalContentId::derive_v1(&kind);
+        assert_eq!(first.proposal_content_id(), content);
+        assert_eq!(
+            first.governance_attempt_id(),
+            iroha::data_model::governance::anonymous_ballot::anonymous_governance_attempt_id_v1(
+                content, 0
+            )
+        );
     }
 }

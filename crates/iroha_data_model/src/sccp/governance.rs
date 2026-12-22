@@ -17,9 +17,9 @@ use super::{
     deployment::SccpCommitteePinV1,
     deployment::SccpDeploymentV1,
     light_client::{
-        SCCP_LC_BOOTSTRAP_MAX_BYTES_V1, SCCP_LC_GENESIS_PROFILE_VERSION_V1, SccpLcBootstrapV1,
-        SccpLcCheckpointDataV1, SccpLcInitExpectationV1, SccpLightClientParamsError,
-        SccpLightClientParamsV1,
+        SCCP_LC_BOOTSTRAP_MAX_BYTES_V1, SccpLcBootstrapV1, SccpLcCheckpointDataV1,
+        SccpLcInitExpectationV1, SccpLightClientParamsError, SccpLightClientParamsV1,
+        sccp_genesis_profile_version,
     },
     native::SccpNativeDataError,
     params::{SccpParametersError, SccpParametersV1},
@@ -517,7 +517,7 @@ pub struct SccpFreezeLightClientActionV1 {
 pub struct SccpActivateLightClientProfileActionV1 {
     /// External source chain.
     pub network: SccpNetworkV1,
-    /// Compiled profile version; at least 2 and above the network's newest recorded version.
+    /// Compiled version above the newest recorded or genesis version for this network.
     pub version: u32,
     /// Keccak-256 of the version's canonical profile bytes; the enacting release must compile
     /// the version with exactly this hash.
@@ -828,10 +828,9 @@ pub enum SccpGovernanceStaticError {
         /// Bootstrap length in bytes.
         len: usize,
     },
-    /// `ActivateLightClientProfile` names version 0 or 1; version 1 is active from genesis.
+    /// `ActivateLightClientProfile` names a version at or below the selected network’s genesis version.
     #[error(
-        "action {action} activates light-client profile version {version}; version 1 is active \
-         from genesis, so activations start at version 2"
+        "action {action} activates light-client profile version {version}; the selected version must exceed the version committed at genesis"
     )]
     GenesisLightClientProfileVersion {
         /// Index of the offending action.
@@ -1032,7 +1031,7 @@ impl SccpGovernanceActionV1 {
                 if register.max_wrapped_supply == 0 {
                     return Err(SccpGovernanceStaticError::ZeroMaxWrappedSupply { action });
                 }
-                if register.network == SccpNetworkV1::TonMainnet
+                if register.network.is_ton()
                     && register.max_wrapped_supply >= SCCP_TON_MAX_WRAPPED_SUPPLY_EXCLUSIVE_V1
                 {
                     return Err(SccpGovernanceStaticError::TonMaxWrappedSupplyTooLarge { action });
@@ -1108,7 +1107,7 @@ impl SccpGovernanceActionV1 {
                 .validate()
                 .map_err(|error| SccpGovernanceStaticError::InvalidParameters { action, error }),
             Self::ActivateLightClientProfile(activate) => {
-                if activate.version <= SCCP_LC_GENESIS_PROFILE_VERSION_V1 {
+                if activate.version <= sccp_genesis_profile_version(activate.network) {
                     return Err(
                         SccpGovernanceStaticError::GenesisLightClientProfileVersion {
                             action,
@@ -1122,7 +1121,7 @@ impl SccpGovernanceActionV1 {
                 Ok(())
             }
             Self::InstallTrustedCheckpoint(install) => {
-                if install.network == SccpNetworkV1::TonMainnet {
+                if install.network.is_ton() {
                     return Err(SccpGovernanceStaticError::TonTrustedCheckpoint { action });
                 }
                 Ok(())
@@ -1152,7 +1151,7 @@ impl SccpGovernanceProposalV1 {
     /// network, nonzero revisions, a positive amount and cap (TON cap below `2^96`), a
     /// deployment that fits its network, a memo of at most 256 bytes, valid light-client params
     /// and a bounded bootstrap of the same network, no trusted checkpoint for TON, a light-client
-    /// profile version of at least 2 with a nonzero profile hash, and valid parameters; no two
+    /// profile version above its network’s genesis version with a nonzero profile hash, and valid parameters; no two
     /// `RegisterRoute` actions share a destination word; `base_revisions` lists exactly `S(P)`
     /// in ascending order; and every `u64` is at most `2^53 − 1`.
     ///

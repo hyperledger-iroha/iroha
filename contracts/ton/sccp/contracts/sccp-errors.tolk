@@ -37,7 +37,8 @@ enum SccpErrors {
     /// Address is not `addr_std` in workchain 0 without anycast.
     WrongWorkchain = 333
 
-    /// `GLOBALID` differs from TON mainnet.
+    /// `GLOBALID` differs from the TON global id the deployment binds
+    /// (`MinterConfig.globalId`: `ton-mainnet` or `ton-testnet`).
     WrongChain = 400
     /// Finalization refused while the effective pause holds (§5.1.6).
     MintingIsPaused = 401

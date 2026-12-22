@@ -557,6 +557,34 @@ impl AnonymousParliamentAttemptStateV1 {
         aligned_sortition_pulse_height_v1(earliest, policy.pulse_cadence_blocks)
     }
 
+    /// The permissionless account transitions this attempt awaits, which any account may
+    /// submit and a driver submits: the initial sortition once the attempt reached its first
+    /// body's stage without a generation, and the retry of every body whose election ended
+    /// without a roster. A retry must also be contained above its retried generation's height;
+    /// Core refuses one submitted too early, so a driver repeats it in a later block.
+    #[must_use]
+    pub fn permissionless_due(
+        &self,
+    ) -> Vec<iroha_data_model::governance::anonymous_ballot::AnonymousParliamentTransitionV1> {
+        use iroha_data_model::governance::anonymous_ballot::AnonymousParliamentTransitionV1 as Transition;
+
+        if self.attempt.status != GovernanceAttemptStatusV1::Active {
+            return Vec::new();
+        }
+        if self.generations.is_empty() {
+            return match self.first_stage() {
+                Ok(first) if self.attempt.stage == first => {
+                    vec![Transition::RegisterInitialSortition]
+                }
+                _ => Vec::new(),
+            };
+        }
+        if matches!(self.pending_exhaustion(), Ok(None)) && !self.no_roster_bodies().is_empty() {
+            return vec![Transition::RegisterSortitionRetry];
+        }
+        Vec::new()
+    }
+
     /// Register the initial generation (design §8.1): every required body but the
     /// Confirmation Jury at sequence zero, from the canonical eligible `candidates` at the
     /// containing `request_height`. It locks the risk tier.

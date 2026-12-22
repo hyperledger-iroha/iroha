@@ -233,12 +233,12 @@ impl Run for Args {
         let after_evm = self.evm_cursor.as_deref().map(evm_cursor).transpose()?;
         let after_ton = self.ton_cursor.as_deref().map(ton_cursor).transpose()?;
         ensure!(
-            after_evm.is_none() || selected_network != Some(SccpNetworkV1::TonMainnet),
+            after_evm.is_none() || !selected_network.is_some_and(SccpNetworkV1::is_ton),
             "EVM cursor cannot select TON"
         );
         ensure!(
-            after_ton.is_none() || selected_network == Some(SccpNetworkV1::TonMainnet),
-            "TON cursor requires ton-mainnet"
+            after_ton.is_none() || selected_network.is_some_and(SccpNetworkV1::is_ton),
+            "TON cursor requires an explicit TON network"
         );
         let pins = config
             .deployments

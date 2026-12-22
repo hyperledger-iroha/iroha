@@ -484,7 +484,7 @@ fn account_address_from_json_str(literal: &str) -> Result<AccountAddress, json::
     }
 }
 
-pub(super) fn map_account_address_json_error(error: AccountAddressError) -> json::Error {
+pub(crate) fn map_account_address_json_error(error: AccountAddressError) -> json::Error {
     match error {
         AccountAddressError::UnsupportedImplementation(original) => {
             json::Error::UnsupportedFeature(original.algorithm.as_static_str())

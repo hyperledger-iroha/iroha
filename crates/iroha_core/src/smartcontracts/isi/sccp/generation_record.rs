@@ -308,7 +308,7 @@ impl RetainedSccpGeneration {
         Self::decode_snapshot_hex_checked(source, budget, true)
     }
     /// Decode intentionally malformed claims only for snapshot-rejection fixtures.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     pub(crate) fn decode_snapshot_hex_for_fixture(
         source: &str,
         budget: &AllocationBudget,
@@ -420,7 +420,7 @@ impl RetainedSccpGeneration {
     ///
     /// # Errors
     /// Invalid structure, original capacity refusal or fallible physical/account allocation.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     pub(crate) fn admit(
         source: &SccpCommitteeGenerationV1,
         budget: &AllocationBudget,

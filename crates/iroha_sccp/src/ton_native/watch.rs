@@ -113,11 +113,8 @@ fn skip_balance(reader: &mut TonBitReader<'_>) -> Option<()> {
 /// Read a discovery cursor from a liteserver's original account-state proof.
 /// The proof's shard-state account key must equal the requested basechain account.
 #[must_use]
-pub fn account_cursor(proof: &[u8], account: &H256) -> Option<Cursor> {
-    let boc = parse_ton_boc(proof)?;
-    if boc.roots.is_empty() || boc.roots.len() > 2 {
-        return None;
-    }
+pub fn account_cursor(network: SccpNetworkV1, proof: &[u8], account: &H256) -> Option<Cursor> {
+    let boc = parse_ton_boc_roots(proof, 2)?;
     let mut found = None;
     for root in &boc.roots {
         let index = ton_virtual_root_index(&boc, *root)?;
@@ -125,7 +122,7 @@ pub fn account_cursor(proof: &[u8], account: &H256) -> Option<Cursor> {
         if reader.read_u64(32)? != u64::from(TON_SHARD_STATE_CONSTRUCTOR) {
             continue;
         }
-        if reader.read_i32(32)? != TON_MAINNET_GLOBAL_ID {
+        if reader.read_i32(32)? != network.ton_global_id()? {
             return None;
         }
         let (workchain, _) = ton_read_shard_ident(&mut reader)?;
@@ -257,10 +254,7 @@ fn visit_page(
     mut terminal: impl FnMut(TerminalObservation) -> bool,
     mut burn: impl FnMut(BurnObservation) -> bool,
 ) -> Result<Option<Cursor>, CertificatePageError> {
-    let boc = parse_ton_boc(bytes).ok_or(CertificatePageError::InvalidPage)?;
-    if boc.roots.is_empty() || boc.roots.len() > 16 {
-        return Err(CertificatePageError::InvalidPage);
-    }
+    let boc = parse_ton_boc_roots(bytes, 16).ok_or(CertificatePageError::InvalidPage)?;
     let hashes = ton_boc_cell_hashes(&boc).ok_or(CertificatePageError::InvalidPage)?;
     let mut expected = cursor;
     for root in &boc.roots {
@@ -767,11 +761,21 @@ mod tests {
         let state = arena.cell(&bits, &[empty, accounts, empty]);
         let proof = arena.boc(state);
         assert_eq!(
-            account_cursor(&proof, &account),
+            account_cursor(SccpNetworkV1::TonMainnet, &proof, &account),
             Some(Cursor { lt: 123, hash })
         );
-        assert_eq!(account_cursor(&proof, &[9; 32]), None);
-        assert_eq!(account_cursor(&proof[..proof.len() - 1], &account), None);
+        assert_eq!(
+            account_cursor(SccpNetworkV1::TonMainnet, &proof, &[9; 32]),
+            None
+        );
+        assert_eq!(
+            account_cursor(
+                SccpNetworkV1::TonMainnet,
+                &proof[..proof.len() - 1],
+                &account
+            ),
+            None
+        );
         let rotation = arena.cell(
             BitsV1::new()
                 .uint(0x5343_5252, 32)

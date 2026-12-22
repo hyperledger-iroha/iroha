@@ -4315,6 +4315,7 @@ dependencies = [
  "iroha_i18n",
  "iroha_model_base",
  "iroha_operation_journal",
+ "iroha_parliament_ballot",
  "iroha_petal",
  "iroha_primitives",
  "iroha_sccp",
@@ -5786,6 +5787,7 @@ dependencies = [
  "sha2 0.11.1",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "zstd",
 ]
 
 [[package]]

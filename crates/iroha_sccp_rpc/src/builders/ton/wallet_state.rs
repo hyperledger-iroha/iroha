@@ -37,6 +37,15 @@ impl TonBuilder {
                 "account proof changed masterchain cut".into(),
             ));
         }
+        // Liteservers answer an account that does not exist with an empty state: nothing to
+        // verify yet, not a malformed answer.
+        if state.state.is_empty() {
+            return Err(BuildError::Unavailable(format!(
+                "account 0:{} does not exist at masterchain block {}",
+                hex::encode(account),
+                last.seqno
+            )));
+        }
         let masterchain = masterchain_anchor(
             self,
             &self.profile,

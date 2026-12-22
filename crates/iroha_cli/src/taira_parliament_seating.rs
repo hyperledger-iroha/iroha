@@ -1,6 +1,6 @@
 //! SORA Parliament seating for Taira resets and devnets (`specs/sccp.md` §4.14.5, §4.18).
 //!
-//! The Parliament is the only SCCP governance authority, so a fresh Taira network must seat it
+//! The Parliament governs production SCCP routes. A fresh Taira network seats the Parliament
 //! in genesis. This module owns:
 //!
 //! - the refusal rules of §4.14.5, evaluated against one `[gov]`/`[torii.faucet]` profile and a
@@ -36,6 +36,7 @@ use iroha::{
             Grant, GrantBox, InstructionBox, Mint, Register, governance::RegisterCitizen,
             register::RegisterBox, sccp::InitializeSccpV1,
         },
+        parameter::{Parameter, sccp_operator},
         sccp::params::SccpParametersV1,
     },
     executor_data_model::permission::{
@@ -962,7 +963,7 @@ pub fn citizen_genesis_instructions(
 }
 
 /// The genesis instruction that creates SCCP with the Taira defaults under `reset_nonce`
-/// (`specs/sccp.md` §4.1, §4.18): its parameters, reset nonce, three route escrows and an empty
+/// (`specs/sccp.md` §4.1, §4.18): its parameters, reset nonce, four route escrows and an empty
 /// registry. Native Sumeragi consensus certificates authenticate SCCP finality.
 ///
 /// # Errors
@@ -976,6 +977,37 @@ pub fn sccp_genesis_instruction(reset_nonce: [u8; 32]) -> Result<InstructionBox>
         reset_nonce,
     }
     .into())
+}
+
+/// Seat the operator in the single structured genesis parameter block. The manifest
+/// normalizer emits its signed `SetParameter` instruction alongside the other chain parameters.
+fn seat_sccp_operator(
+    manifest: &iroha_genesis::RawGenesisTransaction,
+    document: &mut Value,
+    requested: Option<AccountId>,
+) -> Result<Option<AccountId>> {
+    let mut parameters = manifest.effective_parameters()?;
+    if let Some(current) = parameters.custom().get(sccp_operator::parameter_id()) {
+        let account = sccp_operator::account_id(current)?;
+        if requested.as_ref().is_some_and(|id| id != &account) {
+            return Err(eyre!("genesis already selects a different SCCP operator"));
+        }
+        return Ok(Some(account));
+    }
+    if let Some(account) = &requested {
+        parameters.set_parameter(Parameter::Custom(sccp_operator::custom_parameter(account)?));
+        let slot = document
+            .get_mut("transactions")
+            .and_then(Value::as_array_mut)
+            .and_then(|transactions| {
+                transactions
+                    .iter_mut()
+                    .find_map(|tx| tx.get_mut("parameters").filter(|v| !v.is_null()))
+            })
+            .ok_or_else(|| eyre!("generated Taira genesis lacks structured chain parameters"))?;
+        *slot = json::to_value(&parameters)?;
+    }
+    Ok(requested)
 }
 
 /// Draw a fresh SCCP reset nonce from the OS CSPRNG, so every reset has a new identity (§4.18).
@@ -1086,6 +1118,8 @@ pub struct CitizenManifestV1 {
     pub(crate) fee_float: String,
     /// Holder of the genesis `CanProposeSccpRouteGovernance` grant, if any.
     pub(crate) sccp_proposer: Option<String>,
+    /// Account selected by the genesis custom parameter `sccp_test_network_operator`, if any.
+    pub(crate) sccp_operator: Option<String>,
     /// The genesis citizens in index order.
     pub(crate) citizens: Vec<CitizenEntryV1>,
 }
@@ -1106,6 +1140,12 @@ pub struct SeatParliament {
     /// public key (the reset operator's proposing account). Off unless given.
     #[arg(long, value_name = "PUBLIC_KEY", value_parser = parse_public_key)]
     pub sccp_proposer_public_key: Option<iroha_crypto::PublicKey>,
+    /// Test networks only: set the genesis custom parameter `sccp_test_network_operator` to the
+    /// registered account of this public key, whose `iroha sccp governance propose` is then
+    /// enacted at once without the Parliament (`specs/sccp.md` §4.14.8). The generated manifest's
+    /// operator selection is preserved when omitted. New networks have no operator by default.
+    #[arg(long, value_name = "PUBLIC_KEY", value_parser = parse_public_key)]
+    pub sccp_operator_public_key: Option<iroha_crypto::PublicKey>,
     /// Fresh owner-only directory for the citizen keys; defaults to
     /// `<localnet-dir>/runtime/taira-parliament-citizens`.
     #[arg(long, value_name = "DIR")]
@@ -1305,6 +1345,21 @@ impl SeatParliament {
                 "SCCP proposer {proposer} is not registered by the generated genesis"
             ));
         }
+        let mut document: Value = json::from_slice(&genesis_bytes)?;
+        let sccp_operator = seat_sccp_operator(
+            &manifest,
+            &mut document,
+            self.sccp_operator_public_key
+                .as_ref()
+                .map(|key| AccountId::new(key.clone())),
+        )?;
+        if let Some(operator) = &sccp_operator
+            && !census.registered_accounts.contains(operator)
+        {
+            return Err(eyre!(
+                "SCCP operator {operator} is not registered by the generated genesis"
+            ));
+        }
         let keys = (0..self.citizens)
             .map(|_| {
                 KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
@@ -1329,7 +1384,6 @@ impl SeatParliament {
             Some(&escrow),
             sccp_proposer.as_ref(),
         )?;
-        let mut document: Value = json::from_slice(&genesis_bytes)?;
         append_genesis_transaction(&mut document, &instructions)?;
         if !manifest
             .instructions()
@@ -1414,6 +1468,7 @@ impl SeatParliament {
             citizenship_escrow_account: escrow_literal.clone(),
             fee_float: self.fee_float.to_string(),
             sccp_proposer: sccp_proposer.as_ref().map(ToString::to_string),
+            sccp_operator: sccp_operator.as_ref().map(ToString::to_string),
             citizens: entries,
         };
         let mut manifest_bytes = json::to_json_pretty(&citizen_manifest)?.into_bytes();
@@ -1443,6 +1498,10 @@ impl SeatParliament {
         report.insert(
             "sccp_proposer".into(),
             sccp_proposer.map_or(Value::Null, |proposer| Value::from(proposer.to_string())),
+        );
+        report.insert(
+            "sccp_operator".into(),
+            sccp_operator.map_or(Value::Null, |operator| Value::from(operator.to_string())),
         );
         report.insert(
             "previous_network_id".into(),

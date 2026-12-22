@@ -185,6 +185,19 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[r"iroha.runtime.taira_time_ironwood.schedule.v1"],
     },
     OtherDomains {
+        usage: Use::Name,
+        reason: "Wire identity of the certified Taira keyed State schedule; no selection binds it and it hashes no State content.",
+        literals: &[r"iroha.runtime.taira_keyed_state.schedule.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Content identity of one Taira keyed State plan and the domain of its signatures: both cover that supplied plan, not a State table.",
+        literals: &[
+            r"iroha:runtime:taira-keyed-state:plan:v1\0",
+            r"iroha:runtime:taira-keyed-state:signature:v1\0",
+        ],
+    },
+    OtherDomains {
         usage: Use::Record,
         reason: "Content identity of one Taira activation plan and the domain of its signatures: both cover that supplied plan, not a State table.",
         literals: &[
@@ -433,6 +446,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Name,
         reason: "Exact magic of the fixed-width native finality header X. It selects the sole header layout; X is bound by the certified result, but this literal itself is not a State hash domain",
         literals: &[r"SCCP/FINALITY/V1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "The SCCP operator enactment identifier binds the network, genesis-selected authority, execution height and proposal fingerprint for a single control cause",
+        literals: &[r"iroha/sccp/operator-enactment/v1"],
     },
     OtherDomains {
         usage: Use::Record,

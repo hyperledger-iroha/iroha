@@ -68,8 +68,8 @@ mod eligibility_tests;
 mod reference_fixture_support;
 #[cfg(test)]
 mod storage_measurement_tests;
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub mod test_support;
 
 use super::Execute;
 use crate::state::StateTransaction;

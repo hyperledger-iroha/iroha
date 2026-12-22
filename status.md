@@ -47,7 +47,7 @@ qualification; the full Core mutation gate and combined node/CLI/SDK/workspace
 validation remain open.
 SCCP implements atomic staged route installation behind both launch predicates and
 consumes only authenticated certificate-id/effect-hash scalars and the Policy Jury's
-casting-open anchor. The legacy Parliament adapter refuses SCCP enactment because
+casting-open anchor. An explicitly genesis-seated test operator can enact its test network actions (§4.14.8). The legacy Parliament adapter refuses SCCP enactment because
 it cannot supply that anchor. SCCP's rank-three and pause-enactment items run in
 the one positioned pass with Parliament's. The actual Parliament eligibility,
 draw and qualified ballot remain unavailable, so both launch gates stay closed.
@@ -285,6 +285,10 @@ implemented and has not run on Taira. A keyless replay of a copied store activat
 discarded overlay, and a four-peer campaign on a daemon patched only in its deployment check
 passed end to end. Its validator roll and final signing, and consumer decoder releases, remain
 open.
+
+The [certified keyed State transition](specs/runtime/taira_keyed_state_v1.md) is implemented
+and has not run on Taira. Its owner authorization, validator roll, the signing of both steps,
+keyed readers and the qualification of the keyed profile remain open.
 
 Current-source release qualification remains open. Private DPN, paid `dpn`/`admin@dpn`,
 clean-client completion and newer wallet ordinary-Load finality commissioning remain open.

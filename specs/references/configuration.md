@@ -385,7 +385,8 @@ Defaults first: configuration values are curated for typical Iroha blockchain de
       drops a larger built advance with a warning. The on-chain per-instruction bounds still apply.
     - `[sccp.light_client_keeper.endpoints]`: `ethereum_execution`, `ethereum_beacon` and
       `bsc` (URL lists; `https`, or `http` for loopback hosts only, no embedded
-      credentials) and `ton_liteservers` (`<ipv4>:<port>:<base64 ed25519 public key>`). Each
+      credentials). `ton_liteservers` and `ton_testnet_liteservers` select the mainnet and
+      testnet ADNL peers respectively, using `<ipv4>:<port>:<base64 ed25519 public key>`. Each
       list holds at most 64 unique entries; empty (the default) selects the compiled free public
       list in `iroha_config::parameters::defaults::sccp::endpoints`, and a configured list
       replaces it entirely.

@@ -15,6 +15,7 @@ import "@contracts/sccp-crypto"
 import "@contracts/sccp-errors"
 import "@contracts/sccp-finality"
 import "@contracts/sccp-messages"
+import "@contracts/sccp-profile"
 import "@contracts/sccp-verify"
 import "sccp-test-helpers"
 import "sccp-test-vectors.gen"
@@ -87,8 +88,77 @@ fun storedCommitteeExit(keys: cell, n: int, root: int): int {
     }
 }
 
+/// The exit code of `sccpParseInboundPayload` under `profile`, or 0.
+fun parseInboundExit(profile: SccpTonProfile, payload: cell, revision: int, minter: int): int {
+    try {
+        sccpParseInboundPayload(profile, payload, revision, minter);
+        return 0;
+    } catch (e) {
+        return e;
+    }
+}
+
 get fun `test globalid is ton mainnet in the emulator`() {
-    expect(sccpGlobalId()).toEqual(SCCP_TON_GLOBAL_ID);
+    expect(sccpGlobalId()).toEqual(SCCP_TON_MAINNET_GLOBAL_ID);
+}
+
+get fun `test the TON profile table is the two rows of the specification and of the fixtures`() {
+    // ton-mainnet: GLOBALID −239, tag 0x44, domain 4, route `taira_ton_xor`
+    expect(SCCP_TON_MAINNET_GLOBAL_ID).toEqual(-239);
+    expect(SCCP_TAG_TON_MAINNET).toEqual(0x44);
+    expect(SCCP_DOMAIN_TON_MAINNET).toEqual(4);
+    expect(SCCP_ROUTE_ID_TON_MAINNET_LEN).toEqual(13);
+    expect(
+        tagHash(SCCP_ROUTE_ID_TON_MAINNET, SCCP_ROUTE_ID_TON_MAINNET_LEN * 8),
+    ).toEqual(textHash("taira_ton_xor".literalSlice()));
+    // ton-testnet: GLOBALID −3, tag 0x45, domain 6, route `taira_ton_testnet_xor`
+    expect(SCCP_TON_TESTNET_GLOBAL_ID).toEqual(-3);
+    expect(SCCP_TAG_TON_TESTNET).toEqual(0x45);
+    expect(SCCP_DOMAIN_TON_TESTNET).toEqual(6);
+    expect(SCCP_ROUTE_ID_TON_TESTNET_LEN).toEqual(21);
+    expect(
+        tagHash(SCCP_ROUTE_ID_TON_TESTNET, SCCP_ROUTE_ID_TON_TESTNET_LEN * 8),
+    ).toEqual(textHash("taira_ton_testnet_xor".literalSlice()));
+    // the rows of `networks` in `payload_v1.json`
+    expect(SCCP_TAG_TON_MAINNET).toEqual(VEC_TON_MAINNET_TAG);
+    expect(SCCP_DOMAIN_TON_MAINNET).toEqual(VEC_TON_MAINNET_DOMAIN);
+    expect(SCCP_ROUTE_ID_TON_MAINNET).toEqual(VEC_TON_MAINNET_ROUTE_ID);
+    expect(SCCP_ROUTE_ID_TON_MAINNET_LEN).toEqual(VEC_TON_MAINNET_ROUTE_ID_LEN);
+    expect(SCCP_TAG_TON_TESTNET).toEqual(VEC_TON_TESTNET_TAG);
+    expect(SCCP_DOMAIN_TON_TESTNET).toEqual(VEC_TON_TESTNET_DOMAIN);
+    expect(SCCP_ROUTE_ID_TON_TESTNET).toEqual(VEC_TON_TESTNET_ROUTE_ID);
+    expect(SCCP_ROUTE_ID_TON_TESTNET_LEN).toEqual(VEC_TON_TESTNET_ROUTE_ID_LEN);
+    // neither profile uses the tag or the domain of another profile or a retired one
+    expect(SCCP_TAG_TAIRA).toEqual(0x40);
+    expect(SCCP_DOMAIN_TAIRA).toEqual(0);
+
+    // the accessors select the row of the bound id
+    val mainnet = mainnetProfile();
+    expect(mainnet.isMainnet()).toBeTrue();
+    expect(mainnet.tag()).toEqual(SCCP_TAG_TON_MAINNET);
+    expect(mainnet.domain()).toEqual(SCCP_DOMAIN_TON_MAINNET);
+    expect(mainnet.routeId()).toEqual(SCCP_ROUTE_ID_TON_MAINNET);
+    expect(mainnet.routeIdLen()).toEqual(SCCP_ROUTE_ID_TON_MAINNET_LEN);
+    val testnet = testnetProfile();
+    expect(testnet.isMainnet()).toBeFalse();
+    expect(testnet.tag()).toEqual(SCCP_TAG_TON_TESTNET);
+    expect(testnet.domain()).toEqual(SCCP_DOMAIN_TON_TESTNET);
+    expect(testnet.routeId()).toEqual(SCCP_ROUTE_ID_TON_TESTNET);
+    expect(testnet.routeIdLen()).toEqual(SCCP_ROUTE_ID_TON_TESTNET_LEN);
+    expect(sccpIsTonProfileId(mainnet.globalId) & sccpIsTonProfileId(testnet.globalId)).toBeTrue();
+    expect(sccpIsTonProfileId(-217) | sccpIsTonProfileId(0) | sccpIsTonProfileId(239)).toBeFalse();
+
+    // identity_word(profile) is the two's-complement int256 of the global id:
+    // 2^256 − 239 and 2^256 − 3
+    val all = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff;
+    expect(VEC_TON_MAINNET_IDENTITY_WORD).toEqual(all - 238);
+    expect(VEC_TON_TESTNET_IDENTITY_WORD).toEqual(all - 2);
+    expect(
+        beginCell().storeInt(mainnet.globalId, 256).endCell().beginParse().loadUint(256),
+    ).toEqual(VEC_TON_MAINNET_IDENTITY_WORD);
+    expect(
+        beginCell().storeInt(testnet.globalId, 256).endCell().beginParse().loadUint(256),
+    ).toEqual(VEC_TON_TESTNET_IDENTITY_WORD);
 }
 
 get fun `test constants are the values of the specification and of the fixtures`() {
@@ -143,14 +213,7 @@ get fun `test constants are the values of the specification and of the fixtures`
     expect(
         tagHash(SCCP_ASSET_ID_XOR, SCCP_ASSET_ID_XOR_LEN * 8),
     ).toEqual(textHash("xor".literalSlice()));
-    expect(
-        tagHash(SCCP_ROUTE_ID_TON, SCCP_ROUTE_ID_TON_LEN * 8),
-    ).toEqual(textHash("taira_ton_xor".literalSlice()));
-    // identity_word(ton-mainnet) = int256(−239), amounts below 2^96, u64 bounds
-    expect(SCCP_TON_GLOBAL_ID).toEqual(-239);
-    expect(
-        SCCP_TON_IDENTITY_WORD,
-    ).toEqual(0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff - 238);
+    // amounts below 2^96, u64 bounds (the TON profiles have a test of their own)
     expect(SCCP_TON_AMOUNT_LIMIT).toEqual(1 << 96);
     expect(SCCP_MAX_U64).toEqual((1 << 64) - 1);
     expect(SCCP_MAX_ROTATION_FIELD).toEqual((1 << 64) - 2);
@@ -533,8 +596,8 @@ get fun `test the control leaf preimage of every fixture row has the layout of t
         expect(b1.loadUint(SCCP_TAG_CONTROL_V1_BITS)).toEqual(SCCP_TAG_CONTROL_V1);
         expect(b1.loadUint(8)).toEqual(SCCP_TAG_TAIRA);
         expect(b1.loadUint(256)).toEqual(VEC_NETWORK_ID);
-        expect(b1.loadUint(8)).toEqual(SCCP_TAG_TON);
-        expect(b1.loadUint(256)).toEqual(SCCP_TON_IDENTITY_WORD);
+        expect(b1.loadUint(8)).toEqual(SCCP_TAG_TON_MAINNET);
+        expect(b1.loadUint(256)).toEqual(VEC_TON_MAINNET_IDENTITY_WORD);
         expect(b1.loadUint(256)).toEqual(VEC_MINTER_ACCOUNT_ID);
         expect(b1.loadUint(32)).toEqual(leaf.routeRevision);
         expect(b1.loadUint(64)).toEqual(leaf.controlNonce);
@@ -556,6 +619,7 @@ get fun `test the control leaf preimage of every fixture row has the layout of t
         expect(keccak256Parts([tag, rest, leaf.b2])).toEqual(leaf.leaf);
         expect(
             sccpControlLeaf(
+                mainnetProfile(),
                 VEC_NETWORK_ID,
                 VEC_MINTER_ACCOUNT_ID,
                 leaf.routeRevision,
@@ -573,6 +637,53 @@ get fun `test the control leaf preimage of every fixture row has the layout of t
         expect(
             sccpTransferLeaf(leaf.certificateId, VEC_MINTER_ACCOUNT_ID) == leaf.leaf,
         ).toBeFalse();
+        row += 1;
+    }
+    expect(row).toEqual(PINNED_CONTROL_LEAVES);
+}
+
+get fun `test the control leaf preimage of every ton-testnet fixture row has the layout of the specification`() {
+    expect(VEC_TESTNET_CONTROL_LEAF_COUNT).toEqual(PINNED_CONTROL_LEAVES);
+    var row = 0;
+    repeat (VEC_TESTNET_CONTROL_LEAF_COUNT) {
+        val leaf = vecTestnetControlLeaf(row);
+        // b1 (125 bytes): tag ‖ lane_bytes(sora-taira, ton-testnet) ‖
+        // destination_word ‖ be32 revision ‖ be64 nonce
+        var b1 = leaf.b1;
+        expect(b1.remainingBitsCount()).toEqual(125 * 8);
+        expect(b1.loadUint(SCCP_TAG_CONTROL_V1_BITS)).toEqual(SCCP_TAG_CONTROL_V1);
+        expect(b1.loadUint(8)).toEqual(SCCP_TAG_TAIRA);
+        expect(b1.loadUint(256)).toEqual(VEC_NETWORK_ID);
+        expect(b1.loadUint(8)).toEqual(SCCP_TAG_TON_TESTNET);
+        expect(b1.loadUint(256)).toEqual(VEC_TON_TESTNET_IDENTITY_WORD);
+        expect(b1.loadUint(256)).toEqual(VEC_MINTER_ACCOUNT_ID);
+        expect(b1.loadUint(32)).toEqual(leaf.routeRevision);
+        expect(b1.loadUint(64)).toEqual(leaf.controlNonce);
+        expect(b1.isEndOfBits()).toBeTrue();
+        var b2 = leaf.b2;
+        expect(b2.remainingBitsCount()).toEqual(74 * 8);
+        expect(b2.loadUint(8)).toEqual(leaf.track);
+        expect(b2.loadUint(8)).toEqual(leaf.parliamentPaused ? 1 : 0);
+        expect(b2.loadUint(64)).toEqual(leaf.fastPauseUntilMs);
+        expect(b2.loadUint(256)).toEqual(leaf.certificateId);
+        expect(b2.loadUint(256)).toEqual(leaf.effectHash);
+        expect(b2.isEndOfBits()).toBeTrue();
+        expect(keccak256Slices2(leaf.b1, leaf.b2)).toEqual(leaf.leaf);
+        expect(
+            sccpControlLeaf(
+                testnetProfile(),
+                VEC_NETWORK_ID,
+                VEC_MINTER_ACCOUNT_ID,
+                leaf.routeRevision,
+                leaf.controlNonce,
+                leaf.track,
+                leaf.parliamentPaused,
+                leaf.fastPauseUntilMs,
+                leaf.certificateId,
+                leaf.effectHash,
+            ),
+        ).toEqual(leaf.leaf);
+        sccpCheckControl(leaf.track, leaf.fastPauseUntilMs, leaf.certificateId, leaf.effectHash);
         row += 1;
     }
     expect(row).toEqual(PINNED_CONTROL_LEAVES);
@@ -631,17 +742,26 @@ get fun `test the control constraints and the fast pause clamp`() {
 
 get fun `test the inbound payload vector parses to its fields, hash and message id`() {
     val payload = snakeFromPieces(vecInboundPayloadPieces());
-    val parsed = sccpParseInboundPayload(payload, VEC_INBOUND_REVISION, VEC_MINTER_ACCOUNT_ID);
+    val parsed = sccpParseInboundPayload(
+        mainnetProfile(),
+        payload,
+        VEC_INBOUND_REVISION,
+        VEC_MINTER_ACCOUNT_ID,
+    );
     expect(parsed.nonce).toEqual(VEC_INBOUND_NONCE);
     expect(parsed.deadlineMs).toEqual(VEC_INBOUND_DEADLINE_MS);
     expect(parsed.amount).toEqual(VEC_INBOUND_AMOUNT);
     expect(parsed.recipientHash).toEqual(VEC_INBOUND_RECIPIENT);
     expect(parsed.payloadHash).toEqual(VEC_INBOUND_PAYLOAD_HASH);
-    val messageId = sccpInboundMessageId(VEC_NETWORK_ID, parsed.payloadHash);
+    val messageId = sccpInboundMessageId(mainnetProfile(), VEC_NETWORK_ID, parsed.payloadHash);
     expect(messageId).toEqual(VEC_INBOUND_MESSAGE_ID);
     // the lane enters the id: the same hash on the TON→Taira lane is another message
-    expect(sccpOutboundMessageId(VEC_NETWORK_ID, parsed.payloadHash) == messageId).toBeFalse();
-    expect(sccpInboundMessageId(VEC_NETWORK_ID + 1, parsed.payloadHash) == messageId).toBeFalse();
+    expect(
+        sccpOutboundMessageId(mainnetProfile(), VEC_NETWORK_ID, parsed.payloadHash) == messageId,
+    ).toBeFalse();
+    expect(
+        sccpInboundMessageId(mainnetProfile(), VEC_NETWORK_ID + 1, parsed.payloadHash) == messageId,
+    ).toBeFalse();
     // transfer_leaf = keccak256("SCCP/LEAF/V1" ‖ message_id ‖ destination_word)
     expect(sccpTransferLeaf(messageId, VEC_MINTER_ACCOUNT_ID)).toEqual(
         keccak256Builder(
@@ -653,13 +773,23 @@ get fun `test the inbound payload vector parses to its fields, hash and message 
     );
     // the payload is for one revision and never for the minter itself
     try {
-        sccpParseInboundPayload(payload, VEC_INBOUND_REVISION + 1, VEC_MINTER_ACCOUNT_ID);
+        sccpParseInboundPayload(
+            mainnetProfile(),
+            payload,
+            VEC_INBOUND_REVISION + 1,
+            VEC_MINTER_ACCOUNT_ID,
+        );
         expect(false).toBeTrue();
     } catch (e) {
         expect(e).toEqual(SccpErrors.BadPayload as int);
     }
     try {
-        sccpParseInboundPayload(payload, VEC_INBOUND_REVISION, VEC_INBOUND_RECIPIENT);
+        sccpParseInboundPayload(
+            mainnetProfile(),
+            payload,
+            VEC_INBOUND_REVISION,
+            VEC_INBOUND_RECIPIENT,
+        );
         expect(false).toBeTrue();
     } catch (e) {
         expect(e).toEqual(SccpErrors.BadRecipient as int);
@@ -675,6 +805,7 @@ get fun `test the outbound payload vector is what the minter builds for a burn`(
     );
     expect(len).toEqual(35);
     val built = sccpBuildOutboundPayload(
+        mainnetProfile(),
         VEC_OUTBOUND_NONCE,
         VEC_OUTBOUND_REVISION,
         VEC_OUTBOUND_AMOUNT,
@@ -684,12 +815,13 @@ get fun `test the outbound payload vector is what the minter builds for a burn`(
     );
     expect(built.payloadHash).toEqual(VEC_OUTBOUND_PAYLOAD_HASH);
     expect(built.cell.hash()).toEqual(snakeFromPieces(vecOutboundPayloadPieces()).hash());
-    expect(sccpOutboundMessageId(VEC_NETWORK_ID, built.payloadHash)).toEqual(
+    expect(sccpOutboundMessageId(mainnetProfile(), VEC_NETWORK_ID, built.payloadHash)).toEqual(
         VEC_OUTBOUND_MESSAGE_ID,
     );
     // every field enters the hash
     expect(
         sccpBuildOutboundPayload(
+            mainnetProfile(),
             VEC_OUTBOUND_NONCE + 1,
             VEC_OUTBOUND_REVISION,
             VEC_OUTBOUND_AMOUNT,
@@ -707,6 +839,7 @@ get fun `test the outbound payload vector is what the minter builds for a burn`(
     );
     val (payloadChunks, payloadLen) = sccpParseSnakeBytes(
         sccpBuildOutboundPayload(
+            mainnetProfile(),
             SCCP_MAX_U64 - 1,
             0xFFFFFFFF,
             SCCP_TON_AMOUNT_LIMIT - 1,
@@ -719,6 +852,259 @@ get fun `test the outbound payload vector is what the minter builds for a burn`(
     );
     expect(payloadLen).toEqual(1138);
     expect(payloadChunks.size()).toEqual(9);
+}
+
+get fun `test the ton-testnet payload vectors parse and build under the ton-testnet profile only`() {
+    // Taira→ton-testnet: domain 6, route `taira_ton_testnet_xor`, lane tag 0x45
+    val inbound = snakeFromPieces(vecTestnetInboundPayloadPieces());
+    val parsed = sccpParseInboundPayload(
+        testnetProfile(),
+        inbound,
+        VEC_TESTNET_INBOUND_REVISION,
+        VEC_MINTER_ACCOUNT_ID,
+    );
+    expect(parsed.nonce).toEqual(VEC_TESTNET_INBOUND_NONCE);
+    expect(parsed.deadlineMs).toEqual(VEC_TESTNET_INBOUND_DEADLINE_MS);
+    expect(parsed.amount).toEqual(VEC_TESTNET_INBOUND_AMOUNT);
+    expect(parsed.recipientHash).toEqual(VEC_TESTNET_INBOUND_RECIPIENT);
+    expect(parsed.payloadHash).toEqual(VEC_TESTNET_INBOUND_PAYLOAD_HASH);
+    val messageId = sccpInboundMessageId(testnetProfile(), VEC_NETWORK_ID, parsed.payloadHash);
+    expect(messageId).toEqual(VEC_TESTNET_INBOUND_MESSAGE_ID);
+    // message_id = keccak256("SCCP/MESSAGE/V1" ‖ 0x40 ‖ NetworkId ‖ 0x45 ‖ int256(−3) ‖ payload_hash)
+    expect(messageId).toEqual(
+        keccak256Builder(
+            beginCell()
+                .storeSlice("SCCP/MESSAGE/V1".literalSlice())
+                .storeUint(0x40, 8)
+                .storeUint(VEC_NETWORK_ID, 256)
+                .storeUint(0x45, 8)
+                .storeUint(VEC_TON_TESTNET_IDENTITY_WORD, 256)
+                .storeUint(parsed.payloadHash, 256),
+        ),
+    );
+    // each profile refuses the other's vector, whose id on its lane is another id
+    val mainnetInbound = snakeFromPieces(vecInboundPayloadPieces());
+    expect(
+        parseInboundExit(
+            mainnetProfile(),
+            inbound,
+            VEC_TESTNET_INBOUND_REVISION,
+            VEC_MINTER_ACCOUNT_ID,
+        ),
+    ).toEqual(SccpErrors.BadPayload as int);
+    expect(
+        parseInboundExit(
+            testnetProfile(),
+            mainnetInbound,
+            VEC_INBOUND_REVISION,
+            VEC_MINTER_ACCOUNT_ID,
+        ),
+    ).toEqual(SccpErrors.BadPayload as int);
+    expect(
+        sccpInboundMessageId(mainnetProfile(), VEC_NETWORK_ID, parsed.payloadHash) == messageId,
+    ).toBeFalse();
+    // the revision and recipient rules hold under this profile too
+    expect(
+        parseInboundExit(
+            testnetProfile(),
+            inbound,
+            VEC_TESTNET_INBOUND_REVISION + 1,
+            VEC_MINTER_ACCOUNT_ID,
+        ),
+    ).toEqual(SccpErrors.BadPayload as int);
+    expect(
+        parseInboundExit(
+            testnetProfile(),
+            inbound,
+            VEC_TESTNET_INBOUND_REVISION,
+            VEC_TESTNET_INBOUND_RECIPIENT,
+        ),
+    ).toEqual(SccpErrors.BadRecipient as int);
+
+    // ton-testnet→Taira: what the minter builds for a burn
+    val recipient = snakeFromPieces(vecTestnetOutboundRecipientPieces());
+    val (chunks, len) = sccpParseSnakeBytes(
+        recipient,
+        SCCP_MAX_TAIRA_ACCOUNT_BYTES,
+        SccpErrors.BadRecipient,
+    );
+    expect(len).toEqual(35);
+    val built = sccpBuildOutboundPayload(
+        testnetProfile(),
+        VEC_TESTNET_OUTBOUND_NONCE,
+        VEC_TESTNET_OUTBOUND_REVISION,
+        VEC_TESTNET_OUTBOUND_AMOUNT,
+        VEC_TESTNET_OUTBOUND_SENDER,
+        chunks,
+        len,
+    );
+    expect(built.payloadHash).toEqual(VEC_TESTNET_OUTBOUND_PAYLOAD_HASH);
+    expect(built.cell.hash()).toEqual(snakeFromPieces(vecTestnetOutboundPayloadPieces()).hash());
+    expect(
+        sccpOutboundMessageId(testnetProfile(), VEC_NETWORK_ID, built.payloadHash),
+    ).toEqual(VEC_TESTNET_OUTBOUND_MESSAGE_ID);
+    // the ton-mainnet profile builds other bytes from the same fields
+    expect(
+        sccpBuildOutboundPayload(
+            mainnetProfile(),
+            VEC_TESTNET_OUTBOUND_NONCE,
+            VEC_TESTNET_OUTBOUND_REVISION,
+            VEC_TESTNET_OUTBOUND_AMOUNT,
+            VEC_TESTNET_OUTBOUND_SENDER,
+            chunks,
+            len,
+        ).payloadHash ==
+            VEC_TESTNET_OUTBOUND_PAYLOAD_HASH,
+    ).toBeFalse();
+    // the largest payload: a 1024-byte recipient gives 1146 bytes in 10 chunks
+    val (largest, largestLen) = sccpParseSnakeBytes(
+        snakeOfLength(SCCP_MAX_TAIRA_ACCOUNT_BYTES),
+        SCCP_MAX_TAIRA_ACCOUNT_BYTES,
+        SccpErrors.BadRecipient,
+    );
+    val (payloadChunks, payloadLen) = sccpParseSnakeBytes(
+        sccpBuildOutboundPayload(
+            testnetProfile(),
+            SCCP_MAX_U64 - 1,
+            0xFFFFFFFF,
+            SCCP_TON_AMOUNT_LIMIT - 1,
+            VEC_TESTNET_OUTBOUND_SENDER,
+            largest,
+            largestLen,
+        ).cell,
+        SCCP_MAX_PAYLOAD_BYTES,
+        SccpErrors.BadPayload,
+    );
+    expect(payloadLen).toEqual(1146);
+    expect(payloadChunks.size()).toEqual(10);
+}
+
+get fun `test the inbound payload suffix is read across every chunk boundary on both profiles`() {
+    // The suffix after the sender (recipient and route id) is 55 bytes on
+    // ton-mainnet and 63 on ton-testnet. Sender lengths 1..=258 move its
+    // start over two chunk boundaries of the 127-byte snake, through every
+    // split of the suffix between two chunks.
+    val minter = 0x77;
+    var senderLen = 1;
+    var splits = 0;
+    while (senderLen <= 258) {
+        val recipient = 0x1000 + senderLen;
+        val onMainnet = inboundPayloadFor(
+            mainnetProfile(),
+            senderLen,
+            1,
+            5,
+            10,
+            recipient,
+            senderLen,
+        );
+        val onTestnet = inboundPayloadFor(
+            testnetProfile(),
+            senderLen,
+            1,
+            5,
+            10,
+            recipient,
+            senderLen,
+        );
+        val a = sccpParseInboundPayload(mainnetProfile(), onMainnet, 1, minter);
+        val b = sccpParseInboundPayload(testnetProfile(), onTestnet, 1, minter);
+        expect(a.nonce).toEqual(senderLen);
+        expect(b.nonce).toEqual(senderLen);
+        expect(a.recipientHash).toEqual(recipient);
+        expect(b.recipientHash).toEqual(recipient);
+        expect(a.amount + b.amount).toEqual(20);
+        // the same fields are two payloads, and neither parses under the other profile
+        expect(a.payloadHash == b.payloadHash).toBeFalse();
+        expect(parseInboundExit(testnetProfile(), onMainnet, 1, minter)).toEqual(
+            SccpErrors.BadPayload as int,
+        );
+        expect(parseInboundExit(mainnetProfile(), onTestnet, 1, minter)).toEqual(
+            SccpErrors.BadPayload as int,
+        );
+        // the ton-testnet suffix starts in one chunk and ends in the next
+        val start = (59 + senderLen) % 127;
+        if (start + 63 > 127) {
+            splits += 1;
+        }
+        senderLen += 1;
+    }
+    // 62 split positions at each of the two boundaries crossed
+    expect(splits).toEqual(124);
+    // one profile field of the other network alone is BadPayload
+    expect(
+        parseInboundExit(
+            testnetProfile(),
+            inboundPayloadOfRoute(
+                SCCP_DOMAIN_TON_MAINNET,
+                SCCP_ROUTE_ID_TON_TESTNET,
+                SCCP_ROUTE_ID_TON_TESTNET_LEN,
+                1,
+                1,
+                5,
+                10,
+                0x33,
+                TEST_SENDER_LEN,
+            ),
+            1,
+            minter,
+        ),
+    ).toEqual(SccpErrors.BadPayload as int);
+    expect(
+        parseInboundExit(
+            testnetProfile(),
+            inboundPayloadOfRoute(
+                SCCP_DOMAIN_TON_TESTNET,
+                SCCP_ROUTE_ID_TON_MAINNET,
+                SCCP_ROUTE_ID_TON_MAINNET_LEN,
+                1,
+                1,
+                5,
+                10,
+                0x33,
+                TEST_SENDER_LEN,
+            ),
+            1,
+            minter,
+        ),
+    ).toEqual(SccpErrors.BadPayload as int);
+    // a route id of the right length and one wrong byte, and a trailing byte
+    expect(
+        parseInboundExit(
+            testnetProfile(),
+            inboundPayloadOfRoute(
+                SCCP_DOMAIN_TON_TESTNET,
+                SCCP_ROUTE_ID_TON_TESTNET ^ 1,
+                SCCP_ROUTE_ID_TON_TESTNET_LEN,
+                1,
+                1,
+                5,
+                10,
+                0x33,
+                TEST_SENDER_LEN,
+            ),
+            1,
+            minter,
+        ),
+    ).toEqual(SccpErrors.BadPayload as int);
+    expect(
+        parseInboundExit(
+            testnetProfile(),
+            inboundPayloadOfRoute(
+                SCCP_DOMAIN_TON_TESTNET,
+                SCCP_ROUTE_ID_TON_TESTNET << 8,
+                SCCP_ROUTE_ID_TON_TESTNET_LEN + 1,
+                1,
+                1,
+                5,
+                10,
+                0x33,
+                TEST_SENDER_LEN,
+            ),
+            1,
+            minter,
+        ),
+    ).toEqual(SccpErrors.BadPayload as int);
 }
 
 // ---------------------------------------------------------------------------
@@ -1002,9 +1388,10 @@ get fun `test snake bytes accept only the canonical shape`() {
 get fun `test inbound payload rules`() {
     val minter = 0x77;
     val good = inboundPayloadCell(1, 1, 5, 10, 0x33);
-    expect(sccpParseInboundPayload(good, 1, minter).nonce).toEqual(1);
+    expect(sccpParseInboundPayload(mainnetProfile(), good, 1, minter).nonce).toEqual(1);
     expect(
         sccpParseInboundPayload(
+            mainnetProfile(),
             inboundPayloadCell(1, 1, 5, SCCP_TON_AMOUNT_LIMIT - 1, 0x33),
             1,
             minter,
@@ -1047,6 +1434,7 @@ get fun `test inbound payload rules`() {
     ];
     expect(
         sccpParseInboundPayload(
+            mainnetProfile(),
             inboundPayloadWithSender(
                 1,
                 1,
@@ -1063,7 +1451,7 @@ get fun `test inbound payload rules`() {
     while (i < cases.size()) {
         val [payload, code] = cases.get(i);
         try {
-            sccpParseInboundPayload(payload, 1, minter);
+            sccpParseInboundPayload(mainnetProfile(), payload, 1, minter);
             expect(false).toBeTrue();
         } catch (e) {
             expect(e).toEqual(code);
@@ -1080,13 +1468,13 @@ get fun `test inbound payload rules`() {
     }
     w.writeUint(0, 1);
     try {
-        sccpParseInboundPayload(sccpSnakeCellFromChunks(w.chunks()), 1, minter);
+        sccpParseInboundPayload(mainnetProfile(), sccpSnakeCellFromChunks(w.chunks()), 1, minter);
         expect(false).toBeTrue();
     } catch (e) {
         expect(e).toEqual(SccpErrors.BadPayload as int);
     }
     try {
-        sccpParseInboundPayload(snakeOfLength(20), 1, minter);
+        sccpParseInboundPayload(mainnetProfile(), snakeOfLength(20), 1, minter);
         expect(false).toBeTrue();
     } catch (e) {
         expect(e).toEqual(SccpErrors.BadPayload as int);

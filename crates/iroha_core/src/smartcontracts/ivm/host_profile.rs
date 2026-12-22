@@ -98,6 +98,8 @@ fn ensure(
     height: u64,
     step: impl Fn(DefinitionId) -> Option<Step>,
 ) -> Result<(), ValidationFail> {
+    // Under Taira's retired host profile nothing executes, whatever profile the code names.
+    super::ensure_executable_host_profile(world)?;
     if policy == ivm::SyscallPolicy::AbiV1 {
         return Ok(());
     }

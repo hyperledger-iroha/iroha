@@ -121,6 +121,7 @@ fn account_seqno(
 /// # Errors
 /// Refuses malformed bounded cell proofs, mismatched roots and nonstandard wallet code.
 pub fn open_wallet_state(
+    network: SccpNetworkV1,
     block_id: TonBlockIdExtV1,
     header: &[u8],
     state_proof: &[u8],
@@ -129,7 +130,7 @@ pub fn open_wallet_state(
     wallet_id: u32,
     memory: &Memory<'_>,
 ) -> Result<u32, TonNativeSourceError> {
-    let hash = authenticated_account_hash(block_id, header, state_proof, account, memory)?;
+    let hash = authenticated_account_hash(network, block_id, header, state_proof, account, memory)?;
     account_seqno(account_state, &hash, account, wallet_id, memory)
         .ok_or(TonNativeSourceError::InvalidBoc)
 }
@@ -139,6 +140,7 @@ pub fn open_wallet_state(
 /// # Errors
 /// Refuses malformed proofs and mismatched block/state/account commitments.
 pub fn authenticated_account_hash(
+    network: SccpNetworkV1,
     block_id: TonBlockIdExtV1,
     header: &[u8],
     state_proof: &[u8],
@@ -146,16 +148,14 @@ pub fn authenticated_account_hash(
     memory: &Memory<'_>,
 ) -> Result<H256, TonNativeSourceError> {
     let invalid = TonNativeSourceError::InvalidBoc;
-    ton_open_shard_block_with(block_id, header, memory)?;
+    ton_open_shard_block_with(network, block_id, header, memory)?;
     let (header_boc, header_hashes, header_root) =
         ton_open_canonical_with(header, &block_id.root_hash, memory)?;
     let state_hash = ton_parse_block(&header_boc, &header_hashes, header_root)
         .and_then(|block| block.new_state_hash)
         .ok_or(invalid)?;
-    let boc = parse_ton_boc_with(state_proof, memory).ok_or(invalid)?;
-    if boc.roots.is_empty() || boc.roots.len() > 2 {
-        return Err(invalid);
-    }
+    // The liteserver's proof bag: the shard block proof and the shard-state proof.
+    let boc = parse_ton_boc_roots_with(state_proof, 2, memory).ok_or(invalid)?;
     let computed = ton_boc_cell_hashes_in_order_with(&boc, (0..boc.cells.len()).rev(), memory)
         .ok_or(invalid)?;
     let mut roots = boc
@@ -170,7 +170,10 @@ pub fn authenticated_account_hash(
     let root = ton_virtual_root_index(&boc, root).ok_or(invalid)?;
     let mut reader = TonBitReader::new(boc.cells.get(root).ok_or(invalid)?).ok_or(invalid)?;
     if reader.read_u64(32) != Some(u64::from(TON_SHARD_STATE_CONSTRUCTOR))
-        || reader.read_i32(32) != Some(TON_MAINNET_GLOBAL_ID)
+        || reader.read_i32(32).ok_or(invalid)?
+            != network
+                .ton_global_id()
+                .ok_or(TonNativeSourceError::WrongNetwork)?
         || ton_read_shard_ident(&mut reader) != Some((block_id.workchain, block_id.shard))
         || reader.read_u64(32) != Some(u64::from(block_id.seqno))
     {
@@ -191,4 +194,129 @@ pub fn authenticated_account_hash(
         return Err(invalid);
     }
     ton_original_tree_hash(&computed, account_cell).ok_or(invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::light_client::{
+        initialize_light_client_with_profiles,
+        profile::SccpChainProfilesV1,
+        state::SccpLcMemoryStateV1,
+        ton::wallet_state::{TonAccountStateProofV1, verify_wallet_state},
+    };
+    use iroha_data_model::sccp::light_client::{
+        SccpLcBootstrapV1, SccpLcInitExpectationV1, SccpLightClientParamsV1,
+    };
+
+    /// A real TON-testnet bootstrap and wallet account-state proof (`fixtures/sccp`).
+    struct Capture {
+        account: H256,
+        wallet_id: u32,
+        seqno: u32,
+        last_transaction: (u64, H256),
+        bootstrap: Vec<u8>,
+        bootstrap_ms: u64,
+        observed_ms: u64,
+        proof: TonAccountStateProofV1,
+    }
+
+    fn bytes(value: &norito::json::Value) -> Vec<u8> {
+        let text = value.as_str().unwrap().trim_start_matches("0x");
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn capture() -> Capture {
+        let fixture: norito::json::Value = norito::json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/sccp/ton_testnet_wallet_state_v1.json"
+        )))
+        .unwrap();
+        let last = &fixture["last_transaction"];
+        Capture {
+            account: bytes(&fixture["account"]).try_into().unwrap(),
+            wallet_id: u32::try_from(fixture["wallet_id"].as_u64().unwrap()).unwrap(),
+            seqno: u32::try_from(fixture["seqno"].as_u64().unwrap()).unwrap(),
+            last_transaction: (
+                last["lt"].as_str().unwrap().parse().unwrap(),
+                bytes(&last["hash"]).try_into().unwrap(),
+            ),
+            bootstrap: bytes(&fixture["bootstrap"]),
+            bootstrap_ms: fixture["bootstrap_ms"].as_u64().unwrap(),
+            observed_ms: fixture["observed_ms"].as_u64().unwrap(),
+            proof: norito::json::from_value(fixture["proof"].clone()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_real_testnet_wallet_proof_verifies_under_its_light_client() {
+        let capture = capture();
+        let network = SccpNetworkV1::TonTestnet;
+        let profiles = SccpChainProfilesV1::latest();
+        let mut state = SccpLcMemoryStateV1::new();
+        let initial = initialize_light_client_with_profiles(
+            profiles,
+            &state,
+            network,
+            SccpLcInitExpectationV1::Absent,
+            &SccpLightClientParamsV1::defaults_for(network).unwrap(),
+            &SccpLcBootstrapV1 {
+                network,
+                bytes: capture.bootstrap.clone(),
+            },
+            capture.bootstrap_ms,
+        )
+        .expect("the captured bootstrap verifies at its clock");
+        state.install(network, &initial);
+        let verify = |account, wallet_id| {
+            verify_wallet_state(
+                profiles.ton_for(network).unwrap(),
+                &state,
+                &capture.proof,
+                account,
+                wallet_id,
+                capture.observed_ms,
+            )
+        };
+        assert_eq!(
+            verify(capture.account, capture.wallet_id).map(|wallet| wallet.seqno()),
+            Ok(capture.seqno)
+        );
+        assert!(verify(capture.account, capture.wallet_id + 1).is_err());
+        assert!(verify([0xe0; 32], capture.wallet_id).is_err());
+        // The watch lane reads its discovery cursor from the same liteserver bag; it names the
+        // wallet's last transaction as an independent indexer reports it.
+        let cursor = crate::ton_watch::account_cursor(
+            network,
+            &capture.proof.state_proof,
+            &capture.account,
+        )
+        .expect("cursor");
+        assert_eq!((cursor.lt, cursor.hash), capture.last_transaction);
+    }
+
+    #[test]
+    fn liteserver_bags_keep_their_roots_bounded_and_distinct() {
+        let bag = capture().proof.state_proof;
+        assert!(parse_ton_boc(&bag).is_none(), "single-root callers stay strict");
+        assert!(parse_ton_boc_roots(&bag, 1).is_none());
+        assert_eq!(
+            parse_ton_boc_roots(&bag, 2).map(|boc| boc.roots.len()),
+            Some(2)
+        );
+        // Header: magic, flags and size width, offset width, cell/root/absent counts, total
+        // cell bytes, then the root list.
+        let size = usize::from(bag[4] & 0x07);
+        let roots_at = 6 + 3 * size + usize::from(bag[5]);
+        let second = roots_at + size..roots_at + 2 * size;
+        let mut duplicate = bag.clone();
+        duplicate.copy_within(roots_at..roots_at + size, second.start);
+        assert!(parse_ton_boc_roots(&duplicate, 2).is_none(), "repeated root");
+        let mut outside = bag.clone();
+        outside.copy_within(6..6 + size, second.start);
+        assert!(parse_ton_boc_roots(&outside, 2).is_none(), "root past the cells");
+    }
 }

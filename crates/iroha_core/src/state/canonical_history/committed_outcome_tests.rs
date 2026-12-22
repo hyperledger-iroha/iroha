@@ -58,6 +58,65 @@ fn lifecycle_committed_outcome_joins_both_carriers_without_changing_source_check
     }
 }
 
+#[test]
+fn governance_block_start_rows_carry_the_tag_the_reader_skips() {
+    use iroha_data_model::governance::{
+        GovernanceAnchorV1,
+        anonymous_ballot::{
+            GovernanceBlockStartEventV1, GovernanceBlockStartOutputV1, GovernanceOutputAnchorV1,
+            NativeSlotAdvancedV1,
+        },
+    };
+    let row = ExecutionOutputV1::GovernanceBlockStart(GovernanceBlockStartOutputV1 {
+        anchor: GovernanceOutputAnchorV1::Pass(GovernanceAnchorV1 {
+            height: 17_213,
+            position: 0,
+            timestamp_ms: 1_796_881_913_986,
+        }),
+        event: GovernanceBlockStartEventV1::NativeSlotAdvanced(NativeSlotAdvancedV1 {
+            target_height: 17_999,
+            cursor_height: 17_212,
+            ticket_height: 17_213,
+        }),
+    });
+    let encoded = norito::codec::encode_adaptive(&row);
+    assert_eq!(encoded[..4], GOVERNANCE_BLOCK_START_TAG);
+    let network =
+        norito::codec::encode_adaptive(&ExecutionOutputV1::network_output_limit_rejection(0));
+    assert_ne!(network[..4], GOVERNANCE_BLOCK_START_TAG);
+}
+
+#[test]
+fn only_the_leading_governance_prefix_shifts_network_positions() {
+    let governance = Some(GOVERNANCE_BLOCK_START_TAG);
+    let network = Some(0_u32.to_le_bytes());
+    let positions = |tags: &[Option<[u8; 4]>]| {
+        let mut prefix = 0;
+        tags.iter()
+            .enumerate()
+            .map(|(index, tag)| {
+                network_position(*tag, u64::try_from(index).unwrap(), &mut prefix).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    // Blocks without block-start rows keep output index = Network position.
+    assert_eq!(positions(&[network, network]), [Some(0), Some(1)]);
+    // Taira's rehearsal: block-start rows first, then the proposal's Network row.
+    assert_eq!(
+        positions(&[governance, governance, network, None]),
+        [None, None, Some(0), Some(1)]
+    );
+    // Once a Network row is seen the prefix is closed: the tag is not read again.
+    assert_eq!(positions(&[network, None]), [Some(0), Some(1)]);
+    let mut prefix = u64::from(
+        iroha_data_model::governance::anonymous_ballot::GOVERNANCE_START_OUTPUT_ROWS_V1,
+    );
+    assert_eq!(
+        conversion(network_position(governance, prefix, &mut prefix).unwrap_err()),
+        "governance prefix exceeds its certified limit"
+    );
+}
+
 fn read_budget(frames: usize, decoded: usize) -> CanonicalHistoryReadBudget {
     CanonicalHistoryReadBudget::new(
         AllocationBudget::new(frames),

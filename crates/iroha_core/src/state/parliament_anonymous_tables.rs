@@ -130,6 +130,11 @@ pub(crate) fn election_credentials(
         .collect()
 }
 
+/// The Parliament candidate admission predicate at the supplied bond floor (design §8.1).
+pub(crate) fn meets_citizenship_bond(record: &CitizenshipRecord, minimum_bond: &Quantity) -> bool {
+    record.amount >= *minimum_bond
+}
+
 /// The citizens whose bond is at least `minimum_bond`, in account order: the candidate snapshot
 /// of an anonymous attempt's sortition registrations and of its Confirmation generation
 /// (design §8.1). Enrollment and restore keep the registry within the V1 citizen cap, and the
@@ -140,7 +145,7 @@ pub(crate) fn eligible_citizens(
 ) -> Vec<AccountId> {
     let mut eligible: Vec<AccountId> = citizens
         .iter()
-        .filter(|(_, record)| record.amount >= *minimum_bond)
+        .filter(|(_, record)| meets_citizenship_bond(record, minimum_bond))
         .map(|(account, _)| account.clone())
         .collect();
     eligible.sort_unstable();

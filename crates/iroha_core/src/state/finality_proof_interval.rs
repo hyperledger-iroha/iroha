@@ -257,8 +257,9 @@ impl State {
 
     /// Borrowable receipt of a still-current tip, certified through this State's ladder.
     ///
-    /// The nearest retained prefix is strictly below `height`; a repeated same-height
-    /// request may reverify the final gap. Cold walks try target increments of 64.
+    /// An exact retained tip is rejoined to this State's freshly authenticated genesis
+    /// and original raw tip frame. A miss walks from the nearest strictly lower prefix.
+    /// Cold walks try target increments of 64.
     /// Optional cache refusal or an invalid checkpoint can require a longer direct
     /// walk, still subject to the original proof deadline and capacity owners.
     ///
@@ -306,6 +307,38 @@ impl State {
             deadline,
         )?;
         final_limits.check(cancelled)?;
+        if let Some(checkpoint) = self
+            .finality_prefix_checkpoints
+            .exact(height.get(), &self.ivm_execution_budget)
+        {
+            let (hashes, _) = {
+                let mut releases = self.block_hashes.reader_release_batch();
+                self.try_event_source(&mut releases, || {})?
+            };
+            let wire = NativeFinalityProofSource::new(
+                self.chain_id_ref(),
+                self.network_id_ref(),
+                &hashes,
+                &self.kura,
+            )
+            .retained_tip_wire(
+                &checkpoint,
+                &self.ivm_execution_budget,
+                owner,
+                &final_limits,
+                cancelled,
+            )?;
+            if let Some(wire) = wire {
+                return self.finish_certified_receipt_if(
+                    owner,
+                    &final_limits,
+                    cancelled,
+                    |receipt| receipt.block().canonical_wire_identity().ok() == Some(wire),
+                );
+            }
+            self.finality_prefix_checkpoints
+                .forget_from(height.get(), &self.ivm_execution_budget);
+        }
         self.climb_finality_ladder(owner, &final_limits, cancelled, step, None, || {})?;
         let interval = self.read_finality_proof_interval_after_read(
             owner,
@@ -330,6 +363,19 @@ impl State {
         let proof = interval
             .proof(0)
             .ok_or(NativeFinalityProofIntervalError::Request)?;
+        self.finish_certified_receipt_if(owner, limits, cancelled, |receipt| {
+            receipt_carries_verified_wire(receipt, proof)
+        })
+    }
+
+    fn finish_certified_receipt_if(
+        &self,
+        owner: &NativeFinalityProofBudget,
+        limits: &NativeFinalityProofIntervalLimits,
+        cancelled: &AtomicBool,
+        matches_verified_wire: impl FnOnce(&CommittedBlock) -> bool,
+    ) -> Result<FundedLadderReceipt, FinalityProofIntervalReadError> {
+        limits.check(cancelled)?;
         let height = limits.final_height();
         let view = self.try_view_once()?;
         limits.check(cancelled)?;
@@ -380,7 +426,7 @@ impl State {
                 }))
             })?;
             limits.check(cancelled)?;
-            if !receipt_carries_verified_wire(&receipt, proof) {
+            if !matches_verified_wire(&receipt) {
                 return Err(NativeFinalityProofIntervalError::Source { height });
             }
             limits.check(cancelled)?;

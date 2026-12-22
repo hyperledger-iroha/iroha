@@ -518,7 +518,13 @@ impl Driver {
     /// Run a fresh attempt to its Policy Jury in Reflection: qualification, one initial
     /// generation where every primary accepts, and every public finding.
     pub(super) fn at_policy_reflection(risk_tier: RiskTierV1) -> Self {
-        let mut driver = Self::new(risk_tier, 40);
+        Self::new(risk_tier, 40).into_policy_reflection()
+    }
+
+    /// Run this fresh attempt to its Policy Jury's Reflection: every body seated by its
+    /// primaries, every public finding concluded.
+    fn into_policy_reflection(self) -> Self {
+        let mut driver = self;
         driver.qualify();
         driver.register_initial();
         driver.advance_to_slot();
@@ -574,8 +580,8 @@ impl Driver {
         self.block(closing_ms - self.now_ms);
         BallotClosureRecordV1 {
             network_id: network(),
-            proposal_content_id: CONTENT,
-            proposal_digest: PROPOSAL_DIGEST,
+            proposal_content_id: self.state.attempt().proposal_content_id,
+            proposal_digest: *self.state.proposal_digest(),
             governance_attempt_id: self.id(),
             election_attempt_id: sealed.election_attempt_id,
             body_instance_id: sealed.body_instance_id,
@@ -624,4 +630,44 @@ pub(super) fn assert_restores(state: &AnonymousParliamentAttemptStateV1) {
         norito::decode_canonical::<AnonymousParliamentAttemptStateV1>(&bytes).expect("decode");
     assert_eq!(&restored, state);
     assert_eq!(restored.validate(&network()), Ok(()));
+}
+
+/// A certified attempt of `purpose` over exactly this proposal content, digest, effect and
+/// compare-and-set head, whose Policy Jury approved clearly (20 ayes against 5 nays), with its
+/// identifier. Other modules' tests use it to exercise enactment against real State.
+pub(crate) fn certified_attempt_for(
+    purpose: ParliamentBallotPurposeV1,
+    content: ProposalContentId,
+    proposal_digest: Digest512,
+    effect_preimage_hash: [u8; 32],
+    expected_head: GovernanceExpectedHeadV1,
+) -> (
+    iroha_data_model::governance::types::GovernanceAttemptId,
+    AnonymousParliamentAttemptStateV1,
+) {
+    let state = AnonymousParliamentAttemptStateV1::try_new(
+        purpose,
+        AnonymousGovernanceAttemptV1::new_v1(content, 0, RiskTierV1::Standard),
+        policy(),
+        proposal_digest,
+        effect_preimage_hash,
+        expected_head,
+        AnonymousAttemptOriginV1 {
+            created_at_ms: CREATED_MS,
+            randomness_redraws_before_attempt: 0,
+        },
+    )
+    .expect("new attempt");
+    let mut driver = Driver {
+        state,
+        height: CREATED_HEIGHT,
+        now_ms: CREATED_MS,
+        citizens: citizens(40),
+    }
+    .into_policy_reflection();
+    assert_eq!(
+        driver.close_ballot(ParliamentBody::PolicyJury, (20, 5, 0)),
+        Ok(AnonymousBallotDecisionV1::Certified)
+    );
+    (driver.id(), driver.state)
 }

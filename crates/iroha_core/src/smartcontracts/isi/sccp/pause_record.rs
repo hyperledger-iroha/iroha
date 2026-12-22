@@ -275,7 +275,7 @@ impl RetainedSccpFastPause {
         Self::demand(source)?.total_bytes::<SccpFastPauseV1>()
     }
     /// Admit one structurally valid DTO under the original execution pool.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     pub(crate) fn admit(
         source: &SccpFastPauseV1,
         budget: &AllocationBudget,
@@ -349,7 +349,7 @@ impl RetainedSccpPausePanel {
     pub(crate) fn admission_demand(source: &SccpPausePanelV1) -> Result<usize, PauseRecordError> {
         Self::demand(source)?.total_bytes::<PausePanelBody>()
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     pub(crate) fn admit(
         source: &SccpPausePanelV1,
         budget: &AllocationBudget,
@@ -416,7 +416,7 @@ impl RetainedSccpFastPauseRound {
     ) -> Result<usize, PauseRecordError> {
         Self::demand(source)?.total_bytes::<FastPauseRoundBody>()
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     pub(crate) fn admit(
         source: &SccpFastPauseRoundV1,
         budget: &AllocationBudget,

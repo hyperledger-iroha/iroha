@@ -1951,10 +1951,36 @@ as release additions and activated by a governed change set:
   the changed `BodyInstanceId` derivation and the closure-record certificate
   binding of sections 3.3 and 3.8 belong to the anonymous family only.
 - **Purpose.** Every anonymous attempt records why it may exist: candidate
-  testing under the network's original genesis policy, or production under the
-  owner's recorded qualification. The purpose travels into its certificate. A
-  candidate certificate is never enacted as a production effect and never makes
-  `parliament_binding_ballot_available()` true.
+  testing under the network's original genesis policy, production under the
+  owner's recorded qualification, or the Taira testnet ballot profile below.
+  The purpose travels into its certificate. A candidate certificate is never
+  enacted as an effect and never makes `parliament_binding_ballot_available()`
+  true. Qualified and Taira testnet attempts are binding: they decide SCCP
+  route governance only, admit only the exact proposal record of
+  `ProposeSccpRouteGovernance`, and their certificates are enacted at G3
+  (`governance::parliament_anonymous::enactment`), with `s0` the casting-open
+  anchor of the approving Policy Jury, after re-checking that the purpose's
+  authority still holds, the proposal record, digest and effect, and the
+  compare-and-set head (a moved head supersedes the attempt). An effect the
+  SCCP enactor refuses leaves no write and marks the attempt and proposal
+  `ExecutionFailed`.
+- **Taira testnet ballot profile.** Taira is a testnet. Its owner accepts a
+  lower security target for its ballot by authorizing the Parliament activation
+  step; its authorization record, which Core knows only by digest, is where the
+  owner names this profile. The profile
+  (`docs/validation/parliament_ballot_b6/taira_testnet_profile.json`, written
+  by `scripts/check_parliament_ballot_testnet_profile.py`) keeps the strict
+  ledger's construction and evaluates its known terms at a lifetime and query
+  budget of `2^40`, where every listed term is below `2^-64`. It records each of
+  the 17 open obligations of the strict ledger by kind with its testnet
+  disposition, records device qualification and the archive horizon as not
+  applicable to a testnet, and leaves the strict ledger unqualified.
+  `TAIRA_TESTNET_BALLOT_PROFILE_V1` pins its SHA-256. The authority exists only
+  on Taira, from the retained, activated Parliament activation certificate that
+  all four validators signed under the owner's authorization digest
+  (`specs/runtime/taira_keyed_state_v1.md`); its value names the profile, the
+  activation plan and that digest. Precedence is qualification, then the
+  testnet authority, then candidate testing. Every other network stays strict.
 - **Inactive means absent.** Until a change set activates the family, its
   instructions resolve as inactive, its tables stay empty and out of snapshots,
   no block-start item exists, and a block that carries an anonymous-ballot

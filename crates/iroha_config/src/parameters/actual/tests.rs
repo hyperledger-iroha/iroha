@@ -950,6 +950,19 @@ mod tests {
     }
 
     #[test]
+    fn retained_v1_quarantine_limit_matches_original_signed_field_encoding() {
+        // Whole-policy vectors from the 82fb4b780d99 native configuration library.
+        let mut config = super::sora_profile_tests::minimal_root();
+        for (limit, expected) in [
+            (0, "f15078c40cc821f92ee28a50691fe2a6c76b3d5bd054266f845131a9ca15435f"),
+            (781, "eed12a8391c43ce14df4d923b2f1a9db203ca6c3c018f25bd93ebb966b62f597"),
+        ] {
+            config.pipeline.quarantine_tx_max_gas = limit;
+            assert_eq!(hex::encode(execution_policy_hash(&config)), expected);
+        }
+    }
+
+    #[test]
     fn local_crypto_generation_and_backend_choices_cannot_change_execution_policy_digest() {
         let baseline = super::sora_profile_tests::minimal_root();
         let expected = execution_policy_hash(&baseline);

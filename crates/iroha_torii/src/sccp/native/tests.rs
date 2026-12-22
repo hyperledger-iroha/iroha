@@ -1189,3 +1189,158 @@ async fn permanent_state_and_source_refusals_retain_their_original_mapping() {
         );
     }
 }
+
+// Build the genuine message chain outside the async assertion frame on the default stack.
+#[inline(never)]
+fn message_proof_app() -> (
+    SharedAppState,
+    Box<iroha_core::sumeragi::test_chain::CertifiedTestChain>,
+) {
+    let chain =
+        iroha_core::smartcontracts::isi::sccp::read::native::message_fixture::message_chain(false);
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+    let fixture = std::sync::Arc::get_mut(&mut app).unwrap();
+    fixture.state = std::sync::Arc::clone(chain.state());
+    fixture.kura = std::sync::Arc::clone(chain.kura());
+    (app, chain)
+}
+
+/// The production admission path (routed-read admission, its smallest owner first, then the
+/// SCCP route) serves a complete, verifiable proof bundle for real recorded outbound messages.
+/// run-h answered every message proof with 503 `sccp_capacity`: the smallest routed-read owner
+/// cannot hold one Commit-certificate read, and the route did not report its owner's refusal,
+/// so the admission never moved the read to a larger owner.
+#[tokio::test]
+async fn message_proof_route_serves_a_full_bundle_under_the_production_envelope() {
+    use crate::finality_interval::RouteExecutionDeadline;
+    use axum::{
+        Router,
+        body::Body,
+        extract::ConnectInfo,
+        http::Request,
+        middleware::{Next, from_fn, from_fn_with_state},
+        routing::get,
+    };
+    use iroha_core::{
+        smartcontracts::isi::sccp::{read::native::message_fixture::ETH, store},
+        sumeragi::certified_chain::CertifiedChain,
+    };
+    use iroha_sccp::{
+        api::SccpMessageProofBundleV1,
+        v1::{
+            finality::verify_certificate,
+            hashes::{history_leaf, transfer_leaf},
+            history::verify_history_inclusion,
+            merkle::verify_block_inclusion,
+        },
+    };
+    use tower::ServiceExt as _;
+
+    let (app, chain) = message_proof_app();
+    let (messages, revision, instance, result, header) = {
+        let view = chain.state().view();
+        let messages = [(2, 2, 3, 2), (3, 3, 1, 0)].map(|(nonce, height, count, index)| {
+            (
+                *store::outbound_by_nonce::get(view.world(), &(ETH, 1, nonce)).unwrap(),
+                height,
+                count,
+                index,
+            )
+        });
+        let revision = store::routes::get(view.world(), &ETH).unwrap().revisions[&1].clone();
+        let reader = CertifiedChain::new(&view).unwrap();
+        let native = reader.certified(3).unwrap();
+        (
+            messages,
+            revision,
+            native.commit_qc().unwrap().instance.0,
+            native.result().0,
+            native.certified_result().header().clone(),
+        )
+    };
+    // The production layering: route metadata and the route deadline outside, then the
+    // routed-read admission, then the SCCP handler.
+    let router = Router::new()
+        .route(sccp::MESSAGE_PROOF.path(), get(handler_message_proof))
+        .layer(from_fn_with_state(
+            app.clone(),
+            crate::enforce_app_routed_read_http_admission,
+        ))
+        .layer(from_fn(
+            |mut request: Request<Body>, next: Next| async move {
+                let extensions = request.extensions_mut();
+                extensions.insert(crate::MatchedRouteMetadata::from_descriptor(
+                    sccp::MESSAGE_PROOF,
+                ));
+                extensions.insert(RouteExecutionDeadline(
+                    Instant::now() + Duration::from_secs(60),
+                ));
+                extensions.insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))));
+                next.run(request).await
+            },
+        ))
+        .with_state(app.clone());
+    let available = app.query_fanout_inflight.available_permits();
+    let mut held = Vec::new();
+    for (id, height, count, index) in messages {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/sccp/messages/{}/proof?at=3", hex::encode(id)))
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let proof: SccpMessageProofBundleV1 = norito::json::from_slice(&bytes).unwrap();
+        assert_eq!(proof.message_id, id);
+        assert_eq!(proof.block.height, height);
+        assert_eq!(proof.block.message_count, count);
+        assert_eq!(proof.leaf_index, index);
+        assert_eq!(proof.certificate.height, 3);
+        assert_eq!(&proof.certificate.header, header.as_bytes());
+        verify_block_inclusion(
+            &transfer_leaf(&id, &revision.destination_word),
+            proof.leaf_index,
+            proof.block.message_count,
+            &proof.path,
+            &proof.block.sccp_root,
+        )
+        .unwrap();
+        if height < 3 {
+            verify_history_inclusion(
+                &history_leaf(height, &proof.block.sccp_root, count),
+                proof.block.history_index,
+                header.history_size(),
+                &proof.block.history_path,
+                &header.history_root(),
+            )
+            .unwrap();
+        }
+        let verified = verify_certificate(
+            &instance,
+            &proof.certificate.qc,
+            &proof.certificate.header,
+            &proof.certificate.aggregate_signature,
+            &proof.certificate.committee,
+        )
+        .unwrap();
+        assert_eq!(verified.result, result);
+        held.push(available - app.query_fanout_inflight.available_permits());
+    }
+    // A served proof leaves no per-request credit behind.
+    eprintln!("fanout credit held after each proof: {held:?}");
+    assert_eq!(held[0], held[1], "{held:?}");
+}

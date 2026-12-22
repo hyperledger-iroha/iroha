@@ -47,7 +47,7 @@ impl RetainedSccpAnchors {
     ///
     /// # Errors
     /// Rejects complete/overfull stored chunks, original capacity refusal or physical failure.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     pub(crate) fn admit(
         source: &[SccpAnchorV1],
         budget: &AllocationBudget,

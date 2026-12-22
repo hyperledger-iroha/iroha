@@ -2,11 +2,10 @@
 //!
 //! A [`LiteServerSet`] is the ordered list of liteservers one
 //! [`LiteClient`](super::liteclient::LiteClient) fails over across: the list
-//! configured under `[sccp.light_client_keeper.endpoints] ton_liteservers`
-//! (entries `<ipv4>:<port>:<base64 ed25519 public key>`), or the compiled
-//! default public list that `iroha_config` exposes in
-//! `defaults::sccp::endpoints::TON_LITESERVERS`. Every key is checked to be a
-//! usable Ed25519 point before anything connects.
+//! configured under `[sccp.light_client_keeper.endpoints]` as `ton_liteservers`
+//! or `ton_testnet_liteservers`, according to the selected network. Each entry is
+//! `<ipv4>:<port>:<base64 ed25519 public key>`. An empty configured list uses
+//! the network's compiled public list. Every key must be a usable Ed25519 point.
 //!
 //! Liteserver addresses and keys are public; they are logged as `ip:port`.
 
@@ -20,6 +19,7 @@ use iroha_config::parameters::{
     actual::{SccpLightClientKeeper, SccpTonLiteserver, compiled_ton_liteservers},
     defaults,
 };
+use iroha_data_model::bridge::SccpNetworkV1;
 
 use super::adnl::{key_id, server_x25519_key};
 use crate::endpoints::start_index;
@@ -132,6 +132,7 @@ impl LiteServer {
 
 /// An ordered liteserver list with a preferred (last answering) server.
 pub struct LiteServerSet {
+    network: SccpNetworkV1,
     servers: Vec<LiteServer>,
     preferred: AtomicUsize,
 }
@@ -139,6 +140,7 @@ pub struct LiteServerSet {
 impl Clone for LiteServerSet {
     fn clone(&self) -> Self {
         Self {
+            network: self.network,
             servers: self.servers.clone(),
             preferred: AtomicUsize::new(self.preferred()),
         }
@@ -149,6 +151,7 @@ impl fmt::Debug for LiteServerSet {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("LiteServerSet")
+            .field("network", &self.network)
             .field("servers", &self.servers)
             .field("preferred", &self.preferred())
             .finish()
@@ -161,7 +164,13 @@ impl LiteServerSet {
     /// # Errors
     /// If the list is empty, longer than the configuration allows, or repeats
     /// an address.
-    pub fn new(servers: impl IntoIterator<Item = LiteServer>) -> Result<Self, PeerError> {
+    pub fn new(
+        network: SccpNetworkV1,
+        servers: impl IntoIterator<Item = LiteServer>,
+    ) -> Result<Self, PeerError> {
+        if !network.is_ton() {
+            return Err(PeerError::new("expected TON network"));
+        }
         let mut list: Vec<LiteServer> = Vec::new();
         for server in servers {
             if list.iter().any(|known| known.address == server.address) {
@@ -182,6 +191,7 @@ impl LiteServerSet {
             )));
         }
         Ok(Self {
+            network,
             servers: list,
             preferred: AtomicUsize::new(0),
         })
@@ -191,8 +201,12 @@ impl LiteServerSet {
     ///
     /// # Errors
     /// As [`Self::new`] and [`LiteServer::new`].
-    pub fn from_config(entries: &[SccpTonLiteserver]) -> Result<Self, PeerError> {
+    pub fn from_config(
+        network: SccpNetworkV1,
+        entries: &[SccpTonLiteserver],
+    ) -> Result<Self, PeerError> {
         Self::new(
+            network,
             entries
                 .iter()
                 .map(LiteServer::from_config)
@@ -204,8 +218,9 @@ impl LiteServerSet {
     ///
     /// # Errors
     /// As [`LiteServer::parse`] and [`Self::new`].
-    pub fn parse(entries: &[&str]) -> Result<Self, PeerError> {
+    pub fn parse(network: SccpNetworkV1, entries: &[&str]) -> Result<Self, PeerError> {
         Self::new(
+            network,
             entries
                 .iter()
                 .map(|entry| LiteServer::parse(entry))
@@ -214,11 +229,13 @@ impl LiteServerSet {
     }
 
     /// The compiled default public liteservers.
-    pub fn compiled_defaults() -> Self {
-        Self::from_config(&compiled_ton_liteservers(
-            defaults::sccp::endpoints::TON_LITESERVERS,
-        ))
-        .expect("compiled TON liteservers are valid")
+    pub fn compiled_defaults(network: SccpNetworkV1) -> Result<Self, PeerError> {
+        let entries = match network {
+            SccpNetworkV1::TonMainnet => defaults::sccp::endpoints::TON_LITESERVERS,
+            SccpNetworkV1::TonTestnet => defaults::sccp::endpoints::TON_TESTNET_LITESERVERS,
+            _ => return Err(PeerError::new("expected TON network")),
+        };
+        Self::from_config(network, &compiled_ton_liteservers(entries))
     }
 
     /// The keeper's effective list (configured, or the compiled defaults when
@@ -226,8 +243,21 @@ impl LiteServerSet {
     ///
     /// # Errors
     /// As [`Self::from_config`].
-    pub fn from_keeper_config(keeper: &SccpLightClientKeeper) -> Result<Self, PeerError> {
-        Self::from_config(&keeper.endpoints.ton_liteservers)
+    pub fn from_keeper_config(
+        network: SccpNetworkV1,
+        keeper: &SccpLightClientKeeper,
+    ) -> Result<Self, PeerError> {
+        let entries = match network {
+            SccpNetworkV1::TonMainnet => &keeper.endpoints.ton_liteservers,
+            SccpNetworkV1::TonTestnet => &keeper.endpoints.ton_testnet_liteservers,
+            _ => return Err(PeerError::new("expected TON network")),
+        };
+        Self::from_config(network, entries)
+    }
+
+    /// Network selected for this endpoint set.
+    pub const fn network(&self) -> SccpNetworkV1 {
+        self.network
     }
 
     /// Number of liteservers (at least one).
@@ -279,12 +309,34 @@ mod tests {
     const KEY_B: &str = "3XO67K/qi+gu3T9v8G2hx1yNmWZhccL3O7SoosFo8G0=";
 
     #[test]
+    fn testnet_defaults_select_the_official_testnet_endpoints() {
+        let list = LiteServerSet::compiled_defaults(SccpNetworkV1::TonTestnet).unwrap();
+        assert_eq!(list.network(), SccpNetworkV1::TonTestnet);
+        let from_config = LiteServerSet::from_keeper_config(
+            SccpNetworkV1::TonTestnet,
+            &SccpLightClientKeeper::default(),
+        )
+        .unwrap();
+        assert_eq!(list.servers(), from_config.servers());
+        assert_ne!(
+            list.servers(),
+            LiteServerSet::compiled_defaults(SccpNetworkV1::TonMainnet)
+                .unwrap()
+                .servers()
+        );
+        assert!(LiteServerSet::compiled_defaults(SccpNetworkV1::SoraTaira).is_err());
+    }
+
+    #[test]
     fn compiled_defaults_are_valid_and_match_the_keeper_defaults() {
-        let set = LiteServerSet::compiled_defaults();
+        let set = LiteServerSet::compiled_defaults(SccpNetworkV1::TonMainnet).unwrap();
         assert_eq!(set.len(), defaults::sccp::endpoints::TON_LITESERVERS.len());
         assert!(!set.is_empty());
-        let keeper = LiteServerSet::from_keeper_config(&SccpLightClientKeeper::default())
-            .expect("keeper defaults");
+        let keeper = LiteServerSet::from_keeper_config(
+            SccpNetworkV1::TonMainnet,
+            &SccpLightClientKeeper::default(),
+        )
+        .expect("keeper defaults");
         assert_eq!(keeper.servers(), set.servers());
         for (server, entry) in set
             .servers()
@@ -318,26 +370,26 @@ mod tests {
 
     #[test]
     fn lists_are_validated() {
-        assert!(LiteServerSet::parse(&[]).is_err());
+        assert!(LiteServerSet::parse(SccpNetworkV1::TonMainnet, &[]).is_err());
         let a = format!("5.9.10.47:19949:{KEY_A}");
         let b = format!("5.9.10.15:48014:{KEY_B}");
-        let set = LiteServerSet::parse(&[&a, &b]).expect("list");
+        let set = LiteServerSet::parse(SccpNetworkV1::TonMainnet, &[&a, &b]).expect("list");
         assert_eq!(set.len(), 2);
         let repeated = format!("5.9.10.47:19949:{KEY_B}");
-        assert!(LiteServerSet::parse(&[&a, &repeated]).is_err());
+        assert!(LiteServerSet::parse(SccpNetworkV1::TonMainnet, &[&a, &repeated]).is_err());
         let too_many: Vec<String> = (0
             ..=defaults::sccp::light_client_keeper::MAX_ENDPOINTS_PER_LIST)
             .map(|index| format!("10.0.{}.{}:1000:{KEY_A}", index / 200, index % 200 + 1))
             .collect();
         let too_many: Vec<&str> = too_many.iter().map(String::as_str).collect();
-        assert!(LiteServerSet::parse(&too_many).is_err());
+        assert!(LiteServerSet::parse(SccpNetworkV1::TonMainnet, &too_many).is_err());
     }
 
     #[test]
     fn preferred_server_rotates() {
         let a = format!("5.9.10.47:19949:{KEY_A}");
         let b = format!("5.9.10.15:48014:{KEY_B}");
-        let set = LiteServerSet::parse(&[&a, &b]).expect("list");
+        let set = LiteServerSet::parse(SccpNetworkV1::TonMainnet, &[&a, &b]).expect("list");
         assert_eq!(set.preferred(), 0);
         set.rotate_preferred();
         assert_eq!(set.servers()[set.preferred()].label(), "5.9.10.15:48014");
@@ -350,7 +402,7 @@ mod tests {
 
     #[test]
     fn seeded_lists_start_at_the_seeded_index() {
-        let defaults = LiteServerSet::compiled_defaults();
+        let defaults = LiteServerSet::compiled_defaults(SccpNetworkV1::TonMainnet).unwrap();
         let len = defaults.len();
         assert_eq!(defaults.preferred(), 0);
         let starts: std::collections::BTreeSet<usize> = (0..64)

@@ -526,10 +526,10 @@ pub struct SccpLcProfileStatusV1 {
     /// Profile hash of the version: the hash the activation recorded, or the compiled hash of
     /// version 1.
     pub profile_hash: [u8; 32],
-    /// First Taira height verifying under the version; `None` for version 1 (from genesis).
+    /// First Taira height verifying under the version. Profiles present at genesis have no activation height.
     #[norito(required)]
     pub activation_height: Option<u64>,
-    /// Parliament proposal that activated the version; `None` for version 1.
+    /// Parliament proposal that activated the version. Profiles present at genesis have no proposal.
     #[norito(required)]
     pub proposal_id: Option<[u8; 32]>,
     /// Unix time (ms) from which source evidence lies beyond the version's `supported_until`

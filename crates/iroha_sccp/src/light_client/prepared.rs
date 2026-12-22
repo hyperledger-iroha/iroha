@@ -324,11 +324,17 @@ where
     let mut layouts = [DecodeBudgetContext::allocation_layout(); 3];
     layouts[1..].copy_from_slice(&norito::PreparedCanonicalDecode::allocation_layouts());
     let mut controls = budget.try_reserve_layouts(layouts)?;
-    let available = budget.limit_bytes().saturating_sub(budget.reserved_bytes());
-    // Admission precedes the first decoded graph allocation. The cumulative
-    // decoder counter enforces this actual original grant, not a byte multiplier.
-    let mut allowance = budget.try_reserve_bytes(available)?;
     let defaults = norito::canonical_decode_limits(bytes.len());
+    // Admission precedes the first decoded graph allocation. The grant is what remains of the
+    // shared pool, at most this frame's canonical decode bound: a grant of the whole remainder
+    // refused every concurrent reservation of the State's execution pool for the length of the
+    // decode (run-h and live validators stopped on such a refusal). The cumulative decoder
+    // counter enforces the actual grant.
+    let available = budget
+        .limit_bytes()
+        .saturating_sub(budget.reserved_bytes())
+        .min(defaults.max_total_allocated_bytes());
+    let mut allowance = budget.try_reserve_bytes(available)?;
     let limits = norito::DecodeLimits::new(
         defaults.max_sequence_elements(),
         defaults.max_field_bytes(),
@@ -466,6 +472,25 @@ mod tests {
         assert_eq!(SccpLcAdvanceV1::from_frame(&frame).unwrap(), value);
         drop(prepared);
         assert_eq!(original.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn a_frame_decode_leaves_the_rest_of_a_shared_pool_to_concurrent_owners() {
+        let value = fixture();
+        let frame = value.to_frame().unwrap();
+        let pool = AllocationBudget::new(1 << 30);
+        let prepared = PreparedLcFrameV1::advance(&frame, frame.len(), &pool).unwrap();
+        assert_eq!(prepared.get(), &value);
+        let controls = 3 * DecodeBudgetContext::allocation_layout().size();
+        let bound = norito::canonical_decode_limits(frame.len()).max_total_allocated_bytes();
+        assert!(
+            pool.peak_reserved_bytes() <= controls + bound,
+            "peak {} exceeds the frame's canonical decode bound {}",
+            pool.peak_reserved_bytes(),
+            controls + bound
+        );
+        drop(prepared);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 
     #[test]

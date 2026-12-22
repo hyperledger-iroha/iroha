@@ -220,7 +220,9 @@ pub fn world_state_element_v1(
     key: Option<&Hash>,
     value: &Hash,
 ) -> [u8; 2 * WORLD_STATE_ACCUMULATOR_LANES_V1] {
-    let mut hasher = blake3::Hasher::new_derive_key(ELEMENT_CONTEXT);
+    static DOMAIN: std::sync::LazyLock<blake3::Hasher> =
+        std::sync::LazyLock::new(|| blake3::Hasher::new_derive_key(ELEMENT_CONTEXT));
+    let mut hasher = DOMAIN.clone();
     hasher.update(path.as_ref());
     hasher.update(&[u8::from(key.is_some())]);
     hasher.update(key.map_or(&[0; Hash::LENGTH], |key| key.as_ref()));
@@ -284,13 +286,26 @@ impl WorldStateSnapshotV1 {
     /// # Errors
     /// Bounds, invalid kind/key/hash, duplicate identity or noncanonical order.
     pub fn root(&self) -> Result<Hash, FinalityError> {
+        let mut lanes = [0u16; WORLD_STATE_ACCUMULATOR_LANES_V1];
+        self.visit_checked_entries(|_, entry, path| add_element(&mut lanes, entry, path))?;
+        Ok(self.finish_root(&lanes))
+    }
+
+    fn finish_root(&self, lanes: &[u16; WORLD_STATE_ACCUMULATOR_LANES_V1]) -> Hash {
+        world_state_root_from_accumulator_v1(self.schema_hash, self.entries.len() as u64, lanes)
+    }
+
+    fn visit_checked_entries(
+        &self,
+        mut visit: impl FnMut(usize, &WorldStateSnapshotEntryV1, &Hash),
+    ) -> Result<(), FinalityError> {
         if self.entries.len() > MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1 || !valid_hash(self.schema_hash)
         {
             return Err(fail("World snapshot entries or schema exceed their bound"));
         }
-        let mut lanes = [0u16; WORLD_STATE_ACCUMULATOR_LANES_V1];
         let mut previous = None;
-        for entry in &self.entries {
+        let mut field_path = None;
+        for (position, entry) in self.entries.iter().enumerate() {
             if !valid_hash(entry.value_hash)
                 || entry.key_hash.is_some_and(|key| !valid_hash(key))
                 || (entry.kind == WorldStateElementKindV1::Table) != entry.key_hash.is_some()
@@ -313,18 +328,20 @@ impl WorldStateSnapshotV1 {
             {
                 return Err(fail("World snapshot gives one field incompatible kinds"));
             }
+            // Ordered table rows share an identical field path. The identity check
+            // above still validates every row and refuses mixed kinds in one field.
+            let path = match field_path {
+                Some((field, path)) if field == entry.field_id.as_str() => path,
+                _ => {
+                    let path = world_state_path_hash_v1(&entry.field_id, entry.kind)?;
+                    field_path = Some((entry.field_id.as_str(), path));
+                    path
+                }
+            };
             previous = Some(identity);
-            let path = world_state_path_hash_v1(&entry.field_id, entry.kind)?;
-            let element = world_state_element_v1(&path, entry.key_hash.as_ref(), &entry.value_hash);
-            for (lane, bytes) in lanes.iter_mut().zip(element.as_chunks::<2>().0) {
-                *lane = lane.wrapping_add(u16::from_le_bytes(*bytes));
-            }
+            visit(position, entry, &path);
         }
-        Ok(world_state_root_from_accumulator_v1(
-            self.schema_hash,
-            self.entries.len() as u64,
-            &lanes,
-        ))
+        Ok(())
     }
 
     /// Authenticate the complete snapshot against an opaque certified successor block.
@@ -335,7 +352,14 @@ impl WorldStateSnapshotV1 {
         &self,
         block: &VerifiedSumeragiBlock,
     ) -> Result<VerifiedWorldStateSnapshotV1, FinalityError> {
-        let world_root = self.root()?;
+        self.authenticate_root(block, self.root()?)
+    }
+
+    fn authenticate_root(
+        &self,
+        block: &VerifiedSumeragiBlock,
+        world_root: Hash,
+    ) -> Result<VerifiedWorldStateSnapshotV1, FinalityError> {
         if block.height() < 2 || block.execution().world_state_root != world_root {
             return Err(fail(
                 "World snapshot differs from certified successor execution",
@@ -349,6 +373,114 @@ impl WorldStateSnapshotV1 {
             block_time_ms: block.header().creation_time_ms,
             entries: Arc::from(self.entries.clone()),
         })
+    }
+}
+
+fn add_element(
+    lanes: &mut [u16; WORLD_STATE_ACCUMULATOR_LANES_V1],
+    entry: &WorldStateSnapshotEntryV1,
+    path: &Hash,
+) {
+    let element = world_state_element_v1(path, entry.key_hash.as_ref(), &entry.value_hash);
+    for (lane, bytes) in lanes.iter_mut().zip(element.as_chunks::<2>().0) {
+        *lane = lane.wrapping_add(u16::from_le_bytes(*bytes));
+    }
+}
+
+const ROOT_REFERENCE_RANGE: usize = 256;
+
+/// Precomputed native accumulator contributions for contiguous ranges of an immutable snapshot.
+/// Equal ranges can be added together when computing the root of a subsequent complete snapshot.
+pub struct WorldStateRootReferenceV1 {
+    original: WorldStateSnapshotV1,
+    ranges: Vec<[u16; WORLD_STATE_ACCUMULATOR_LANES_V1]>,
+}
+
+impl WorldStateRootReferenceV1 {
+    /// Prepare a bounded reference from the canonical entry identities and their values.
+    ///
+    /// # Errors
+    /// Rejects malformed or oversized snapshots and storage reservation failures.
+    pub fn new(original: WorldStateSnapshotV1) -> Result<Self, FinalityError> {
+        if original.entries.len() > MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1 {
+            return Err(fail("World snapshot reference exceeds its entry bound"));
+        }
+        let mut ranges = Vec::new();
+        ranges
+            .try_reserve_exact(original.entries.len().div_ceil(ROOT_REFERENCE_RANGE))
+            .map_err(|_| fail("World snapshot reference allocation failed"))?;
+        original.visit_checked_entries(|position, entry, path| {
+            if position.is_multiple_of(ROOT_REFERENCE_RANGE) {
+                ranges.push([0; WORLD_STATE_ACCUMULATOR_LANES_V1]);
+            }
+            add_element(&mut ranges[position / ROOT_REFERENCE_RANGE], entry, path);
+        })?;
+        Ok(Self { original, ranges })
+    }
+
+    /// Recompute the native root, reusing only ranges whose complete entry preimages match.
+    /// The caller still compares the result with its independently verified certificate.
+    ///
+    /// # Errors
+    /// Reports the same canonical order, identity, hash and bound failures as `WorldStateSnapshotV1::root`.
+    pub fn root_for(&self, current: &WorldStateSnapshotV1) -> Result<Hash, FinalityError> {
+        use core::cmp::Ordering;
+        if self.original.schema_hash != current.schema_hash {
+            return current.root();
+        }
+        let mut lanes = [0u16; WORLD_STATE_ACCUMULATOR_LANES_V1];
+        let mut ranges = self
+            .original
+            .entries
+            .chunks(ROOT_REFERENCE_RANGE)
+            .zip(&self.ranges)
+            .peekable();
+        let mut checked_through = 0;
+        current.visit_checked_entries(|position, entry, path| {
+            if position < checked_through {
+                return;
+            }
+            while let Some(&(range, sums)) = ranges.peek() {
+                let first = &range[0];
+                let order = (&first.field_id, first.kind, first.key_hash).cmp(&(
+                    &entry.field_id,
+                    entry.kind,
+                    entry.key_hash,
+                ));
+                match order {
+                    Ordering::Less => {
+                        ranges.next();
+                    }
+                    Ordering::Greater => break,
+                    Ordering::Equal => {
+                        ranges.next();
+                        let end = position + range.len();
+                        if current.entries.get(position..end) == Some(range) {
+                            for (lane, contribution) in lanes.iter_mut().zip(sums) {
+                                *lane = lane.wrapping_add(*contribution);
+                            }
+                            checked_through = end;
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+            add_element(&mut lanes, entry, path);
+        })?;
+        Ok(current.finish_root(&lanes))
+    }
+
+    /// Authenticate the entire current snapshot against the supplied verified successor.
+    ///
+    /// # Errors
+    /// Rejects invalid snapshots, genesis, and a different certified World root.
+    pub fn authenticate(
+        &self,
+        current: &WorldStateSnapshotV1,
+        block: &VerifiedSumeragiBlock,
+    ) -> Result<VerifiedWorldStateSnapshotV1, FinalityError> {
+        current.authenticate_root(block, self.root_for(current)?)
     }
 }
 

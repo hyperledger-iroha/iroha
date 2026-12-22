@@ -47,6 +47,7 @@ fun bocEnv(initialized: bool): Env {
         instance: VEC_BOC_CONSENSUS_INSTANCE,
         generation: VEC_BOC_GENERATION,
         committee: { keys, secrets: [] },
+        profile: mainnetProfile(),
     };
 }
 

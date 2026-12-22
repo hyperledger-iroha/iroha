@@ -109,17 +109,18 @@ mod tests {
             text.lines()
                 .any(|line| line == "sccp_keeper_unconfigured 0")
         );
+        // One recovery gauge per route network and one poll gauge per network and duty.
         assert_eq!(
             text.lines()
                 .filter(|line| line.starts_with("sccp_keeper_needs_recovery{"))
                 .count(),
-            3
+            super::super::NETWORKS.len()
         );
         assert_eq!(
             text.lines()
                 .filter(|line| line.starts_with("sccp_keeper_poll_success{"))
                 .count(),
-            6
+            2 * super::super::NETWORKS.len()
         );
     }
 }

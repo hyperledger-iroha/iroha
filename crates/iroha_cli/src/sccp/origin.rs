@@ -1,5 +1,7 @@
 //! Authenticate native routes and deployment pins from a selected signed genesis and complete certified World cut.
 
+mod genesis;
+
 use crate::RunContext;
 use eyre::{Result, ensure, eyre};
 use iroha::{
@@ -445,29 +447,7 @@ pub(super) fn authenticate_origin_with_anchor<C: RunContext>(
     let network = selected_network(hash, context.config().network_id)?;
     let wire = bounded_read(&args.signed_genesis, 32 * 1024 * 1024)?;
     let manifest_bytes = bounded_read(&args.genesis_manifest, 16 * 1024 * 1024)?;
-    let manifest: iroha_genesis::RawGenesisTransaction = norito::json::from_slice(&manifest_bytes)?;
-    let genesis = iroha_genesis::validate_prepared_genesis_bundle(
-        &wire,
-        &manifest,
-        &args.genesis_public_key,
-        hash,
-    )?;
-    let mut validators: Vec<_> = genesis
-        .validator_pops()
-        .iter()
-        .map(|(key, pop)| FinalityValidator {
-            public_key: key.clone(),
-            proof_of_possession: pop.clone(),
-        })
-        .collect();
-    validators.sort_by(|left, right| {
-        left.public_key
-            .to_bytes()
-            .1
-            .cmp(right.public_key.to_bytes().1)
-    });
-    let mut verifier =
-        SumeragiFinalityVerifier::new(genesis.block(), manifest.chain_id().as_ref(), validators)?;
+    let mut verifier = genesis::authenticate(&wire, &manifest_bytes, &args.genesis_public_key, hash)?;
     ensure!(
         verifier.root_scope() == SumeragiRootScope::Global,
         "SCCP requires the original Global root"
@@ -1120,7 +1100,7 @@ fn authenticate_light_client_profiles(
     policy_hash: [u8; 32],
 ) -> Result<iroha_sccp::light_client::profile::SccpChainProfilesV1> {
     use iroha::data_model::sccp::light_client::SccpLcProfileActivationV1;
-    use iroha_sccp::light_client::profile::GENESIS_PROFILE_VERSION;
+    use iroha::data_model::sccp::light_client::sccp_genesis_profile_version;
     ensure!(
         committed_height == world.height(),
         "profile discovery is not at the selected original cut"
@@ -1132,7 +1112,8 @@ fn authenticate_light_client_profiles(
         .ok_or_else(|| eyre!("next profile height overflows"))?;
     let mut domain = Vec::new();
     for selected in selected_profiles {
-        if selected.version == GENESIS_PROFILE_VERSION {
+        let genesis_version = sccp_genesis_profile_version(selected.network);
+        if selected.version == genesis_version {
             ensure!(
                 selected.activation_height.is_none() && selected.proposal_id.is_none(),
                 "genesis profile carries an invented activation"
@@ -1159,8 +1140,7 @@ fn authenticate_light_client_profiles(
         }
         // resolve_profiles bounded this version by the finite locally compiled catalog.
         domain.extend(
-            ((GENESIS_PROFILE_VERSION + 1)..=selected.version)
-                .map(|version| (selected.network, version)),
+            ((genesis_version + 1)..=selected.version).map(|version| (selected.network, version)),
         );
     }
     world.verify_table_keys_within("world.sccp_light_client_profiles", &domain)?;
@@ -1184,16 +1164,16 @@ mod profile_tests {
         let active = catalog.genesis();
         let rows: Vec<_> = SCCP_LC_PROFILE_NETWORKS_V1
             .into_iter()
-            .map(|network| {
-                let profile = active.get(network).unwrap();
-                iroha_sccp::api::SccpLcProfileStatusV1 {
+            .filter_map(|network| {
+                let profile = active.get(network)?;
+                Some(iroha_sccp::api::SccpLcProfileStatusV1 {
                     network,
                     version: profile.version,
                     profile_hash: profile.profile_hash,
                     activation_height: None,
                     proposal_id: None,
                     supported_until_ms: None,
-                }
+                })
             })
             .collect();
         let authenticate = |entries| {

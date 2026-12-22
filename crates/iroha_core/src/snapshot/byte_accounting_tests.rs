@@ -257,7 +257,18 @@ fn snapshot_accounting_keeps_release_wire_and_abi_pins() {
     // bdd5188f. The wire identity binds that hash (`release_identity::wire_schema_hash`), so it
     // moved with it from 072924c3 to b2d6d37f. A network that still runs 072924c3/7531b45d
     // does not accept this release's frames or programs.
-    assert!(wire.starts_with("b2d6d37f"), "wire={wire}");
+    //
+    // This is the Taira in-place upgrade lineage. Its own data-model changes in the covered
+    // roots (the TON testnet SCCP registry and parameters, 9310a32608 and d65ef37f0b; the
+    // labelled testnet Parliament ballot purpose, 84a3a559b5; World-state accumulator ranges,
+    // d1ff10a63e and c6a86cb6e0) give it the identity bccb552f, not mainline's. Taira's
+    // validators run 072924c3 until the swap and every client of the upgraded network uses
+    // this release's CLI; `--check-config` on the rehearsal copy reports the same identity
+    // for the release binary.
+    assert_eq!(
+        wire, "bccb552fb538df08b12281cadc23ff9abfb7377a222fbaf76c3885c8ab573add",
+        "wire={wire}"
+    );
     assert!(abi.starts_with("bdd5188f"), "abi={abi}");
     eprintln!("snapshot-byte-accounting: wire={wire} abi={abi}");
 }

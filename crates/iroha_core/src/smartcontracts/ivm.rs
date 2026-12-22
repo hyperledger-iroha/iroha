@@ -561,6 +561,42 @@ mod tests {
     }
 }
 
+/// Whether the root's selection activates Taira's retired host profile, under which this release
+/// admits and executes no VM code ([`crate::runtime::retired_host_profile`]). It is the one
+/// predicate every VM admission and execution path consults; a selection without that profile
+/// is unaffected.
+#[must_use]
+pub fn retired_host_profile_selected(world: &impl WorldReadOnly) -> bool {
+    crate::runtime::retired_host_profile::selected(world.runtime_selection())
+}
+/// Whether `executable` runs VM code: a program, a proved program, a contract call, or a batch
+/// with a contract call.
+#[must_use]
+pub fn executable_runs_vm(executable: &iroha_data_model::transaction::Executable) -> bool {
+    use iroha_data_model::transaction::{Executable, executable::ExecutableBatchItem};
+    match executable {
+        Executable::Instructions(_) => false,
+        Executable::ContractCall(_) | Executable::Ivm(_) | Executable::IvmProved(_) => true,
+        Executable::Batch(items) => items
+            .iter()
+            .any(|item| matches!(item, ExecutableBatchItem::ContractCall(_))),
+    }
+}
+/// Refuse VM admission and execution while the root selects the retired host profile, with the
+/// same refusal on every validator.
+///
+/// # Errors
+/// The root selects the retired host profile.
+pub(crate) fn ensure_executable_host_profile(
+    world: &impl WorldReadOnly,
+) -> Result<(), ValidationFail> {
+    if retired_host_profile_selected(world) {
+        return Err(ValidationFail::NotPermitted(
+            crate::runtime::retired_host_profile::REFUSAL.into(),
+        ));
+    }
+    Ok(())
+}
 /// Select only the exact named profile advertised by the artifact and active in this root.
 /// This is a policy choice, not header admission: the explicit parser still authenticates every
 /// header field in its original order. Unselected/unknown hashes retain baseline rejection.
@@ -576,11 +612,15 @@ pub(crate) fn artifact_policy(world: &impl WorldReadOnly, bytes: &[u8]) -> ivm::
     }
 }
 /// Exact named-policy support in this execution selection; baseline consumers keep their
-/// existing admission boundary and rejection precedence.
+/// existing admission boundary and rejection precedence. Under the retired Taira host profile no
+/// policy is selected.
 pub(crate) fn named_policy_selected(
     world: &impl WorldReadOnly,
     policy: ivm::SyscallPolicy,
 ) -> bool {
+    if retired_host_profile_selected(world) {
+        return false;
+    }
     if policy == ivm::SyscallPolicy::AbiV1 {
         return true;
     }
@@ -599,12 +639,18 @@ pub fn known_selected_abi(world: &impl WorldReadOnly, hash: &[u8; 32]) -> bool {
     ivm::syscalls::policy_for_abi_hash(hash)
         .is_some_and(|policy| named_policy_selected(world, policy))
 }
-/// Verify an original contract under its root's selection using the original State pool.
+/// Verify an original contract under its root's selection using the original State pool. Under
+/// the retired Taira host profile no artifact verifies.
 pub(crate) fn verify_contract_in_world(
     world: &impl WorldReadOnly,
     bytes: &[u8],
     budget: &iroha_allocation::AllocationBudget,
 ) -> Result<ivm::VerifiedContractArtifact, ivm::ContractArtifactError> {
+    if retired_host_profile_selected(world) {
+        return Err(ivm::ContractArtifactError::invalid(
+            crate::runtime::retired_host_profile::REFUSAL,
+        ));
+    }
     ivm::verify_contract_artifact_with_memory_budget_for_policy(
         bytes,
         budget,

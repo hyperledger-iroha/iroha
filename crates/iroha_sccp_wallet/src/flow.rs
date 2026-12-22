@@ -105,7 +105,7 @@ impl SccpFlowActionV1 {
                 chain != SccpNetworkV1::SoraTaira
             }
             A::ObserveComplete => true,
-            A::RetryRecovery => chain == SccpNetworkV1::TonMainnet,
+            A::RetryRecovery => chain.is_ton(),
         };
         action_matches && chain_matches
     }

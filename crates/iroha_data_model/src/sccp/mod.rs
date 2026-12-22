@@ -1,7 +1,7 @@
 //! SCCP v1 Taira-side data model.
 //!
 //! SCCP (SORA Cross-Chain Protocol) moves Taira XOR between the Taira Iroha network and the
-//! Ethereum, BSC and TON mainnets. The normative design is `specs/sccp.md`.
+//! Ethereum and BSC mainnets and between Taira and each TON network (mainnet and testnet). The normative design is `specs/sccp.md`.
 //! These modules hold the Taira-internal Norito types: consensus parameters, native committee
 //! generations, block commitments and the history accumulator, outbound and inbound records,
 //! block leaves and destination controls, the route registry and escrow identity, inbound

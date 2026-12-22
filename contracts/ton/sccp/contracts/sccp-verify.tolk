@@ -4,6 +4,10 @@
 // control constraints (§3.3, §3.4, §5.1.6), and the §3.2 transfer payload in
 // both directions. Certificates and headers are in `sccp-finality.tolk`.
 //
+// Lanes, domains and the route id belong to the TON profile of the
+// deployment (`sccp-profile.tolk`), which the caller passes from the bound
+// `MinterConfig.globalId`.
+//
 // The proof cells of a message (`MessageProof`, `ControlProof`, `BlockRef`)
 // are opened here by hand: each must be an ordinary cell with exactly the bit
 // and reference counts of §5.3.2 (`BadSnake`). A well-formed cell whose
@@ -14,6 +18,7 @@ import "sccp-constants"
 import "sccp-crypto"
 import "sccp-errors"
 import "sccp-finality"
+import "sccp-profile"
 
 // ---------------------------------------------------------------------------
 // Commitment and history trees (§3.4, §3.5).
@@ -224,28 +229,30 @@ fun sccpOpenControlProof(proof: cell): OpenedControlProof {
 // ---------------------------------------------------------------------------
 // Leaves and message ids (§3.3, §3.4).
 
-/// `message_id` of a Taira→TON payload (lane `(sora-taira, ton-mainnet)`).
+/// `message_id` of a Taira→TON payload (lane `(sora-taira, profile)`). The
+/// identity word of a TON profile is the two's-complement `int256` of its
+/// global id (§2.1).
 @pure
-fun sccpInboundMessageId(networkId: int, payloadHash: int): uint256 {
+fun sccpInboundMessageId(profile: SccpTonProfile, networkId: int, payloadHash: int): uint256 {
     return keccak256Builder(
         beginCell()
             .storeUint(SCCP_TAG_MESSAGE_V1, SCCP_TAG_MESSAGE_V1_BITS)
             .storeUint(SCCP_TAG_TAIRA, 8)
             .storeUint(networkId, 256)
-            .storeUint(SCCP_TAG_TON, 8)
-            .storeUint(SCCP_TON_IDENTITY_WORD, 256)
+            .storeUint(profile.tag(), 8)
+            .storeInt(profile.globalId, 256)
             .storeUint(payloadHash, 256),
     );
 }
 
-/// `message_id` of a TON→Taira payload (lane `(ton-mainnet, sora-taira)`).
+/// `message_id` of a TON→Taira payload (lane `(profile, sora-taira)`).
 @pure
-fun sccpOutboundMessageId(networkId: int, payloadHash: int): uint256 {
+fun sccpOutboundMessageId(profile: SccpTonProfile, networkId: int, payloadHash: int): uint256 {
     return keccak256Builder(
         beginCell()
             .storeUint(SCCP_TAG_MESSAGE_V1, SCCP_TAG_MESSAGE_V1_BITS)
-            .storeUint(SCCP_TAG_TON, 8)
-            .storeUint(SCCP_TON_IDENTITY_WORD, 256)
+            .storeUint(profile.tag(), 8)
+            .storeInt(profile.globalId, 256)
             .storeUint(SCCP_TAG_TAIRA, 8)
             .storeUint(networkId, 256)
             .storeUint(payloadHash, 256),
@@ -263,7 +270,7 @@ fun sccpTransferLeaf(messageId: int, destinationWord: int): uint256 {
     );
 }
 
-/// Control leaf of §3.4 for `target = ton-mainnet`: the complete pause state
+/// Control leaf of §3.4 for `target = profile`: the complete pause state
 /// of `(network, revision)` after a change, with the authority that made it.
 /// The 199-byte preimage exceeds one cell, so it is hashed as two
 /// byte-aligned builders: `b1` = tag ‖ lane ‖ destination word ‖ revision ‖
@@ -275,6 +282,7 @@ fun sccpTransferLeaf(messageId: int, destinationWord: int): uint256 {
 /// refused fields answers `BadControl`, not `BadProof`.
 @pure
 fun sccpControlLeaf(
+    profile: SccpTonProfile,
     networkId: int,
     destinationWord: int,
     routeRevision: int,
@@ -290,8 +298,8 @@ fun sccpControlLeaf(
             .storeUint(SCCP_TAG_CONTROL_V1, SCCP_TAG_CONTROL_V1_BITS)
             .storeUint(SCCP_TAG_TAIRA, 8)
             .storeUint(networkId, 256)
-            .storeUint(SCCP_TAG_TON, 8)
-            .storeUint(SCCP_TON_IDENTITY_WORD, 256)
+            .storeUint(profile.tag(), 8)
+            .storeInt(profile.globalId, 256)
             .storeUint(destinationWord, 256)
             .storeUint(routeRevision, 32)
             .storeUint(controlNonce, 64),
@@ -360,8 +368,11 @@ fun sccpPayloadHash(chunks: tuple): uint256 {
 
 /// Bytes of a Taira→TON payload before the sender bytes (kind … sender_len).
 const SCCP_INBOUND_PREFIX_BYTES = 59
-/// Bytes after the sender (recipient codec … route id).
-const SCCP_INBOUND_SUFFIX_BYTES = 55
+/// Bytes after the sender and before the route id text: the recipient codec,
+/// its length and the `ton_account36`, then the route id codec and length.
+/// With the route id the suffix is 55 bytes on `ton-mainnet` and 63 on
+/// `ton-testnet`.
+const SCCP_INBOUND_SUFFIX_FIXED_BYTES = 42
 
 /// Parses and validates a Taira→TON payload for this deployment (§3.2 and
 /// §5.1.5 step 4): kind, version, domains, revision, nonzero deadline, asset,
@@ -373,22 +384,31 @@ const SCCP_INBOUND_SUFFIX_BYTES = 55
 /// cell is a canonical `SnakeBytes` (`BadSnake`). The deadline itself is
 /// checked by the caller.
 ///
-/// The fixed prefix always lies in the first 127-byte chunk; the fixed suffix
-/// spans at most the last two chunks and is joined into one slice.
-fun sccpParseInboundPayload(payload: cell, routeRevision: int, minterHash: int): InboundPayload {
+/// The destination domain and the route id are those of `profile`, so a
+/// payload of the other TON profile is `BadPayload`.
+///
+/// The fixed prefix always lies in the first 127-byte chunk; the suffix (at
+/// most 63 bytes) spans at most the last two chunks and is joined into one
+/// slice.
+fun sccpParseInboundPayload(
+    profile: SccpTonProfile,
+    payload: cell,
+    routeRevision: int,
+    minterHash: int,
+): InboundPayload {
     val (chunks, total) = sccpParseSnakeBytes(
         payload,
         SCCP_MAX_PAYLOAD_BYTES,
         SccpErrors.BadPayload,
     );
-    assert (
-        total > SCCP_INBOUND_PREFIX_BYTES + SCCP_INBOUND_SUFFIX_BYTES
-    ) throw SccpErrors.BadPayload;
+    val routeIdLen = profile.routeIdLen();
+    val suffixBytes = SCCP_INBOUND_SUFFIX_FIXED_BYTES + routeIdLen;
+    assert (total > SCCP_INBOUND_PREFIX_BYTES + suffixBytes) throw SccpErrors.BadPayload;
     var s = chunks.get(0);
     assert (s.loadUint(8) == SCCP_PAYLOAD_KIND_TRANSFER) throw SccpErrors.BadPayload;
     assert (s.loadUint(8) == SCCP_PAYLOAD_VERSION) throw SccpErrors.BadPayload;
     assert (s.loadUint(32) == SCCP_DOMAIN_TAIRA) throw SccpErrors.BadPayload;
-    assert (s.loadUint(32) == SCCP_DOMAIN_TON) throw SccpErrors.BadPayload;
+    assert (s.loadUint(32) == profile.domain()) throw SccpErrors.BadPayload;
     val nonce = s.loadUint(64);
     assert (s.loadUint(32) == routeRevision) throw SccpErrors.BadPayload;
     val deadlineMs = s.loadUint(64);
@@ -405,7 +425,7 @@ fun sccpParseInboundPayload(payload: cell, routeRevision: int, minterHash: int):
         (senderLen >= 1) & (senderLen <= SCCP_MAX_TAIRA_ACCOUNT_BYTES)
     ) throw SccpErrors.BadPayload;
     val offset = SCCP_INBOUND_PREFIX_BYTES + senderLen;
-    assert (total == offset + SCCP_INBOUND_SUFFIX_BYTES) throw SccpErrors.BadPayload;
+    assert (total == offset + suffixBytes) throw SccpErrors.BadPayload;
     val (index, within) = divMod(offset, SCCP_SNAKE_CHUNK_BYTES);
     var suffix = chunks.get(index);
     suffix.skipBits(within * 8);
@@ -417,10 +437,8 @@ fun sccpParseInboundPayload(payload: cell, routeRevision: int, minterHash: int):
     val workchain = suffix.loadUint(32);
     val recipientHash = suffix.loadUint(256);
     assert (suffix.loadUint(8) == SCCP_CODEC_CANONICAL_TEXT) throw SccpErrors.BadPayload;
-    assert (suffix.loadUint(16) == SCCP_ROUTE_ID_TON_LEN) throw SccpErrors.BadPayload;
-    assert (
-        suffix.loadUint(SCCP_ROUTE_ID_TON_LEN * 8) == SCCP_ROUTE_ID_TON
-    ) throw SccpErrors.BadPayload;
+    assert (suffix.loadUint(16) == routeIdLen) throw SccpErrors.BadPayload;
+    assert (suffix.loadUint(routeIdLen * 8) == profile.routeId()) throw SccpErrors.BadPayload;
     // the recipient's own rules come last: everything else about the payload holds
     assert (
         (workchain == 0) & (recipientHash != 0) & (recipientHash != minterHash)
@@ -441,10 +459,12 @@ struct OutboundPayload {
     payloadHash: uint256
 }
 
-/// Builds the TON→Taira payload of a burn (§5.1.7): `dest_domain 0`,
-/// `deadline_ms 0`, sender = `ton_account36` of the owner, recipient = the
-/// validated `taira_account` chunks.
+/// Builds the TON→Taira payload of a burn (§5.1.7): the source domain and
+/// the route id of `profile`, `dest_domain 0`, `deadline_ms 0`, sender =
+/// `ton_account36` of the owner, recipient = the validated `taira_account`
+/// chunks.
 fun sccpBuildOutboundPayload(
+    profile: SccpTonProfile,
     nonce: int,
     routeRevision: int,
     amount: int,
@@ -458,7 +478,7 @@ fun sccpBuildOutboundPayload(
         cur: beginCell()
             .storeUint(SCCP_PAYLOAD_KIND_TRANSFER, 8)
             .storeUint(SCCP_PAYLOAD_VERSION, 8)
-            .storeUint(SCCP_DOMAIN_TON, 32)
+            .storeUint(profile.domain(), 32)
             .storeUint(SCCP_DOMAIN_TAIRA, 32)
             .storeUint(nonce, 64)
             .storeUint(routeRevision, 32)
@@ -480,10 +500,12 @@ fun sccpBuildOutboundPayload(
         w.writeSlice(recipientChunks.get(i));
         i += 1;
     }
-    // route_id codec ‖ len ‖ "taira_ton_xor" (16 bytes)
+    // route_id codec ‖ len ‖ route id text: 16 bytes on ton-mainnet, 24 on
+    // ton-testnet
+    val routeIdLen = profile.routeIdLen();
     w.writeUint(
-        (SCCP_CODEC_CANONICAL_TEXT << 120) | (SCCP_ROUTE_ID_TON_LEN << 104) | SCCP_ROUTE_ID_TON,
-        16,
+        (((SCCP_CODEC_CANONICAL_TEXT << 16) | routeIdLen) << (routeIdLen * 8)) | profile.routeId(),
+        3 + routeIdLen,
     );
     val chunks = w.chunks();
     return { cell: sccpSnakeCellFromChunks(chunks), payloadHash: sccpPayloadHash(chunks as tuple) };

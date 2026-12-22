@@ -8,11 +8,9 @@
 //! config parameters, account states and the server time for the evidence
 //! builders. Answers come back as typed values whose proofs and blocks are raw
 //! bag-of-cells bytes, or as the raw TL answer ([`LiteClient::query_raw`]) for
-//! journaling. Nothing here verifies them:
-//! `iroha_sccp` does, so a lying liteserver can only cause rejected
-//! submissions. The typed calls only reject answers that do not echo the
-//! request (another block than the one asked for), because such an answer is
-//! useless whatever its proofs say.
+//! journaling. The client checks that responses match their requests and that
+//! `getMasterchainInfo` names the selected network's zerostate. The
+//! `iroha_sccp` verifier authenticates the proofs and blocks.
 //!
 //! The client keeps one ADNL session open to the liteserver that answered
 //! last. Each query starts there and walks the list round-robin; a server that
@@ -32,6 +30,7 @@
 //! first. The keeper's list starts at a seeded index
 //! ([`LiteClient::from_keeper_config`]).
 
+use iroha_data_model::bridge::SccpNetworkV1;
 use std::{
     fmt,
     sync::{Arc, Mutex, PoisonError},
@@ -314,6 +313,11 @@ impl fmt::Debug for LiteClient {
 }
 
 impl LiteClient {
+    /// TON network selected for this client.
+    pub const fn network(&self) -> SccpNetworkV1 {
+        self.servers.network()
+    }
+
     /// A client over `servers`, without a poll budget. Queries start at the
     /// list's preferred liteserver (the first one, unless the list was
     /// seeded).
@@ -335,11 +339,12 @@ impl LiteClient {
     /// # Errors
     /// If the configured list is invalid.
     pub fn from_keeper_config(
+        network: SccpNetworkV1,
         keeper: &SccpLightClientKeeper,
         seed: u64,
     ) -> Result<Self, LiteClientError> {
         Ok(Self::new(
-            LiteServerSet::from_keeper_config(keeper)?.with_seeded_start(seed),
+            LiteServerSet::from_keeper_config(network, keeper)?.with_seeded_start(seed),
             LiteClientConfig::from_keeper_config(keeper),
             FailoverPolicy::with_seed(seed),
         ))
@@ -457,15 +462,11 @@ impl LiteClient {
     /// # Errors
     /// As [`Self::query_raw`].
     pub fn get_masterchain_info(&self) -> Result<MasterchainInfo, LiteClientError> {
+        let network = self.network();
         self.typed(
             &LiteQuery::GetMasterchainInfo,
             None,
-            |info: &MasterchainInfo| {
-                ensure(
-                    info.last.is_masterchain(),
-                    "the last block is not a masterchain block",
-                )
-            },
+            |info: &MasterchainInfo| check_masterchain_info(network, info),
         )
     }
 
@@ -847,6 +848,25 @@ fn wrapped(
     wrap_query(&request, wait).map_err(|error| LiteClientError::InvalidRequest(error.to_string()))
 }
 
+/// Accept a masterchain-info answer only for `network`'s own zerostate. The zerostate belongs to
+/// the network, not to a profile version, and a network without a genesis profile (TON testnet)
+/// still has compiled versions, so the newest compiled version names it.
+fn check_masterchain_info(network: SccpNetworkV1, info: &MasterchainInfo) -> Result<(), String> {
+    let profile = iroha_sccp::light_client::profile::LATEST_PROFILES
+        .ton_for(network)
+        .ok_or_else(|| format!("{} is not a TON network", network.profile_key()))?;
+    ensure(
+        info.init.workchain == -1
+            && info.init.root_hash == profile.zerostate_root_hash
+            && info.init.file_hash == profile.zerostate_file_hash,
+        "masterchain info names a foreign zerostate",
+    )?;
+    ensure(
+        info.last.is_masterchain(),
+        "the last block is not a masterchain block",
+    )
+}
+
 fn ensure(condition: bool, detail: &str) -> Result<(), String> {
     if condition {
         Ok(())
@@ -860,9 +880,58 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
-    use crate::{endpoints::Backoff, ton::schema::SHARD_FULL};
+    use crate::{
+        endpoints::Backoff,
+        ton::schema::{SHARD_FULL, ZeroStateIdExt},
+    };
 
     const KEY: &str = "n4VDnSCUuSpjnCyUk9e3QOOd6o0ItSWYbTnW3Wnn8wk=";
+
+    fn masterchain_info(network: SccpNetworkV1) -> MasterchainInfo {
+        let profile = iroha_sccp::light_client::profile::LATEST_PROFILES
+            .ton_for(network)
+            .expect("TON profile");
+        MasterchainInfo {
+            last: BlockIdExt {
+                workchain: -1,
+                shard: SHARD_FULL,
+                seqno: 7,
+                root_hash: [1; 32],
+                file_hash: [2; 32],
+            },
+            state_root_hash: [3; 32],
+            init: ZeroStateIdExt {
+                workchain: -1,
+                root_hash: profile.zerostate_root_hash,
+                file_hash: profile.zerostate_file_hash,
+            },
+        }
+    }
+
+    #[test]
+    fn masterchain_info_accepts_each_ton_network_only_with_its_own_zerostate() {
+        use iroha_sccp::light_client::profile::{TON_MAINNET, TON_TESTNET};
+        // TON testnet has no genesis profile; its answers are still checked, never a panic.
+        for network in [SccpNetworkV1::TonMainnet, SccpNetworkV1::TonTestnet] {
+            assert_eq!(
+                check_masterchain_info(network, &masterchain_info(network)),
+                Ok(())
+            );
+        }
+        assert_ne!(TON_MAINNET.zerostate_root_hash, TON_TESTNET.zerostate_root_hash);
+        let foreign = masterchain_info(SccpNetworkV1::TonMainnet);
+        assert!(check_masterchain_info(SccpNetworkV1::TonTestnet, &foreign).is_err());
+        let mut shard = masterchain_info(SccpNetworkV1::TonTestnet);
+        shard.last.workchain = 0;
+        assert!(check_masterchain_info(SccpNetworkV1::TonTestnet, &shard).is_err());
+        assert!(
+            check_masterchain_info(
+                SccpNetworkV1::EthereumMainnet,
+                &masterchain_info(SccpNetworkV1::TonTestnet)
+            )
+            .is_err()
+        );
+    }
 
     #[derive(Default)]
     struct CountingSleeper(Mutex<Vec<Duration>>);
@@ -900,7 +969,8 @@ mod tests {
         assert_eq!(config.connect_timeout, keeper.request_timeout);
         assert_eq!(config, LiteClientConfig::default());
         assert_eq!(config.with_max_packet_bytes(1).max_packet_bytes, 1);
-        let client = LiteClient::from_keeper_config(&keeper, 7).expect("client");
+        let client =
+            LiteClient::from_keeper_config(SccpNetworkV1::TonMainnet, &keeper, 7).expect("client");
         assert_eq!(
             client.servers().len(),
             defaults::sccp::endpoints::TON_LITESERVERS.len()
@@ -999,7 +1069,9 @@ mod tests {
             rejected,
             invalid,
             exhausted,
-            LiteClientError::Peers(LiteServerSet::parse(&[]).expect_err("empty")),
+            LiteClientError::Peers(
+                LiteServerSet::parse(SccpNetworkV1::TonMainnet, &[]).expect_err("empty"),
+            ),
             LiteClientError::InvalidRequest("x".to_owned()),
             LiteClientError::Exhausted {
                 failures: Vec::new(),
@@ -1019,7 +1091,7 @@ mod tests {
             .map(|port| format!("127.0.0.1:{port}:{KEY}"))
             .collect();
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
-        let servers = LiteServerSet::parse(&entries).expect("servers");
+        let servers = LiteServerSet::parse(SccpNetworkV1::TonMainnet, &entries).expect("servers");
         let sleeper = Arc::new(CountingSleeper::default());
         let config = LiteClientConfig {
             connect_timeout: Duration::from_millis(500),
@@ -1052,7 +1124,7 @@ mod tests {
             .map(|port| format!("127.0.0.1:{port}:{KEY}"))
             .collect();
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
-        let servers = LiteServerSet::parse(&entries).expect("servers");
+        let servers = LiteServerSet::parse(SccpNetworkV1::TonMainnet, &entries).expect("servers");
         let budget = PollBudget::new();
         let client = LiteClient::new(servers, LiteClientConfig::default(), policy(3))
             .with_budget(budget.clone());
@@ -1068,7 +1140,7 @@ mod tests {
     #[test]
     fn invalid_requests_are_refused_before_connecting() {
         let entry = format!("127.0.0.1:{}:{KEY}", closed_ports(1)[0]);
-        let servers = LiteServerSet::parse(&[&entry]).expect("servers");
+        let servers = LiteServerSet::parse(SccpNetworkV1::TonMainnet, &[&entry]).expect("servers");
         let client = LiteClient::new(servers, LiteClientConfig::default(), policy(1));
         let shard = BlockIdExt {
             workchain: 0,

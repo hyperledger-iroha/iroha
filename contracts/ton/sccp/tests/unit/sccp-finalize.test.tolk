@@ -13,6 +13,7 @@ import "@acton/emulation/network"
 import "@acton/emulation/testing"
 import "@acton/testing/expect"
 import "@acton/types/message"
+import "@acton/types/transaction"
 import "@contracts/sccp-addresses"
 import "@contracts/sccp-cells"
 import "@contracts/sccp-constants"
@@ -293,6 +294,7 @@ get fun `test the Taira to TON payload vector of the fixture mints under its mes
     val payload = snakeFromPieces(vecInboundPayloadPieces());
     // the contract reads the fixture's fields from the bytes
     val parsed = sccpParseInboundPayload(
+        mainnetProfile(),
         payload,
         VEC_INBOUND_REVISION,
         env.minter.address.accountId(),
@@ -303,7 +305,7 @@ get fun `test the Taira to TON payload vector of the fixture mints under its mes
     expect(parsed.recipientHash).toEqual(VEC_INBOUND_RECIPIENT);
     expect(parsed.payloadHash).toEqual(VEC_INBOUND_PAYLOAD_HASH);
     expect(
-        sccpInboundMessageId(env.networkId, parsed.payloadHash),
+        sccpInboundMessageId(mainnetProfile(), env.networkId, parsed.payloadHash),
     ).toEqual(VEC_INBOUND_MESSAGE_ID);
     expect(VEC_INBOUND_AMOUNT).toEqual(SCCP_TON_AMOUNT_LIMIT - 1);
     // Taira's leaf for the minter account id the fixtures commit to
@@ -333,6 +335,168 @@ get fun `test the Taira to TON payload vector of the fixture mints under its mes
     expect(env.minter.getSccpState().totalSupply).toEqual(VEC_INBOUND_AMOUNT);
     replayed += 1;
     expect(replayed).toEqual(PINNED_INBOUND_PAYLOAD_VECTORS);
+}
+
+get fun `test the Taira to TON payload vector of ton-testnet mints on a ton-testnet minter under its message id`() {
+    // `directions` of `payload_v1.json` holds one payload of the ton-testnet lane
+    var replayed = 0;
+    val env = setupTestnetEnvWith(4, SCCP_TON_AMOUNT_LIMIT - 1);
+    expect(env.minter.address.accountId()).toEqual(VEC_MINTER_ACCOUNT_ID);
+    val payload = snakeFromPieces(vecTestnetInboundPayloadPieces());
+    // the contract reads the fixture's fields from the bytes under the testnet profile
+    val parsed = sccpParseInboundPayload(
+        testnetProfile(),
+        payload,
+        VEC_TESTNET_INBOUND_REVISION,
+        env.minter.address.accountId(),
+    );
+    expect(parsed.nonce).toEqual(VEC_TESTNET_INBOUND_NONCE);
+    expect(parsed.deadlineMs).toEqual(VEC_TESTNET_INBOUND_DEADLINE_MS);
+    expect(parsed.amount).toEqual(VEC_TESTNET_INBOUND_AMOUNT);
+    expect(parsed.recipientHash).toEqual(VEC_TESTNET_INBOUND_RECIPIENT);
+    expect(parsed.payloadHash).toEqual(VEC_TESTNET_INBOUND_PAYLOAD_HASH);
+    // the lane is (sora-taira, ton-testnet): the same payload hash has another id on ton-mainnet
+    expect(
+        sccpInboundMessageId(testnetProfile(), env.networkId, parsed.payloadHash),
+    ).toEqual(VEC_TESTNET_INBOUND_MESSAGE_ID);
+    expect(
+        sccpInboundMessageId(mainnetProfile(), env.networkId, parsed.payloadHash) ==
+            VEC_TESTNET_INBOUND_MESSAGE_ID,
+    ).toBeFalse();
+    // Core commits this fixture as the only transfer in block 1010.
+    val leaf = sccpTransferLeaf(VEC_TESTNET_INBOUND_MESSAGE_ID, VEC_MINTER_ACCOUNT_ID);
+    val x = blockX(
+        env.networkId,
+        env.generation,
+        env.committee.root(),
+        TEST_START_HEIGHT + 10,
+        [leaf],
+    );
+    val cert = certifyFor(env, env.committee, x);
+    val proof = messageProofCell(0, [], payload, ownBlockRef(x));
+    val res = finalizeInline(env, cert, proof, finalizeValue(env, VEC_TESTNET_INBOUND_NONCE));
+    expect(res).toHaveSuccessfulTx<SccpRecoveryAck>({ to: env.minter.address });
+    expectEvents(
+        res,
+        [
+            eventCertificate(x.height, env.generation, cert),
+            eventCheckpointed(x.height, x.id()),
+            eventFinalized(VEC_TESTNET_INBOUND_MESSAGE_ID, VEC_TESTNET_INBOUND_NONCE),
+        ],
+    );
+    val recipient = address.fromWorkchainAndHash(BASECHAIN, VEC_TESTNET_INBOUND_RECIPIENT);
+    val wallet = walletOf(env, recipient).getWalletData();
+    expect(wallet.ownerAddress).toEqual(recipient);
+    expect(wallet.minterAddress).toEqual(env.minter.address);
+    expect(wallet.jettonBalance).toEqual(VEC_TESTNET_INBOUND_AMOUNT);
+    expect(isConsumedAt(env, VEC_TESTNET_INBOUND_NONCE)).toBeTrue();
+    expect(env.minter.getSccpState().totalSupply).toEqual(VEC_TESTNET_INBOUND_AMOUNT);
+
+    // The fixture amount fills the cap. Burn it so replay reaches the bucket.
+    val burn = sendBurn(
+        env,
+        recipient,
+        VEC_TESTNET_INBOUND_AMOUNT,
+        snakeFromPieces(vecTestnetOutboundRecipientPieces()),
+        burnValue(env, recipient),
+    );
+    expect(burn).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
+    expect(jettonBalanceOf(env, recipient)).toEqual(0);
+    expect(env.minter.getSccpState().totalSupply).toEqual(0);
+    val duplicate = finalizeInline(env, cert, proof, finalizeValue(env, VEC_TESTNET_INBOUND_NONCE));
+    val ack = duplicate
+        .findTransaction<SccpRecoveryAck>({ from: env.minter.getBucketAddress(0), to: env
+                .minter
+                .address })!
+        .loadBody<SccpRecoveryAck>();
+    expect(ack.stage).toEqual(SCCP_RECOVERY_CONSUME);
+    expect(ack.result).toEqual(SCCP_RECEIPT_REJECTED);
+    expect(recoveryStageCount(duplicate, SCCP_RECOVERY_MINT)).toEqual(0);
+    expectEvents(duplicate, []);
+    expect(isConsumedAt(env, VEC_TESTNET_INBOUND_NONCE)).toBeTrue();
+    expect(jettonBalanceOf(env, recipient)).toEqual(0);
+    val after = env.minter.getSccpState();
+    expect(after.totalSupply).toEqual(0);
+    expect(after.pendingSupply).toEqual(0);
+    replayed += 1;
+    expect(replayed).toEqual(PINNED_INBOUND_PAYLOAD_VECTORS);
+}
+
+get fun `test a payload of the other TON profile is BadPayload`() {
+    val alice = testing.treasury("alice").address;
+    val deadline = NOW_MS + DAY_MS;
+    val mainnetPayload = inboundPayloadCell(0, TEST_REVISION, deadline, 1000, alice.accountId());
+    val testnetPayload = inboundPayloadFor(
+        testnetProfile(),
+        0,
+        TEST_REVISION,
+        deadline,
+        1000,
+        alice.accountId(),
+        TEST_SENDER_LEN,
+    );
+    // one profile field of the other network at a time: its domain under this
+    // route id, and its route id under this domain
+    val mainnetDomainTestnetRoute = inboundPayloadOfRoute(
+        SCCP_DOMAIN_TON_MAINNET,
+        SCCP_ROUTE_ID_TON_TESTNET,
+        SCCP_ROUTE_ID_TON_TESTNET_LEN,
+        0,
+        TEST_REVISION,
+        deadline,
+        1000,
+        alice.accountId(),
+        TEST_SENDER_LEN,
+    );
+    val testnetDomainMainnetRoute = inboundPayloadOfRoute(
+        SCCP_DOMAIN_TON_TESTNET,
+        SCCP_ROUTE_ID_TON_MAINNET,
+        SCCP_ROUTE_ID_TON_MAINNET_LEN,
+        0,
+        TEST_REVISION,
+        deadline,
+        1000,
+        alice.accountId(),
+        TEST_SENDER_LEN,
+    );
+    // a ton-testnet minter: its own payload passes the payload checks (the
+    // probe's checkpoint is not stored), every ton-mainnet one is BadPayload
+    val testnet = setupTestnetEnv();
+    expectRefused(testnet, sendPayloadProbe(testnet, testnetPayload), SccpErrors.UnknownCheckpoint);
+    val refusedOnTestnet = [
+        mainnetPayload,
+        snakeFromPieces(vecInboundPayloadPieces()),
+        mainnetDomainTestnetRoute,
+        testnetDomainMainnetRoute,
+    ];
+    var i = 0;
+    repeat (refusedOnTestnet.size()) {
+        expectRefused(
+            testnet,
+            sendPayloadProbe(testnet, refusedOnTestnet.get(i)),
+            SccpErrors.BadPayload,
+        );
+        i += 1;
+    }
+    // a ton-mainnet minter, the other way round
+    setChainGlobalId(SCCP_TON_MAINNET_GLOBAL_ID);
+    val mainnet = setupEnv();
+    expectRefused(mainnet, sendPayloadProbe(mainnet, mainnetPayload), SccpErrors.UnknownCheckpoint);
+    val refusedOnMainnet = [
+        testnetPayload,
+        snakeFromPieces(vecTestnetInboundPayloadPieces()),
+        mainnetDomainTestnetRoute,
+        testnetDomainMainnetRoute,
+    ];
+    i = 0;
+    repeat (refusedOnMainnet.size()) {
+        expectRefused(
+            mainnet,
+            sendPayloadProbe(mainnet, refusedOnMainnet.get(i)),
+            SccpErrors.BadPayload,
+        );
+        i += 1;
+    }
 }
 
 get fun `test finalize with a committee of 31 and 21 signers`() {
@@ -1419,22 +1583,25 @@ get fun `test a leaf for another destination word or another lane is rejected`()
     val env = setupEnv();
     val alice = testing.treasury("alice").address;
     val payload = inboundPayloadCell(0, TEST_REVISION, NOW_MS + DAY_MS, 1, alice.accountId());
-    val parsed = sccpParseInboundPayload(payload, TEST_REVISION, 0);
+    val parsed = sccpParseInboundPayload(mainnetProfile(), payload, TEST_REVISION, 0);
     val leaves: array<int> = [
         // the same message for another minter
-        sccpTransferLeaf(sccpInboundMessageId(env.networkId, parsed.payloadHash), 0x99),
+        sccpTransferLeaf(
+            sccpInboundMessageId(mainnetProfile(), env.networkId, parsed.payloadHash),
+            0x99,
+        ),
         // the message id of another Taira network, and of the opposite lane
         sccpTransferLeaf(
-            sccpInboundMessageId(env.networkId ^ 1, parsed.payloadHash),
+            sccpInboundMessageId(mainnetProfile(), env.networkId ^ 1, parsed.payloadHash),
             env.minter.address.accountId(),
         ),
         sccpTransferLeaf(
-            sccpOutboundMessageId(env.networkId, parsed.payloadHash),
+            sccpOutboundMessageId(mainnetProfile(), env.networkId, parsed.payloadHash),
             env.minter.address.accountId(),
         ),
         // the payload hash itself, and the message id, as leaves
         parsed.payloadHash,
-        sccpInboundMessageId(env.networkId, parsed.payloadHash),
+        sccpInboundMessageId(mainnetProfile(), env.networkId, parsed.payloadHash),
     ];
     var i = 0;
     repeat (leaves.size()) {
@@ -1679,7 +1846,7 @@ fun inboundFields(recipientHash: int): PayloadFields {
         kind: SCCP_PAYLOAD_KIND_TRANSFER,
         version: SCCP_PAYLOAD_VERSION,
         sourceDomain: SCCP_DOMAIN_TAIRA,
-        destDomain: SCCP_DOMAIN_TON,
+        destDomain: SCCP_DOMAIN_TON_MAINNET,
         nonce: 0,
         revision: TEST_REVISION,
         deadlineMs: NOW_MS + DAY_MS,
@@ -1695,8 +1862,8 @@ fun inboundFields(recipientHash: int): PayloadFields {
         workchain: 0,
         recipientHash,
         routeCodec: SCCP_CODEC_CANONICAL_TEXT,
-        routeLen: SCCP_ROUTE_ID_TON_LEN,
-        route: SCCP_ROUTE_ID_TON,
+        routeLen: SCCP_ROUTE_ID_TON_MAINNET_LEN,
+        route: SCCP_ROUTE_ID_TON_MAINNET,
         trailingBytes: 0,
     };
 }
@@ -1770,7 +1937,7 @@ get fun `test a payload that violates the transfer rules is BadPayload`() {
     cases.push(f);
     // a payload of the opposite direction, of another destination, and Taira to Taira
     f = good;
-    f.sourceDomain = SCCP_DOMAIN_TON;
+    f.sourceDomain = SCCP_DOMAIN_TON_MAINNET;
     f.destDomain = SCCP_DOMAIN_TAIRA;
     cases.push(f);
     f = good;
@@ -2952,7 +3119,7 @@ get fun `test finalize requires the ton mainnet global id`() {
         ),
         SccpErrors.WrongChain,
     );
-    setGlobalId(SCCP_TON_GLOBAL_ID);
+    setGlobalId(SCCP_TON_MAINNET_GLOBAL_ID);
     expect(
         sendFinalizeCheckpoint(env, env.deployer, d, REPLAY_VALUE),
     ).toHaveSuccessfulTx<SccpRecoveryAck>({ to: env.minter.address });

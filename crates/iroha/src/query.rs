@@ -48,6 +48,32 @@ use url::Url;
 
 const TRANSACTION_DETAILS_RESPONSE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// Whether `proof`'s audit path can address its leaf: a sibling at every odd position and
+/// no index bits left above the path.
+fn plausible_proof_position<T>(proof: &crate::crypto::MerkleProof<T>) -> bool {
+    let mut index = proof.leaf_index();
+    if proof.audit_path().len() > u32::BITS as usize {
+        return false;
+    }
+    for sibling in proof.audit_path() {
+        if index % 2 == 1 && sibling.is_none() {
+            return false;
+        }
+        index >>= 1;
+    }
+    index == 0
+}
+
+/// Whether a Network row's output leaf can follow its input leaf: a block whose start pass
+/// committed governance rows places its Network outputs after at most
+/// [`GOVERNANCE_START_OUTPUT_ROWS_V1`](iroha_data_model::governance::anonymous_ballot::GOVERNANCE_START_OUTPUT_ROWS_V1)
+/// of them. Both membership paths are authenticated against their roots by the caller.
+fn network_output_follows_input(input_leaf: u32, output_leaf: u32) -> bool {
+    output_leaf.checked_sub(input_leaf).is_some_and(|prefix| {
+        prefix <= iroha_data_model::governance::anonymous_ballot::GOVERNANCE_START_OUTPUT_ROWS_V1
+    })
+}
+
 /// Check only the response's local source/output bindings, not inclusion or finality.
 /// The full executed carrier and independently authenticated commitment remain required.
 pub(crate) fn validate_transaction_details_bindings(
@@ -65,11 +91,12 @@ pub(crate) fn validate_transaction_details_bindings(
         || transaction.entrypoint().hash() != entrypoint_hash
         || transaction.output_hash() != &HashOf::new(transaction.output())
         || output.input_index != transaction.entrypoint_proof().leaf_index()
-        // TODO(specs/parliament_private_ballot_design.md §12.3, slice 5): a block whose
-        // start pass committed governance rows places its Network outputs after them, so
-        // this equality refuses such a block's transactions until the response carries the
-        // count of leading governance rows. No network commits such rows before slice 4.
-        || output.input_index != transaction.output_proof().leaf_index()
+        || !network_output_follows_input(
+            output.input_index,
+            transaction.output_proof().leaf_index(),
+        )
+        || !plausible_proof_position(transaction.entrypoint_proof())
+        || !plausible_proof_position(transaction.output_proof())
         || (output.result.is_err()
             && (!output.result.batch_transfer_outcomes().is_empty()
                 || !output.completions.is_empty()))
@@ -1905,6 +1932,31 @@ pub(crate) mod query_errors_handling {
                 crate::crypto::MerkleProof::from_audit_path(1, vec![]);
             assert!(validate_transaction_details_bindings(&details, hash).is_err());
         }
+    }
+
+    #[test]
+    fn transaction_details_bindings_accept_outputs_after_the_governance_prefix() {
+        use iroha_data_model::governance::anonymous_ballot::GOVERNANCE_START_OUTPUT_ROWS_V1;
+        let (hash, mut details) = successful_transaction_details_fixture();
+        let sibling = Some(details.transaction.output_hash);
+        let path_for = |leaf: u32| vec![sibling; (u32::BITS - leaf.leading_zeros()) as usize];
+        // A block whose start pass committed governance rows shifts the Network output.
+        for prefix in [1, 2, 7, GOVERNANCE_START_OUTPUT_ROWS_V1] {
+            details.transaction.output_proof =
+                crate::crypto::MerkleProof::from_audit_path(prefix, path_for(prefix));
+            validate_transaction_details_bindings(&details, hash)
+                .unwrap_or_else(|error| panic!("prefix {prefix}: {error}"));
+        }
+        // More rows than one start pass can commit, or a path that cannot reach the leaf.
+        let beyond = GOVERNANCE_START_OUTPUT_ROWS_V1 + 1;
+        details.transaction.output_proof =
+            crate::crypto::MerkleProof::from_audit_path(beyond, path_for(beyond));
+        assert!(validate_transaction_details_bindings(&details, hash).is_err());
+        details.transaction.output_proof =
+            crate::crypto::MerkleProof::from_audit_path(3, vec![sibling, None]);
+        assert!(validate_transaction_details_bindings(&details, hash).is_err());
+        details.transaction.output_proof = crate::crypto::MerkleProof::from_audit_path(2, vec![]);
+        assert!(validate_transaction_details_bindings(&details, hash).is_err());
     }
 
     fn assert_exact_transaction_details_query(

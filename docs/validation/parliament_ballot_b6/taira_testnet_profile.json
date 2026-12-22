@@ -1,0 +1,267 @@
+{
+  "P1_at_zero_external_queries": {
+    "decimal": "5.082197683525802034409935E-21",
+    "log2": "-67.4150374992788438"
+  },
+  "checks": {
+    "D_sw_below_target": true,
+    "P1_at_q_below_target": true,
+    "P1_at_zero_below_target": true,
+    "known_C_with_direct_switching_below_target": true,
+    "listed_statistical_union_with_direct_switching_below_target": true,
+    "strict_ledger_still_unqualified": true,
+    "written_soundness_batch_below_target": true,
+    "written_soundness_single_below_target": true
+  },
+  "checks_pass": true,
+  "diagnostics_above_target_not_adopted": {
+    "N0_query_leaf_switching_diagnostic_not_adopted_bound": {
+      "note": "alternative leaf-switching allowance if the leaf game needs N0 = 256 tweaks under one key; the strict ledger does not adopt it either. It stays tied to the open generator_correlated_nine_block_leaf obligation",
+      "value": {
+        "decimal": "2.922373431017212835215851E-19",
+        "denominator": "309485009821345068724781056",
+        "log2": "-61.5694932603606036",
+        "numerator": "90443077"
+      }
+    }
+  },
+  "known_terms": {
+    "D_sw": {
+      "decimal": "9.349134556372436234153933E-21",
+      "denominator": "309485009821345068724781056",
+      "log2": "-66.5356571708447742",
+      "numerator": "2893417"
+    },
+    "K_sim": {
+      "decimal": "9.111911435158835775369832E-24",
+      "log2": "-76.5385205527131490"
+    },
+    "N0_query_leaf_switching_diagnostic_not_adopted_bound": {
+      "decimal": "2.922373431017212835215851E-19",
+      "denominator": "309485009821345068724781056",
+      "log2": "-61.5694932603606036",
+      "numerator": "90443077"
+    },
+    "delta_MH": {
+      "decimal": "9.495567745777071084594490E-66",
+      "denominator": "994646472819573284310764496293641680200912301594695434880927953786318994025066751066112",
+      "log2": "-215.9999999999973758",
+      "numerator": "9444732965756470296587"
+    },
+    "delta_salt": {
+      "decimal": "5.220243574394071837495355E-54",
+      "denominator": "210624583337114373395836055367340864637790190801098222508621955072",
+      "log2": "-177.0000000000013121",
+      "numerator": "1099511627775"
+    },
+    "delta_sep": {
+      "decimal": "1.470020590550708554934070E-50",
+      "denominator": "105312291668557186697918027683670432318895095400549111254310977536",
+      "log2": "-165.5405683813627018",
+      "numerator": "1548112371908609"
+    },
+    "epsilon_P1": {
+      "decimal": "7.187312890703316006744609E-21",
+      "log2": "-66.9150374992788438"
+    },
+    "epsilon_P2": {
+      "decimal": "3.167601759735941555070049E-300",
+      "log2": "-994.9150374992788438"
+    },
+    "epsilon_P3": {
+      "decimal": "1.515401503474534487430980E-101",
+      "log2": "-334.9150374992788438"
+    },
+    "epsilon_delete": {
+      "decimal": "4.555955717577222740502681E-24",
+      "denominator": "210624583337114373395836055367340864637790190801098222508621955072",
+      "log2": "-77.5385205527138441",
+      "numerator": "959596274717046466966716392958685867933695"
+    },
+    "epsilon_initial": {
+      "decimal": "4.390294364470207913787075E-36",
+      "log2": "-117.4550937418053769"
+    },
+    "global_leaf_ambiguity": {
+      "decimal": "2.849935623181166726377496E-76",
+      "denominator": "13407807929942597099574024998205846127479365820592393377723561443721764030073546976801874298166903427690031858186486050853753882811946569946433649006084096",
+      "log2": "-250.9556058806415466",
+      "numerator": "3821138944831434448977842505286700959157909493966138613302100272261133278117855"
+    },
+    "guess_batch": {
+      "decimal": "7.465799071931406950034256E-149",
+      "denominator": "1675975991242824637446753124775730765934920727574049172215445180465220503759193372100234287270862928461253982273310756356719235351493321243304206125760512",
+      "log2": "-492.0669894565019194",
+      "numerator": "125125"
+    },
+    "guess_single": {
+      "decimal": "7.458340731200206743290965E-155",
+      "denominator": "13407807929942597099574024998205846127479365820592393377723561443721764030073546976801874298166903427690031858186486050853753882811946569946433649006084096",
+      "log2": "-512.0000000000000000",
+      "numerator": "1"
+    },
+    "known_C_with_direct_switching": {
+      "decimal": "1.654555935851091107667391E-20",
+      "log2": "-65.7121178318381854"
+    },
+    "known_C_without_switching": {
+      "decimal": "7.196424802138474842519979E-21",
+      "log2": "-66.9132096418081742"
+    },
+    "listed_statistical_union_with_direct_switching": {
+      "decimal": "9.349134556372436234153933E-21",
+      "log2": "-66.5356571708447742"
+    },
+    "listed_statistical_union_without_switching": {
+      "decimal": "1.471064639265588318858343E-50",
+      "log2": "-165.5395441036903625"
+    },
+    "programmed_any_exhaustion": {
+      "decimal": "1.470462025852591456042343E-50",
+      "log2": "-165.5401352167371867"
+    },
+    "rho_rep": {
+      "decimal": "3.745341083535751117916262E-96",
+      "denominator": "4586997231980143023221641790604173881593129978336562247475177678773845752176969616140037106220251373109248",
+      "log2": "-317.0000000000839759",
+      "numerator": "17179869183"
+    },
+    "sigma": {
+      "decimal": "1.966562712800175489634380E-112",
+      "log2": "-371.0802704334743733"
+    },
+    "twice_deletion": {
+      "decimal": "9.111911435154445481005361E-24",
+      "denominator": "105312291668557186697918027683670432318895095400549111254310977536",
+      "log2": "-76.5385205527138441",
+      "numerator": "959596274717046466966716392958685867933695"
+    },
+    "written_real_exhaustion_transfer": {
+      "decimal": "7.187312890703316006744609E-21",
+      "log2": "-66.9150374992788438"
+    }
+  },
+  "not_applicable": {
+    "archive_horizon_years": "not applicable: a testnet's ballots carry no archival secrecy claim",
+    "device_qualification": "not applicable: Taira voters use the reference Rust wallet on hosts the operator chooses; no device class is qualified"
+  },
+  "obligations": {
+    "complete_reduction_resource_vector": {
+      "kind": "resource accounting",
+      "status": "open",
+      "testnet_disposition": "not applicable at the testnet ceilings: every listed known term is evaluated at T = q = 2^40 and meets the 2^-64 target"
+    },
+    "concrete_backend_oracle_justification": {
+      "kind": "unproven reduction or primitive bound",
+      "status": "open",
+      "testnet_disposition": "open on the testnet; the profile does not claim it. A failure of this term could let an attacker forge, link or duplicate Taira testnet ballots; Taira ballots decide only testnet governance and protect no value of consequence, and every outcome is public"
+    },
+    "credential_P": {
+      "kind": "unproven reduction or primitive bound",
+      "status": "open",
+      "testnet_disposition": "open on the testnet; the profile does not claim it. A failure of this term could let an attacker forge, link or duplicate Taira testnet ballots; Taira ballots decide only testnet governance and protect no value of consequence, and every outcome is public"
+    },
+    "explicit_owner_contract_acceptance": {
+      "kind": "owner acceptance",
+      "status": "open",
+      "testnet_disposition": "replaced on Taira by the owner's signed authorization of the Parliament activation certificate, whose digest the testnet authority records"
+    },
+    "frame_REG": {
+      "kind": "unproven reduction or primitive bound",
+      "status": "open",
+      "testnet_disposition": "open on the testnet; the profile does not claim it. A failure of this term could let an attacker forge, link or duplicate Taira testnet ballots; Taira ballots decide only testnet governance and protect no value of consequence, and every outcome is public"
+    },
+    "frame_VOTE": {
+      "kind": "unproven reduction or primitive bound",
+      "status": "open",
+      "testnet_disposition": "open on the testnet; the profile does not claim it. A failure of this term could let an attacker forge, link or duplicate Taira testnet ballots; Taira ballots decide only testnet governance and protect no value of consequence, and every outcome is public"
+    },
+    "frame_VOTE_batch": {
+      "kind": "unproven reduction or primitive bound",
+      "status": "open",
+      "testnet_disposition": "open on the testnet; the profile does not claim it. A failure of this term could let an attacker forge, link or duplicate Taira testnet ballots; Taira ballots decide only testnet governance and protect no value of consequence, and every outcome is public"
+    },
+    "generator_correlated_nine_block_leaf": {
+      "kind": "unproven reduction or primitive bound",
+      "status": "open",
+      "testnet_disposition": "open on the testnet; the profile does not claim it. A failure of this term could let an attacker forge, link or duplicate Taira testnet ballots; Taira ballots decide only testnet governance and protect no value of consequence, and every outcome is public"
+    },
+    "generator_expanded_rows": {
+      "kind": "unproven reduction or primitive bound",
+      "status": "open",
+      "testnet_disposition": "open on the testnet; the profile does not claim it. A failure of this term could let an attacker forge, link or duplicate Taira testnet ballots; Taira ballots decide only testnet governance and protect no value of consequence, and every outcome is public"
+    },
+    "generator_hidden_tree": {
+      "kind": "unproven reduction or primitive bound",
+      "status": "open",
+      "testnet_disposition": "open on the testnet; the profile does not claim it. A failure of this term could let an attacker forge, link or duplicate Taira testnet ballots; Taira ballots decide only testnet governance and protect no value of consequence, and every outcome is public"
+    },
+    "generator_joint_root": {
+      "kind": "unproven reduction or primitive bound",
+      "status": "open",
+      "testnet_disposition": "open on the testnet; the profile does not claim it. A failure of this term could let an attacker forge, link or duplicate Taira testnet ballots; Taira ballots decide only testnet governance and protect no value of consequence, and every outcome is public"
+    },
+    "independent_attack_cost_assessment": {
+      "kind": "independent review",
+      "status": "open",
+      "testnet_disposition": "not applicable to the testnet profile; required before any production qualification"
+    },
+    "reviewed_adaptive_soundness_embedding": {
+      "kind": "independent review",
+      "status": "open",
+      "testnet_disposition": "not applicable to the testnet profile; required before any production qualification"
+    },
+    "reviewed_extended_CRT_and_joint_simulation": {
+      "kind": "independent review",
+      "status": "open",
+      "testnet_disposition": "not applicable to the testnet profile; required before any production qualification"
+    },
+    "uniqueness_Com_seal": {
+      "kind": "unproven reduction or primitive bound",
+      "status": "open",
+      "testnet_disposition": "open on the testnet; the profile does not claim it. A failure of this term could let an attacker forge, link or duplicate Taira testnet ballots; Taira ballots decide only testnet governance and protect no value of consequence, and every outcome is public"
+    },
+    "uniqueness_Com_target": {
+      "kind": "unproven reduction or primitive bound",
+      "status": "open",
+      "testnet_disposition": "open on the testnet; the profile does not claim it. A failure of this term could let an attacker forge, link or duplicate Taira testnet ballots; Taira ballots decide only testnet governance and protect no value of consequence, and every outcome is public"
+    },
+    "uniqueness_tag_target": {
+      "kind": "unproven reduction or primitive bound",
+      "status": "open",
+      "testnet_disposition": "open on the testnet; the profile does not claim it. A failure of this term could let an attacker forge, link or duplicate Taira testnet ballots; Taira ballots decide only testnet governance and protect no value of consequence, and every outcome is public"
+    }
+  },
+  "obligations_match_strict_ledger": true,
+  "parameters": {
+    "J": 16777216,
+    "M_ctr": 1048576,
+    "Q_written_soundness": 1154513597443867648,
+    "T_total_transcripts": 1099511627776,
+    "U": 17179869184,
+    "q_adversary_queries": 1099511627776,
+    "target": "2^-64"
+  },
+  "production_qualification": false,
+  "profile": "taira-testnet-v1",
+  "schema": "parliament-ballot-b6-testnet-profile-1",
+  "scope": "Binding Parliament ballots on the Taira testnet only (chain fc56984b-2be7-431d-840e-21514d1883f0, network 4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91). Not a production qualification: PARLIAMENT_BALLOT_QUALIFICATION_V1 stays None and every other network keeps binding ballots unavailable.",
+  "strict_ledger_parameters": {
+    "T": 17592186044416,
+    "q": 18446744073709551616
+  },
+  "written_soundness": {
+    "batch": {
+      "decimal": "8.065872115982487184882992E-37",
+      "denominator": "13407807929942597099574024998205846127479365820592393377723561443721764030073546976801874298166903427690031858186486050853753882811946569946433649006084096",
+      "log2": "-119.8995089787683187",
+      "numerator": "10814566411857286696467516765109553556698371547199554697763995734926831308172142280757924935575708461223905492360757215"
+    },
+    "single": {
+      "decimal": "8.057814301680806378504488E-40",
+      "denominator": "13407807929942597099574024998205846127479365820592393377723561443721764030073546976801874298166903427690031858186486050853753882811946569946433649006084096",
+      "log2": "-129.8667352376043122",
+      "numerator": "10803762649208078617849667098011542018501009482548440706035802437775756510819232542181881667210598135349689081397215"
+    }
+  }
+}

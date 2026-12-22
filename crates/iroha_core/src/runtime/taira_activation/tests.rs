@@ -57,7 +57,9 @@ fn baseline_definitions(
         .collect()
 }
 
-/// The compiled repair successor and everything a chain has published once it is selected.
+/// The compiled repair successor of the baseline Taira was founded on (this release's, with
+/// Taira's original host profile in place of its own) and everything a chain has published once
+/// it is selected.
 fn repaired(
     catalog: &ReleaseCatalog,
 ) -> (
@@ -65,13 +67,32 @@ fn repaired(
     BTreeMap<DefinitionId, DefinitionDescriptorV1>,
 ) {
     let mut published = baseline_definitions(catalog);
+    crate::runtime::retired_host_profile::publish_as_on_taira(catalog, &mut published)
+        .expect("compiled host profile");
+    let founded =
+        crate::runtime::retired_host_profile::founded(catalog).expect("compiled host profile");
     let applied = catalog
-        .sorafs_repair_activation(&catalog.baseline, &published, network(), 2, [0x26; 32])
+        .sorafs_repair_activation(&founded, &published, network(), 2, [0x26; 32])
         .expect("repair successor")
-        .apply(&catalog.baseline, &published)
+        .apply(&founded, &published)
         .expect("apply repair");
     published.extend(applied.published);
+    let (chain, chain_published) = ironwood::taira_repaired_chain(network()).expect("builder");
+    assert_eq!((&chain, &chain_published), (&applied.selection, &published));
     (applied.selection, published)
+}
+
+/// The compiled composition of `catalog` as Taira's original release composed it: on its own
+/// host profile.
+fn composed_as_on_taira(catalog: &ReleaseCatalog) -> RootSelectionV1 {
+    let extension = catalog.ironwood.as_ref().expect("Ironwood");
+    let mut combined = catalog
+        .clone()
+        .lifecycle_successor(&extension.selection)
+        .expect("combined composition");
+    crate::runtime::retired_host_profile::compose_as_on_taira(catalog, &mut combined)
+        .expect("compiled host profile");
+    combined
 }
 
 fn change_set(
@@ -103,10 +124,7 @@ fn the_successor_is_the_compiled_composition_with_the_repair_kernel() {
     assert_eq!(change.successor, successor.id().unwrap());
 
     let extension = catalog.ironwood.as_ref().expect("Ironwood");
-    let mut builder = catalog.clone();
-    let combined = builder
-        .lifecycle_successor(&extension.selection)
-        .expect("combined composition");
+    let combined = composed_as_on_taira(catalog);
     assert_eq!(successor.kernel, previous.kernel);
     assert_ne!(successor.kernel, combined.kernel);
     assert_eq!(successor.commitment_profile, combined.commitment_profile);
@@ -224,7 +242,9 @@ fn repaired_chain() -> Fixture {
         None,
     )
     .build(&account(1));
-    let mut fixture = Fixture::with_world(crate::state::World::with([domain], [], [definition]));
+    let mut world = crate::state::World::with([domain], [], [definition]);
+    crate::runtime::retired_host_profile::found_as_on_taira_for_test(&mut world);
+    let mut fixture = Fixture::with_world(world);
     let payload = fixture.payload();
     let certificate = fixture.certificate(&payload);
     assert_eq!(fixture.submit(certificate), None);
@@ -301,8 +321,23 @@ fn sign(plan: TairaActivationPlanV1) -> TairaActivationCertificateV1 {
     TairaActivationCertificateV1 { plan, signatures }
 }
 
+/// A certified chain standing where Taira stands after its certified activation: repaired, then
+/// the Time and Ironwood change set scheduled by its certificate, attested and activated.
+pub(in crate::runtime) fn time_ironwood_chain() -> Fixture {
+    let mut fixture = repaired_chain();
+    let certificate = sign(plan(&fixture));
+    let change = certificate.plan.change_set.clone();
+    schedule(&mut fixture, certificate).expect("scheduled");
+    attest_all(&mut fixture, &change);
+    while fixture.chain.height() < change.effective_height {
+        let time = fixture.next_time_ms();
+        fixture.chain.commit_at(time, Vec::new());
+    }
+    fixture
+}
+
 /// Open the next block's transaction, as far as this fixture needs one.
-fn with_transaction<T>(
+pub(in crate::runtime) fn with_transaction<T>(
     fixture: &mut Fixture,
     body: impl FnOnce(&mut StateTransaction<'_, '_>) -> T,
 ) -> T {
@@ -363,7 +398,7 @@ fn schedule(
     })
 }
 
-fn attest_all(fixture: &mut Fixture, change: &ChangeSetV1) {
+pub(in crate::runtime) fn attest_all(fixture: &mut Fixture, change: &ChangeSetV1) {
     let id = change.id().unwrap();
     let committee: Vec<_> = fixture
         .chain

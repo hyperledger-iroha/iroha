@@ -336,6 +336,10 @@ pub enum GovernanceLifecycleItemV1 {
         /// The jury.
         body: ParliamentBody,
     },
+    /// G3: the certified binding attempt's effect executed; the receipt's attempt status says
+    /// whether it was enacted, superseded or failed.
+    #[codec(index = 9)]
+    Enact,
 }
 
 /// The ballot board a positioned item stored or changed, as the item left it.
@@ -928,6 +932,7 @@ mod tests {
             },
             GovernanceLifecycleItemV1::CloseBallot { body },
             GovernanceLifecycleItemV1::OpenBallot { body },
+            GovernanceLifecycleItemV1::Enact,
         ];
         for (index, item) in items.into_iter().enumerate() {
             assert_eq!(

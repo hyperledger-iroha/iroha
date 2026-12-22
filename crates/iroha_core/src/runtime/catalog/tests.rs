@@ -495,11 +495,13 @@ mod addition_tests {
             expected.extend(selected.active);
         }
         // Restricted-read delegation and the kernel's lifecycle State compile one composition
-        // per predecessor family they support; each is published, never selected.
+        // per predecessor family they support, and the anonymous Parliament family one per
+        // compiled native bundle; each is published, never selected.
         for composition in catalog
             .restricted_read_compositions
             .values()
             .chain(catalog.runtime_lifecycle_compositions.values())
+            .chain(catalog.parliament_anonymous_compositions.values())
         {
             expected.extend(composition.definitions());
         }
@@ -551,6 +553,9 @@ mod addition_tests {
         ] {
             expected.insert(descriptor.id().expect("keyed State identity"));
         }
+        // Taira's original host profile is implemented for selection only; a certified change set
+        // deactivates it.
+        expected.insert(crate::runtime::retired_host_profile::ID);
         // The content-publishing permission is published alone; a governed change set selects it.
         expected.insert(
             crate::runtime::content_publish_permission::descriptor()

@@ -15,11 +15,13 @@ const EXTERNAL_NETWORKS = Object.freeze({
   "ethereum-mainnet": "ethereum_mainnet",
   "bsc-mainnet": "bsc_mainnet",
   "ton-mainnet": "ton_mainnet",
+  "ton-testnet": "ton_testnet",
 });
 const ROUTE_IDS = Object.freeze({
   ethereum_mainnet: "taira_eth_xor",
   bsc_mainnet: "taira_bsc_xor",
   ton_mainnet: "taira_ton_xor",
+  ton_testnet: "taira_ton_testnet_xor",
 });
 
 function fail(context, expected) {
@@ -185,9 +187,9 @@ const capabilities = fields({
   light_client_profiles: array(fields({
     network, version: u32, profile_hash: hash, activation_height: nullable(u64),
     proposal_id: nullable(hash), supported_until_ms: nullable(u64),
-  }), 3),
+  }), Object.keys(EXTERNAL_NETWORKS).length),
   chain_id: text,
-  profiles: array(fields({ network, supported_until_ms: nullable(u64) }), 3),
+  profiles: array(fields({ network, supported_until_ms: nullable(u64) }), Object.keys(EXTERNAL_NETWORKS).length),
   profiles_policy_hash: hash,
   limits: fields({ recent_messages: u32, outbound_page: u32, controls_page: u32, rotations_page: u32 }),
   path_templates: array(text, 128),
@@ -239,12 +241,12 @@ export function normalizeSccpCapabilitiesV1(value) {
 /** Check native registry records and preserve their original snake_case JSON. */
 export function normalizeSccpRegistryV1(value) {
   const context = "SCCP registry response";
-  array(route, 3)(value, context);
+  array(route, Object.keys(EXTERNAL_NETWORKS).length)(value, context);
   uniqueNetworks(value, context);
   for (const entry of value) {
     if (entry.route_id !== ROUTE_IDS[entry.network.network]) fail(`${context}.route_id`, "the current network route id");
     for (const item of Object.values(entry.revisions)) {
-      const family = entry.network.network === "ton_mainnet" ? "ton" : "evm";
+      const family = ["ton_mainnet", "ton_testnet"].includes(entry.network.network) ? "ton" : "evm";
       if (item.deployment.family !== family) fail(`${context}.deployment.family`, "the network's deployment family");
     }
   }

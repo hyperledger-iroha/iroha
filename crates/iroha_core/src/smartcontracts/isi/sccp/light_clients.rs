@@ -36,9 +36,9 @@ use iroha_data_model::{
         },
         inbound::SccpSourceProofBytesV1,
         light_client::{
-            SCCP_LC_GENESIS_PROFILE_VERSION_V1, SccpLcCheckpointOriginV1, SccpLcCheckpointV1,
-            SccpLcFreezeReasonV1, SccpLcParliamentFreezeV1, SccpLcProfileActivationV1,
-            SccpLightClientV1,
+            SccpLcCheckpointOriginV1, SccpLcCheckpointV1, SccpLcFreezeReasonV1,
+            SccpLcParliamentFreezeV1, SccpLcProfileActivationV1, SccpLightClientV1,
+            sccp_genesis_profile_version,
         },
     },
 };
@@ -250,9 +250,10 @@ pub fn newest_profile_version(
 ) -> u32 {
     store::light_client_profiles::range(world, (network, 0)..=(network, u32::MAX))
         .next_back()
-        .map_or(SCCP_LC_GENESIS_PROFILE_VERSION_V1, |((_, version), _)| {
-            *version
-        })
+        .map_or(
+            sccp_genesis_profile_version(network),
+            |((_, version), _)| *version,
+        )
 }
 
 /// Check that this release compiles the light-client profile version active for every network
@@ -372,6 +373,12 @@ fn activate_profile_in(
             action.version
         )));
     }
+    let first_testnet = network == SccpNetworkV1::TonTestnet && newest == 0;
+    if first_testnet && action.version != 1 {
+        return Err(refuse(
+            "the first TON testnet activation must select version 1",
+        ));
+    }
     let profile = SccpLcProfileRefV1 {
         version: action.version,
         profile_hash: action.profile_hash,
@@ -389,6 +396,9 @@ fn activate_profile_in(
         .block_height()
         .checked_add(1)
         .ok_or_else(|| refuse("the activation height overflows"))?;
+    if first_testnet {
+        super::escrow::install_ton_testnet_escrow(state_transaction)?;
+    }
     store::light_client_profiles::insert(
         state_transaction,
         (network, action.version),
@@ -882,7 +892,8 @@ pub fn keeper_advance_eligible(instruction: &AdvanceSccpLightClientV1) -> bool {
 /// admission keys (one pending exempt advance per authority and network, §4.13.4).
 ///
 /// An eligible advance must verify and move the head against committed state, verified under
-/// the light-client profiles active at `next_block_height`.
+/// the light-client profiles active at `next_block_height`, at `carrier_time_ms`: the earliest
+/// Taira time of a block that can carry it ([`super::admission::carrier_time_ms`]).
 ///
 /// # Errors
 ///
@@ -897,6 +908,7 @@ pub fn preverify_keeper_advance(
     world: &(impl WorldReadOnly + ?Sized),
     view: &(impl super::admission::SccpAdmissionView + ?Sized),
     next_block_height: u64,
+    carrier_time_ms: u64,
     instruction: &AdvanceSccpLightClientV1,
     authority: &AccountId,
 ) -> Result<SccpAdmissionKeysV1, SccpAdmissionRejectV1> {
@@ -929,7 +941,7 @@ pub fn preverify_keeper_advance(
             &profiles,
             &WorldLightClientView(world),
             network,
-            view.committed_time_ms(),
+            carrier_time_ms,
         )
         .map_err(SccpAdmissionRejectV1::from_attempt)?;
     if iroha_sccp::light_client::state::admitted::SccpLcDeltaReadV1::head(&delta).is_none() {
@@ -1122,6 +1134,7 @@ mod tests {
             &view,
             &state.view(),
             1,
+            0,
             &SampleInstructions::advance(),
             &authority(1),
         )
@@ -1207,10 +1220,10 @@ mod tests {
             let mut stale_advance = advance.clone();
             stale_advance.expected_state_hash = Some([0xee; 32]);
             let reject =
-                preverify_keeper_advance(&*stx.world, &stx, 3, &stale_advance, &unregistered)
+                preverify_keeper_advance(&*stx.world, &stx, 3, 0, &stale_advance, &unregistered)
                     .expect_err("stale guard");
             assert!(reject.reason.contains("stale"), "{reject}");
-            preverify_keeper_advance(&*stx.world, &stx, 3, &advance, &unregistered)
+            preverify_keeper_advance(&*stx.world, &stx, 3, 0, &advance, &unregistered)
                 .expect_err("an advance that proves nothing is rejected at admission");
         }
     }
@@ -1553,6 +1566,7 @@ mod tests {
             ethereum: &LATER_ETHEREUM[..count],
             bsc: BSC_MAINNET_VERSIONS,
             ton: TON_MAINNET_VERSIONS,
+            ton_testnet: iroha_sccp::light_client::profile::TON_TESTNET_VERSIONS,
         }
     }
 
@@ -1569,6 +1583,58 @@ mod tests {
         stx.borrow_execution_deferral().is_some_and(|deferral| {
             deferral.reason() == ivm::error::ExecutionDeferral::VerifierArtifactsUnavailable
         })
+    }
+
+    #[test]
+    fn first_ton_testnet_profile_requires_enactment_and_starts_next_block() {
+        let state = blank_state();
+        let mut block = state.block(header(5));
+        let mut stx = block.transaction();
+        let network = SccpNetworkV1::TonTestnet;
+        let catalog = SccpLcProfileCatalogV1::compiled();
+        let hash = catalog.profile_hash(network, 1).expect("compiled");
+        let action = SccpActivateLightClientProfileActionV1 {
+            network,
+            version: 1,
+            profile_hash: hash,
+        };
+        assert_eq!(newest_profile_version(&*stx.world, network), 0);
+        assert!(
+            active_profiles_at(&*stx.world, 5, &catalog)
+                .get(network)
+                .is_none()
+        );
+        let escrow = super::super::escrow::escrow_account(stx.network_id(), network).unwrap();
+        assert!(store::routes::get(&*stx.world, &network).is_none());
+        assert!(stx.world.account(&escrow).is_err());
+        let skipped_first = SccpActivateLightClientProfileActionV1 {
+            version: 2,
+            ..action
+        };
+        let error = activate_profile_in(&mut stx, &skipped_first, [4; 32], &catalog).unwrap_err();
+        assert!(error.to_string().contains("must select version 1"));
+        assert!(!deferred(&stx));
+        assert!(store::routes::get(&*stx.world, &network).is_none());
+        activate_profile_in(&mut stx, &action, [4; 32], &catalog)
+            .expect("first governed activation");
+        let route = store::routes::get(&*stx.world, &network).expect("empty governed route");
+        assert_eq!(route.escrow, escrow);
+        assert!(stx.world.account(&escrow).is_ok());
+        assert!(route.revisions.is_empty());
+        assert_eq!(route.stranded, 0);
+        assert!(
+            active_profiles_at(&*stx.world, 5, &catalog)
+                .get(network)
+                .is_none()
+        );
+        assert_eq!(
+            active_profiles_at(&*stx.world, 6, &catalog).get(network),
+            Some(SccpLcProfileRefV1 {
+                version: 1,
+                profile_hash: hash
+            })
+        );
+        assert!(activate_profile_in(&mut stx, &action, [5; 32], &catalog).is_err());
     }
 
     #[test]

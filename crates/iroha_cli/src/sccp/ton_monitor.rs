@@ -45,7 +45,7 @@ impl TonDestination {
             let state = self
                 .lite
                 .get_account_state(last_block(&self.lite)?, account)?;
-            ton_watch::account_cursor(&state.proof, &self.minter)
+            ton_watch::account_cursor(self.lite.network(), &state.proof, &self.minter)
                 .ok_or_else(|| eyre!("original minter account history cursor unavailable"))?
         };
         let page = self

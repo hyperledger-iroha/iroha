@@ -1,7 +1,10 @@
 //! Scalar diagnostics retain original request admission and never synthesize Parliament authority.
 
 use super::*;
-use crate::governance::parliament::ParliamentAttemptStateV1;
+use crate::governance::{
+    parliament::ParliamentAttemptStateV1,
+    parliament_anonymous::{AnonymousExecutionOutcomeV1, AnonymousParliamentAttemptStateV1},
+};
 use iroha_data_model::{
     governance::types::GovernanceAttemptStatusV1,
     sccp::{
@@ -13,23 +16,75 @@ use iroha_sccp::api::{
     SccpGovernanceActiveAttemptV1, SccpGovernanceBodySizesV1, SccpGovernanceReadinessV1,
 };
 
+/// Every attempt of `content` in sequence order: the baseline family's, then the anonymous
+/// family's (only one of them decides SCCP proposals on a given root).
 pub(in crate::smartcontracts::isi::sccp::read) fn attempts(
     world: &(impl WorldReadOnly + ?Sized),
     content: ProposalContentId,
-) -> impl Iterator<Item = &ParliamentAttemptStateV1> {
+) -> impl Iterator<Item = SccpGovernanceAttemptViewV1> {
     crate::governance::parliament::canonical_governance_attempt_ids_v1(content)
         .map_while(|id| world.parliament_attempts().get(&id))
+        .map(attempt_view)
+        .chain(anonymous_attempts(world, content).map(anonymous_attempt_view))
 }
 
-pub(in crate::smartcontracts::isi::sccp::read) fn attempt_view(
-    attempt: &ParliamentAttemptStateV1,
-) -> SccpGovernanceAttemptViewV1 {
+/// The anonymous attempts of `content` in sequence order.
+pub(in crate::smartcontracts::isi::sccp::read) fn anonymous_attempts(
+    world: &(impl WorldReadOnly + ?Sized),
+    content: ProposalContentId,
+) -> impl Iterator<Item = &AnonymousParliamentAttemptStateV1> {
+    (0_u32..)
+        .map(move |sequence| {
+            iroha_data_model::governance::anonymous_ballot::anonymous_governance_attempt_id_v1(
+                content, sequence,
+            )
+        })
+        .map_while(move |id| world.parliament_anonymous_attempts().get(&id))
+}
+
+/// The common attempt record of an anonymous attempt.
+pub(in crate::smartcontracts::isi::sccp::read) fn anonymous_attempt(
+    state: &AnonymousParliamentAttemptStateV1,
+) -> GovernanceAttemptV1 {
+    let attempt = state.attempt();
+    GovernanceAttemptV1 {
+        id: attempt.id,
+        proposal_content_id: attempt.proposal_content_id,
+        sequence: attempt.sequence,
+        risk_tier: attempt.risk_tier,
+        stage: attempt.stage,
+        status: attempt.status,
+    }
+}
+
+fn attempt_view(attempt: &ParliamentAttemptStateV1) -> SccpGovernanceAttemptViewV1 {
     SccpGovernanceAttemptViewV1 {
         attempt: *attempt.attempt(),
         expected_head: attempt.expected_head(),
         terminal_height: attempt.terminal_height(),
         superseding_head: attempt.superseding_head(),
         execution_failure_root: attempt.execution_failure_root(),
+    }
+}
+
+/// An anonymous attempt's view: its execution facts once the certified effect was due. A
+/// rejection keeps its own closure record and has no execution height here.
+fn anonymous_attempt_view(
+    state: &AnonymousParliamentAttemptStateV1,
+) -> SccpGovernanceAttemptViewV1 {
+    let execution = state.execution();
+    SccpGovernanceAttemptViewV1 {
+        attempt: anonymous_attempt(state),
+        expected_head: state.expected_head(),
+        terminal_height: execution.map(|execution| execution.at.height),
+        superseding_head: execution.and_then(|execution| match execution.outcome {
+            AnonymousExecutionOutcomeV1::Superseded(head) => Some(head),
+            _ => None,
+        }),
+        execution_failure_root: execution.and_then(|execution| match execution.outcome {
+            AnonymousExecutionOutcomeV1::ExecutionFailed(root) => Some(root),
+            _ => None,
+        }),
     }
 }
 
@@ -181,14 +236,31 @@ pub(in crate::smartcontracts::isi::sccp::read) fn activation_diff(
     Ok(())
 }
 
-fn active_sccp(world: &(impl WorldReadOnly + ?Sized), attempt: &ParliamentAttemptStateV1) -> bool {
+fn active_sccp(world: &(impl WorldReadOnly + ?Sized), attempt: &GovernanceAttemptV1) -> bool {
     matches!(
-        attempt.attempt().status,
+        attempt.status,
         GovernanceAttemptStatusV1::Active | GovernanceAttemptStatusV1::Certified
     ) && world
         .governance_proposals()
-        .get(attempt.attempt().proposal_content_id.as_bytes())
+        .get(attempt.proposal_content_id.as_bytes())
         .is_some_and(|proposal| matches!(proposal.kind, ProposalKind::SccpRouteGovernance(_)))
+}
+
+/// Every live SCCP attempt of both families.
+fn active_sccp_attempts(
+    world: &(impl WorldReadOnly + ?Sized),
+) -> impl Iterator<Item = GovernanceAttemptV1> {
+    world
+        .parliament_attempts()
+        .iter()
+        .map(|(_, attempt)| *attempt.attempt())
+        .chain(
+            world
+                .parliament_anonymous_attempts()
+                .iter()
+                .map(|(_, attempt)| anonymous_attempt(attempt)),
+        )
+        .filter(move |attempt| active_sccp(world, attempt))
 }
 
 /// Read original governance diagnostics under the caller's complete retained allocation.
@@ -203,13 +275,11 @@ pub fn readiness(
     deadline_check(control)?;
     let world = view.world();
     let mut count = 0_usize;
-    for (_, attempt) in world.parliament_attempts().iter() {
+    for _ in active_sccp_attempts(world) {
         deadline_check(control)?;
-        if active_sccp(world, attempt) {
-            count = count
-                .checked_add(1)
-                .ok_or(SccpNativeReadError::PhysicalAllocation)?;
-        }
+        count = count
+            .checked_add(1)
+            .ok_or(SccpNativeReadError::PhysicalAllocation)?;
     }
     let bytes = count
         .checked_mul(size_of::<SccpGovernanceActiveAttemptV1>())
@@ -220,18 +290,16 @@ pub fn readiness(
     active_attempts
         .try_reserve_exact(count)
         .map_err(|_| SccpNativeReadError::PhysicalAllocation)?;
-    for (_, attempt) in world.parliament_attempts().iter() {
+    for attempt in active_sccp_attempts(world) {
         deadline_check(control)?;
-        if active_sccp(world, attempt) {
-            // TODO: bind the Parliament-owned due iterator when that external workstream
-            // supplies it. A certified height alone is not the complete next due item.
-            active_attempts.push(SccpGovernanceActiveAttemptV1 {
-                attempt: *attempt.attempt(),
-                due_available: false,
-                next_due_height: None,
-                next_due_timestamp_ms: None,
-            });
-        }
+        // TODO: bind the Parliament-owned due iterator when that external workstream
+        // supplies it. A certified height alone is not the complete next due item.
+        active_attempts.push(SccpGovernanceActiveAttemptV1 {
+            attempt,
+            due_available: false,
+            next_due_height: None,
+            next_due_timestamp_ms: None,
+        });
     }
     let committed_height = u64::try_from(view.height())
         .map_err(|_| SccpNativeReadError::Unavailable("height width"))?;
@@ -257,6 +325,24 @@ pub fn readiness(
                 )
                 .is_ok()
         });
+    let citizens = world.citizens();
+    let eligible_citizens = if citizens.len()
+        <= iroha_data_model::governance::types::MAX_PARLIAMENT_CITIZENS_V1 as usize
+    {
+        let mut count = 0_u64;
+        for (_, record) in citizens.iter() {
+            deadline_check(control)?;
+            if crate::state::parliament_anonymous_tables::meets_citizenship_bond(
+                record,
+                &gov.citizenship_bond_amount,
+            ) {
+                count += 1;
+            }
+        }
+        Some(count)
+    } else {
+        None
+    };
     let seats = |value| {
         u64::try_from(value).map_err(|_| SccpNativeReadError::Unavailable("governance body size"))
     };
@@ -275,9 +361,9 @@ pub fn readiness(
     };
     deadline_check(control)?;
     Ok(SccpNativeDataV1 { data: SccpGovernanceReadinessV1 {
-        committed_height, eligible_citizens: None, body_sizes, active_beacon_session, beacon_matches_current_roster,
-        parliament_binding_ballot_available: crate::smartcontracts::isi::sccp::parliament_iface::parliament_binding_ballot_available(),
-        reconciliation_available: crate::smartcontracts::isi::sccp::governance::sccp_reconciliation_available(),
+        committed_height, eligible_citizens, body_sizes, active_beacon_session, beacon_matches_current_roster,
+        parliament_binding_ballot_available: crate::smartcontracts::isi::sccp::parliament_iface::parliament_binding_ballot_available(world, view.chain_id(), *view.network_id()),
+        reconciliation_available: crate::smartcontracts::isi::sccp::governance::sccp_reconciliation_available(world),
         attempt_latency_ms: crate::smartcontracts::isi::sccp::parliament_iface::parliament_sccp_attempt_latency_ms(), active_attempts,
     }, _charge: charge })
 }

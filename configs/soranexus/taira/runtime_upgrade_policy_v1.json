@@ -1,0 +1,12 @@
+{
+  "activation": {
+    "approval_cushion_ms": 0,
+    "blocks": 1,
+    "ms": 1800000
+  },
+  "disable": {
+    "approval_cushion_ms": 0,
+    "blocks": 1,
+    "ms": 1800000
+  }
+}

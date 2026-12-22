@@ -5,7 +5,8 @@
 //! block's state. A masterchain block is signed by the masterchain subset (config 34's first
 //! `main` validators, shuffled per catchain session when config 28 says so) of the epoch named
 //! by its `prev_key_block_seqno`, with more than two thirds of the subset weight. An epoch is
-//! fresh until `(utime_until + stake_held_for) · 1000 − margin` (the compiled profile's margin).
+//! fresh until `(utime_until + stake_held_for) · 1000 − margin + extension` (the profile's margin
+//! and extension, [`TonChainProfileV1::stale_from_ms`]).
 //!
 //! **Advance:** at most `min(params.max_updates_per_advance, 16)` key-block hops, in order: each
 //! hop is a key block whose `prev_key_block_seqno` is the newest stored epoch, signed by that
@@ -85,8 +86,6 @@ use crate::{
 use crate::v1::constants::CODEC_TON_ACCOUNT36;
 
 pub mod wallet_state;
-
-const NETWORK: SccpNetworkV1 = SccpNetworkV1::TonMainnet;
 
 // ---------------------------------------------------------------------------------------------
 // Frames
@@ -360,6 +359,15 @@ pub enum TonLcError {
     /// The event's payload is malformed or disagrees with the event's amount, nonce or sender,
     /// or a void range is empty or too long.
     MalformedEvent,
+    /// A bootstrap epoch holds stake for too short a time to outlast the profile's freshness
+    /// margin: it would be stale before the next key block exists, so the light client could
+    /// never advance past it.
+    EpochNeverFresh {
+        /// Key-block seqno of the epoch.
+        set_id: u64,
+        /// The epoch's config-15 `stake_held_for` (s).
+        stake_held_for: u32,
+    },
 }
 
 impl fmt::Display for TonLcError {
@@ -382,6 +390,14 @@ impl fmt::Display for TonLcError {
             }
             Self::InvalidBackLink => formatter.write_str("invalid OldMcBlocksInfo back-link"),
             Self::MalformedEvent => formatter.write_str("malformed SCCP TON event"),
+            Self::EpochNeverFresh {
+                set_id,
+                stake_held_for,
+            } => write!(
+                formatter,
+                "TON epoch {set_id} holds stake for {stake_held_for} s, which never outlasts this \
+                 profile's freshness margin: the light client could not advance past it"
+            ),
         }
     }
 }
@@ -419,6 +435,7 @@ fn decode_epoch(set: &SccpLcConsensusSetRefV1<'_>) -> Result<TonEpochV1, SccpLcE
 }
 
 fn decode_epoch_native(
+    network: SccpNetworkV1,
     set: &SccpLcConsensusSetRefV1<'_>,
     memory: &LcMemory<'_>,
 ) -> Result<LcSetOwner, SccpLcAttemptErrorV1> {
@@ -429,7 +446,8 @@ fn decode_epoch_native(
             SccpLcAttemptErrorV1::Protocol(SccpLcError::MalformedFrame(_)) => malformed.into(),
             other => other,
         })?;
-    if !matches!(owner.get(), SccpLcSetDataV1::Ton(epoch) if u64::from(epoch.key_block_seqno) == set.set_id)
+    if owner.get().network() != network
+        || !matches!(owner.get(), SccpLcSetDataV1::Ton(epoch) | SccpLcSetDataV1::TonTestnet(epoch) if u64::from(epoch.key_block_seqno) == set.set_id)
     {
         return Err(malformed.into());
     }
@@ -437,7 +455,7 @@ fn decode_epoch_native(
 }
 fn epoch_data(owner: &LcSetOwner) -> Result<&TonEpochV1, SccpLcAttemptErrorV1> {
     match owner.get() {
-        SccpLcSetDataV1::Ton(epoch) => Ok(epoch),
+        SccpLcSetDataV1::Ton(epoch) | SccpLcSetDataV1::TonTestnet(epoch) => Ok(epoch),
         _ => Err(SccpLcAttemptErrorV1::Invariant("TON epoch owner tag")),
     }
 }
@@ -489,9 +507,7 @@ fn epoch_ref(epoch: &TonEpochV1) -> TonEpochRef<'_> {
 }
 
 fn stale_ref(profile: &TonChainProfileV1, epoch: &TonEpochRef<'_>) -> u64 {
-    (u64::from(epoch.validators.valid_until) + u64::from(epoch.stake_held_for))
-        .saturating_mul(1000)
-        .saturating_sub(profile.freshness_margin_ms)
+    profile.stale_from_ms(epoch.validators.valid_until, epoch.stake_held_for)
 }
 
 struct Ctx<'a, V: SccpLcStateView + ?Sized> {
@@ -536,6 +552,7 @@ impl<V: SccpLcStateView + ?Sized> Ctx<'_, V> {
         let (header, shard) = native_result(
             self.memory,
             ton_open_masterchain_block_with(
+                self.profile.network(),
                 block.block_id,
                 &block.header_proof,
                 account,
@@ -551,9 +568,9 @@ impl<V: SccpLcStateView + ?Sized> Ctx<'_, V> {
             let set_id = u64::from(header.prev_key_block_seqno);
             let set = self
                 .view
-                .consensus_set(NETWORK, set_id)
+                .consensus_set(self.profile.network(), set_id)
                 .ok_or(SccpLcError::UnknownSigningSet { set_id })?;
-            let owner = decode_epoch_native(&set, self.memory)?;
+            let owner = decode_epoch_native(self.profile.network(), &set, self.memory)?;
             let epoch = epoch_data(&owner)?;
             self.verify_epoch(&header, &epoch_ref(epoch), &block.signatures)?;
         }
@@ -578,6 +595,7 @@ impl EpochOwner {
     }
 }
 fn open_epoch_with(
+    network: SccpNetworkV1,
     header: &TonMcHeaderV1,
     config_proof: &[u8],
     memory: &LcMemory<'_>,
@@ -587,7 +605,7 @@ fn open_epoch_with(
         .ok_or_else(|| SccpLcError::from(TonNativeSourceError::InvalidValidatorTransition))?;
     let config = native_result(
         memory,
-        ton_open_state_config_with(&hash, config_proof, memory.native()),
+        ton_open_state_config_with(network, &hash, config_proof, memory.native()),
     )?;
     Ok(EpochOwner {
         key_block_seqno: header.block_id.seqno,
@@ -670,6 +688,7 @@ where
     let (header, _) = native_result(
         memory,
         ton_open_masterchain_block_with(
+            profile.network(),
             bootstrap.block_id,
             &bootstrap.header_proof,
             None,
@@ -683,8 +702,18 @@ where
         })
         .into());
     }
-    let owner = open_epoch_with(&header, &bootstrap.config_proof, memory)?;
+    let owner = open_epoch_with(profile.network(), &header, &bootstrap.config_proof, memory)?;
     let epoch = owner.as_ref();
+    if profile
+        .freshness_after_round_ms(epoch.stake_held_for)
+        .is_none()
+    {
+        return Err(SccpLcError::from(TonLcError::EpochNeverFresh {
+            set_id: u64::from(epoch.key_block_seqno),
+            stake_held_for: epoch.stake_held_for,
+        })
+        .into());
+    }
     let stale_from = stale_ref(profile, &epoch);
     if taira_now_ms >= stale_from {
         return Err(SccpLcError::StaleSigningSet {
@@ -694,8 +723,13 @@ where
         .into());
     }
     let set_id = u64::from(epoch.key_block_seqno);
-    out.encode_set(set_id, set_id, None, &SetFrameRef::ton(&epoch))
-        .map_err(Into::into)?;
+    out.encode_set(
+        set_id,
+        set_id,
+        None,
+        &SetFrameRef::ton(profile.network(), &epoch),
+    )
+    .map_err(Into::into)?;
     Ok(SccpLcHeadV1 {
         latest_set_id: set_id,
         latest_finalized: point(&header),
@@ -783,13 +817,17 @@ where
         if !header.key_block {
             return Err(not_next.into());
         }
-        let epoch = open_epoch_with(&header, &hop.config_proof, memory)?;
+        let epoch = open_epoch_with(profile.network(), &header, &hop.config_proof, memory)?;
         let record_id = u64::from(epoch.key_block_seqno);
-        let stored = view.consensus_set(NETWORK, record_id);
+        let stored = view.consensus_set(profile.network(), record_id);
         if let Some(stored) = stored {
             let owner = memory.decode_set(stored.set_bytes, stored.set_bytes.len())?;
             let matches = match owner.get() {
-                SccpLcSetDataV1::Ton(value) => epoch_equal(&epoch.as_ref(), value),
+                SccpLcSetDataV1::Ton(value) | SccpLcSetDataV1::TonTestnet(value)
+                    if owner.get().network() == profile.network() =>
+                {
+                    epoch_equal(&epoch.as_ref(), value)
+                }
                 _ => false,
             };
             if !matches {
@@ -816,7 +854,7 @@ where
                     record_id,
                     record_id,
                     None,
-                    &SetFrameRef::ton(&epoch.as_ref()),
+                    &SetFrameRef::ton(profile.network(), &epoch.as_ref()),
                 )
                 .map_err(Into::into)?;
         }
@@ -858,6 +896,7 @@ fn open_anchor<V: SccpLcStateView + ?Sized>(
             let named = native_result(
                 ctx.memory,
                 ton_open_previous_masterchain_block_with(
+                    ctx.profile.network(),
                     &state_hash,
                     &link.state_proof,
                     link.block_id.seqno,
@@ -870,6 +909,7 @@ fn open_anchor<V: SccpLcStateView + ?Sized>(
             native_result(
                 ctx.memory,
                 ton_open_masterchain_block_with(
+                    ctx.profile.network(),
                     link.block_id,
                     &link.header_proof,
                     Some(account),
@@ -888,6 +928,7 @@ fn open_anchor<V: SccpLcStateView + ?Sized>(
 /// minter burns `amount` from `sender` under `nonce` and builds the payload from them (§5.3.4),
 /// so a payload that disagrees with the event's own fields is refused.
 fn check_event_payload(
+    network: SccpNetworkV1,
     payload: &[u8],
     nonce: u64,
     sender: SccpSourceSenderV1,
@@ -895,7 +936,8 @@ fn check_event_payload(
 ) -> Result<(), TonLcError> {
     let decoded =
         SccpTransferPayloadRefV1::decode(payload).map_err(|_| TonLcError::MalformedEvent)?;
-    if decoded.amount == amount
+    if decoded.source() == Some(network)
+        && decoded.amount == amount
         && decoded.nonce == nonce
         && decoded.sender.codec == sender.codec()
         && decoded.sender.bytes == sender.bytes()
@@ -959,7 +1001,12 @@ pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized>(
         }
         let header = native_result(
             memory,
-            ton_open_shard_block_with(link.block_id, &link.header_proof, memory.native()),
+            ton_open_shard_block_with(
+                profile.network(),
+                link.block_id,
+                &link.header_proof,
+                memory.native(),
+            ),
         )?;
         expected = match (header.previous, header.merged_previous) {
             (Some(previous), _) => [Some(previous), None],
@@ -1004,7 +1051,8 @@ pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized>(
             let mut sender_bytes = [0_u8; 36];
             sender_bytes[4..].copy_from_slice(&sender);
             let sender = SccpSourceSenderV1::Ton(sender_bytes);
-            check_event_payload(&payload, nonce, sender, amount).map_err(SccpLcError::from)?;
+            check_event_payload(profile.network(), &payload, nonce, sender, amount)
+                .map_err(SccpLcError::from)?;
             SccpNormalizedEventV1::TransferToTaira {
                 emitter,
                 message_id,
@@ -1091,7 +1139,7 @@ pub(super) fn verify_equivocation_native<V: SccpLcStateView + ?Sized>(
         SccpLcEquivocationFreezeV1 {
             evidence_hash: keccak256(&[
                 b"SCCP/LC/EVIDENCE/V1",
-                &[tag(NETWORK)],
+                &[tag(profile.network())],
                 &hashes[0],
                 &hashes[1],
             ]),
@@ -1103,8 +1151,8 @@ pub(super) fn verify_equivocation_native<V: SccpLcStateView + ?Sized>(
 // Freshness and work
 // ---------------------------------------------------------------------------------------------
 
-/// Taira time from which the newest epoch is stale (`(utime_until + stake_held_for) · 1000 −
-/// margin`), or `u64::MAX` when it is not stored.
+/// Taira time from which the newest epoch is stale ([`TonChainProfileV1::stale_from_ms`]), or
+/// `u64::MAX` when it is not stored.
 pub(super) fn weak_subjectivity_deadline_ms<V: SccpLcStateView + ?Sized>(
     profile: &TonChainProfileV1,
     view: &V,
@@ -1121,10 +1169,12 @@ pub(super) fn weak_subjectivity_deadline_ms_native<V: SccpLcStateView + ?Sized>(
     light_client: &SccpLightClientV1,
     memory: &LcMemory<'_>,
 ) -> Result<u64, SccpLcAttemptErrorV1> {
-    let Some(set) = view.consensus_set(NETWORK, light_client.head.latest_set_id) else {
+    let Some(set) =
+        view.consensus_set(light_client.params.network, light_client.head.latest_set_id)
+    else {
         return Ok(u64::MAX);
     };
-    let owner = decode_epoch_native(&set, memory)?;
+    let owner = decode_epoch_native(light_client.params.network, &set, memory)?;
     Ok(stale_ref(profile, &epoch_ref(epoch_data(&owner)?)))
 }
 
@@ -1145,12 +1195,12 @@ pub(super) fn aged_supersession_native<V: SccpLcStateView + ?Sized>(
     memory: &LcMemory<'_>,
 ) -> Result<Option<SccpLcSupersessionV1>, SccpLcAttemptErrorV1> {
     let Some(set) = view
-        .consensus_set(NETWORK, light_client.head.latest_set_id)
+        .consensus_set(light_client.params.network, light_client.head.latest_set_id)
         .filter(SccpLcConsensusSetRefV1::is_current)
     else {
         return Ok(None);
     };
-    let owner = decode_epoch_native(&set, memory)?;
+    let owner = decode_epoch_native(light_client.params.network, &set, memory)?;
     let epoch = epoch_data(&owner)?;
     Ok(Some(SccpLcSupersessionV1 {
         set_id: u64::from(epoch.key_block_seqno),

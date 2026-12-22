@@ -1195,6 +1195,21 @@ pub(crate) fn precheck_register_account(
     state_transaction: &StateTransaction<'_, '_>,
     account: &Account,
 ) -> Result<(), Error> {
+    if crate::smartcontracts::isi::sccp::escrow::is_deferred_route_escrow(
+        state_transaction.network_id(),
+        account.id(),
+    ) {
+        return Err(InstructionExecutionError::InvariantViolation(
+            "cannot register the reserved TON testnet SCCP route escrow".into(),
+        ));
+    }
+    precheck_account_registration_state(state_transaction, account)
+}
+
+fn precheck_account_registration_state(
+    state_transaction: &StateTransaction<'_, '_>,
+    account: &Account,
+) -> Result<(), Error> {
     if let Some(reserved_key) = [
         ASSET_TRANSFER_CONTROL_METADATA_KEY,
         iroha_data_model::validation_fee::RETAIL_FEE_ENROLLMENT_METADATA_KEY,
@@ -1274,136 +1289,155 @@ impl Execute for Register<Account> {
     ) -> Result<(), Error> {
         let account: Account = self.object().clone().build(authority);
         precheck_register_account(state_transaction, &account)?;
-        crate::smartcontracts::limits::enforce_metadata_value_sizes(
-            state_transaction,
-            account.metadata(),
-        )?;
-        let (account_id, account_value) = account.clone().into_key_value();
-        if let Some(label) = account.label() {
-            if account_label_is_pii(label) {
+        register_checked_account(account, authority, state_transaction)
+    }
+}
+
+/// Materialize only the deterministic TON testnet escrow under an SCCP-owned reservation.
+pub(in crate::smartcontracts::isi) fn register_deferred_sccp_escrow(
+    reservation: crate::smartcontracts::isi::sccp::escrow::DeferredRouteEscrow,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Result<(), Error> {
+    let escrow = reservation.into_account();
+    let account = Account::new(escrow.clone()).build(&escrow);
+    precheck_account_registration_state(state_transaction, &account)?;
+    register_checked_account(account, &escrow, state_transaction)
+}
+
+fn register_checked_account(
+    account: Account,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Result<(), Error> {
+    crate::smartcontracts::limits::enforce_metadata_value_sizes(
+        state_transaction,
+        account.metadata(),
+    )?;
+    let (account_id, account_value) = account.clone().into_key_value();
+    if let Some(label) = account.label() {
+        if account_label_is_pii(label) {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "Account label looks like raw PII; use UAID/opaque identifiers instead"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        if !authority_can_manage_account_alias(&state_transaction.world, authority, label)
+            .map_err(|error| error.retain_in_instruction(state_transaction))?
+        {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "authority is not permitted to register this account label"
+                    .to_owned()
+                    .into(),
+            ));
+        }
+        ensure_account_alias_lease(state_transaction, &account_id, label)?;
+        purge_stale_account_label_state(state_transaction, label)?;
+        if state_transaction.world.account_aliases.get(label).is_some()
+            || state_transaction
+                .world
+                .account_rekey_records
+                .get(label)
+                .is_some()
+        {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "Account label already registered".to_owned().into(),
+            ));
+        }
+    }
+    if account.uaid().is_some() {
+        let mut seen = BTreeSet::new();
+        for opaque in account.opaque_ids() {
+            if !seen.insert(*opaque) {
                 return Err(InstructionExecutionError::InvariantViolation(
-                    "Account label looks like raw PII; use UAID/opaque identifiers instead"
-                        .to_owned()
-                        .into(),
+                    format!(
+                        "Account {account_id} contains duplicate opaque identifier {opaque}"
+                    )
+                    .into(),
                 ));
             }
-            if !authority_can_manage_account_alias(&state_transaction.world, authority, label)
-                .map_err(|error| error.retain_in_instruction(state_transaction))?
-            {
+            if let Some(existing) = state_transaction.world.opaque_uaids.get(opaque) {
                 return Err(InstructionExecutionError::InvariantViolation(
-                    "authority is not permitted to register this account label"
-                        .to_owned()
+                    format!("Opaque identifier {opaque} already bound to UAID {existing}")
                         .into(),
-                ));
-            }
-            ensure_account_alias_lease(state_transaction, &account_id, label)?;
-            purge_stale_account_label_state(state_transaction, label)?;
-            if state_transaction.world.account_aliases.get(label).is_some()
-                || state_transaction
-                    .world
-                    .account_rekey_records
-                    .get(label)
-                    .is_some()
-            {
-                return Err(InstructionExecutionError::InvariantViolation(
-                    "Account label already registered".to_owned().into(),
                 ));
             }
         }
-        if account.uaid().is_some() {
-            let mut seen = BTreeSet::new();
-            for opaque in account.opaque_ids() {
-                if !seen.insert(*opaque) {
-                    return Err(InstructionExecutionError::InvariantViolation(
-                        format!(
-                            "Account {account_id} contains duplicate opaque identifier {opaque}"
-                        )
-                        .into(),
-                    ));
-                }
-                if let Some(existing) = state_transaction.world.opaque_uaids.get(opaque) {
-                    return Err(InstructionExecutionError::InvariantViolation(
-                        format!("Opaque identifier {opaque} already bound to UAID {existing}")
-                            .into(),
-                    ));
-                }
-            }
-        }
+    }
+    state_transaction
+        .world
+        .accounts
+        .insert(account_id.clone(), account_value);
+    if let Some(uaid) = account.uaid() {
         state_transaction
             .world
-            .accounts
-            .insert(account_id.clone(), account_value);
+            .uaid_accounts
+            .insert(*uaid, account_id.clone());
+        state_transaction.rebuild_space_directory_bindings(*uaid);
+    }
+    if let Some(label) = account.label()
+        && state_transaction
+            .world
+            .insert_account_alias_binding(&(label.clone()), &(account_id.clone()))
+            .is_some()
+    {
+        state_transaction.world.accounts.remove(account_id.clone());
         if let Some(uaid) = account.uaid() {
-            state_transaction
-                .world
-                .uaid_accounts
-                .insert(*uaid, account_id.clone());
+            state_transaction.world.uaid_accounts.remove(*uaid);
             state_transaction.rebuild_space_directory_bindings(*uaid);
         }
-        if let Some(label) = account.label()
-            && state_transaction
-                .world
-                .insert_account_alias_binding(&(label.clone()), &(account_id.clone()))
-                .is_some()
-        {
-            state_transaction.world.accounts.remove(account_id.clone());
-            if let Some(uaid) = account.uaid() {
-                state_transaction.world.uaid_accounts.remove(*uaid);
-                state_transaction.rebuild_space_directory_bindings(*uaid);
-            }
-            return Err(InstructionExecutionError::InvariantViolation(
-                "Account label already registered".to_owned().into(),
-            ));
-        }
-        if let Some(uaid) = account.uaid() {
-            for opaque in account.opaque_ids() {
-                if state_transaction
-                    .world
-                    .opaque_uaids
-                    .insert(*opaque, *uaid)
-                    .is_some()
-                {
-                    state_transaction.world.accounts.remove(account_id.clone());
-                    state_transaction.world.uaid_accounts.remove(*uaid);
-                    if let Some(label) = account.label() {
-                        state_transaction.world.remove_account_alias_binding(label);
-                    }
-                    for inserted in account.opaque_ids() {
-                        state_transaction.world.opaque_uaids.remove(*inserted);
-                    }
-                    state_transaction.rebuild_space_directory_bindings(*uaid);
-                    return Err(InstructionExecutionError::InvariantViolation(
-                        "Opaque identifier already registered".to_owned().into(),
-                    ));
-                }
-            }
-        }
-        if let Some(record) = AccountRekeyRecord::from_account(&account)
-            && state_transaction
-                .world
-                .insert_account_rekey_record(record)
-                .is_some()
-        {
-            state_transaction.world.accounts.remove(account_id.clone());
-            if let Some(uaid) = account.uaid() {
-                state_transaction.world.uaid_accounts.remove(*uaid);
-                state_transaction.rebuild_space_directory_bindings(*uaid);
-            }
-            if let Some(label) = account.label() {
-                state_transaction.world.remove_account_alias_binding(label);
-            }
-            for opaque in account.opaque_ids() {
-                state_transaction.world.opaque_uaids.remove(*opaque);
-            }
-            return Err(InstructionExecutionError::InvariantViolation(
-                "Account label already registered".to_owned().into(),
-            ));
-        }
-        let created = AccountEvent::Created(AccountCreated::new(account));
-        crate::retail_fee::reopen_account(state_transaction, &account_id)?;
-        state_transaction.world.emit_events(Some(created));
-        Ok(())
+        return Err(InstructionExecutionError::InvariantViolation(
+            "Account label already registered".to_owned().into(),
+        ));
     }
+    if let Some(uaid) = account.uaid() {
+        for opaque in account.opaque_ids() {
+            if state_transaction
+                .world
+                .opaque_uaids
+                .insert(*opaque, *uaid)
+                .is_some()
+            {
+                state_transaction.world.accounts.remove(account_id.clone());
+                state_transaction.world.uaid_accounts.remove(*uaid);
+                if let Some(label) = account.label() {
+                    state_transaction.world.remove_account_alias_binding(label);
+                }
+                for inserted in account.opaque_ids() {
+                    state_transaction.world.opaque_uaids.remove(*inserted);
+                }
+                state_transaction.rebuild_space_directory_bindings(*uaid);
+                return Err(InstructionExecutionError::InvariantViolation(
+                    "Opaque identifier already registered".to_owned().into(),
+                ));
+            }
+        }
+    }
+    if let Some(record) = AccountRekeyRecord::from_account(&account)
+        && state_transaction
+            .world
+            .insert_account_rekey_record(record)
+            .is_some()
+    {
+        state_transaction.world.accounts.remove(account_id.clone());
+        if let Some(uaid) = account.uaid() {
+            state_transaction.world.uaid_accounts.remove(*uaid);
+            state_transaction.rebuild_space_directory_bindings(*uaid);
+        }
+        if let Some(label) = account.label() {
+            state_transaction.world.remove_account_alias_binding(label);
+        }
+        for opaque in account.opaque_ids() {
+            state_transaction.world.opaque_uaids.remove(*opaque);
+        }
+        return Err(InstructionExecutionError::InvariantViolation(
+            "Account label already registered".to_owned().into(),
+        ));
+    }
+    let created = AccountEvent::Created(AccountCreated::new(account));
+    crate::retail_fee::reopen_account(state_transaction, &account_id)?;
+    state_transaction.world.emit_events(Some(created));
+    Ok(())
 }
 impl Execute for Unregister<Account> {
     #[metrics(+"unregister_account")]

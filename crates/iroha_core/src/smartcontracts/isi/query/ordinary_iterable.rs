@@ -760,8 +760,8 @@ fn trigger_source_limits(
         .ok_or(Error::CapacityLimit)?;
     Ok((rows, bytes, work))
 }
-/// Source items charged to at most one composite row: an exact FI receipt or
-/// FI context, or one UID policy view.
+/// Source items charged to at most one composite row: an exact FI relationship,
+/// FI receipt, FI context, or one UID policy view.
 ///
 /// Each such row composes several native records (eligibility, attestation,
 /// owner link, UID binding and policy, controller, holdings and usage), so it
@@ -2598,6 +2598,50 @@ mod tests {
             row.enrollment.is_none(),
             "not activated is explicit, never an empty page"
         );
+        // Banks can use a threshold account while a customer has a single signing key.
+        let members = (1_u8..=4)
+            .map(|seed| {
+                let pair = iroha_crypto::KeyPair::try_from_seed(
+                    vec![seed; 32],
+                    iroha_crypto::Algorithm::Ed25519,
+                )
+                .unwrap();
+                MultisigMember::new(pair.public_key().clone(), 1).unwrap()
+            })
+            .collect();
+        let bank = AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap());
+        let bank_query = FindAssetFiLinkV1 {
+            fi_account_id: bank.clone(),
+            ..query.clone()
+        };
+        let eligibility = AssetFiV1 {
+            asset_definition_id: definition.clone(),
+            fi_account_id: bank,
+            revision: 1,
+            enabled: true,
+        };
+        let bank_key = crate::state::asset_fi::fi_key(&definition, &bank_query.fi_account_id);
+        {
+            let mut world = state.world.block();
+            world
+                .smart_contract_state
+                .insert(bank_key, norito::encode_canonical(&eligibility).unwrap());
+            world.commit();
+        }
+        for mode in [OrdinaryCursorMode::Ephemeral, OrdinaryCursorMode::Stored] {
+            let (mut rows, _) = asset_relationship::collect_asset_fi(
+                &bank_query,
+                &params,
+                mode,
+                torii_geometry_test_limits(),
+                &state.view(),
+            )
+            .expect("a multisig bank eligibility record fits the exact FI relationship query");
+            let row = rows.next().unwrap();
+            assert_eq!(row.fi.as_ref(), Some(&eligibility));
+            assert!(row.attestation.is_none() && row.link.is_none());
+            assert!(rows.next().is_none());
+        }
         let key = crate::state::asset_fi::fi_key(&definition, &owner);
         {
             let mut world = state.world.block();

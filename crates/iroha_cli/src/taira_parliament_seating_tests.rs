@@ -747,6 +747,7 @@ fn seat_parliament_seats_a_generated_network_once() {
         citizens: DEFAULT_GENESIS_CITIZENS,
         fee_float: DEFAULT_FEE_FLOAT_XOR.parse().unwrap(),
         sccp_proposer_public_key: Some(proposer_key.public_key().clone()),
+        sccp_operator_public_key: Some(proposer_key.public_key().clone()),
         citizen_dir: None,
     };
     let mut output = Vec::new();
@@ -778,6 +779,11 @@ fn seat_parliament_seats_a_generated_network_once() {
     assert_eq!(manifest.citizens.len(), 16);
     assert_eq!(manifest.citizenship_bond_amount, "1000000");
     assert_eq!(manifest.sccp_proposer, Some(proposer.to_string()));
+    assert_eq!(manifest.sccp_operator, Some(proposer.to_string()));
+    assert_eq!(
+        report["sccp_operator"].as_str(),
+        Some(proposer.to_string().as_str())
+    );
     // The seated escrow is fresh: not the published one, not a citizen, and its key was never
     // written anywhere in the runtime directory.
     assert_eq!(
@@ -845,6 +851,18 @@ fn seat_parliament_seats_a_generated_network_once() {
         seated
             .instructions()
             .filter_map(|instruction| instruction.as_any().downcast_ref::<GrantBox>())
+            .count(),
+        1
+    );
+    let mut expected = genesis.effective_parameters().unwrap();
+    expected.set_parameter(Parameter::Custom(
+        sccp_operator::custom_parameter(&proposer).unwrap(),
+    ));
+    assert_eq!(seated.effective_parameters().unwrap(), expected);
+    assert_eq!(
+        seated
+            .instructions()
+            .filter(|i| i.as_any().is::<InitializeSccpV1>())
             .count(),
         1
     );
@@ -952,6 +970,7 @@ fn seat_parliament_refuses_unseatable_requests() {
         citizens,
         fee_float: Quantity::from(1_000_u32),
         sccp_proposer_public_key: None,
+        sccp_operator_public_key: None,
         citizen_dir: None,
     };
     let error = format!(
@@ -994,6 +1013,10 @@ fn seat_parliament_and_doctor_flags_parse() {
     assert!(
         seat.sccp_proposer_public_key.is_none(),
         "no SCCP proposer by default"
+    );
+    assert!(
+        seat.sccp_operator_public_key.is_none(),
+        "no SCCP test-network operator by default"
     );
     assert!(seat.citizen_dir.is_none());
     for citizens in ["0", "257"] {
@@ -1054,6 +1077,31 @@ fn sccp_genesis_instruction_uses_taira_defaults_and_a_fresh_nonce() {
         .expect("InitializeSccpV1");
     assert_eq!(initialize.reset_nonce, first);
     assert_eq!(initialize.parameters, SccpParametersV1::taira_default());
+}
+
+#[test]
+fn sccp_operator_seating_preserves_an_existing_genesis_selection() {
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
+    let manifest = generated_genesis(vec![sccp_genesis_instruction([42; 32]).unwrap()]);
+    let mut doc = json::to_value(&manifest).unwrap();
+    let original = doc.clone();
+    assert_eq!(seat_sccp_operator(&manifest, &mut doc, None).unwrap(), None);
+    assert_eq!(doc, original);
+    let operator = account(91);
+    assert_eq!(
+        seat_sccp_operator(&manifest, &mut doc, Some(operator.clone())).unwrap(),
+        Some(operator.clone())
+    );
+    let seated = json::value::from_value(doc.clone()).unwrap();
+    let with_operator = doc.clone();
+    for request in [None, Some(operator.clone())] {
+        assert_eq!(
+            seat_sccp_operator(&seated, &mut doc, request).unwrap(),
+            Some(operator.clone())
+        );
+    }
+    assert!(seat_sccp_operator(&seated, &mut doc, Some(account(92))).is_err());
+    assert_eq!(doc, with_operator);
 }
 
 #[test]

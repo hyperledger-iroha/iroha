@@ -799,7 +799,12 @@ impl LiveObligations {
 }
 
 /// Whether `selection` retains `definition` in its execution closure and does not disable it.
+/// Taira's retired host profile executes nothing, so no obligation needs it
+/// ([`super::retired_host_profile`]): deactivating it strands nothing.
 fn executes(selection: &RootSelectionV1, definition: DefinitionId) -> bool {
+    if definition == super::retired_host_profile::ID {
+        return false;
+    }
     let disabled = selection
         .restrictions
         .binary_search_by(|entry| entry.definition.cmp(&definition))

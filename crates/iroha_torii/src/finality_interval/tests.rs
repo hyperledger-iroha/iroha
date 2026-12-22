@@ -839,14 +839,12 @@ async fn prefix_ladder_worker_climbs_from_genesis_follows_the_tip_and_stops_at_s
             .is_ok()
         }
     };
-    // Steps to 4 and 7 bring the ladder within one step of the tip; it then waits.
-    assert!(reaches(10, 7).await);
+    // The startup worker finishes the last partial step through the committed tip.
+    assert!(reaches(11, 10).await);
     assert_eq!(state.finality_ladder_floor(10), 7);
-    // Once the tip moves more than one step above the ladder, the worker follows it.
-    for _ in 0..3 {
-        chain.commit(Vec::new());
-    }
-    assert!(reaches(13, 10).await);
+    // A single appended block wakes it without waiting for a whole step.
+    chain.commit(Vec::new());
+    assert!(reaches(12, 11).await);
     shutdown.send();
     assert_eq!(
         worker.await.unwrap(),

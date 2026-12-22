@@ -688,6 +688,16 @@ pub mod isi {
                 ),
             ));
         }
+        // Under Taira's retired host profile no trigger that would run VM code is stored.
+        if crate::smartcontracts::ivm::retired_host_profile_selected(&state_transaction.world)
+            && crate::smartcontracts::ivm::executable_runs_vm(new_trigger.action().executable())
+        {
+            return Err(Error::InvalidParameter(
+                InvalidParameterError::SmartContract(
+                    crate::runtime::retired_host_profile::REFUSAL.into(),
+                ),
+            ));
+        }
         enforce_ivm_trigger_program_policy(
             new_trigger.action().executable(),
             new_trigger.metadata(),
@@ -1839,6 +1849,48 @@ mod tests {
             )
             .expect("valid by-call trigger action"),
         )
+    }
+    #[test]
+    fn no_vm_trigger_is_registered_under_the_retired_taira_host_profile() {
+        let state = State::new(
+            component_trigger_world(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let block = new_dummy_block();
+        let mut state_block = state.block(block.as_ref().header());
+        let mut stx = state_block.transaction();
+        Register::account(Account::new(ALICE_ID.clone()))
+            .execute(&ALICE_ID, &mut stx)
+            .expect("register alice");
+        stx._curr_block
+            .set_height(NonZeroU64::new(2).expect("nonzero height"));
+        crate::runtime::retired_host_profile::select_for_test(&mut stx);
+        let id: TriggerId = "retired_profile_program".parse().expect("trigger id");
+        let mut program = ivm::ProgramMetadata::default().encode();
+        program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+        let trigger = Trigger::new(
+            id.clone(),
+            Action::new(
+                iroha_data_model::transaction::IvmBytecode::from_compiled(program),
+                Repeats::Indefinitely,
+                ALICE_ID.clone(),
+                ExecuteTriggerEventFilter::new()
+                    .for_trigger(id)
+                    .under_authority(ALICE_ID.clone()),
+            )
+            .expect("valid program action"),
+        );
+        let error = Register::trigger(trigger)
+            .execute(&ALICE_ID, &mut stx)
+            .expect_err("no VM trigger under the retired profile");
+        assert_smart_contract_error_contains(&error, "retired Taira host profile");
+        Register::trigger(by_call_trigger(
+            "retired_profile_native".parse().expect("trigger id"),
+            ALICE_ID.clone(),
+        ))
+        .execute(&ALICE_ID, &mut stx)
+        .expect("a native trigger still registers");
     }
     #[test]
     fn checked_keypair_preserves_default_algorithm() {

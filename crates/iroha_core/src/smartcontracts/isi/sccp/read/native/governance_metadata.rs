@@ -178,14 +178,21 @@ pub fn revisions(
     })
 }
 
-fn latest_attempt(
+/// The latest attempt of `content`: the anonymous family's where it has one (it alone decides
+/// SCCP proposals where the root installs it), otherwise the baseline's.
+pub(crate) fn latest_attempt(
     world: &(impl WorldReadOnly + ?Sized),
     content: ProposalContentId,
 ) -> Option<GovernanceAttemptV1> {
-    crate::governance::parliament::canonical_governance_attempt_ids_v1(content)
-        .map_while(|attempt_id| world.parliament_attempts().get(&attempt_id))
+    let anonymous = diagnostics::anonymous_attempts(world, content)
         .last()
-        .map(|attempt| *attempt.attempt())
+        .map(diagnostics::anonymous_attempt);
+    anonymous.or_else(|| {
+        crate::governance::parliament::canonical_governance_attempt_ids_v1(content)
+            .map_while(|attempt_id| world.parliament_attempts().get(&attempt_id))
+            .last()
+            .map(|attempt| *attempt.attempt())
+    })
 }
 
 fn open(record: &GovernanceProposalRecord) -> bool {
@@ -280,7 +287,7 @@ pub fn proposal<'a>(
         .map_err(|_| SccpNativeReadError::PhysicalAllocation)?;
     for attempt in diagnostics::attempts(world, content_id) {
         deadline_check(control)?;
-        attempts.push(diagnostics::attempt_view(attempt));
+        attempts.push(attempt);
     }
     let mut activation_diff = Vec::new();
     activation_diff

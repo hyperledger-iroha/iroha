@@ -964,6 +964,10 @@ fn activation_change_set_in_catalog(
 /// the frozen baseline, and every definition published by then. Nothing else can publish on such a
 /// chain before this activation, and the activation boundary compares against its real State.
 ///
+/// Taira's genesis was founded by its original release, whose baseline is this release's with
+/// Taira's original host profile in place of this release's own; this release retains that
+/// profile without executing it (`super::retired_host_profile`).
+///
 /// # Errors
 /// The compiled repair transition cannot be constructed.
 pub fn taira_repaired_chain(
@@ -975,9 +979,11 @@ pub fn taira_repaired_chain(
         .iter()
         .map(|id| (*id, base.definitions[id].clone()))
         .collect();
+    super::retired_host_profile::publish_as_on_taira(base, &mut published)?;
+    let founded = super::retired_host_profile::founded(base)?;
     let applied = base
-        .sorafs_repair_activation(&base.baseline, &published, network, 2, [1; 32])?
-        .apply(&base.baseline, &published)
+        .sorafs_repair_activation(&founded, &published, network, 2, [1; 32])?
+        .apply(&founded, &published)
         .map_err(|error| CatalogError::Parameters(error.to_string()))?;
     published.extend(applied.published);
     Ok((applied.selection, published))
@@ -1023,6 +1029,8 @@ pub fn taira_time_ironwood_change_set(
     let mut builder = base.clone();
     let mut next = builder.lifecycle_successor(&extension.selection)?;
     next.kernel = previous.kernel;
+    // The composition Taira's original release activated: on its own host profile.
+    super::retired_host_profile::compose_as_on_taira(base, &mut next)?;
     let mut needed: std::collections::BTreeSet<DefinitionId> =
         next.active.iter().copied().collect();
     needed.extend(next.installed_storage.iter().copied());
@@ -1041,6 +1049,22 @@ pub fn taira_time_ironwood_change_set(
         publish.push(descriptor);
     }
     selection_change_set(network, height, qualification, previous, &next, publish)
+}
+
+/// The selection the certified Time and Ironwood activation left on Taira: the compiled
+/// composition on the repair kernel. The change set leaves no restriction behind, so the
+/// selection does not depend on the height or qualification it was scheduled with.
+///
+/// # Errors
+/// The compiled repair or composition cannot be constructed.
+pub fn taira_time_ironwood_selection(network: NetworkId) -> Result<RootSelectionV1, CatalogError> {
+    let (repaired, published) = taira_repaired_chain(network)?;
+    Ok(
+        taira_time_ironwood_change_set(network, 2, [1; 32], &repaired, &published)?
+            .apply(&repaired, &published)
+            .map_err(|error| CatalogError::Parameters(error.to_string()))?
+            .selection,
+    )
 }
 
 /// Derive a compiled service-only release (including Time) from the CURRENT selection.

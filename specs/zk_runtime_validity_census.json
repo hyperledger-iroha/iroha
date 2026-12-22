@@ -4366,7 +4366,6 @@
    "attribution": "path_rule",
    "note": "SCCP bridge proofs and governed routes are outside the products of the ZK delivery plan. Proof-admission limits remain the committed ZK validity policy (cfg.zk.validity_policy). Route activation, suspension deadlines and generation membership are committed bridge State. Individually read forgery execution/restoration, liability, evidence and penalty rows use activation_height as the original validator-registration coordinate: captured lane, account, key and activation must agree with retained generation membership; current committee membership cannot substitute. These rows do not establish complete SCCP launch or retirement qualification (sccp.qualification and sccp.unavailable). Persisting a suspension table and cleaning expired rows alone does not establish pause-panel or selective-lift behavior. The forgery offender registration coordinate (`activation_height: offender.activation_height`) moved from forgery/execution.rs into forgery/execution/event_graph.rs. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged.",
    "sites": [
-    ["crates/iroha_cli/src/sccp/governance.rs", "activation", "lifecycle", 10],
     ["crates/iroha_cli/src/sccp/mod.rs", "activation", "activation", 5],
     ["crates/iroha_cli/src/sccp/origin.rs", "activation", "activation", 9],
     ["crates/iroha_cli/src/sccp/record.rs", "activation", "activation", 2],
@@ -5191,11 +5190,12 @@
    "owner": "P.8",
    "path": "crates/iroha_data_model/src/governance/anonymous_ballot/qualification.rs",
    "symbol": "PARLIAMENT_BALLOT_QUALIFICATION_V1",
-   "gates": "Binding Parliament ballots: production attempt purpose, certification and enactment require the compiled PARLIAMENT_BALLOT_QUALIFICATION_V1 to name the exact owner-signed qualification record. The constant is None. Core now admits candidate-testing attempts only under the original genesis candidate policy, preserves their purpose through boards and certificates, and refuses their production enactment; candidate execution grants no SCCP authority.",
+   "gates": "Binding Parliament ballots: production attempt purpose, certification and enactment require the compiled PARLIAMENT_BALLOT_QUALIFICATION_V1 to name the exact owner-signed qualification record. The constant is None. A separately labelled TairaTestnet purpose is binding only on Taira's chain and NetworkId, under the authority Core derives from Taira's retained, activated Parliament-activation certificate; parliament_registration.rs selects credential registration under the same three sources. Core now admits candidate-testing attempts only under the original genesis candidate policy, preserves their purpose through boards and certificates, and refuses their production enactment; candidate execution grants no SCCP authority.",
    "decided_by": "Committed State and proof validity under the committed relation, key and parameters, with qualification records kept as release evidence outside consensus (F.4 acceptance), unless the owner decides that the ballot stays outside the plan under its own release control.",
    "attribution": "read",
-   "open_reason": "Core now wires the purpose and production checks through ParliamentBallotPurposeV1::select_v1, validate and require_production. Availability of production governance still depends on a release-compiled owner qualification digest; this is the deliberate release control in design section 12.3 and conflicts with F.4 requiring authority from committed State. P.8 must resolve that source of authority without treating candidate-testing certificates as production approval. The gate remains open.",
+   "open_reason": "Core now wires the purpose and binding checks through ParliamentBallotPurposeV1::select_v1, validate and require_binding. A separately labelled TairaTestnet purpose binds only on Taira's chain and NetworkId under the Taira testnet ballot authority (TAIRA_TESTNET_BALLOT_PROFILE_V1, docs/validation/parliament_ballot_b6/taira_testnet_profile.json, which records the 17 obligations as open; activation_plan names the Parliament-activation change set), and is never Qualified. Availability of production governance still depends on a release-compiled owner qualification digest; this is the deliberate release control in design section 12.3 and conflicts with F.4 requiring authority from committed State. P.8 must resolve that source of authority without treating candidate-testing certificates as production approval. The gate remains open.",
    "sites": [
+    ["crates/iroha_core/src/state/parliament_registration.rs", "qualification", "qualification", 1],
     ["crates/iroha_data_model/src/governance/anonymous_ballot.rs", "qualification", "qualification", 6],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/digests.rs", "qualification", "qualification", 1],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs", "qualification", "qualification", 20],
@@ -5212,10 +5212,9 @@
    "gates": "Parliament anonymous ballot: names of the attempt lifecycle policy and of the duration of its Qualification stage.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "The lifecycle identifiers (FrozenLifecyclePolicyV1, lifecycle_policy, the Lifecycle error field, ParliamentLifecycleParametersV1 with its error type and module, and LIFECYCLE_RECEIPT_ROW_MAX_BYTES_V1) name the attempt durations frozen at admission from the committed parliament_lifecycle_v1 parameter and compared with committed block time, and the byte cap of a lifecycle receipt row; `qualification_window_ms` is the frozen duration of the Qualification stage of an attempt. None reads an environment variable, node configuration, feature, digest, chain identity, signer, switch, manifest or wall clock. The release gate of the same product is voting.anonymous_ballot_qualification. Governance certificate lifecycle validation and the attempt identity and CloseQualificationEarly instruction refer to the same committed stage order, frozen policy and governance clock; Qualification here is an attempt stage, distinct from the release qualification of purpose.rs. The two is_production identifiers only distinguish the carried Qualified/CandidateTesting variant and whether a certified candidate is terminal; require_production separately enforces the open release gate. UnsupportedCandidate maps validation of the fixed V1 candidate version and semantic profile, selected only by original genesis, to its typed error; it does not certify qualification. validate_board_lifecycle (parliament_anonymous/ballot_lifecycle.rs) cross-checks a persisted board's opening schedule and closure against the reducer on restore; it reads the same committed stage order and confers no activation authority. anonymous_ballot/output.rs names the committed block-start lifecycle receipts (GovernanceLifecycleItemV1, LifecycleAppliedV1, LifecycleBoardDigestV1); its StartQualification and EndQualification items anchor and end the attempt's Qualification stage and are not the release qualification.",
+   "note": "The lifecycle identifiers (FrozenLifecyclePolicyV1, lifecycle_policy, the Lifecycle error field, ParliamentLifecycleParametersV1 with its error type and module, and LIFECYCLE_RECEIPT_ROW_MAX_BYTES_V1) name the attempt durations frozen at admission from the committed parliament_lifecycle_v1 parameter and compared with committed block time, and the byte cap of a lifecycle receipt row; `qualification_window_ms` is the frozen duration of the Qualification stage of an attempt. None reads an environment variable, node configuration, feature, digest, chain identity, signer, switch, manifest or wall clock. The release gate of the same product is voting.anonymous_ballot_qualification. Governance certificate lifecycle validation and the attempt identity and CloseQualificationEarly instruction refer to the same committed stage order, frozen policy and governance clock; Qualification here is an attempt stage, distinct from the release qualification of purpose.rs. The is_binding identifiers only distinguish a binding (Qualified or TairaTestnet) purpose from CandidateTesting and whether a certified candidate is terminal; require_binding separately enforces the release gate or the Taira testnet authority. UnsupportedCandidate maps validation of the fixed V1 candidate version and semantic profile, selected only by original genesis, to its typed error; it does not certify qualification. validate_board_lifecycle (parliament_anonymous/ballot_lifecycle.rs) cross-checks a persisted board's opening schedule and closure against the reducer on restore; it reads the same committed stage order and confers no activation authority. anonymous_ballot/output.rs names the committed block-start lifecycle receipts (GovernanceLifecycleItemV1, LifecycleAppliedV1, LifecycleBoardDigestV1); its StartQualification and EndQualification items anchor and end the attempt's Qualification stage and are not the release qualification. The activation_plan field of TairaTestnetBallotAuthorityV1 (purpose.rs) is the content identity of the retained Parliament-activation change set from which Core derives the Taira testnet authority in committed State; it selects nothing by itself.",
    "sites": [
     ["crates/iroha_core/src/governance/parliament_anonymous.rs", "activation", "lifecycle", 1],
-    ["crates/iroha_core/src/governance/parliament_anonymous.rs", "chain_condition", "production", 1],
     ["crates/iroha_core/src/governance/parliament_anonymous/ballot_lifecycle.rs", "activation", "lifecycle", 1],
     ["crates/iroha_data_model/src/governance/anonymous_ballot.rs", "activation", "lifecycle", 8],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/governance_certificate.rs", "activation", "lifecycle", 5],
@@ -5226,7 +5225,7 @@
     ["crates/iroha_data_model/src/governance/anonymous_ballot/output.rs", "qualification", "qualification", 2],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/policy.rs", "activation", "lifecycle", 30],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/policy.rs", "qualification", "qualification", 3],
-    ["crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs", "chain_condition", "production", 1],
+    ["crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs", "activation", "activation", 1],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs", "unavailable", "unsupported", 2]
    ]
   },
@@ -6116,13 +6115,13 @@
    "gates": "SCCP RegisterRoute requires original native committee/deployment authority and completed Parliament and reconciliation launch relations.",
    "decided_by": "Outside the ZK delivery plan; actual canonical authority and launch relations must be implemented before registration.",
    "attribution": "read",
-   "note": "RegisterRoute validates original Global/NetworkId/instance identity, retained generation pins and successor chains, canonical-time margins, TON StateInit with locked code and the exact locked EVM CREATE2 address. It still refuses missing Parliament and reconciliation launch authority; a valid pin or deployment shape is not permission to register. Readiness projections in SDK, CLI and native metadata expose these implementation and committed-state requirements without granting authority. parliament_binding_ballot_available and sccp_reconciliation_available remain false; no launch qualification is claimed. The Taira doctor's `--parliament` check reads the same public readiness projection through a signer-free client as a diagnostic (taira_doctor_accounts.rs); it authorizes nothing.",
+   "note": "RegisterRoute validates original Global/NetworkId/instance identity, retained generation pins and successor chains, canonical-time margins, TON StateInit with locked code and the exact locked EVM CREATE2 address. It still refuses missing Parliament and reconciliation launch authority; a valid pin or deployment shape is not permission to register. Readiness projections in SDK, CLI and native metadata expose these implementation and committed-state requirements without granting authority. parliament_binding_ballot_available and sccp_reconciliation_available are reads of committed State: the first holds only where the root installs the anonymous Parliament family and a binding purpose is available (the compiled qualification, still None, or the Taira testnet ballot authority derived from Taira's retained, activated Parliament-activation certificate on Taira's chain and NetworkId); the second holds where the family is installed. Neither claims launch qualification. SCCP attempts on such a root are anonymous Parliament attempts; the baseline attempt instruction refuses SCCP proposals there. The Taira doctor's `--parliament` check reads the same public readiness projection through a signer-free client as a diagnostic (taira_doctor_accounts.rs); it authorizes nothing.",
    "sites": [
     ["crates/iroha/src/blocking/sccp.rs", "qualification", "readiness", 3],
     ["crates/iroha/src/client/sccp.rs", "qualification", "readiness", 4],
-    ["crates/iroha_cli/src/sccp/governance.rs", "qualification", "qualification", 1],
     ["crates/iroha_cli/src/sccp/governance.rs", "qualification", "readiness", 3],
     ["crates/iroha_cli/src/taira_doctor_accounts.rs", "qualification", "readiness", 2],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs", "qualification", "qualification", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata.rs", "qualification", "readiness", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "qualification", "readiness", 5],
     ["crates/iroha_torii/src/sccp.rs", "qualification", "readiness", 1],
@@ -6132,7 +6131,7 @@
    "anchors": [
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs",
-     "contains": "pub const fn parliament_binding_ballot_available() -> bool {\n    false\n}"
+     "contains": "installed\n        && (iroha_data_model::governance::anonymous_ballot::parliament_ballot_qualified_v1()"
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs",
@@ -7440,7 +7439,7 @@
  },
  "summary": {
   "entries": 245,
-  "sites": 1544,
+  "sites": 1543,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 126, "open": 37, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 147, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 29, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 8, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }

@@ -282,6 +282,37 @@ pub(crate) fn read_private_key(path: &Path) -> Result<PrivateKey> {
         .map_err(|_| eyre!("SoraFS credential is not a valid native private key"))
 }
 
+/// The top-level `private_key` of a validator's own owner-private TOML configuration, read in
+/// memory under the same custody checks as a key file, so a validator signs without its key
+/// ever being extracted into a second file. A configuration that `extends` another is refused:
+/// the key it names must be the one in this file.
+pub(crate) fn read_validator_config_private_key(path: &Path) -> Result<PrivateKey> {
+    let bytes = super::super::read_owner_private_handshake_file(
+        path,
+        1024 * 1024,
+        None,
+        "validator configuration",
+    )?;
+    // Never include parser diagnostics or secret input in errors.
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| eyre!("validator configuration is not UTF-8 text"))?;
+    let document: toml::Table = text
+        .parse()
+        .map_err(|_| eyre!("validator configuration is not valid TOML"))?;
+    ensure!(
+        !document.contains_key("extends"),
+        "validator configuration extends another file; name the file that holds the key"
+    );
+    let key = match document.get("private_key") {
+        Some(toml::Value::String(key)) => zeroize::Zeroizing::new(key.clone()),
+        _ => eyre::bail!("validator configuration has no top-level private_key string"),
+    };
+    drop(document);
+    key.trim()
+        .parse::<PrivateKey>()
+        .map_err(|_| eyre!("validator configuration private_key is not a valid native key"))
+}
+
 impl ContextArgs {
     fn load_roster(&self) -> Result<Vec<PeerId>> {
         let bytes = read_pinned(&self.roster, MAX_ROSTER_BYTES, self.roster_blake3_hex)?;

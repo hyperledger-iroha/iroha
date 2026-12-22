@@ -18,7 +18,7 @@ use iroha_sccp::v1::{
     finality::{QcFixedV1, SccpFinalityHeaderV1},
     ton_cell::{
         Cell, CellBuilder, TonCellError, burn_to_taira_payload, cell_from_boc, hash_chunks,
-        key_chunks, snake_bytes, ton_minter_floor_at_mainnet_prices,
+        key_chunks, snake_bytes, ton_minter_floor,
     },
 };
 use zeroize::Zeroizing;
@@ -58,6 +58,14 @@ pub const QUOTE_MARGIN_MIN: u128 = 50_000_000;
 pub const DEPLOY_INIT_HEADROOM: u128 = 100_000_000;
 /// Default `wallet_id` of a mainnet workchain-0 `v5r1` wallet (subwallet 0).
 pub const WALLET_V5R1_MAINNET_ID: u32 = 2_147_483_409;
+
+/// Standard v5r1 basechain wallet ID for subwallet zero (client context 0x80000000).
+#[must_use]
+pub fn wallet_v5r1_id(network: iroha_data_model::bridge::SccpNetworkV1) -> Option<u32> {
+    network
+        .ton_global_id()
+        .map(|id| u32::from_be_bytes(id.to_be_bytes()) ^ 0x8000_0000)
+}
 /// Send mode: pay transfer fees separately and ignore action errors.
 pub const SEND_MODE_PAY_FEES_SEPARATELY_IGNORE_ERRORS: u8 = 3;
 const OP_SIGNED_EXTERNAL: u32 = 0x7369_676e;
@@ -457,14 +465,37 @@ pub fn quote_with_margin(required: u128) -> u128 {
     required.saturating_add((required / 10).max(QUOTE_MARGIN_MIN))
 }
 
-/// The value to send with a minter deployment (its `sccp_init`): `MINTER_FLOOR` at TON mainnet
-/// storage prices plus 25% and [`DEPLOY_INIT_HEADROOM`]. The value stays in the minter, so it
-/// starts above its floor; should storage prices have risen, the first finalize, void or control
-/// pays the remaining deficit (burns never do).
+/// The value sent with a minter deployment (its `sccp_init`) and how it is made up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MinterDeployValueV1 {
+    /// `MINTER_FLOOR` at the basechain storage prices in force.
+    pub floor: u128,
+    /// 25% of `floor`, for price rises before the minter's first funded entry.
+    pub margin: u128,
+    /// [`DEPLOY_INIT_HEADROOM`].
+    pub headroom: u128,
+    /// `floor + margin + headroom`: the value attached to the deployment message.
+    pub total: u128,
+}
+
+/// The value to send with a minter deployment: `MINTER_FLOOR` at the basechain storage prices
+/// in force (`ConfigParam 18`, which the deploying client reads from the TON network at the
+/// block it deploys against) plus 25% and [`DEPLOY_INIT_HEADROOM`]. The minter computes the
+/// same floor with `GETSTORAGEFEE` from the live configuration. The value stays in the minter,
+/// so it starts above its floor; should storage prices rise later, the first finalize, void or
+/// control pays the remaining deficit (burns never do).
 #[must_use]
-pub fn minter_deploy_value() -> u128 {
-    let floor = ton_minter_floor_at_mainnet_prices();
-    floor + floor / 4 + DEPLOY_INIT_HEADROOM
+pub fn minter_deploy_value(bit_price_ps: u64, cell_price_ps: u64) -> MinterDeployValueV1 {
+    let floor = ton_minter_floor(bit_price_ps, cell_price_ps);
+    let margin = floor / 4;
+    MinterDeployValueV1 {
+        floor,
+        margin,
+        headroom: DEPLOY_INIT_HEADROOM,
+        total: floor
+            .saturating_add(margin)
+            .saturating_add(DEPLOY_INIT_HEADROOM),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -981,6 +1012,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wallet_id_binds_the_destination_global_id() {
+        use iroha_data_model::bridge::SccpNetworkV1;
+        assert_eq!(
+            wallet_v5r1_id(SccpNetworkV1::TonMainnet),
+            Some(WALLET_V5R1_MAINNET_ID)
+        );
+        assert_eq!(wallet_v5r1_id(SccpNetworkV1::TonTestnet), Some(0x7fff_fffd));
+        assert_eq!(wallet_v5r1_id(SccpNetworkV1::SoraTaira), None);
+    }
+
+    #[test]
     fn standard_burn_body_retains_exact_query_amount_owner_and_recipient() {
         let body = burn_body(19, 1, &[0x42; 32], &[0x07; 34]).unwrap();
         assert_eq!(&body.data()[..4], &0x595f_07bcu32.to_be_bytes());
@@ -1049,13 +1091,29 @@ mod tests {
         );
         assert_eq!(quote_with_margin(2_000_000_000), 2_200_000_000);
         assert_eq!(quote_with_margin(u128::MAX), u128::MAX);
-        let floor = ton_minter_floor_at_mainnet_prices();
-        assert!(minter_deploy_value() > floor + floor / 5);
-        // The maximum recovery book funds a 95.28 TON floor, plus 25% and
-        // initialization headroom: about 119.20 TON at mainnet prices.
+        // At 0 per bit and 135 per cell (ConfigParam 18 on both TON networks in 2026-11) the
+        // maximum recovery book funds a 15.46 TON floor, plus 25% and initialization headroom.
+        let current = minter_deploy_value(0, 135);
         assert_eq!(
-            minter_deploy_value(),
+            current,
+            MinterDeployValueV1 {
+                floor: 15_460_993_653,
+                margin: 3_865_248_413,
+                headroom: DEPLOY_INIT_HEADROOM,
+                total: 15_460_993_653 + 3_865_248_413 + DEPLOY_INIT_HEADROOM,
+            }
+        );
+        assert_eq!(current.floor, ton_minter_floor(0, 135));
+        assert!(current.total > current.floor + current.floor / 5);
+        // The value follows the prices it is given: the earlier 1 per bit and 500 per cell.
+        assert_eq!(
+            minter_deploy_value(1, 500).total,
             95_277_832_032 + 23_819_458_008 + 100_000_000
+        );
+        assert_eq!(minter_deploy_value(0, 0).total, DEPLOY_INIT_HEADROOM);
+        assert_eq!(
+            minter_deploy_value(u64::MAX, u64::MAX).floor,
+            ton_minter_floor(u64::MAX, u64::MAX)
         );
     }
 

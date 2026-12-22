@@ -365,8 +365,12 @@ fn the_release_advertises_dormant_profiles_while_each_root_requires_its_selectio
     }).expect("named lifecycle host is compiled");
     assert!(implemented.contains(&named));
     assert!(!required.contains(&named));
+    // Taira's original profile is advertised too: the release serves the root that names it.
+    let retired = crate::runtime::retired_host_profile::ID;
+    assert!(implemented.contains(&retired));
+    assert!(!required.contains(&retired));
     let mut selected = catalog.baseline.clone();
-    selected.active.push(named);
+    selected.active.extend([named, retired]);
     selected.active.sort();
     selected.active.dedup();
     assert_eq!(

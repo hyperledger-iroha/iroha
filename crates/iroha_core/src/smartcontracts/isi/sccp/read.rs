@@ -105,8 +105,12 @@ fn capabilities_fields(
             }
         }),
         parliament_binding_ballot_available:
-            super::parliament_iface::parliament_binding_ballot_available(),
-        reconciliation_available: super::governance::sccp_reconciliation_available(),
+            super::parliament_iface::parliament_binding_ballot_available(
+                world,
+                view.chain_id(),
+                *view.network_id(),
+            ),
+        reconciliation_available: super::governance::sccp_reconciliation_available(world),
         parameters: *store::parameters::get(world),
         committed_height,
         light_client_profiles,
@@ -206,11 +210,7 @@ pub fn governance_proposals(
                 return None;
             }
             let content_id = ProposalContentId::new(*content_id);
-            let latest_attempt =
-                crate::governance::parliament::canonical_governance_attempt_ids_v1(content_id)
-                    .map_while(|attempt_id| world.parliament_attempts().get(&attempt_id))
-                    .last()
-                    .map(|attempt| *attempt.attempt());
+            let latest_attempt = native::governance_metadata::latest_attempt(world, content_id);
             Some(iroha_sccp::api::SccpGovernanceProposalStatusV1 {
                 content_id,
                 created_height: record.created_height,
@@ -346,7 +346,14 @@ mod tests {
         let mut stx = block.transaction();
         let genesis = light_client_profiles(&*stx.world, 4);
         let networks: Vec<_> = genesis.iter().map(|status| status.network).collect();
-        assert_eq!(networks, SCCP_LC_PROFILE_NETWORKS_V1.to_vec());
+        assert_eq!(
+            networks,
+            [
+                SccpNetworkV1::EthereumMainnet,
+                SccpNetworkV1::BscMainnet,
+                SccpNetworkV1::TonMainnet
+            ]
+        );
         let catalog = SccpLcProfileCatalogV1::compiled();
         for status in &genesis {
             assert_eq!(status.version, 1);

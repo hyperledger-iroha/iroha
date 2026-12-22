@@ -27,7 +27,7 @@ fn emit(
     require_requested_message(&message_id, &bundle.message_id)?;
     let required_control =
         administration::latest_control_nonce(client, original, record.network, record.revision)?;
-    let request = if record.network == SccpNetworkV1::TonMainnet {
+    let request = if record.network.is_ton() {
         ensure!(
             args.payer.is_none(),
             "TON export selects the payer with --ton-wallet"
@@ -215,7 +215,7 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &FinalizeArgs) -> Result
         &args.flow,
         message_id,
     )?;
-    if record.network == SccpNetworkV1::TonMainnet {
+    if record.network.is_ton() {
         use iroha_sccp_wallet::flow::SccpFlowActionV1 as Action;
         let (destination, wallet) = ton_destination(
             &context.sccp_config()?,
@@ -664,7 +664,7 @@ pub(super) fn maintain(context: &mut impl RunContext, args: &CommitteeSyncArgs) 
             format!("destination-upkeep:{}:{revision}", network.profile_key()).as_bytes(),
         ),
     )?;
-    let ready = if network == SccpNetworkV1::TonMainnet {
+    let ready = if network.is_ton() {
         let (destination, wallet) = ton_destination(
             &config,
             &client,

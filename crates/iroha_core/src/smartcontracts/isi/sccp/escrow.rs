@@ -2,7 +2,7 @@
 //! implemented the escrow identity and recognition.
 //!
 //! One core-created escrow account per route, derived from the live `NetworkId` without the
-//! revision and created at genesis. Core rejects every non-SCCP debit, credit, registration or
+//! revision. Genesis creates the original three, and first profile enactment creates TON testnet. Core rejects every non-SCCP debit, credit, registration or
 //! unregistration of it (the guards live in `asset.rs` and `domain.rs` and call
 //! [`is_escrow`]), and `balance(escrow(route)) = Σ_r liability(r) + stranded(route)`.
 //!
@@ -26,7 +26,7 @@ use iroha_data_model::{
     isi::Register,
     sccp::{
         escrow::{sccp_taira_xor_asset_definition_id, sccp_xor_route_escrow_account_id_v1},
-        registry::{SCCP_ROUTE_NETWORKS_V1, SccpRouteV1},
+        registry::{SCCP_GENESIS_ROUTE_NETWORKS_V1, SCCP_ROUTE_NETWORKS_V1, SccpRouteV1},
     },
 };
 use iroha_primitives::numeric::{Numeric, Quantity};
@@ -60,7 +60,7 @@ pub fn xor_quantity(amount: u128) -> Result<Quantity, Error> {
         })
 }
 
-/// Create the three route escrow accounts and empty routes (genesis, §4.1).
+/// Create the route escrow accounts and empty routes (genesis, §4.1).
 ///
 /// Each escrow is registered as its own authority with the effects and events of an ordinary
 /// `Register<Account>`, before its route exists, so the escrow guards cannot refuse it; once
@@ -71,7 +71,7 @@ pub fn xor_quantity(amount: u128) -> Result<Quantity, Error> {
 /// Fails when a route or escrow account already exists.
 pub fn create_route_escrows(state_transaction: &mut StateTransaction<'_, '_>) -> Result<(), Error> {
     let network_id = *state_transaction.network_id();
-    for network in SCCP_ROUTE_NETWORKS_V1 {
+    for network in SCCP_GENESIS_ROUTE_NETWORKS_V1 {
         if store::routes::contains(&*state_transaction.world, &network) {
             return Err(Error::InvariantViolation(
                 format!("SCCP: route {} already exists", network.profile_key()).into(),
@@ -90,6 +90,42 @@ pub fn create_route_escrows(state_transaction: &mut StateTransaction<'_, '_>) ->
         })?;
         store::routes::insert(state_transaction, network, route)?;
     }
+    Ok(())
+}
+
+/// An account registration that only this module can issue after an enacted first profile.
+pub(in crate::smartcontracts::isi) struct DeferredRouteEscrow(AccountId);
+
+impl DeferredRouteEscrow {
+    pub(in crate::smartcontracts::isi) fn into_account(self) -> AccountId {
+        self.0
+    }
+}
+
+/// Ordinary instructions cannot occupy the deterministic id before the first activation.
+pub(in crate::smartcontracts::isi) fn is_deferred_route_escrow(
+    network_id: &NetworkId,
+    account: &AccountId,
+) -> bool {
+    escrow_account(network_id, SccpNetworkV1::TonTestnet).as_ref() == Some(account)
+}
+
+/// Install the empty custody account with the first approved TON testnet profile.
+/// Existing accounts or occupied routes fail the whole enactment.
+pub(super) fn install_ton_testnet_escrow(stx: &mut StateTransaction<'_, '_>) -> Result<(), Error> {
+    let network = SccpNetworkV1::TonTestnet;
+    let escrow = escrow_account(stx.network_id(), network).expect("TON testnet route");
+    if store::routes::contains(&*stx.world, &network) {
+        return Err(Error::InvariantViolation(
+            "TON testnet SCCP route already exists".into(),
+        ));
+    }
+    let route = SccpRouteV1::empty(network, escrow.clone()).expect("TON testnet route");
+    crate::smartcontracts::isi::domain::isi::register_deferred_sccp_escrow(
+        DeferredRouteEscrow(escrow),
+        stx,
+    )?;
+    store::routes::insert(stx, network, route)?;
     Ok(())
 }
 
@@ -323,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn genesis_creates_three_registered_escrows_once() {
+    fn genesis_creates_only_the_three_original_registered_escrows_once() {
         let state = blank_state();
         let mut block = state.block(header(1));
         let mut stx = block.transaction();
@@ -337,10 +373,10 @@ mod tests {
                 SccpNetworkV1::BscMainnet,
                 SccpNetworkV1::TonMainnet
             ],
-            "one escrow per route network"
+            "original genesis escrows"
         );
         let network_id = *stx.network_id();
-        for network in SCCP_ROUTE_NETWORKS_V1 {
+        for network in SCCP_GENESIS_ROUTE_NETWORKS_V1 {
             let escrow = escrow_account(&network_id, network).expect("route");
             assert!(
                 stx.world.account(&escrow).is_ok(),
@@ -352,6 +388,17 @@ mod tests {
             assert!(route.revisions.is_empty());
             assert_eq!(route.stranded, 0);
         }
+        let late = escrow_account(&network_id, SccpNetworkV1::TonTestnet).unwrap();
+        assert!(stx.world.account(&late).is_err());
+        let error = Register::account(Account::new(late.clone()))
+            .execute(&authority(1), &mut stx)
+            .expect_err("reserved late escrow");
+        assert!(
+            error
+                .to_string()
+                .contains("reserved TON testnet SCCP route escrow")
+        );
+        assert!(stx.world.account(&late).is_err());
         assert!(!is_escrow(&*stx.world, &authority(1)));
         let error = create_route_escrows(&mut stx).expect_err("second creation");
         assert!(error.to_string().contains("already exists"), "{error}");
@@ -363,12 +410,20 @@ mod tests {
         let mut block = state.block(header(1));
         let mut stx = block.transaction();
         create_route_escrows(&mut stx).expect("escrows");
-        let escrow = escrow_account(stx.network_id(), SccpNetworkV1::BscMainnet).expect("route");
-        let error = Unregister::account(escrow.clone())
-            .execute(&authority(1), &mut stx)
-            .expect_err("unregister escrow");
-        assert!(error.to_string().contains("SCCP route escrow"), "{error}");
-        assert!(stx.world.account(&escrow).is_ok());
+        for network in SCCP_GENESIS_ROUTE_NETWORKS_V1 {
+            let escrow = escrow_account(stx.network_id(), network).expect("route");
+            assert!(
+                Register::account(Account::new(escrow.clone()))
+                    .execute(&authority(1), &mut stx)
+                    .is_err(),
+                "{network:?} escrow is already registered"
+            );
+            let error = Unregister::account(escrow.clone())
+                .execute(&authority(1), &mut stx)
+                .expect_err("unregister escrow");
+            assert!(error.to_string().contains("SCCP route escrow"), "{error}");
+            assert!(stx.world.account(&escrow).is_ok());
+        }
     }
 
     #[test]

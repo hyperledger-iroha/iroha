@@ -2206,7 +2206,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/sumeragi_finality/world_state.rs",
-        uses: &[("WORLD_STATE_ACCUMULATOR_LANES", 6)],
+        uses: &[("WORLD_STATE_ACCUMULATOR_LANES", 11)],
         owner: UseOwner::Roots(&["world_state_root"]),
     },
 ];

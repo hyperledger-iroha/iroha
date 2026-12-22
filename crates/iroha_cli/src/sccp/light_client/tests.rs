@@ -8,16 +8,16 @@ fn profile_rows() -> (Vec<SccpLcProfileStatusV1>, [u8; 32]) {
     (
         SCCP_LC_PROFILE_NETWORKS_V1
             .into_iter()
-            .map(|network| {
-                let selected = active.get(network).unwrap();
-                SccpLcProfileStatusV1 {
+            .filter_map(|network| {
+                let selected = active.get(network)?;
+                Some(SccpLcProfileStatusV1 {
                     network,
                     version: selected.version,
                     profile_hash: selected.profile_hash,
                     activation_height: None,
                     proposal_id: None,
                     supported_until_ms: None,
-                }
+                })
             })
             .collect(),
         active.policy_hash(),
@@ -31,7 +31,7 @@ fn committed_profile_resolution_rejects_missing_duplicate_unknown_and_mismatched
         resolve_profiles(&rows, policy).unwrap(),
         iroha_sccp::light_client::profile::GENESIS_PROFILES
     );
-    assert!(resolve_profiles(&rows[..2], policy).is_err());
+    assert!(resolve_profiles(&rows[..rows.len() - 1], policy).is_err());
     let mut changed = rows.clone();
     changed[1] = changed[0];
     assert!(resolve_profiles(&changed, policy).is_err());
@@ -54,6 +54,32 @@ fn committed_profile_resolution_rejects_missing_duplicate_unknown_and_mismatched
             .contains("does not compile")
     );
     assert!(resolve_profiles(&rows, [0; 32]).is_err());
+}
+
+#[test]
+fn ton_testnet_requires_its_committed_profile_selection() {
+    let (mut rows, genesis_hash) = profile_rows();
+    let catalog = SccpLcProfileCatalogV1::compiled();
+    let network = SccpNetworkV1::TonTestnet;
+    let profile = SccpLcProfileRefV1 {
+        version: 1,
+        profile_hash: catalog.profile_hash(network, 1).unwrap(),
+    };
+    let active = catalog.genesis().with(network, profile);
+    assert!(resolve_profiles(&rows, active.policy_hash()).is_err());
+    rows.push(SccpLcProfileStatusV1 {
+        network,
+        version: profile.version,
+        profile_hash: profile.profile_hash,
+        activation_height: Some(42),
+        proposal_id: Some([7; 32]),
+        supported_until_ms: None,
+    });
+    assert!(resolve_profiles(&rows, genesis_hash).is_err());
+    assert_eq!(
+        resolve_profiles(&rows, active.policy_hash()).unwrap(),
+        catalog.resolve(&active).unwrap()
+    );
 }
 
 #[test]
@@ -150,7 +176,7 @@ fn canonical_light_client_commands_require_exact_backfill_and_review_inputs() {
             "bootstrap",
             "build",
             "--network",
-            "ton-mainnet",
+            "ton-testnet",
             "--rpc-url",
             "https://rpc.invalid",
         ],
@@ -174,5 +200,38 @@ fn canonical_light_client_commands_require_exact_backfill_and_review_inputs() {
         ],
     ] {
         assert!(Cli::try_parse_from(args).is_err());
+    }
+}
+
+#[test]
+fn status_reports_not_installed_only_for_torii_sccp_not_found() {
+    let read = |status: u16, body: &[u8]| -> iroha::Result<SccpLightClientDetailV1> {
+        Err(iroha::Error::Http {
+            operation: "sccp.light_client.read",
+            status,
+            retry_after: None,
+            body: body.to_vec(),
+        })
+    };
+    // Torii's exact answer for a network whose light client was never initialized.
+    let absent = br#"{"code":"sccp_not_found","message":"native SCCP record not found: light client"}"#;
+    assert!(matches!(installed(read(404, absent)), Ok(None)));
+    assert_eq!(
+        not_installed(SccpNetworkV1::TonTestnet),
+        norito::json!({"network": "ton-testnet", "installed": false})
+    );
+    // Any other 404 (another code, no envelope) and any other status stay errors.
+    for (status, body) in [
+        (404, &br#"{"code":"route_not_found","message":"no such route"}"#[..]),
+        (404, &b""[..]),
+        (404, &b"not found"[..]),
+        (503, &br#"{"code":"sccp_state_busy","message":"busy"}"#[..]),
+        (410, &absent[..]),
+    ] {
+        let error = installed(read(status, body)).expect_err("not an absence");
+        assert!(
+            error.to_string().contains(&format!("returned HTTP {status}")),
+            "{error}"
+        );
     }
 }

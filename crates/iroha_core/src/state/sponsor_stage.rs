@@ -275,6 +275,7 @@ mod tests {
         world
             .fee_sponsor_programs
             .insert(id.clone(), FeeSponsorProgram::new(id, account(1)));
+        crate::runtime::retired_host_profile::found_as_on_taira_for_test(&mut world);
         let mut fixture = Fixture::with_world(world);
         let payload = fixture.payload();
         let certificate = fixture.certificate(&payload);

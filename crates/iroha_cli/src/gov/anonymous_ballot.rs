@@ -3,12 +3,15 @@
 //! slice 5).
 //!
 //! `submit` sends one canonical envelope frame that a wallet produced; this command proves and
-//! stamps nothing. The request carries none of the configured client credentials (see
+//! stamps nothing. `register-credential` and `vote` are the native wallet: they generate and
+//! register a credential, then prove, stamp and submit its ballot (see [`member`]). The request carries none of the configured client credentials (see
 //! `iroha::client::Client::submit_anonymous_ballot`). Network-origin hiding needs a qualified
 //! anonymity transport, which the CLI does not provide.
 
+mod member;
+
 use super::shared::print_with_summary;
-use crate::{Run, RunContext};
+use crate::{Run, RunContext, busy_retry};
 use eyre::{Result, WrapErr};
 use iroha::{
     client::Client,
@@ -60,7 +63,10 @@ impl Run for SubmitArgs {
         let envelope = CanonicalAnonymousBallotEnvelopeV1::from_canonical_bytes(bytes)
             .wrap_err("the file is not one canonical anonymous-ballot envelope frame")?;
         let client: Client = context.client_from_config()?;
-        client.submit_anonymous_ballot(&envelope)?;
+        // The node dedupes a ballot by its nullifier, so a busy refusal is sent again.
+        busy_retry::retry(busy_retry::Call::Ballot, "submit the ballot", || {
+            client.submit_anonymous_ballot(&envelope)
+        })?;
         print_with_summary(
             context,
             Some(
@@ -102,11 +108,11 @@ impl Run for BoardArgs {
             context,
             Some(summary),
             &norito::json!({
-                "corpus_entries": board.entries.len(),
-                "opened": board.opening.is_some(),
-                "closed": board.closure.is_some(),
-                "bytes": bytes.len(),
-                "output": self.output.display().to_string(),
+                "corpus_entries": (board.entries.len()),
+                "opened": (board.opening.is_some()),
+                "closed": (board.closure.is_some()),
+                "bytes": (bytes.len()),
+                "output": (self.output.display().to_string()),
             }),
         )
     }
@@ -126,15 +132,17 @@ pub struct AttemptArgs {
 impl Run for AttemptArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let client: Client = context.client_from_config()?;
-        let bytes = client.anonymous_parliament_attempt(&self.governance_attempt_id)?;
+        let bytes = busy_retry::retry(busy_retry::Call::Read, "read the attempt", || {
+            client.anonymous_parliament_attempt(&self.governance_attempt_id)
+        })?;
         std::fs::write(&self.output, &bytes)
             .wrap_err_with(|| format!("failed to write `{}`", self.output.display()))?;
         print_with_summary(
             context,
             Some(format!("bytes={}", bytes.len())),
             &norito::json!({
-                "bytes": bytes.len(),
-                "output": self.output.display().to_string(),
+                "bytes": (bytes.len()),
+                "output": (self.output.display().to_string()),
             }),
         )
     }
@@ -149,6 +157,24 @@ pub enum AnonymousBallotCommand {
     Board(BoardArgs),
     /// Read one attempt (elections, assignments, bodies and schedule) of the family.
     Attempt(AttemptArgs),
+    /// Show one attempt with the configured account's invitations, sealed bodies and scopes.
+    Status(member::StatusArgs),
+    /// Print the attempt identifier of a proposal content and retry sequence (offline).
+    AttemptId(member::AttemptIdArgs),
+    /// Create the next anonymous attempt of a recorded proposal (permissionless).
+    CreateAttempt(member::CreateAttemptArgs),
+    /// Register the initial sortition or its retry (permissionless).
+    Sortition(member::SortitionArgs),
+    /// Answer the configured account's invitation to one body.
+    Respond(member::RespondArgs),
+    /// Endorse a public finding of a sealed public body as its member.
+    Endorse(member::EndorseArgs),
+    /// Accept a binding-jury seat by registering a fresh credential.
+    RegisterCredential(member::RegisterCredentialArgs),
+    /// Cast a registered credential's anonymous ballot.
+    Vote(member::VoteArgs),
+    /// Take part in one attempt until it is decided: seats, credential, findings and ballot.
+    Participate(member::ParticipateArgs),
 }
 
 impl Run for AnonymousBallotCommand {
@@ -157,6 +183,15 @@ impl Run for AnonymousBallotCommand {
             Self::Submit(args) => args.run(context),
             Self::Board(args) => args.run(context),
             Self::Attempt(args) => args.run(context),
+            Self::Status(args) => args.run(context),
+            Self::AttemptId(args) => args.run(context),
+            Self::CreateAttempt(args) => args.run(context),
+            Self::Sortition(args) => args.run(context),
+            Self::Respond(args) => args.run(context),
+            Self::Endorse(args) => args.run(context),
+            Self::RegisterCredential(args) => args.run(context),
+            Self::Vote(args) => args.run(context),
+            Self::Participate(args) => args.run(context),
         }
     }
 }
@@ -206,6 +241,68 @@ mod tests {
         assert!(
             Cli::try_parse_from(["cli", "submit"]).is_err(),
             "an envelope is required"
+        );
+        let attempt = "5a".repeat(32);
+        let root = "0b".repeat(32);
+        let parsed = Cli::try_parse_from([
+            "cli",
+            "participate",
+            "--governance-attempt-id",
+            &attempt,
+            "--credential",
+            "cred.secret",
+            "--choice",
+            "aye",
+            "--result-root",
+            &root,
+            "--acknowledge-disclosure",
+        ])
+        .expect("participate arguments");
+        assert!(matches!(
+            parsed.command,
+            AnonymousBallotCommand::Participate(args)
+                if args.result_root == [0x0b; 32] && args.acknowledge_disclosure
+        ));
+        for args in [
+            [
+                "cli",
+                "vote",
+                "--governance-attempt-id",
+                &attempt,
+                "--credential",
+                "c",
+            ]
+            .as_slice(),
+            [
+                "cli",
+                "endorse",
+                "--governance-attempt-id",
+                &attempt,
+                "--body",
+                "rules-committee",
+            ]
+            .as_slice(),
+        ] {
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "{args:?} lacks a required flag"
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "cli",
+                "register-credential",
+                "--governance-attempt-id",
+                &attempt,
+                "--credential",
+                "c"
+            ])
+            .is_ok_and(|parsed| matches!(
+                parsed.command,
+                AnonymousBallotCommand::RegisterCredential(args)
+                    if args.body == iroha::data_model::governance::types::ParliamentBody::PolicyJury
+            )),
+            "the Policy Jury is the default binding body"
         );
     }
 }

@@ -735,15 +735,113 @@ fn ladder_receipt_rejects_advanced_tip_before_receipt_ancestry_work() {
 }
 
 #[test]
-fn ladder_same_tip_reverifies_the_gap_below_its_strict_checkpoint() {
+fn ladder_same_tip_reuses_completed_authority_and_rejoins_the_original_frame() {
     let chain = chain_of(6);
     let state = chain.state();
     let owner = test_budget(iroha_allocation::AllocationBudget::new(2_562_487));
     drop(ladder(state, &owner, 6, 2).unwrap());
     assert_eq!(state.finality_prefix_checkpoints.heights(), [3, 5, 6]);
     let (receipt, counts) = relation_counts::measure(|| ladder(state, &owner, 6, 2));
-    assert_eq!(counts.qcs, [6]);
+    assert!(counts.qcs.is_empty());
     assert_eq!(receipt.unwrap().as_ref().id(), chain.committed(6).id());
+}
+
+#[test]
+fn ladder_exact_tip_rejects_a_changed_local_certificate() {
+    use crate::sumeragi::test_chain::Signers;
+    let chain = chain_of(6);
+    let state = Arc::clone(chain.state());
+    let owner = test_budget(iroha_allocation::AllocationBudget::new(2_562_487));
+    drop(ladder(&state, &owner, 6, 2).unwrap());
+    chain.corrupt_local_quorum_for_test(6, Signers::BelowQuorum);
+    assert!(ladder(&state, &owner, 6, 2).is_err());
+}
+
+#[test]
+fn ladder_exact_tip_requires_the_original_network_and_state_allocation() {
+    let chain = chain_of(6);
+    let state = chain.state();
+    let frames = iroha_allocation::AllocationBudget::new(2_562_487);
+    let owner = test_budget(frames.clone());
+    drop(ladder(state, &owner, 6, 2).unwrap());
+    let checkpoint = state
+        .finality_prefix_checkpoints
+        .exact(6, &state.ivm_execution_budget)
+        .unwrap();
+    let (hashes, _) = state
+        .try_event_source(&mut state.block_hashes.reader_release_batch(), || {})
+        .unwrap();
+    let wrong_network = iroha_data_model::NetworkId::from_genesis_hash(
+        HashOf::from_untyped_unchecked(Hash::new(b"other test genesis")),
+    );
+    let limits = single(6);
+    let check = |network, budget| {
+        NativeFinalityProofSource::new(state.chain_id_ref(), network, &hashes, chain.kura())
+            .retained_tip_wire(
+                &checkpoint,
+                budget,
+                &owner,
+                &limits,
+                &AtomicBool::new(false),
+            )
+    };
+    assert!(check(&wrong_network, &state.ivm_execution_budget).is_err());
+    let other_budget =
+        iroha_allocation::AllocationBudget::new(state.ivm_execution_budget.limit_bytes());
+    assert_eq!(check(state.network_id_ref(), &other_budget).unwrap(), None);
+    assert_eq!(other_budget.reserved_bytes(), 0);
+    assert_eq!(frames.reserved_bytes(), 0);
+}
+
+#[test]
+fn ladder_exact_tip_enforces_fresh_response_size_deadline_cancellation_and_capacity() {
+    let chain = chain_of(6);
+    let state = chain.state();
+    let frames = iroha_allocation::AllocationBudget::new(2_562_487);
+    let owner = test_budget(frames.clone());
+    drop(ladder(state, &owner, 6, 2).unwrap());
+    let read = |size, deadline, cancelled| {
+        state.read_certified_ladder_receipt(
+            &owner,
+            NonZeroU64::new(6).unwrap(),
+            NonZeroUsize::new(size).unwrap(),
+            deadline,
+            &AtomicBool::new(cancelled),
+        )
+    };
+    let later = Instant::now() + Duration::from_mins(1);
+    assert!(matches!(
+        read(1, later, false),
+        Err(FinalityProofIntervalReadError::Proof(
+            NativeFinalityProofIntervalError::Request
+        ))
+    ));
+    assert!(matches!(
+        read(usize::MAX, Instant::now(), false),
+        Err(FinalityProofIntervalReadError::Proof(
+            NativeFinalityProofIntervalError::Deadline
+        ))
+    ));
+    assert!(matches!(
+        read(usize::MAX, later, true),
+        Err(FinalityProofIntervalReadError::Proof(
+            NativeFinalityProofIntervalError::Cancelled
+        ))
+    ));
+    let held = frames
+        .try_reserve(std::alloc::Layout::array::<u8>(frames.limit_bytes()).unwrap())
+        .unwrap();
+    assert!(matches!(
+        read(usize::MAX, later, false),
+        Err(FinalityProofIntervalReadError::Proof(
+            NativeFinalityProofIntervalError::Deferred(_)
+        ))
+    ));
+    drop(held);
+    assert_eq!(
+        read(usize::MAX, later, false).unwrap().as_ref().id(),
+        chain.committed(6).id()
+    );
 }
 
 fn interval(from: u64, to: u64) -> NativeFinalityProofIntervalLimits {

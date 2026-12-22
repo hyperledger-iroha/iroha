@@ -222,6 +222,27 @@ pub(crate) fn staking_fixture_policy(
     iroha_genesis::default_staking_policy(stake_asset_id, custody.clone(), custody)
 }
 
+/// Replace exactly the existing explicit authored slot, never insert or deduplicate.
+/// This fixture operation happens before real signing and grants no runtime authority.
+pub fn replace_original_staking_parameter(
+    config: &mut TestChainConfig,
+    policy: &iroha_data_model::block::consensus::PublicLaneStakingPolicy,
+) {
+    let id = iroha_data_model::block::consensus::PublicLaneStakingPolicy::parameter_id();
+    let mut slots = config
+        .genesis_parameters
+        .iter_mut()
+        .filter(|parameter| matches!(parameter, Parameter::Custom(value) if value.id() == &id));
+    let slot = slots
+        .next()
+        .expect("one original fixture staking parameter");
+    assert!(
+        slots.next().is_none(),
+        "fixture never accepts duplicate original staking parameters"
+    );
+    *slot = Parameter::Custom(policy.clone().into_custom_parameter().unwrap());
+}
+
 /// Explicit fixed fixture author input, serialized before genesis authentication.
 /// Runtime State never reads node-local staking configuration as policy authority.
 fn authored_staking_fixture_parameter() -> Parameter {

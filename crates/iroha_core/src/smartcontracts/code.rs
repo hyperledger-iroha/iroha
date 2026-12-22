@@ -690,16 +690,18 @@ pub(crate) fn validate_contract_lifecycle_state_completion(
     }
     Ok(())
 }
-/// Reject a view while its instance is awaiting `hajimari`/`始まり` or `kaizen`/`改善`.
+/// Reject a view while its instance is awaiting `hajimari`/`始まり` or `kaizen`/`改善`, and every
+/// view while the root selects Taira's retired host profile.
 ///
 /// # Errors
-/// Returns an error when the binding changed, the lifecycle marker is corrupt, or a transition
-/// is still pending.
+/// Returns an error when the root selects the retired host profile, the binding changed, the
+/// lifecycle marker is corrupt, or a transition is still pending.
 pub fn ensure_contract_ready_for_view(
     world: &impl WorldReadOnly,
     contract_address: &ContractAddress,
     executing_code_hash: Hash,
 ) -> Result<(), ValidationFail> {
+    super::ivm::ensure_executable_host_profile(world)?;
     validate_contract_lifecycle_call(
         world,
         contract_address,

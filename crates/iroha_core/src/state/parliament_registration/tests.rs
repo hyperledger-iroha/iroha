@@ -199,14 +199,12 @@ async fn a_network_without_the_candidate_selection_refuses_the_original() {
         assert!(matches!(
             &tx.direct_parliament_registration,
             Some(Err(RegistrationSourceError::Rejected(
-                "candidate registration was not selected by genesis"
+                REGISTRATION_UNSELECTED
             )))
         ));
         assert!(matches!(
             tx.consume_direct_parliament_registration(),
-            Err(RegistrationSourceError::Rejected(
-                "candidate registration was not selected by genesis"
-            ))
+            Err(RegistrationSourceError::Rejected(REGISTRATION_UNSELECTED))
         ));
     });
 }

@@ -3408,8 +3408,14 @@ impl StateBlock<'_> {
                 .map_err(|error| {
                     ExecutionAttemptError::from(TransactionRejectionReason::Validation(error))
                 })?;
+            crate::runtime::taira_keyed_state::prepare_signed_boundary(state_transaction, signed)
+                .map_err(|error| {
+                ExecutionAttemptError::from(TransactionRejectionReason::Validation(error))
+            })?;
         }
-        if state_transaction.taira_activation_entrypoint.is_none() {
+        if state_transaction.taira_activation_entrypoint.is_none()
+            && state_transaction.taira_keyed_state_entrypoint.is_none()
+        {
             crate::runtime::envelope::admit_envelopes(
                 state_transaction.world.runtime_selection.get(),
                 state_transaction.block_height(),
@@ -3628,6 +3634,9 @@ impl StateBlock<'_> {
         deploy_target: Option<iroha_data_model::smart_contract::ContractAddress>,
         ivm_cache: &mut IvmCache,
     ) -> Result<(), ExecutionAttemptError<TransactionRejectionReason>> {
+        // Under Taira's retired host profile no program is admitted, before any parsing.
+        crate::smartcontracts::ivm::ensure_executable_host_profile(&state_transaction.world)
+            .map_err(TransactionRejectionReason::Validation)?;
         // Parse and cache metadata + derived hashes.
         let bytes = contract.as_ref();
         let summary = ivm_cache
@@ -4672,6 +4681,7 @@ fn enforce_lane_policies(
     }
     if runtime_upgrade_present
         && !crate::runtime::taira_activation::attests_certified_change_set(state_transaction, tx)
+        && !crate::runtime::taira_keyed_state::attests_certified_change_set(state_transaction, tx)
     {
         let module_name = manifest_status
             .as_ref()
@@ -10209,6 +10219,24 @@ pub mod tests {
             ))) => {}
             other => panic!("Expected UnsupportedAbiVersion(3) error, got {other:?}"),
         }
+    }
+    #[test]
+    fn no_program_is_admitted_under_the_retired_taira_host_profile() {
+        let result = IvmAdmissionFixture::new().validate_program_with(
+            minimal_ivm_program(1),
+            None,
+            |block| {
+                let mut transaction = block.transaction();
+                crate::runtime::retired_host_profile::select_for_test(&mut transaction);
+                transaction.apply();
+            },
+        );
+        assert_eq!(
+            result,
+            Err(TransactionRejectionReason::Validation(
+                ValidationFail::NotPermitted(crate::runtime::retired_host_profile::REFUSAL.into())
+            ))
+        );
     }
     #[test]
     fn validate_ivm_header_rejects_abi_zero() {

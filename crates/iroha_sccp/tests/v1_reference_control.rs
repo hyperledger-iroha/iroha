@@ -104,10 +104,11 @@ const MATRIX_EXPIRY: u64 = T0 + 10 * DAY;
 const SUB_SECOND_EXPIRY: u64 = T0 + 2 * HOUR + 1;
 
 /// The profiles a control leaf can target, in tag order.
-const TARGETS: [SccpNetworkV1; 3] = [
+const TARGETS: [SccpNetworkV1; 4] = [
     SccpNetworkV1::EthereumMainnet,
     SccpNetworkV1::BscMainnet,
     SccpNetworkV1::TonMainnet,
+    SccpNetworkV1::TonTestnet,
 ];
 
 // §3.4 and §5.2.2 values that the specification pins. They are asserted on every build.
@@ -191,7 +192,7 @@ fn destination_word(target: SccpNetworkV1) -> [u8; 32] {
     match target {
         SccpNetworkV1::EthereumMainnet => word_address(&ETHEREUM_ADDRESS),
         SccpNetworkV1::BscMainnet => word_address(&BSC_ADDRESS),
-        SccpNetworkV1::TonMainnet => TON_ACCOUNT_ID,
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => TON_ACCOUNT_ID,
         other => panic!("{} has no destination word here", other.profile_key()),
     }
 }
@@ -486,7 +487,7 @@ impl Env {
     /// deployment carries the pinned keys for reference; an EVM destination stores none.
     fn deployment(&self) -> DeploymentV1 {
         DeploymentV1 {
-            flavor: if self.target == SccpNetworkV1::TonMainnet {
+            flavor: if self.target.is_ton() {
                 DestinationFlavor::Ton
             } else {
                 DestinationFlavor::Evm
@@ -508,7 +509,7 @@ impl Env {
     /// A scenario on a fresh destination of the route. Every call must give the outcome its
     /// author wrote.
     fn scenario(&self, name: &str, description: &str) -> Run {
-        let name = if self.target == SccpNetworkV1::TonMainnet {
+        let name = if self.target.is_ton() {
             format!("ton_control_{name}")
         } else {
             name.to_owned()
@@ -543,7 +544,7 @@ impl Env {
 
     /// A transfer of `amount` to [`RECIPIENT`].
     fn transfer(&self, nonce: u64, amount: u128, deadline_ms: u64) -> LeafItem {
-        if self.target == SccpNetworkV1::TonMainnet {
+        if self.target.is_ton() {
             let mut recipient = [0x44; 36];
             recipient[..4].fill(0);
             self.sim.transfer(nonce, amount, deadline_ms, &recipient)
@@ -731,7 +732,7 @@ fn foreign_and_malformed_leaves(env: &Env) -> Vec<LeafItem> {
     let other_network = TairaSim::new([0x12; 32], INSTANCE, target, word);
     let mut other_revision = TairaSim::new(NETWORK_ID, INSTANCE, target, word);
     other_revision.route_revision = 2;
-    let other_word = if target == SccpNetworkV1::TonMainnet {
+    let other_word = if target.is_ton() {
         [0x36; 32]
     } else {
         word_address(&[0x23; 20])

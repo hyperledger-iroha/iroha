@@ -2,7 +2,7 @@
 //!
 //! Validates that it executes inside the genesis block under `NPoS` with `max_validators` in
 //! 4..=31, checks the §4.1 parameter table with the staking floor L1 ([`check_parameters`]),
-//! stores the parameters and the nonzero reset nonce, creates the three route escrow accounts
+//! stores the parameters and the nonzero reset nonce, creates the route escrow accounts
 //! and an empty registry, and no route. SCCP exists on a network iff `sccp_parameters` is
 //! present, so a second initialization is refused.
 //!
@@ -173,7 +173,7 @@ mod tests {
     use iroha_data_model::{
         bridge::SccpNetworkV1,
         parameter::{Parameter, system::SumeragiNposParameters},
-        sccp::{params::SccpParametersError, registry::SCCP_ROUTE_NETWORKS_V1},
+        sccp::{params::SccpParametersError, registry::SCCP_GENESIS_ROUTE_NETWORKS_V1},
     };
     use mv::storage::StorageReadOnly as _;
 
@@ -336,13 +336,21 @@ mod tests {
             (1, 4_000, 4_000)
         );
         assert_eq!(generation.keys.len(), original.committee.len());
-        assert_eq!(SCCP_ROUTE_NETWORKS_V1.len(), 3, "three route escrows");
-        for network in SCCP_ROUTE_NETWORKS_V1 {
+        assert_eq!(
+            SCCP_GENESIS_ROUTE_NETWORKS_V1.len(),
+            3,
+            "original route escrows"
+        );
+        for network in SCCP_GENESIS_ROUTE_NETWORKS_V1 {
             let route = store::routes::get(&*stx.world, &network).expect("route");
             assert!(route.revisions.is_empty(), "genesis registers no route");
         }
-        assert_eq!(store::routes::len(&*stx.world), 3);
+        assert_eq!(
+            store::routes::len(&*stx.world),
+            SCCP_GENESIS_ROUTE_NETWORKS_V1.len()
+        );
         assert!(store::routes::get(&*stx.world, &SccpNetworkV1::SoraTaira).is_none());
+        assert!(store::routes::get(&*stx.world, &SccpNetworkV1::TonTestnet).is_none());
         let again = refusal(execute_initialize(instruction, &authority(1), &mut stx));
         assert!(again.contains("already initialized"), "{again}");
     }

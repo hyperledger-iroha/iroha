@@ -15,7 +15,7 @@ GENERATOR = "scripts/sccp_reference/vectors_governance.py and crates/iroha_core/
 NETWORK = rep(0x11)
 SUBJECTS = {"route": 0, "route_control": 1, "light_client": 2, "parameters": 3,
             "forgery_hold": 5, "fast_hold": 6, "fast_pause_control": 7}
-NETWORKS = {"ethereum-mainnet": 65, "bsc-mainnet": 66, "ton-mainnet": 68}
+NETWORKS = {"ethereum-mainnet": 65, "bsc-mainnet": 66, "ton-mainnet": 68, "ton-testnet": 69}
 ACTION_TAGS = {"set_taira_paused": 7, "set_destination_paused": 8,
                "freeze_light_client": 11, "quarantine_revision": 16,
                "set_fast_pause_suspended": 18}

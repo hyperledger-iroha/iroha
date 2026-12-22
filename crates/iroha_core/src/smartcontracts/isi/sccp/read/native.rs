@@ -1153,5 +1153,7 @@ mod tests;
 mod certificate_producer_tests;
 #[cfg(test)]
 mod control_producer_tests;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub mod message_fixture;
 #[cfg(test)]
 mod message_producer_tests;

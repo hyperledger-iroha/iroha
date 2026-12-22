@@ -221,7 +221,6 @@ pub(super) fn append_live_parliament_checks(
     failures: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
-    warnings.extend(parliament_warnings()?);
     let url = super::join_url(
         public_root,
         iroha_torii_shared::route_catalog::sccp::GOVERNANCE_READINESS.path(),
@@ -234,6 +233,7 @@ pub(super) fn append_live_parliament_checks(
         Ok(response) => response,
         Err(error) => {
             record_failure(checks, failures, PARLIAMENT_READINESS, None, &error.into());
+            warnings.extend(parliament_warnings(None)?);
             return Ok(());
         }
     };
@@ -246,15 +246,30 @@ pub(super) fn append_live_parliament_checks(
             Some(status),
             &eyre::eyre!("public readiness returned HTTP {status}; expected 200"),
         );
+        warnings.extend(parliament_warnings(None)?);
         return Ok(());
     }
     let readiness = match decode_parliament_readiness(response) {
         Ok(readiness) => readiness,
         Err(error) => {
             record_failure(checks, failures, PARLIAMENT_READINESS, Some(status), &error);
+            warnings.extend(parliament_warnings(None)?);
             return Ok(());
         }
     };
+    warnings.extend(parliament_warnings(readiness.eligible_citizens)?);
+    if let Some(eligible) = readiness.eligible_citizens {
+        push_check(
+            checks,
+            "parliament_eligible_citizens",
+            status,
+            true,
+            Some(format!(
+                "peer reported {eligible} citizens meeting the Parliament bond at committed height {}",
+                readiness.committed_height
+            )),
+        );
+    }
     push_check(
         checks,
         PARLIAMENT_READINESS,
@@ -334,18 +349,22 @@ fn decode_parliament_readiness(
 /// The public readiness projection already supplies body sizes and the active beacon/roster.
 /// TODO(ws42): report every active SCCP attempt with its next due checkpoint height, its last
 /// progress height, and fail when an attempt is active and the tip is not growing.
-pub(super) fn parliament_warnings() -> Result<Vec<String>> {
+pub(super) fn parliament_warnings(eligible_citizens: Option<u64>) -> Result<Vec<String>> {
     let profile = SeatingProfile::canonical()?;
     let (body, size) = profile.largest_required_body();
-    Ok(vec![
-        format!(
+    let mut warnings = Vec::new();
+    if eligible_citizens.is_none() {
+        warnings.push(format!(
             "parliament_eligible_citizens: not verified; public readiness does not supply the qualified citizen census (the canonical profile needs at least {} citizens bonded at {} XOR; largest body {body}={size})",
             profile.minimum_citizens(),
             profile.citizenship_bond()
-        ),
+        ));
+    }
+    warnings.extend([
         "parliament_live_profile: not verified; the live citizenship bond/escrow and invitation window require account-signed /v1/gov/capabilities, while the adaptive faucet policy/anchor age are outside public readiness (canonical_profile_seating and canonical_bond_faucet_reach judge the compiled canonical profile)".to_owned(),
         "parliament_attempt_progress: not verified; a single readiness observation does not verify complete next-due checkpoints or tip progress; diagnostics do not authorize launch".to_owned(),
-    ])
+    ]);
+    Ok(warnings)
 }
 
 fn record_failure(

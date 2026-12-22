@@ -94,6 +94,7 @@ use iroha_core::{
     executor::quote_nexus_fee_admission_draft,
     queue::Queue,
     smartcontracts::isi::sccp::{
+        admission,
         light_clients::{WorldLightClientView, admission_profiles, preverify_keeper_advance},
         store,
     },
@@ -104,7 +105,10 @@ use iroha_data_model::{
     account::AccountId,
     bridge::SccpNetworkV1,
     isi::{InstructionBox, sccp::AdvanceSccpLightClientV1},
-    sccp::light_client::{SccpLcAdvanceBytesV1, SccpLightClientV1},
+    sccp::{
+        light_client::{SccpLcAdvanceBytesV1, SccpLightClientV1},
+        registry::SCCP_ROUTE_NETWORKS_V1 as NETWORKS,
+    },
     transaction::{FeePaymentIntent, TransactionBuilder},
 };
 use iroha_futures::supervisor::{Child, OnShutdown, ShutdownSignal};
@@ -130,12 +134,6 @@ const TON_ADVANCE_AFTER_MS: u64 = 3_600_000;
 /// Consecutive failed polls after which a lane's wait stops doubling: at most
 /// `2^6 = 64 × poll_interval`.
 const MAX_BACKOFF_DOUBLINGS: u32 = 6;
-/// The networks the keeper advances, one lane each, in this order.
-const NETWORKS: [SccpNetworkV1; 3] = [
-    SccpNetworkV1::EthereumMainnet,
-    SccpNetworkV1::BscMainnet,
-    SccpNetworkV1::TonMainnet,
-];
 /// Shutdown wait of the keeper task: it holds no work that must finish.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 
@@ -384,7 +382,12 @@ impl AdvanceSource for parking_lot::Mutex<TonBuilder> {
         budget: AdvanceBudgetV1,
     ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
         let mut source = self.lock();
-        source.set_profile(profiles.ton);
+        let network = source.network();
+        source.set_profile(
+            *profiles
+                .ton_for(network)
+                .ok_or_else(|| BuildError::Inconsistent("missing TON profile".into()))?,
+        );
         SourceChainBuilder::advance(&*source, latest_set_id, budget)
     }
 
@@ -444,7 +447,7 @@ struct NodeHost {
     /// The node's Ed25519 keeper key; its account is neither registered nor funded.
     key: KeyPair,
     /// Fair bounded generation/revision scans, independent per network.
-    l5_cursors: parking_lot::Mutex<[l5::Cursor; 3]>,
+    l5_cursors: parking_lot::Mutex<[l5::Cursor; NETWORKS.len()]>,
 }
 
 impl KeeperHost for NodeHost {
@@ -493,6 +496,7 @@ impl KeeperHost for NodeHost {
         profiles: &SccpChainProfilesV1,
         advance: AdvanceSccpLightClientV1,
     ) -> eyre::Result<()> {
+        let creation_time_ms = wall_clock_ms();
         {
             let view = self.state.view();
             let height = u64::try_from(view.height())?
@@ -520,19 +524,32 @@ impl KeeperHost for NodeHost {
                 "the light client now requires recovery"
             );
             let authority = AccountId::new(self.key.public_key().clone());
-            if let Err(error) = preverify_keeper_advance(world, &view, height, &advance, &authority)
-            {
+            // Pre-verify at the time admission will use for the block that carries this
+            // transaction: the later of the committed tip and just after its creation time.
+            let carrier_time_ms = admission::carrier_time_ms(
+                admission::SccpAdmissionView::committed_time_ms(&view),
+                creation_time_ms,
+            );
+            if let Err(error) = preverify_keeper_advance(
+                world,
+                &view,
+                height,
+                carrier_time_ms,
+                &advance,
+                &authority,
+            ) {
                 if !error.source_data_rejected {
                     return Err(error.into());
                 }
                 return Err(RejectedSourceAdvance(error).into());
             }
         }
-        submit_transaction(
+        submit_transaction_at(
             &self.state,
             &self.queue,
             &self.key,
             InstructionBox::from(advance),
+            creation_time_ms,
         )
     }
 }
@@ -1059,8 +1076,9 @@ fn build_source(
             .map_err(|error| error.to_string())
     };
     // Transports are created even before SCCP exists. This initial profile cannot be used:
-    // AdvanceSource replaces it under the same lock with the committed per-poll profile.
-    let inert = SccpChainProfilesV1::genesis();
+    // AdvanceSource replaces it under the same lock with the committed per-poll profile. It is
+    // the newest compiled one, which names every network (TON testnet has no genesis version).
+    let inert = SccpChainProfilesV1::latest();
     Ok(match network {
         SccpNetworkV1::EthereumMainnet => Arc::new(parking_lot::Mutex::new(EthereumBuilder::new(
             inert.ethereum,
@@ -1071,12 +1089,14 @@ fn build_source(
             inert.bsc,
             EvmClient::new(http(HttpEndpointKind::Bsc)?),
         ))),
-        SccpNetworkV1::TonMainnet => Arc::new(parking_lot::Mutex::new(TonBuilder::new(
-            inert.ton,
-            LiteClient::from_keeper_config(config, seed)
-                .map_err(|error| error.to_string())?
-                .with_budget(budget.clone()),
-        ))),
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
+            Arc::new(parking_lot::Mutex::new(TonBuilder::new(
+                *inert.ton_for(network).ok_or("missing TON profile")?,
+                LiteClient::from_keeper_config(network, config, seed)
+                    .map_err(|error| error.to_string())?
+                    .with_budget(budget.clone()),
+            )))
+        }
         SccpNetworkV1::SoraTaira => {
             return Err("Taira has no inbound light client".to_owned());
         }
@@ -1428,11 +1448,36 @@ mod tests {
     }
 
     #[test]
+    fn both_ton_networks_get_an_advance_source() {
+        let config = SccpLightClientKeeper::default();
+        for network in [SccpNetworkV1::TonMainnet, SccpNetworkV1::TonTestnet] {
+            let built = build_source(&config, network, 7, &PollBudget::new());
+            assert!(built.is_ok(), "{}: {:?}", network.profile_key(), built.err());
+        }
+    }
+
+    #[test]
     fn ton_light_clients_are_polled_hourly() {
         let config = SccpLightClientKeeper::default();
         let ton = light_client(SccpNetworkV1::TonMainnet, 0);
         assert!(!is_stale(&config, &ton, TON_ADVANCE_AFTER_MS - 1));
         assert!(is_stale(&config, &ton, TON_ADVANCE_AFTER_MS));
+    }
+
+    #[test]
+    fn the_hourly_ton_cadence_fits_inside_both_ton_windows() {
+        use iroha_sccp::light_client::profile::{TON_MAINNET, TON_TESTNET_V2};
+        // Config 15 holds stake 32 768 s on mainnet and 1800 s on testnet (hourly rounds). The
+        // claimer's self-claim advances to its burn's block; the keeper keeps the light client
+        // live, so an hourly poll needs only to stay well inside each network's window.
+        for (profile, held) in [(TON_MAINNET, 32_768), (TON_TESTNET_V2, 1_800)] {
+            let window = profile.freshness_after_round_ms(held).expect("keepable");
+            assert!(
+                TON_ADVANCE_AFTER_MS * 4 <= window,
+                "{}",
+                profile.network().profile_key()
+            );
+        }
     }
 
     #[test]
@@ -1717,8 +1762,11 @@ mod tests {
             key,
             l5_cursors: parking_lot::Mutex::default(),
         };
-        let local = host.local(SccpNetworkV1::BscMainnet);
-        assert!(local.light_client.is_none() && !local.aged);
+        for (index, network) in NETWORKS.into_iter().enumerate() {
+            assert!(host.l5_cursors.lock().get(index).is_some());
+            let local = host.local(network);
+            assert!(local.light_client.is_none() && !local.aged);
+        }
         assert!(
             host.submit(
                 SccpChainProfilesV1::genesis(),

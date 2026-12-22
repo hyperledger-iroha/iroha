@@ -15,23 +15,52 @@ use crate::test_support::ton_capture::{
 /// `K`'s header (from its full header proof) and validator epoch (from its state).
 fn key_block_epoch() -> (TonMcHeaderV1, TonEpochConfigV1) {
     let config = key_block_config();
-    let (header, shard) =
-        ton_open_masterchain_block(config.block, &config.state_proof, None).expect("K header");
+    let (header, shard) = ton_open_masterchain_block(
+        iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+        config.block,
+        &config.state_proof,
+        None,
+    )
+    .expect("K header");
     assert_eq!(shard, None);
     assert_eq!(header.generation_time_seconds(), header.gen_utime);
     assert!(header.generation_time_seconds() > 0);
     assert_eq!(
-        ton_masterchain_generation_time_seconds(config.block, &config.state_proof).unwrap(),
+        ton_masterchain_generation_time_seconds(
+            iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+            config.block,
+            &config.state_proof
+        )
+        .unwrap(),
         header.generation_time_seconds()
     );
     let mut foreign = config.block;
     foreign.root_hash[0] ^= 1;
-    assert!(ton_masterchain_generation_time_seconds(foreign, &config.state_proof).is_err());
-    assert!(ton_masterchain_generation_time_seconds(config.block, &[]).is_err());
+    assert!(
+        ton_masterchain_generation_time_seconds(
+            iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+            foreign,
+            &config.state_proof
+        )
+        .is_err()
+    );
+    assert!(
+        ton_masterchain_generation_time_seconds(
+            iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+            config.block,
+            &[]
+        )
+        .is_err()
+    );
     let state_hash = header
         .new_state_hash
         .expect("the header proof opens state_update");
-    let epoch = ton_open_state_config(&state_hash, &config.config_proof).expect("K configs");
+    let epoch = ton_open_state_config(
+        iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+        &state_hash,
+        &config.config_proof,
+    )
+    .expect("K configs");
     (header, epoch)
 }
 
@@ -97,7 +126,13 @@ fn captured_key_block_epoch_and_shuffled_subset_verify_a_simplex_block() {
     );
     assert!(!link.to_key_block);
     // The liteserver's header proof prunes `state_update`; the signed identity opens anyway.
-    let (block, _) = ton_open_masterchain_block(link.to, &link.dest_proof, None).expect("B header");
+    let (block, _) = ton_open_masterchain_block(
+        iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+        link.to,
+        &link.dest_proof,
+        None,
+    )
+    .expect("B header");
     assert_eq!(block.new_state_hash, None);
     assert_eq!(block.prev_key_block_seqno, CAPTURED_KEY_BLOCK_SEQNO);
     let TonBlockSignaturesV1::Simplex(simplex) = &link.signatures else {
@@ -170,7 +205,13 @@ fn captured_key_block_hop_verifies_under_the_previous_epoch() {
         (CAPTURED_PREVIOUS_KEY_BLOCK_SEQNO, CAPTURED_KEY_BLOCK_SEQNO)
     );
     let (key, epoch) = key_block_epoch();
-    let (dest, _) = ton_open_masterchain_block(hop.to, &hop.dest_proof, None).expect("K header");
+    let (dest, _) = ton_open_masterchain_block(
+        iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+        hop.to,
+        &hop.dest_proof,
+        None,
+    )
+    .expect("K header");
     assert_eq!(
         (
             dest.catchain_seqno,
@@ -221,11 +262,22 @@ fn captured_shard_and_transaction_proofs_open_with_a_pruned_state_update() {
     )
     .expect("registered shard block");
     assert_eq!(registered, transaction.block);
-    assert!(ton_open_shard_block(*registered_id, link_proof).is_err());
+    assert!(
+        ton_open_shard_block(
+            iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+            *registered_id,
+            link_proof
+        )
+        .is_err()
+    );
 
     // The event block's header opens from the transaction proof.
-    let header = ton_open_shard_block(transaction.block, &transaction.proof)
-        .expect("a shard header with a pruned state_update");
+    let header = ton_open_shard_block(
+        iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+        transaction.block,
+        &transaction.proof,
+    )
+    .expect("a shard header with a pruned state_update");
     assert_eq!(
         header.previous.map(|previous| previous.seqno),
         Some(transaction.block.seqno - 1)
@@ -259,13 +311,24 @@ fn captured_shard_and_transaction_proofs_open_with_a_pruned_state_update() {
 fn captured_full_block_with_cache_bits_opens_as_a_header_proof() {
     let (id, block) = full_block();
     assert_eq!(id.seqno, CAPTURED_BLOCK_SEQNO);
-    let (header, registered) =
-        ton_open_masterchain_block(id, &block, Some(CAPTURED_ACCOUNT)).expect("full block");
+    let (header, registered) = ton_open_masterchain_block(
+        iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+        id,
+        &block,
+        Some(CAPTURED_ACCOUNT),
+    )
+    .expect("full block");
     assert!(header.new_state_hash.is_some());
     let registered = registered.expect("the account's shard block");
     assert_eq!(registered.workchain, TON_BASECHAIN_WORKCHAIN);
     let link = forward_link("get_block_proof_forward");
-    let (pruned, _) = ton_open_masterchain_block(link.to, &link.dest_proof, None).expect("B");
+    let (pruned, _) = ton_open_masterchain_block(
+        iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+        link.to,
+        &link.dest_proof,
+        None,
+    )
+    .expect("B");
     assert_eq!(
         (pruned.catchain_seqno, pruned.validator_list_hash_short),
         (header.catchain_seqno, header.validator_list_hash_short)

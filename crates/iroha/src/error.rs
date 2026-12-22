@@ -259,10 +259,44 @@ impl Error {
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::Api { error, .. } => error.retry_after(),
-            Self::Http { retry_after, .. } => *retry_after,
+            Self::Http { retry_after, .. } | Self::StatusUnavailable { retry_after, .. } => {
+                *retry_after
+            }
             _ => None,
         }
     }
+}
+
+/// The typed HTTP failure of `response`, kept as the source of a report written from it so
+/// callers can read its status, stable code and `Retry-After` without parsing text.
+///
+/// `None` for a successful status. A body without an envelope is kept up to the envelope
+/// bound and dropped above it (the report's own text carries it).
+pub(crate) fn response_failure(
+    operation: &'static str,
+    response: &http::Response<Vec<u8>>,
+) -> Option<Error> {
+    let status = response.status();
+    if status.is_success() {
+        return None;
+    }
+    if let Some(error) = ApiError::from_response(response) {
+        return Some(Error::Api {
+            operation,
+            error: Box::new(error),
+        });
+    }
+    let body = response.body();
+    Some(Error::Http {
+        operation,
+        status: status.as_u16(),
+        retry_after: retry_after(response.headers()),
+        body: if body.len() <= MAX_ERROR_ENVELOPE_BYTES {
+            body.clone()
+        } else {
+            Vec::new()
+        },
+    })
 }
 
 /// Largest response body inspected for a Torii error envelope.

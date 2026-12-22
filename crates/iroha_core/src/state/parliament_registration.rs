@@ -1,7 +1,8 @@
 //! The one-use direct signed original of an anonymous credential registration (design §3.2).
 //!
 //! `RegisterParliamentCredentialV1` executes only as the sole instruction of a direct signed
-//! input of this network under its candidate-testing selection. The executor arms the original
+//! input of this network under its registration selection: the release's qualification, the
+//! Taira testnet authority, or the genesis candidate-testing selection. The executor arms the original
 //! right before the instruction executes, and the handler consumes it once: it yields the
 //! locator of the signed input that carries the proof, which the credential record keeps
 //! instead of the 160,148-byte proof. Contracts, callbacks, user executors and nested
@@ -70,13 +71,15 @@ impl core::fmt::Display for RegistrationSourceError {
     }
 }
 
-/// A committed selected policy must decode exactly; absence never selects a default.
+/// The message of a network where no Parliament registration is selected.
+pub(super) const REGISTRATION_UNSELECTED: &str =
+    "Parliament registration is selected by no qualification, testnet authority or genesis";
+
+/// A committed selected candidate policy must decode exactly; absence never selects a default.
 fn require_candidate_policy(
     parameter: Option<&CustomParameter>,
 ) -> Result<(), RegistrationSourceError> {
-    let parameter = parameter.ok_or(RegistrationSourceError::Rejected(
-        "candidate registration was not selected by genesis",
-    ))?;
+    let parameter = parameter.ok_or(RegistrationSourceError::Rejected(REGISTRATION_UNSELECTED))?;
     ParliamentCandidateTestingPolicyV1::from_custom_parameter(parameter)
         .map(|_| ())
         .map_err(|error| {
@@ -86,9 +89,37 @@ fn require_candidate_policy(
         })
 }
 
+/// Registration is selected where this network's attempts may exist: under the release's
+/// qualification, under the Taira testnet authority, or under a committed candidate-testing
+/// policy ([`require_candidate_policy`]).
+fn require_registration_selection(
+    state: &StateTransaction<'_, '_>,
+) -> Result<(), RegistrationSourceError> {
+    let parameter = state
+        .world
+        .parameters
+        .get()
+        .custom()
+        .get(ParliamentCandidateTestingPolicyV1::parameter_id());
+    if parameter.is_none()
+        && (iroha_data_model::governance::anonymous_ballot::parliament_ballot_qualified_v1()
+            || matches!(
+                crate::runtime::taira_keyed_state::taira_testnet_parliament_authority(
+                    &*state.world,
+                    &state.chain_id,
+                    state.network_id,
+                ),
+                Ok(Some(_))
+            ))
+    {
+        return Ok(());
+    }
+    require_candidate_policy(parameter)
+}
+
 impl StateTransaction<'_, '_> {
     /// Arm the original registration right before the executor runs it: the sole instruction
-    /// of a direct signed input of this network, under its candidate-testing selection.
+    /// of a direct signed input of this network, under its registration selection.
     pub(crate) fn arm_direct_parliament_registration(
         &mut self,
         signed: &SignedTransaction,
@@ -109,13 +140,7 @@ impl StateTransaction<'_, '_> {
         {
             return;
         }
-        if let Err(error) = require_candidate_policy(
-            self.world
-                .parameters
-                .get()
-                .custom()
-                .get(ParliamentCandidateTestingPolicyV1::parameter_id()),
-        ) {
+        if let Err(error) = require_registration_selection(self) {
             self.direct_parliament_registration = Some(Err(error));
             return;
         }
@@ -148,7 +173,7 @@ impl StateTransaction<'_, '_> {
     /// signed input that carries its proof.
     ///
     /// No caller-provided height, input position or proof can replace the original, and the
-    /// candidate-testing selection must still be committed.
+    /// registration selection must still hold.
     ///
     /// # Errors
     /// [`RegistrationSourceError`] when the registration has no admissible original.
@@ -168,13 +193,7 @@ impl StateTransaction<'_, '_> {
         {
             return Err(Rejected("registration original source changed"));
         }
-        require_candidate_policy(
-            self.world
-                .parameters
-                .get()
-                .custom()
-                .get(ParliamentCandidateTestingPolicyV1::parameter_id()),
-        )?;
+        require_registration_selection(self)?;
         Ok(ParliamentCredentialSourceV1 {
             height: original.height,
             input_index: original.input_index,

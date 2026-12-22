@@ -112,7 +112,9 @@ pub struct CommittedLifecyclePolicy {
     pub activation: Option<(ChangeSetId, std::num::NonZeroU64)>,
 }
 
-/// Read the activated change-set lineage back to the founded runtime selection.
+/// Read the activated change-set lineage back to the founded runtime selection: this release's
+/// baseline, or the selection Taira's original release founded Taira on
+/// ([`super::retired_host_profile::founded`]), whose services are the baseline's.
 /// Pending, lapsed and cancelled proposals never select a boundary. A selected
 /// successor without its original committed activation record fails closed.
 ///
@@ -129,10 +131,14 @@ pub fn committed_policy(
     let selected = world.runtime_selection();
     let selection = selected.id().map_err(|error| error.to_string())?;
     let active = trigger_lifecycle_enabled(selected).map_err(|error| error.to_string())?;
+    let taira_founded = super::retired_host_profile::founded(catalog)
+        .map_err(|error| error.to_string())?
+        .id()
+        .map_err(|error| error.to_string())?;
     let mut cursor = selection;
     let mut visited = std::collections::BTreeSet::new();
     let mut lineage = Vec::new();
-    while cursor != catalog.baseline_id {
+    while cursor != catalog.baseline_id && cursor != taira_founded {
         if !visited.insert(cursor) {
             return Err("cyclic committed runtime activation lineage".into());
         }

@@ -12,8 +12,8 @@
 //!
 //! - **Purpose.** The attempt records why it may exist, from creation, and the purpose
 //!   travels into its certificate. A candidate-testing attempt ends at its certificate:
-//!   every execution outcome requires production authority, so a candidate certificate is
-//!   never enacted, superseded or failed as a production effect.
+//!   every execution outcome requires binding authority (a qualified or Taira testnet
+//!   purpose), so a candidate certificate is never enacted, superseded or failed.
 //! - **Policy.** The policy snapshot frozen at admission is the only policy the attempt
 //!   reads. The initial sortition registration locks the risk tier, and both ballot
 //!   policies derive from the snapshot and the locked tier.
@@ -53,12 +53,11 @@
 //! `RegisterParliamentCredentialV1` drives
 //! [`AnonymousParliamentAttemptStateV1::register_credential`], and the positioned block-start
 //! pass ([`world_pass`]) applies the scheduled items, the ballot openings and the closures
-//! ([`AnonymousParliamentAttemptStateV1::close_ballot`]). No selection activates the addition
-//! on a live network: binding production use stays disabled until the owner records the
-//! proof profile's qualification.
-//!
-//! TODO(design §12.3, slice 5): production enactment (G3) of a certified production attempt.
-//! This release certifies no production attempt.
+//! ([`AnonymousParliamentAttemptStateV1::close_ballot`]) and, in G3, the enactment of a
+//! certified binding attempt's effect. Binding production use stays disabled until the owner
+//! records the proof profile's qualification; the one exception is the Taira testnet, whose
+//! owner-authorized activation certificate is its testnet authority
+//! (`crate::runtime::taira_keyed_state::taira_testnet_parliament_authority`).
 
 use std::collections::BTreeMap;
 
@@ -94,6 +93,7 @@ pub mod ballot_lifecycle;
 pub mod credentials;
 pub mod deliberation;
 pub mod election;
+pub(crate) mod enactment;
 pub(crate) mod pass;
 mod restore;
 pub mod schedule;
@@ -121,7 +121,7 @@ pub use self::{
 /// reducer could have produced.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AnonymousParliamentErrorV1 {
-    /// The purpose is not one this release recognizes, or carries no production authority
+    /// The purpose is not one this release recognizes, or carries no binding authority
     /// where execution requires it.
     #[error(transparent)]
     Purpose(#[from] ParliamentBallotPurposeErrorV1),
@@ -481,7 +481,7 @@ pub enum AnonymousAttemptRejectionV1 {
     ConfirmationCapacityUnavailable(Box<BallotClosureRecordV1>),
 }
 
-/// How the certified effect of a production attempt ended.
+/// How the certified effect of a binding attempt ended.
 #[derive(
     Clone,
     Copy,
@@ -832,7 +832,7 @@ impl AnonymousParliamentAttemptStateV1 {
         self.certificate.as_ref()
     }
 
-    /// The execution of a production attempt's certified effect.
+    /// The execution of a binding attempt's certified effect.
     #[must_use]
     pub const fn execution(&self) -> Option<&AnonymousExecutionV1> {
         self.execution.as_ref()
@@ -844,7 +844,7 @@ impl AnonymousParliamentAttemptStateV1 {
     pub const fn is_terminal(&self) -> bool {
         match self.attempt.status {
             GovernanceAttemptStatusV1::Active => false,
-            GovernanceAttemptStatusV1::Certified => !self.purpose.is_production(),
+            GovernanceAttemptStatusV1::Certified => !self.purpose.is_binding(),
             GovernanceAttemptStatusV1::Rejected
             | GovernanceAttemptStatusV1::Enacted
             | GovernanceAttemptStatusV1::Superseded
@@ -1227,7 +1227,7 @@ impl AnonymousParliamentAttemptStateV1 {
         }
     }
 
-    /// The governance-clock time from which the certified effect of a production attempt
+    /// The governance-clock time from which the certified effect of a binding attempt
     /// is due. A candidate-testing certificate is never due.
     #[must_use]
     pub fn enactment_due_ms(&self) -> Option<u64> {
@@ -1235,13 +1235,13 @@ impl AnonymousParliamentAttemptStateV1 {
             return None;
         }
         let certificate = self.certificate.as_ref()?;
-        certificate.require_production().ok()?;
+        certificate.require_binding().ok()?;
         certificate.enact_at_ms()
     }
 
     /// The certificate when its effect may execute in the block-start item anchored `at`.
     ///
-    /// This is the gate of production enactment: a candidate-testing certificate is
+    /// This is the gate of enactment: a candidate-testing certificate is
     /// refused here, before any effect is considered.
     fn certificate_for_execution(
         &self,
@@ -1255,7 +1255,7 @@ impl AnonymousParliamentAttemptStateV1 {
             (Some(certificate), GovernanceAttemptStatusV1::Certified) => certificate,
             _ => return Err(AnonymousParliamentErrorV1::NotCertified),
         };
-        certificate.require_production()?;
+        certificate.require_binding()?;
         execution_is_due(certificate, at)?;
         Ok(certificate)
     }
@@ -1274,7 +1274,7 @@ impl AnonymousParliamentAttemptStateV1 {
     ///
     /// # Errors
     /// [`AnonymousParliamentErrorV1`] for another attempt, an attempt without a certificate
-    /// awaiting execution, a certificate without production authority, or an early pass.
+    /// awaiting execution, a certificate without binding authority, or an early pass.
     pub fn mark_enacted(
         &mut self,
         governance_attempt_id: GovernanceAttemptId,
@@ -1495,7 +1495,7 @@ impl AnonymousParliamentAttemptStateV1 {
     }
 
     /// The execution record against the status: present exactly for an executed attempt,
-    /// of the matching outcome, due, and only with production authority.
+    /// of the matching outcome, due, and only with binding authority.
     fn validate_restored_execution(&self) -> Result<(), AnonymousParliamentErrorV1> {
         use AnonymousExecutionOutcomeV1 as Outcome;
         use AnonymousParliamentErrorV1 as Error;
@@ -1513,7 +1513,7 @@ impl AnonymousParliamentAttemptStateV1 {
                 Ok(())
             };
         };
-        certificate.require_production()?;
+        certificate.require_binding()?;
         let due = execution_is_due(certificate, execution.at).is_ok();
         let outcome_matches = match (self.attempt.status, execution.outcome) {
             (Status::Enacted, Outcome::Enacted) => true,
@@ -1540,7 +1540,7 @@ mod interface_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
-mod test_driver;
+pub(crate) mod test_driver;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

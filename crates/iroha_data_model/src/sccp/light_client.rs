@@ -52,6 +52,14 @@ pub const SCCP_LC_DEFAULT_MAX_PROOF_BYTES_V1: u32 = 1_048_576;
 /// Compiled light-client profile version every network runs before any activation (§4.13.2).
 pub const SCCP_LC_GENESIS_PROFILE_VERSION_V1: u32 = 1;
 
+/// Highest profile version committed before any governed activation on the original chain.
+pub const fn sccp_genesis_profile_version(network: SccpNetworkV1) -> u32 {
+    match network {
+        SccpNetworkV1::TonTestnet | SccpNetworkV1::SoraTaira => 0,
+        _ => SCCP_LC_GENESIS_PROFILE_VERSION_V1,
+    }
+}
+
 /// Stored parameters of one light client (§4.13.1).
 ///
 /// The source-chain fork schedule and its `supported_until` belong to a compiled chain profile
@@ -147,7 +155,7 @@ impl SccpLightClientParamsV1 {
                     SCCP_LC_EVM_MAX_SEGMENT_HEADERS_V1,
                     SCCP_LC_EVM_MAX_ANCESTRY_HEADERS_V1,
                 ),
-                SccpNetworkV1::TonMainnet => (
+                SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => (
                     0,
                     0,
                     SCCP_LC_TON_MAX_SEGMENT_HEADERS_V1,
@@ -185,7 +193,7 @@ impl SccpLightClientParamsV1 {
         if let Some(field) = self.first_json_u64_field(SCCP_JSON_SAFE_U64_MAX_V1) {
             return Err(SccpLightClientParamsError::ExceedsJsonSafeInteger { field });
         }
-        let is_ton = matches!(self.network, SccpNetworkV1::TonMainnet);
+        let is_ton = self.network.is_ton();
         for (field, value) in [
             ("ws_bound_ms", self.ws_bound_ms),
             ("checkpoint_stride", self.checkpoint_stride),
@@ -787,10 +795,11 @@ mod tests {
 
     const JSON_MAX: u64 = (1_u64 << 53) - 1;
     const DAY_MS: u64 = 86_400_000;
-    const EXTERNAL: [SccpNetworkV1; 3] = [
+    const EXTERNAL: [SccpNetworkV1; 4] = [
         SccpNetworkV1::EthereumMainnet,
         SccpNetworkV1::BscMainnet,
         SccpNetworkV1::TonMainnet,
+        SccpNetworkV1::TonTestnet,
     ];
 
     fn params(network: SccpNetworkV1) -> SccpLightClientParamsV1 {
@@ -863,9 +872,7 @@ mod tests {
                 let mut candidate = params(network);
                 set(&mut candidate);
                 let result = candidate.validate();
-                if network == SccpNetworkV1::TonMainnet
-                    && matches!(field, "ws_bound_ms" | "checkpoint_stride")
-                {
+                if network.is_ton() && matches!(field, "ws_bound_ms" | "checkpoint_stride") {
                     assert_eq!(result, Ok(()), "{network:?} {field}");
                 } else {
                     assert_eq!(

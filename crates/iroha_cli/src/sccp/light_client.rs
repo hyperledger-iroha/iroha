@@ -13,7 +13,7 @@ use iroha::{
     },
 };
 use iroha_sccp::{
-    api::SccpLcProfileStatusV1,
+    api::{SccpLcProfileStatusV1, SccpLightClientDetailV1},
     light_client::{
         profile::{
             SCCP_LC_PROFILE_NETWORKS_V1, SccpChainProfilesV1, SccpLcProfileCatalogV1,
@@ -31,7 +31,7 @@ use crate::{Run, RunContext};
 /// Native source light-client reads and bounded maintenance.
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
-    /// Show one light client, or all installed light clients.
+    /// Show one light client (or that it is not installed), or all installed light clients.
     Status(StatusArgs),
     /// Advance toward finalized source state by one bounded step.
     Advance(super::LcAdvanceArgs),
@@ -89,16 +89,24 @@ pub(super) fn resolve_profiles(
     policy_hash: [u8; 32],
 ) -> Result<SccpChainProfilesV1> {
     let catalog = SccpLcProfileCatalogV1::compiled();
-    eyre::ensure!(
-        rows.len() == SCCP_LC_PROFILE_NETWORKS_V1.len(),
-        "capabilities must name exactly three light-client profiles"
-    );
     let mut active = catalog.genesis();
+    eyre::ensure!(
+        rows.len() <= SCCP_LC_PROFILE_NETWORKS_V1.len()
+            && rows
+                .iter()
+                .all(|row| SCCP_LC_PROFILE_NETWORKS_V1.contains(&row.network)),
+        "invalid active profile inventory"
+    );
     for network in SCCP_LC_PROFILE_NETWORKS_V1 {
         let mut matching = rows.iter().filter(|row| row.network == network);
-        let row = matching
-            .next()
-            .ok_or_else(|| eyre!("missing {} active profile", network.profile_key()))?;
+        let Some(row) = matching.next() else {
+            eyre::ensure!(
+                active.get(network).is_none(),
+                "missing {} active profile",
+                network.profile_key()
+            );
+            continue;
+        };
         eyre::ensure!(matching.next().is_none(), "duplicate active profile");
         active = active.with(
             network,
@@ -203,9 +211,9 @@ fn backfill<C: RunContext>(context: &mut C, args: &BackfillArgs) -> Result<()> {
 }
 
 fn read_actions(path: &std::path::Path) -> Result<Vec<SccpGovernanceActionV1>> {
-    // At most the three source bootstraps. JSON encodes every byte as at most four characters.
+    // One bootstrap per external profile. JSON encodes every byte as at most four characters.
     let max = SCCP_LC_BOOTSTRAP_MAX_BYTES_V1
-        .saturating_mul(12)
+        .saturating_mul(4 * SCCP_LC_PROFILE_NETWORKS_V1.len())
         .saturating_add(16_384);
     let mut bytes = Vec::new();
     File::open(path)?
@@ -217,8 +225,9 @@ fn read_actions(path: &std::path::Path) -> Result<Vec<SccpGovernanceActionV1>> {
     );
     let actions: Vec<SccpGovernanceActionV1> = norito::json::from_slice(&bytes)?;
     eyre::ensure!(
-        !actions.is_empty() && actions.len() <= 3,
-        "review between one and three initialization actions"
+        !actions.is_empty() && actions.len() <= SCCP_LC_PROFILE_NETWORKS_V1.len(),
+        "review between one and {} initialization actions",
+        SCCP_LC_PROFILE_NETWORKS_V1.len()
     );
     Ok(actions)
 }
@@ -253,17 +262,49 @@ fn verify_actions(
     Ok(())
 }
 
+/// Torii's code for an SCCP record that does not exist, here a light client never initialized.
+const SCCP_NOT_FOUND: &str = "sccp_not_found";
+
+/// One light client's read: its detail, or `None` when Taira has none installed for the network.
+///
+/// Only Torii's exact `sccp_not_found` 404 means "not installed". Any other failure, including a
+/// 404 with another code or without an envelope (a missing route), stays an error.
+fn installed(
+    read: iroha::Result<SccpLightClientDetailV1>,
+) -> Result<Option<SccpLightClientDetailV1>> {
+    match read {
+        Ok(detail) => Ok(Some(detail)),
+        Err(iroha::Error::Http {
+            status: 404,
+            ref body,
+            ..
+        }) if norito::json::from_slice::<iroha_torii_shared::ErrorEnvelope>(body)
+            .is_ok_and(|envelope| envelope.code == SCCP_NOT_FOUND) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Status output for a network without an installed light client.
+fn not_installed(network: SccpNetworkV1) -> norito::json::Value {
+    norito::json!({"network": (network.profile_key()), "installed": false})
+}
+
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
             Self::Status(args) => {
                 let client = super::blocking(context)?;
                 match args.network {
-                    Some(network) => context.print_data(
-                        &client
-                            .sccp()
-                            .light_client(super::parse_network(&network)?)?,
-                    ),
+                    Some(network) => {
+                        let network = super::parse_network(&network)?;
+                        match installed(client.sccp().light_client(network))? {
+                            Some(detail) => context.print_data(&detail),
+                            None => context.print_data(&not_installed(network)),
+                        }
+                    }
                     None => context.print_data(&client.sccp().light_clients()?),
                 }
             }

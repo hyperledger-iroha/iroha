@@ -71,11 +71,198 @@ pub fn schema_digest(selection: &RootSelectionV1) -> Result<[u8; 32], String> {
     crate::state::keyed_state::schema_for(selection).map(|schema| schema.digest)
 }
 
+/// One of Taira's four certified runtime steps, in the order a root takes them: the two keyed
+/// State steps, the host profile cutover off Taira's retired ABI, then the activation of the
+/// anonymous Parliament family on the keyed selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum KeyedStateStep {
+    /// Select the kernel whose descriptor names the complete set of State storage owners.
+    KernelAdoption,
+    /// Install those owners and select the keyed commitment profile.
+    ProfileCutover,
+    /// Move the keyed selection off Taira's retired host profile onto the one this release
+    /// executes (`specs/runtime/taira_keyed_state_v1.md`, "Host profile cutover";
+    /// [`super::retired_host_profile`]).
+    HostProfileCutover,
+    /// Activate `iroha.governance.parliament.anonymous.v1` on the keyed selection
+    /// (`specs/runtime/taira_keyed_state_v1.md`, "Parliament activation"). Its retained
+    /// certificate is the Taira testnet Parliament authority
+    /// ([`super::taira_keyed_state::taira_testnet_parliament_authority`]).
+    ParliamentActivation,
+}
+
+/// Whether `selection` is exactly what the certified Time and Ironwood activation left on Taira:
+/// the compiled composition on the SoraFS repair kernel. No other selection carries that kernel
+/// past the repair, and only Taira's certified boundaries reach it.
+fn is_taira_time_ironwood(network: NetworkId, selection: &RootSelectionV1) -> bool {
+    super::ironwood::taira_time_ironwood_selection(network).is_ok_and(|taira| &taira == selection)
+}
+
+/// The only certified step Taira's owner authorizations cover from `previous`: the kernel
+/// adoption from the exact certified Time and Ironwood selection, the profile cutover from
+/// exactly that adoption's successor, the host profile cutover from a keyed selection this
+/// release supports that activates Taira's retired host profile, or the anonymous Parliament
+/// activation from a keyed selection this release supports, whose host profiles are exactly the
+/// ones this release founds roots with, and that does not install the family yet
+/// (`specs/runtime/taira_keyed_state_v1.md`). The keyed steps' change sets are the ones
+/// [`next_change_set`] drafts, the host profile cutover's is [`host_profile_cutover`]'s, and the
+/// activation's is the release catalog's activation of `iroha.governance.parliament.anonymous.v1`,
+/// composed with the native bundle the keyed selection binds; this adds the exact-predecessor rule
+/// and names the step.
+///
+/// # Errors
+/// `previous` is none of the four exact predecessors, or the step cannot be drafted.
+pub fn taira_next_change_set(
+    network: NetworkId,
+    previous: &RootSelectionV1,
+    published: &impl DefinitionLookup,
+    effective_height: u64,
+    qualification: [u8; 32],
+) -> Result<(KeyedStateStep, ChangeSetV1), String> {
+    let catalog = super::release_catalog().map_err(|e| e.to_string())?;
+    let mut adopted =
+        super::ironwood::taira_time_ironwood_selection(network).map_err(|e| e.to_string())?;
+    let step = if previous == &adopted {
+        KeyedStateStep::KernelAdoption
+    } else {
+        adopted.kernel = adoption_kernel(&catalog.keyed_storage)
+            .id()
+            .map_err(|e| e.to_string())?;
+        if previous != &adopted {
+            // The keyed selection the cutover left, as the release that took the two keyed
+            // steps composed it: keyed, supported by this release, without the family.
+            if !selected(previous)
+                || catalog.unsupported(previous).is_some()
+                || super::parliament_anonymous_installed(previous)?
+            {
+                return Err(
+                    "Taira's certified steps require the exact Time and Ironwood selection, its \
+                     kernel adoption, or a supported keyed selection without the anonymous \
+                     Parliament family"
+                        .into(),
+                );
+            }
+            // A host profile this release only retains (Taira's original ABI) is moved off by its
+            // own certified cutover first: the family activates on the profile it executes.
+            if super::retired_host_profile::selected(previous) {
+                return host_profile_cutover(
+                    network,
+                    previous,
+                    published,
+                    effective_height,
+                    qualification,
+                )
+                .map(|change| (KeyedStateStep::HostProfileCutover, change));
+            }
+            if super::attestation::active_host_profiles(previous, published)
+                != super::attestation::active_host_profiles(&catalog.baseline, &catalog.definitions)
+            {
+                return Err(
+                    "Taira's Parliament activation requires the host profile this release \
+                     executes; take the ABI cutover first"
+                        .into(),
+                );
+            }
+            let change = catalog
+                .activation(
+                    super::catalog::additions::PARLIAMENT_ANONYMOUS.module,
+                    previous,
+                    published,
+                    network,
+                    effective_height,
+                    qualification,
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok((KeyedStateStep::ParliamentActivation, change));
+        }
+        KeyedStateStep::ProfileCutover
+    };
+    next_change_set(
+        network,
+        previous,
+        published,
+        effective_height,
+        qualification,
+    )
+    .map(|change| (step, change))
+}
+
+/// Draft Taira's host profile cutover from `previous`, a selection that activates Taira's retired
+/// host profile: publish the host profile this release executes unless it is published, activate
+/// it unless it is active, then disable and deactivate the retired profile. Nothing else changes:
+/// no kernel, commitment profile, services profile, storage, binding or other definition. Code
+/// admitted under the retired profile stays refused after it, because this VM knows no policy for
+/// its ABI hash.
+///
+/// # Errors
+/// `previous` does not activate the retired profile, qualification or height is missing, or the
+/// change does not apply.
+pub fn host_profile_cutover(
+    network: NetworkId,
+    previous: &RootSelectionV1,
+    published: &impl DefinitionLookup,
+    effective_height: u64,
+    qualification: [u8; 32],
+) -> Result<ChangeSetV1, String> {
+    use iroha_data_model::runtime::lifecycle::RestrictionKindV1;
+    if effective_height < 2 || qualification == [0; 32] {
+        return Err("a qualified successor height is required".into());
+    }
+    let retired = super::retired_host_profile::ID;
+    if !super::retired_host_profile::selected(previous) {
+        return Err("the host profile cutover requires a selection of the retired profile".into());
+    }
+    let catalog = super::release_catalog().map_err(|e| e.to_string())?;
+    let own = super::retired_host_profile::executable(catalog).map_err(|e| e.to_string())?;
+    let publish = if published.definition(&own).is_some() {
+        Vec::new()
+    } else {
+        vec![catalog.definitions[&own].clone()]
+    };
+    let mut transitions = Vec::new();
+    let mut successor = previous.clone();
+    if !successor.active.contains(&own) {
+        transitions.push(SelectionTransitionV1::Activate(own));
+        successor.active.push(own);
+    }
+    transitions.extend([
+        SelectionTransitionV1::Restrict {
+            definition: retired,
+            restriction: RestrictionKindV1::Disabled,
+        },
+        SelectionTransitionV1::Deactivate(retired),
+    ]);
+    successor.active.retain(|id| *id != retired);
+    successor.active.sort_unstable();
+    successor
+        .restrictions
+        .retain(|entry| entry.definition != retired);
+    let change = ChangeSetV1 {
+        network,
+        root: RootScopeV1::Universal,
+        predecessor: previous.id().map_err(|e| e.to_string())?,
+        successor: successor.id().map_err(|e| e.to_string())?,
+        effective_height,
+        publish,
+        transitions,
+        qualification,
+    };
+    change
+        .apply(previous, published)
+        .map_err(|e| e.to_string())?;
+    Ok(change)
+}
+
 /// Draft one of the two governed transitions using the caller's authenticated
 /// selection and published definitions. The first installs the adoption kernel.
 /// The second imports the complete original State during the commitment switch.
 /// Neither transition changes a running network until its ordinary governance
 /// and validator attestations have authorized the exact proposal.
+///
+/// The adoption starts from the baseline kernel, or from the exact selection the certified
+/// Time and Ironwood activation left on Taira, whose repair kernel executes as the baseline
+/// kernel does. A second repair stays refused under the adoption kernel: the repair requires
+/// the baseline kernel and an unconsumed bootstrap record.
 /// # Errors
 /// The predecessor is unsupported, qualification or height is missing, or the
 /// resulting selection would strand or drop a definition.
@@ -101,7 +288,9 @@ pub fn next_change_set(
     let mut successor = previous.clone();
     let mut needed = Vec::new();
     let mut transitions = Vec::new();
-    if previous.kernel == catalog.baseline.kernel {
+    if previous.kernel == catalog.baseline.kernel
+        || (previous.kernel != kernel && is_taira_time_ironwood(network, previous))
+    {
         needed.push(kernel);
         transitions.push(SelectionTransitionV1::SetKernel(kernel));
         successor.kernel = kernel;

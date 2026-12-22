@@ -52,6 +52,8 @@ pub(in crate::governance::parliament_anonymous) struct Rows {
     next_due_disagreements: Vec<(u64, u64)>,
     /// Due-index rows written over the ones the tables give, to make them disagree.
     due_override: Vec<(GovernanceAttemptId, Vec<BallotScopeV1>)>,
+    /// Governance proposal records, by content id.
+    proposals: Vec<([u8; 32], crate::state::GovernanceProposalRecord)>,
 }
 
 pub(in crate::governance::parliament_anonymous) fn header(
@@ -154,6 +156,9 @@ impl Rows {
             block
                 .parliament_anonymous_boards
                 .insert(*scope, board.clone());
+        }
+        for (id, record) in &self.proposals {
+            block.governance_proposals.insert(*id, record.clone());
         }
         crate::state::parliament_anonymous_tables::seed_due_index(&mut block);
         for (id, scopes) in &self.due_override {
@@ -1026,5 +1031,293 @@ fn the_dispatch_runs_parliament_only_on_a_root_that_installs_the_family() {
             assert!(block.governance_start_rows().is_none());
             assert_eq!(stored, &driver.state);
         }
+    }
+}
+
+#[test]
+fn parliament_progress_spends_the_budget_before_sccp_reconciliation() {
+    use crate::smartcontracts::isi::sccp::{
+        governance_clock::SccpPassOwnerV1, keepalive, reconciliation,
+        reconciliation_store as records, store, test_support::sample_route,
+    };
+    use iroha_data_model::{
+        bridge::SccpNetworkV1,
+        sccp::{
+            deployment::SccpDeploymentV1, native::SccpQuarantineV1,
+            reconciliation::SccpReconciliationRatioV1, registry::SccpRouteActivationV1,
+        },
+    };
+
+    let mut driver = Driver::new(RiskTierV1::Standard, 40);
+    driver.qualify();
+    driver.register_initial();
+    let rows = Rows::of(&driver, &Vec::new());
+    let state = rows.state_on_global_root();
+    let height = driver.height + 1;
+    let now = driver.now_ms + 1_000;
+    let parent_time = now - block_cadence_ms(&rows);
+    assert!(driver.state.awaiting_slots()[0] > height + 1);
+
+    let network = SccpNetworkV1::EthereumMainnet;
+    let mut parent = state.block(header(height - 1, parent_time));
+    let limit = keepalive::clock_parameters(&parent.world)
+        .unwrap()
+        .governance_block_start_work_units;
+    let mut tx = parent.transaction();
+    let mut route = sample_route(network);
+    let template = route.revisions[&1].clone();
+    for revision in 1..=limit {
+        let mut row = template.clone();
+        row.revision = revision;
+        let SccpDeploymentV1::Evm(deployment) = &mut row.deployment else {
+            panic!("EVM route")
+        };
+        deployment.address[..4].copy_from_slice(&revision.to_be_bytes());
+        row.destination_word = row.deployment.destination_word();
+        row.activation = SccpRouteActivationV1::InboundOnly;
+        row.quarantine = Some(SccpQuarantineV1 {
+            certificate_id: [1; 32],
+            since_height: 1,
+        });
+        row.liability = 100;
+        store::destination_words::insert(&mut tx, row.destination_word, (network, revision))
+            .unwrap();
+        route.revisions.insert(revision, row);
+    }
+    store::routes::insert(&mut tx, network, route).unwrap();
+    for revision in 1..=limit {
+        reconciliation::open(&mut tx, network, revision, now - parent_time).unwrap();
+        records::add_pending_refund(&mut tx, (network, revision), 20).unwrap();
+        let mut record = *records::get(&*tx.world, &(network, revision)).unwrap();
+        record.forged_supply = 20;
+        records::put(&mut tx, (network, revision), record).unwrap();
+    }
+    tx.apply();
+    parent.commit_world_overlay_for_testing().unwrap();
+
+    let mut block = state.block(header(height, now));
+    let report = run_governance_pass(
+        &mut block,
+        Some(ParliamentPassInputsV1 {
+            pulse_at: no_pulse,
+            parent_time_ms: Some(parent_time),
+        }),
+        &mut SccpPassOwnerV1::<()>::default(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(report.processed, limit);
+    let receipts = report.receipts();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(pass_anchor(&receipts[0]).position, 0);
+    assert!(matches!(
+        receipts[0].event,
+        GovernanceBlockStartEventV1::NativeSlotAdvanced(_)
+    ));
+    let ratio = Some(SccpReconciliationRatioV1 {
+        backing: 80,
+        denominator: 100,
+    });
+    for revision in 1..limit {
+        assert_eq!(
+            records::get(&block.world, &(network, revision))
+                .unwrap()
+                .rho,
+            ratio
+        );
+    }
+    assert!(!reconciliation::is_reconciled(&block.world, network, limit));
+    assert_eq!(
+        records::earliest_due(&block.world, now),
+        Some((now, network, limit))
+    );
+    block.commit_world_overlay_for_testing().unwrap();
+
+    let mut next = state.block(header(height + 1, now + 1));
+    let report = run_governance_pass(
+        &mut next,
+        Some(ParliamentPassInputsV1 {
+            pulse_at: no_pulse,
+            parent_time_ms: Some(now),
+        }),
+        &mut SccpPassOwnerV1::<()>::default(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(report.processed, 1);
+    assert_eq!(
+        records::get(&next.world, &(network, limit)).unwrap().rho,
+        ratio
+    );
+    assert_eq!(records::earliest_due(&next.world, u64::MAX), None);
+}
+
+mod binding_enactment {
+    //! The G3 enactment of a binding certificate through the positioned pass: it is due at
+    //! the certificate's enactment time, a moved compare-and-set head supersedes the attempt,
+    //! and a refused effect leaves no effect write and marks the attempt and its proposal
+    //! `ExecutionFailed`.
+
+    use iroha_data_model::{
+        governance::{
+            anonymous_ballot::{ParliamentBallotPurposeV1, digests::proposal_digest_v1},
+            types::{
+                GovernanceAttemptStatusV1, GovernanceExpectedHeadV1, ProposalContentId,
+                ProposalKind, SccpRouteGovernanceProposal,
+            },
+        },
+        sccp::{
+            governance::{
+                SccpGovernanceActionV1, SccpGovernanceProposalV1, SccpGovernanceSubjectV1,
+                SccpSetParametersActionV1,
+            },
+            params::SccpParametersV1,
+        },
+    };
+
+    use super::*;
+    use crate::{
+        governance::parliament_anonymous::test_driver::certified_attempt_for,
+        runtime::taira_keyed_state::fixture_authority,
+        state::{GovernanceProposalRecord, GovernanceProposalStatus},
+    };
+
+    const CHAIN: &str = "parliament-anonymous-pass-tests";
+
+    fn kind() -> ProposalKind {
+        ProposalKind::SccpRouteGovernance(SccpRouteGovernanceProposal {
+            proposal: Box::new(SccpGovernanceProposalV1 {
+                network_id: network(),
+                base_revisions: vec![(SccpGovernanceSubjectV1::Parameters, 0).into()],
+                actions: vec![SccpGovernanceActionV1::SetParameters(
+                    SccpSetParametersActionV1 {
+                        next: SccpParametersV1::taira_default(),
+                    },
+                )],
+            }),
+        })
+    }
+
+    /// A State holding the certified attempt and its Proposed record. Without `matching_head`
+    /// the certificate names another head of the same subjects than the one the World has.
+    fn state(matching_head: bool) -> (State, GovernanceAttemptId, u64) {
+        let authority = fixture_authority::grant(&ChainId::from(CHAIN), network());
+        let kind = kind();
+        let current = {
+            let blank = Rows::default().state();
+            let mut block = blank.block(header(CREATED_HEIGHT, CREATED_MS));
+            let stx = block.transaction();
+            crate::smartcontracts::isi::world::isi::parliament_expected_head_v1(&kind, &stx)
+                .expect("head")
+        };
+        let head = match current {
+            _ if matching_head => current,
+            GovernanceExpectedHeadV1::Present(mut other) => {
+                other.version += 1;
+                other.head_root = [0x5e; 32];
+                GovernanceExpectedHeadV1::Present(other)
+            }
+            GovernanceExpectedHeadV1::Absent(_) => panic!("an SCCP head is always present"),
+        };
+        let (id, attempt) = certified_attempt_for(
+            ParliamentBallotPurposeV1::TairaTestnet(authority),
+            ProposalContentId::derive_v1(&kind),
+            proposal_digest_v1(&kind).expect("digest"),
+            kind.effect_preimage_hash_v1(),
+            head,
+        );
+        let due = attempt
+            .enactment_due_ms()
+            .expect("a binding certificate is due");
+        let record = GovernanceProposalRecord {
+            proposer: crate::governance::parliament_anonymous::test_driver::citizens(1).remove(0),
+            kind: kind.clone(),
+            created_height: CREATED_HEIGHT,
+            status: GovernanceProposalStatus::Proposed,
+        };
+        let rows = Rows {
+            attempts: vec![(id, attempt)],
+            proposals: vec![(kind.fingerprint(), record)],
+            ..Rows::default()
+        };
+        (rows.state(), id, due)
+    }
+
+    /// The attempt status, the proposal status and the parameters revision after the pass of
+    /// the block at `at_ms`.
+    fn outcome(
+        state: &State,
+        id: GovernanceAttemptId,
+        at_ms: u64,
+    ) -> (GovernanceAttemptStatusV1, GovernanceProposalStatus, u64) {
+        let mut block = state.block(header(CREATED_HEIGHT + 1_000, at_ms));
+        run_parliament_pass(&mut block, no_pulse, None).expect("the pass");
+        let attempt = block
+            .world
+            .parliament_anonymous_attempts
+            .get(&id)
+            .expect("attempt")
+            .attempt()
+            .status;
+        let record = block
+            .world
+            .governance_proposals
+            .get(&kind().fingerprint())
+            .expect("record")
+            .status;
+        let revision = crate::smartcontracts::isi::sccp::store::governance_revision(
+            &block.world,
+            &SccpGovernanceSubjectV1::Parameters,
+        );
+        (attempt, record, revision)
+    }
+
+    #[test]
+    fn a_moved_head_supersedes_the_due_certificate() {
+        let (state, id, due) = state(false);
+        {
+            let block = state.block(header(CREATED_HEIGHT + 1_000, due));
+            let height = CREATED_HEIGHT + 1_000;
+            assert_eq!(
+                parliament_next_due_ms(&block.world, height, None, |_| false).ok(),
+                Some(Some(due)),
+                "the due predicate lists the enactment at its due time"
+            );
+            assert_eq!(
+                parliament_due(&block.world, height, due - 1, None, |_| false).ok(),
+                Some(false)
+            );
+            assert_eq!(
+                parliament_due(&block.world, height, due, None, |_| false).ok(),
+                Some(true)
+            );
+        }
+        assert_eq!(
+            outcome(&state, id, due - 1).0,
+            GovernanceAttemptStatusV1::Certified,
+            "nothing is enacted before its due time"
+        );
+        assert_eq!(
+            outcome(&state, id, due),
+            (
+                GovernanceAttemptStatusV1::Superseded,
+                GovernanceProposalStatus::Superseded,
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn a_refused_effect_fails_the_attempt_and_its_proposal_without_writes() {
+        // No SCCP exists on this World, so the enactor refuses the effect.
+        let (state, id, due) = state(true);
+        assert_eq!(
+            outcome(&state, id, due),
+            (
+                GovernanceAttemptStatusV1::ExecutionFailed,
+                GovernanceProposalStatus::ExecutionFailed,
+                0
+            )
+        );
     }
 }

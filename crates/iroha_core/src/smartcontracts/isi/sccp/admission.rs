@@ -315,6 +315,17 @@ pub(crate) fn exempt_class_of_entrypoint_from(
     }
 }
 
+/// The earliest Taira time of a block that can carry a transaction created at `creation_time_ms`:
+/// after the committed tip and strictly after the creation time (the block-time rule,
+/// `crate::block::creation_time_after_inputs`). Acceptance bounds the creation time by the local
+/// clock. On an idle chain the committed tip's time lags behind the source chain, and an
+/// advance checked against it was refused ("source time ahead of the Taira block time") until
+/// another transaction made a block, although the advance's own block would accept it.
+#[must_use]
+pub fn carrier_time_ms(committed_time_ms: u64, creation_time_ms: u64) -> u64 {
+    committed_time_ms.max(creation_time_ms.saturating_add(1))
+}
+
 /// The committed state that exempt pre-verification reads beyond World: every committed state
 /// view provides it.
 pub trait SccpAdmissionView {
@@ -405,6 +416,7 @@ pub fn classify(
                 world,
                 view,
                 next_block_height,
+                carrier_time_ms(view.committed_time_ms(), payload.creation_time_ms),
                 instruction,
                 &payload.authority,
             )
@@ -711,6 +723,15 @@ mod tests {
         test_support::{blank_state, header, sample_signed_transaction},
     };
     use iroha_data_model::{account::AccountId, sccp::params::SccpParametersV1};
+
+    #[test]
+    fn an_advance_is_checked_at_the_time_of_the_block_that_carries_it() {
+        // Idle chain: the last block is old, the advance's own block comes after its creation.
+        assert_eq!(carrier_time_ms(1_000, 500_000), 500_001);
+        // Busy chain: the committed tip is already later than the creation time.
+        assert_eq!(carrier_time_ms(600_000, 500_000), 600_000);
+        assert_eq!(carrier_time_ms(7, u64::MAX), u64::MAX);
+    }
 
     #[test]
     fn source_rejection_preserves_typed_protocol_blame_and_original_local_refusal() {

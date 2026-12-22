@@ -201,6 +201,7 @@ fn deployment(
             }
             let pin = register.initial_committee;
             let init = TonMinterInitV1 {
+                network: register.network,
                 taira_network_id: identity.network,
                 consensus_instance: identity.instance,
                 route_revision: register.revision,

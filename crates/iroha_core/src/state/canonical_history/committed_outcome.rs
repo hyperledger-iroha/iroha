@@ -719,13 +719,21 @@ impl<'a> FrameWindows<'a> {
         let mut results = Vec::new();
         let mut failure = None;
         let mut at = first;
+        let mut governance_prefix = 0_u64;
         let mut index = 0_u64;
         let root = {
             let leaves = std::iter::from_fn(|| {
                 if failure.is_some() || index == count {
                     return None;
                 }
-                match self.output_leaf(&mut at, outputs, index, matches, &mut results) {
+                match self.output_leaf(
+                    &mut at,
+                    outputs,
+                    index,
+                    &mut governance_prefix,
+                    matches,
+                    &mut results,
+                ) {
                     Ok(leaf) => {
                         index += 1;
                         Some(leaf)
@@ -758,18 +766,29 @@ impl<'a> FrameWindows<'a> {
         Ok(results)
     }
 
-    // Hash one output element; decode it only when its index is matched.
+    // Hash one output element; decode it only when its Network position is matched.
     fn output_leaf(
         &mut self,
         at: &mut u64,
         outputs: Span,
         index: u64,
+        governance_prefix: &mut u64,
         matches: &BTreeSet<u32>,
         results: &mut Vec<Result<(), TransactionRejectionReason>>,
     ) -> Result<HashOf<ExecutionOutputV1>, ReadError> {
         let element = self.prefixed(*at, outputs)?;
         *at = element.end()?;
-        let selected = u32::try_from(index).is_ok_and(|index| matches.contains(&index));
+        let tag = if *governance_prefix == index {
+            let tag = self.read(element.within(element.offset, OUTPUT_TAG_BYTES)?)?;
+            <[u8; 4]>::try_from(tag.as_slice()).ok()
+        } else {
+            None
+        };
+        // A governance block-start row is hashed under the same certified commitment.
+        let Some(network_index) = network_position(tag, index, governance_prefix)? else {
+            return Ok(HashOf::from_untyped_unchecked(self.hash(&[], element)?));
+        };
+        let selected = u32::try_from(network_index).is_ok_and(|index| matches.contains(&index));
         if !selected {
             return Ok(HashOf::from_untyped_unchecked(self.hash(&[], element)?));
         }
@@ -778,9 +797,34 @@ impl<'a> FrameWindows<'a> {
         if HashOf::from_untyped_unchecked(self.hash(&[], element)?) != leaf {
             return Err(invalid("matched execution output is not canonical"));
         }
-        results.push(matched_network_result(output, index)?);
+        results.push(matched_network_result(output, network_index)?);
         Ok(leaf)
     }
+}
+
+/// Byte length of an `ExecutionOutputV1` variant tag.
+const OUTPUT_TAG_BYTES: u64 = 4;
+/// Canonical tag of `ExecutionOutputV1::GovernanceBlockStart`.
+const GOVERNANCE_BLOCK_START_TAG: [u8; 4] = 6_u32.to_le_bytes();
+
+/// The Network position of output row `index`, or `None` for a row of the block's leading
+/// governance block-start prefix. Those rows precede every Network row and belong to no input,
+/// so only they shift Network positions; `tag` is read only while the prefix is still open.
+fn network_position(
+    tag: Option<[u8; 4]>,
+    index: u64,
+    governance_prefix: &mut u64,
+) -> Result<Option<u64>, ReadError> {
+    if *governance_prefix == index && tag == Some(GOVERNANCE_BLOCK_START_TAG) {
+        if index
+            >= u64::from(iroha_data_model::governance::anonymous_ballot::GOVERNANCE_START_OUTPUT_ROWS_V1)
+        {
+            return Err(invalid("governance prefix exceeds its certified limit"));
+        }
+        *governance_prefix = index + 1;
+        return Ok(None);
+    }
+    Ok(Some(index - *governance_prefix))
 }
 
 // Decode/hashing above authenticates the complete row, including its trace.

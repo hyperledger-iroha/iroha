@@ -34,6 +34,7 @@ mod native_amx_capture;
 mod native_escrow_capture;
 mod native_game_capture;
 pub(crate) mod parameters;
+mod parliament_anonymous;
 mod retirement;
 
 use std::{
@@ -135,6 +136,9 @@ pub struct ReleaseCatalog {
     /// The kernel lifecycle addition composed over each compiled predecessor family, by the
     /// family's services profile (`kernel_lifecycle`).
     pub(super) runtime_lifecycle_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// The anonymous Parliament family composed with each compiled native bundle, by bundle
+    /// (`parliament_anonymous`).
+    parliament_anonymous_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Deferred-consent services and native implementations compiled for each predecessor profile.
     deferred_consent_compositions: BTreeMap<DefinitionId, deferred_consent::Composition>,
     contract_lifecycle_compositions: BTreeMap<DefinitionId, contract_lifecycle::Composition>,
@@ -191,6 +195,7 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
             SubmitPrivacyIronwoodProofV1,
         },
         taira_activation::ScheduleTairaTimeIronwoodV1,
+        taira_keyed_state::ScheduleTairaKeyedStateV1,
     };
     !matches!(
         wire_id,
@@ -198,6 +203,7 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
             | SubmitPrivacyIronwoodProofV1::WIRE_ID
             | SchedulePrivacyIronwoodLimitsUpdateV1::WIRE_ID
             | ScheduleTairaTimeIronwoodV1::WIRE_ID
+            | ScheduleTairaKeyedStateV1::WIRE_ID
     )
 }
 
@@ -570,6 +576,7 @@ impl ReleaseCatalog {
             migrations: BTreeMap::new(),
             restricted_read_compositions: BTreeMap::new(),
             runtime_lifecycle_compositions: BTreeMap::new(),
+            parliament_anonymous_compositions: BTreeMap::new(),
             deferred_consent_compositions: BTreeMap::new(),
             contract_lifecycle_compositions: BTreeMap::new(),
             native_escrow_capture_compositions: BTreeMap::new(),
@@ -743,6 +750,14 @@ impl ReleaseCatalog {
         catalog.baseline_id = catalog.baseline.id()?;
         // Everything published so far is the baseline; what the release adds follows it.
         catalog.baseline_definitions = catalog.definitions.keys().copied().collect();
+        // Taira's original host profile: implemented so the selection naming it loads and
+        // replays, never executed and never founded on (`super::retired_host_profile`).
+        let retired = catalog.publish(super::retired_host_profile::descriptor())?;
+        if retired != super::retired_host_profile::ID || retired == host_profile {
+            return Err(CatalogError::Parameters(
+                "the retired Taira host profile is not the descriptor Taira published".into(),
+            ));
+        }
 
         let shared = Shared {
             event,
@@ -840,6 +855,7 @@ impl ReleaseCatalog {
         catalog.compile_lifecycle_compositions()?;
         super::sorafs_authority::compile(&mut catalog)?;
         super::restricted_dataspace_read::compile(&mut catalog)?;
+        catalog.compile_parliament_anonymous()?;
         catalog.compile_runtime_lifecycle_compositions()?;
         let mut state_fields = Vec::new();
         flatten(
@@ -1359,6 +1375,9 @@ impl ReleaseCatalog {
             &selected_addition
         } else if module == additions::RUNTIME_LIFECYCLE.module {
             selected_addition = self.runtime_lifecycle_for(current)?;
+            &selected_addition
+        } else if module == additions::PARLIAMENT_ANONYMOUS.module {
+            selected_addition = self.parliament_anonymous_for(current)?;
             &selected_addition
         } else {
             addition

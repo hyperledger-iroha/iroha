@@ -141,6 +141,18 @@ impl Worker<'_> {
         match self.prepare_with_origin(block, qc, CommitTelemetryOrigin::HistoricalReplay)? {
             Some(result) if result == qc.result => {}
             Some(_) => {
+                // Under Taira's retired host profile an earlier release executed VM code this
+                // release never executes: no retry reproduces the block, so replay stops here.
+                let retired = self.state.try_view_once().is_ok_and(|view| {
+                    crate::smartcontracts::ivm::retired_host_profile_selected(view.world())
+                });
+                if retired {
+                    let reason = crate::runtime::retired_host_profile::replay_divergence(
+                        block.header().height,
+                    );
+                    self.recovery = Some(reason.clone());
+                    return Err(PublicationError::RecoveryRequired(reason));
+                }
                 return Err(PublicationError::Retryable(
                     "replayed block diverges from its certified result".into(),
                 ));

@@ -260,6 +260,21 @@ fn ton_bound_uses_original_stake_retention_minus_the_active_profile_margin() {
     );
     epoch.stake_held_for = 0;
     assert!(weak_subjectivity_bound(profiles, &client, &set(epoch.clone())).is_err());
+    // TON testnet (1800 s stake hold, below the 1 h margin) is bounded by its extension.
+    let latest = SccpChainProfilesV1::latest();
+    epoch.stake_held_for = 1_800;
+    let testnet_set = SccpLcConsensusSetV1 {
+        set_bytes: SccpLcSetDataV1::TonTestnet(epoch.clone()).to_frame().unwrap(),
+        ..set(epoch.clone())
+    };
+    assert_eq!(
+        weak_subjectivity_bound(latest, &light_client(SccpNetworkV1::TonTestnet), &testnet_set)
+            .unwrap(),
+        1_800_000 + iroha_sccp::light_client::profile::TON_TESTNET_FRESHNESS_EXTENSION_MS
+            - profiles.ton.freshness_margin_ms
+    );
+    // The same epoch under mainnet's strict rule has no freshness left after its round.
+    assert!(weak_subjectivity_bound(profiles, &client, &set(epoch.clone())).is_err());
     epoch.stake_held_for = 100_000;
     epoch.key_block_seqno = 2;
     assert!(weak_subjectivity_bound(profiles, &client, &set(epoch)).is_err());

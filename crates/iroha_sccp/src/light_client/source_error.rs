@@ -57,7 +57,8 @@ impl SccpLcError {
             Self::Ton(error) => match error {
                 TonLcError::UnsupportedFork { .. }
                 | TonLcError::MalformedStoredSet { .. }
-                | TonLcError::MalformedEvent => false,
+                | TonLcError::MalformedEvent
+                | TonLcError::EpochNeverFresh { .. } => false,
                 TonLcError::NotNextKeyBlock { .. }
                 | TonLcError::BrokenShardWalk { .. }
                 | TonLcError::InvalidBackLink => true,

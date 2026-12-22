@@ -367,6 +367,11 @@ async fn status_unavailable_reasons_are_safe_in_errors_and_do_not_trigger_retrie
             );
         };
         assert_eq!(
+            (error.http_status(), error.retry_after()),
+            (Some(503), Some(Duration::from_secs(3))),
+            "the caller's retry policy reads the hint through the accessor"
+        );
+        assert_eq!(
             error.to_string(),
             format!("diagnostic.status returned HTTP 503 ({})", reason.code(),)
         );

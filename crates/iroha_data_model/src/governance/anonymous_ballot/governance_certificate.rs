@@ -8,9 +8,9 @@
 //!
 //! The certificate records **why its attempt may exist**
 //! ([`ParliamentBallotPurposeV1`]) and the policy snapshot the attempt froze at admission.
-//! [`AnonymousGovernanceCertificateV1::require_production`] is the one gate of production
+//! [`AnonymousGovernanceCertificateV1::require_binding`] is the one context-free gate of
 //! enactment: a candidate-testing certificate is a complete, checkable record that carries
-//! no production authority.
+//! no binding authority.
 //!
 //! Certification and enactment are not stored. The final body result is a ballot closure,
 //! so the certificate is final at that closure's anchor, and enactment is due once the
@@ -530,13 +530,13 @@ impl AnonymousGovernanceCertificateV1 {
             .checked_add(self.policy.lifecycle_policy.enactment_delay_ms)
     }
 
-    /// The gate of production enactment.
+    /// The context-free gate of enactment: a qualified or testnet purpose of this release.
     ///
     /// # Errors
     /// [`ParliamentBallotPurposeErrorV1`] for a candidate-testing certificate, or one whose
-    /// qualification is not this release's.
-    pub fn require_production(&self) -> Result<(), ParliamentBallotPurposeErrorV1> {
-        self.purpose.require_production()
+    /// qualification or testnet profile is not this release's.
+    pub fn require_binding(&self) -> Result<(), ParliamentBallotPurposeErrorV1> {
+        self.purpose.require_binding()
     }
 
     /// Check the certificate's context-free structure.
@@ -979,7 +979,7 @@ mod tests {
         let candidate = certificate(candidate());
         assert_eq!(candidate.validate(), Ok(()));
         assert_eq!(
-            candidate.require_production(),
+            candidate.require_binding(),
             Err(ParliamentBallotPurposeErrorV1::CandidateTesting)
         );
 
@@ -996,7 +996,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            claimed.require_production(),
+            claimed.require_binding(),
             Err(ParliamentBallotPurposeErrorV1::Unqualified)
         );
 

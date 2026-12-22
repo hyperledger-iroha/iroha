@@ -24,10 +24,10 @@
 //! verifier or local read, or stored credentials that are not the election's, which is
 //! World's corruption and never the signer's fault.
 //!
-//! TODO(design §12.3, slice 5): production enactment needs the exact proposal, and only its
-//! digest is kept. A qualified release must store the admitted proposal with its attempt (or
-//! resolve it from an owner the family selects) before it can certify a production attempt;
-//! this release creates candidate-testing attempts only.
+//! A binding attempt (qualified, or the Taira testnet profile) decides SCCP route governance
+//! only: its exact proposal is the `Proposed` record `ProposeSccpRouteGovernance` stored, which
+//! the attempt resolves at enactment by its content id and digest
+//! (`governance::parliament_anonymous::enactment`).
 
 use iroha_data_model::{
     account::AccountId,
@@ -131,9 +131,11 @@ fn require_parliament_manager(
     }
 }
 
-/// The purpose of an attempt created now (design §12.3): the release's qualification, or the
-/// network's committed candidate-testing selection, or none.
-fn committed_purpose(state: &StateTransaction<'_, '_>) -> Result<ParliamentBallotPurposeV1, Error> {
+/// The purpose of an attempt created now (design §12.3): the release's qualification, the
+/// Taira testnet authority, or the network's committed candidate-testing selection, or none.
+pub(crate) fn committed_purpose(
+    state: &StateTransaction<'_, '_>,
+) -> Result<ParliamentBallotPurposeV1, Error> {
     let candidate = state
         .world
         .parameters()
@@ -142,10 +144,16 @@ fn committed_purpose(state: &StateTransaction<'_, '_>) -> Result<ParliamentBallo
         .map(ParliamentCandidateTestingPolicyV1::from_custom_parameter)
         .transpose()
         .map_err(|error| refused(format!("committed candidate-testing selection: {error}")))?;
-    ParliamentBallotPurposeV1::select_v1(candidate.as_ref()).ok_or_else(|| {
+    let testnet = crate::runtime::taira_keyed_state::taira_testnet_parliament_authority(
+        &*state.world,
+        &state.chain_id,
+        state.network_id,
+    )
+    .map_err(|error| refused(format!("Taira testnet Parliament authority: {error}")))?;
+    ParliamentBallotPurposeV1::select_v1(testnet, candidate.as_ref()).ok_or_else(|| {
         refused(
-            "no anonymous Parliament attempt may be created: the release is unqualified and \
-             genesis selected no candidate testing",
+            "no anonymous Parliament attempt may be created: the release is unqualified, this \
+             network has no testnet ballot authority and genesis selected no candidate testing",
         )
     })
 }
@@ -206,6 +214,12 @@ impl Execute for CreateAnonymousParliamentAttemptV1 {
             return Err(refused(reason));
         }
         let purpose = committed_purpose(state)?;
+        if purpose.is_binding() {
+            crate::governance::parliament_anonymous::enactment::admit_binding_proposal(
+                &self.proposal,
+                state,
+            )?;
+        }
         let content = self.proposal_content_id();
         let id = self.governance_attempt_id();
         let attempts = &state.world.parliament_anonymous_attempts;

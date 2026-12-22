@@ -101,26 +101,32 @@ pub const TAG_ETHEREUM: u8 = 0x41;
 pub const TAG_BSC: u8 = 0x42;
 /// `ton-mainnet` profile tag.
 pub const TAG_TON: u8 = 0x44;
+/// `ton-testnet` profile tag.
+pub const TAG_TON_TESTNET: u8 = 0x45;
 /// SCCP domain of Taira.
 pub const DOMAIN_SORA_TAIRA: u32 = 0;
 /// SCCP domain of Ethereum.
 pub const DOMAIN_ETHEREUM: u32 = 1;
 /// SCCP domain of BSC.
 pub const DOMAIN_BSC: u32 = 2;
-/// SCCP domain of TON.
+/// SCCP domain of TON mainnet.
 pub const DOMAIN_TON: u32 = 4;
+/// SCCP domain of TON testnet.
+pub const DOMAIN_TON_TESTNET: u32 = 6;
 /// Ethereum mainnet chain id.
 pub const ETHEREUM_CHAIN_ID: u64 = 1;
 /// BSC mainnet chain id.
 pub const BSC_CHAIN_ID: u64 = 56;
-/// TON mainnet global id.
-pub const TON_GLOBAL_ID: i32 = -239;
 /// Route id of the Ethereum route.
-pub const ROUTE_ID_ETHEREUM: &str = "taira_eth_xor";
+pub const ROUTE_ID_ETHEREUM: &str =
+    iroha_data_model::sccp::registry::SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1;
 /// Route id of the BSC route.
-pub const ROUTE_ID_BSC: &str = "taira_bsc_xor";
-/// Route id of the TON route.
-pub const ROUTE_ID_TON: &str = "taira_ton_xor";
+pub const ROUTE_ID_BSC: &str = iroha_data_model::sccp::registry::SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1;
+/// Route id of the TON mainnet route.
+pub const ROUTE_ID_TON: &str = iroha_data_model::sccp::registry::SCCP_ROUTE_ID_TAIRA_TON_XOR_V1;
+/// Route id of the TON testnet route.
+pub const ROUTE_ID_TON_TESTNET: &str =
+    iroha_data_model::sccp::registry::SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1;
 
 // ---------------------------------------------------------------------------------------------
 // secp256k1 (§0, §3.8)

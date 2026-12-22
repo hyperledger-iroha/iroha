@@ -360,6 +360,7 @@ get fun `test message size constants cover the largest messages`() {
     );
     val (chunks, len) = sccpParseSnakeBytes(snakeOfLength(1024), 1024, 1);
     val payload = sccpBuildOutboundPayload(
+        mainnetProfile(),
         (1 << 64) - 1,
         1,
         SCCP_TON_AMOUNT_LIMIT - 1,
@@ -492,10 +493,13 @@ fun largestProof(env: Env, leaf: int, height: int): LargestProof {
     };
 }
 
-/// A Taira→TON payload of the largest size: a 1024-byte sender and the
-/// largest amount.
-fun largestPayload(nonce: int, deadlineMs: int, recipient: address): cell {
-    return inboundPayloadWithSender(
+/// A Taira→TON payload of the lane of `env` of the largest size: a
+/// 1024-byte sender and the largest amount. It is 1138 bytes (nine snake
+/// chunks) on `ton-mainnet` and 1146 bytes (ten) on `ton-testnet`, whose
+/// route id is eight bytes longer.
+fun largestPayload(env: Env, nonce: int, deadlineMs: int, recipient: address): cell {
+    return inboundPayloadFor(
+        env.profile,
         nonce,
         TEST_REVISION,
         deadlineMs,
@@ -658,7 +662,31 @@ get fun `test the cost rows of the specification at n=31`() {
 /// sizes, a 1024-byte sender, four bucket activations, and a key-changing
 /// rotation to another committee of `n`.
 fun measureLimits(n: int) {
-    val env = setupEnvWith(n, SCCP_TON_AMOUNT_LIMIT - 1);
+    measureLimitsOn(
+        setupEnvWith(n, SCCP_TON_AMOUNT_LIMIT - 1),
+        n,
+        "limit finalize",
+        "limit void",
+        "limit apply control",
+        "limit checkpoint",
+    );
+    // every step left the minter at its floor or above
+    expect(
+        testing.getAccountBalance(pinnedMinterAddress()) >= sccpMinterFloor(),
+    ).toBeTrue();
+}
+
+/// [measureLimits] on the deployed minter `env` of either TON profile, under
+/// the four row names given. The payloads, their leaves and the control leaf
+/// are those of the lane of `env`.
+fun measureLimitsOn(
+    env: Env,
+    n: int,
+    finalizeRow: string,
+    voidRow: string,
+    controlRow: string,
+    checkpointRow: string,
+) {
     val alice = testing.treasury("alice").address;
     fillCheckpointSlots(env);
     var maximumCustody = minterStorage(env);
@@ -667,10 +695,10 @@ fun measureLimits(n: int) {
 
     // sccp_finalize: bucket 3 is four past the deployed ones
     val mintNonce = (SCCP_MAX_DEPLOY_AHEAD - 1) * SCCP_BUCKET_BITS + 7;
-    val minted = largestPayload(mintNonce, T0 * 1000 + DAY_MS, alice);
+    val minted = largestPayload(env, mintNonce, T0 * 1000 + DAY_MS, alice);
     val mintProof = largestProof(
         env,
-        inboundLeaf(env.networkId, minted, env.minter.address),
+        inboundLeafFor(env.profile, env.networkId, minted, env.minter.address),
         TEST_START_HEIGHT + 100,
     );
     val fin = sendFinalizeCells(
@@ -689,14 +717,14 @@ fun measureLimits(n: int) {
     expect(slots.count).toEqual(SCCP_CHECKPOINT_SLOTS);
     expect(slots.height0).toEqual(TEST_START_HEIGHT + 2);
     expect(slots.height2).toEqual(mintProof.x.height);
-    reportGas(rowLabel("limit finalize", n), stepGas(fin), SCCP_GAS_MINTER_FINALIZE);
+    reportGas(rowLabel(finalizeRow, n), stepGas(fin), SCCP_GAS_MINTER_FINALIZE);
 
     // sccp_void_expired: bucket 7 is again four past the deployed ones
     val voidNonce = (2 * SCCP_MAX_DEPLOY_AHEAD - 1) * SCCP_BUCKET_BITS + 7;
-    val expired = largestPayload(voidNonce, T0 * 1000 + 10000, alice);
+    val expired = largestPayload(env, voidNonce, T0 * 1000 + 10000, alice);
     val voidProof = largestProof(
         env,
-        inboundLeaf(env.networkId, expired, env.minter.address),
+        inboundLeafFor(env.profile, env.networkId, expired, env.minter.address),
         TEST_START_HEIGHT + 200,
     );
     testing.setNow(T0 + 11);
@@ -712,7 +740,7 @@ fun measureLimits(n: int) {
     expect(void).toHaveAllSuccessfulTxs();
     expect(isConsumedAt(env, voidNonce)).toBeTrue();
     expect(env.minter.getSccpState().deployedBuckets).toEqual(2 * SCCP_MAX_DEPLOY_AHEAD);
-    reportGas(rowLabel("limit void", n), stepGas(void), SCCP_GAS_MINTER_VOID);
+    reportGas(rowLabel(voidRow, n), stepGas(void), SCCP_GAS_MINTER_VOID);
 
     // sccp_apply_control: a fast pause, whose expiry is clamped
     val control = fastPauseControl(SCCP_MAX_U64, true, SCCP_MAX_U64);
@@ -737,7 +765,7 @@ fun measureLimits(n: int) {
     );
     expect(applied).toHaveAllSuccessfulTxs();
     expect(env.minter.getSccpState().controlNonce).toEqual(SCCP_MAX_U64);
-    reportGas(rowLabel("limit apply control", n), stepGas(applied), SCCP_GAS_MINTER_APPLY_CONTROL);
+    reportGas(rowLabel(controlRow, n), stepGas(applied), SCCP_GAS_MINTER_APPLY_CONTROL);
 
     // sccp_checkpoint: a key-changing rotation to another committee of `n`
     val next = testCommittee(n, 4);
@@ -763,10 +791,7 @@ fun measureLimits(n: int) {
     slots = env.minter.getSccpCheckpoints();
     expect(slots.height0).toEqual(voidProof.x.height);
     expect(slots.height2).toEqual(handoff.height);
-    reportGas(rowLabel("limit checkpoint", n), stepGas(rotated), SCCP_GAS_MINTER_CHECKPOINT);
-
-    // every step left the minter at its floor or above
-    expect(testing.getAccountBalance(env.minter.address) >= sccpMinterFloor()).toBeTrue();
+    reportGas(rowLabel(checkpointRow, n), stepGas(rotated), SCCP_GAS_MINTER_CHECKPOINT);
 }
 
 get fun `test the certificate steps stay within their gas limits at the largest inputs, n=4`() {
@@ -779,6 +804,49 @@ get fun `test the certificate steps stay within their gas limits at the largest 
 
 get fun `test the certificate steps stay within their gas limits at the largest inputs, n=31`() {
     measureLimits(31);
+}
+
+get fun `test the certificate steps of a ton-testnet minter stay within their gas limits at the largest inputs, n=31`() {
+    // The ton-testnet route id is eight bytes longer, so the largest payload
+    // takes one more snake chunk than on ton-mainnet: these are the largest
+    // inputs of the one minter code.
+    val env = setupTestnetEnvWith(31, SCCP_TON_AMOUNT_LIMIT - 1);
+    measureLimitsOn(
+        env,
+        31,
+        "limit ton-testnet finalize",
+        "limit ton-testnet void",
+        "limit ton-testnet apply control",
+        "limit ton-testnet checkpoint",
+    );
+    // every step left the minter at its own floor or above
+    expect(
+        testing.getAccountBalance(env.minter.address) >= env.minter.minterFloor(),
+    ).toBeTrue();
+}
+
+get fun `test the largest burn of a ton-testnet minter stays within its gas limit`() {
+    val env = setupTestnetEnv();
+    val alice = testing.treasury("alice").address;
+    finalizeOk(env, 0, 100, alice);
+    // a 1024-byte recipient under the 21-byte route id: 1146 bytes, the
+    // largest payload the minter builds and hashes on either profile
+    val burn = sendBurn(env, alice, 100, snakeOfLength(1024), burnValue(env, alice));
+    expect(burn).toHaveAllSuccessfulTxs();
+    val event = burn
+        .findExternalOutMessage<SccpTransferToTairaEvent>({ from: env.minter.address })!
+        .loadBody();
+    val (_, total) = sccpParseSnakeBytes(
+        event.payload,
+        SCCP_MAX_PAYLOAD_BYTES,
+        SccpErrors.BadPayload,
+    );
+    expect(total).toEqual(1146);
+    reportGas(
+        "step minter burn ton-testnet",
+        gasOf<BurnNotificationForMinter>(burn, env.minter.address),
+        SCCP_GAS_MINTER_BURN,
+    );
 }
 
 // ---------------------------------------------------------------------------

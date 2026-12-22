@@ -13905,6 +13905,10 @@ impl ResponseReport {
     }
     /// Constructs report with provided message
     ///
+    /// A failed status is kept under the message as a typed [`crate::Error`] source
+    /// (`Api` with the envelope's code, or `Http`), with its `Retry-After`, so callers can
+    /// tell back-pressure from refusals without parsing the text.
+    ///
     /// # Errors
     /// If response body isn't a valid utf-8 string
     pub(crate) fn with_msg<S: AsRef<str>>(
@@ -13920,22 +13924,30 @@ impl ResponseReport {
             .map_or_else(String::new, |code| format!("; reject code: {code}"));
         let route_suffix = Self::route_diagnostics_suffix(response);
         let msg = msg.as_ref();
+        let report = |text: String| {
+            Self(
+                match crate::error::response_failure("torii.response", response) {
+                    Some(failure) => eyre::Report::new(failure).wrap_err(text),
+                    None => eyre!(text),
+                },
+            )
+        };
         if let Some(body) = decode_norito_error_body(response) {
-            return Ok(Self(eyre!(
+            return Ok(report(format!(
                 "{msg}; status: {status}{reject_suffix}{route_suffix}; response body: {body}"
             )));
         }
         if let Some(body) = decode_json_error_body(response) {
-            return Ok(Self(eyre!(
+            return Ok(report(format!(
                 "{msg}; status: {status}{reject_suffix}{route_suffix}; response body: {body}"
             )));
         }
         if let Ok(body) = std::str::from_utf8(response.body()) {
-            return Ok(Self(eyre!(
+            return Ok(report(format!(
                 "{msg}; status: {status}{reject_suffix}{route_suffix}; response body: {body}"
             )));
         }
-        Err(Self(eyre!(
+        Err(report(format!(
             "{msg}; status: {status}{reject_suffix}{route_suffix}; body isn't a valid utf-8 string"
         )))
     }
@@ -36711,6 +36723,70 @@ mod response_report {
         let text = report.0.to_string();
         assert!(text.contains("queue_error"));
         assert!(text.contains("transaction already committed"));
+    }
+    #[test]
+    fn with_msg_keeps_the_typed_failure_with_its_retry_hint() {
+        let envelope = ErrorEnvelope::new(
+            "transaction_ingress_compute_saturated",
+            "transaction-ingress compute capacity is unavailable; retry later",
+        );
+        let response = Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(http::header::CONTENT_TYPE, APPLICATION_NORITO)
+            .header(http::header::RETRY_AFTER, "2")
+            .header(
+                "x-iroha-reject-code",
+                "transaction_ingress_compute_saturated",
+            )
+            .body(to_bytes(&envelope).expect("encode error envelope"))
+            .unwrap();
+        let Ok(ResponseReport(report)) =
+            ResponseReport::with_msg("Unexpected transaction response", &response)
+        else {
+            panic!("the envelope decodes");
+        };
+        assert!(
+            report
+                .to_string()
+                .starts_with("Unexpected transaction response; status: 503"),
+            "the message is unchanged: {report}"
+        );
+        let failure = report
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::Error>())
+            .expect("typed failure source");
+        assert_eq!(failure.http_status(), Some(503));
+        assert_eq!(
+            failure.code(),
+            Some("transaction_ingress_compute_saturated")
+        );
+        assert_eq!(failure.retry_after(), Some(Duration::from_secs(2)));
+
+        let bare = Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(Vec::new())
+            .unwrap();
+        let Ok(ResponseReport(report)) = ResponseReport::with_msg("Failed to read", &bare) else {
+            panic!("an empty body is utf-8");
+        };
+        let failure = report
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::Error>())
+            .expect("typed failure without an envelope");
+        assert_eq!((failure.http_status(), failure.code()), (Some(503), None));
+
+        let ok = Response::builder()
+            .status(StatusCode::OK)
+            .body(b"unexpected".to_vec())
+            .unwrap();
+        let Ok(ResponseReport(report)) = ResponseReport::with_msg("Unexpected body", &ok) else {
+            panic!("the body is utf-8");
+        };
+        assert!(
+            report
+                .chain()
+                .all(|cause| cause.downcast_ref::<crate::Error>().is_none())
+        );
     }
     #[test]
     fn with_msg_does_not_decode_norito_envelope_with_json_content_type() {

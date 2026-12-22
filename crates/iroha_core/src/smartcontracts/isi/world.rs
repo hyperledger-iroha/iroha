@@ -3395,6 +3395,15 @@ pub mod isi {
             authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
+            // A test network's genesis-fixed operator enacts at once, without the Parliament
+            // and its launch gate (`specs/sccp.md` §4.14.8). Nobody else is affected.
+            if super::sccp::governance::is_test_network_operator(state_transaction, authority)? {
+                return super::sccp::governance::enact_as_operator(
+                    state_transaction,
+                    authority,
+                    &self.proposal,
+                );
+            }
             ensure_sccp_route_governance_proposer(authority, state_transaction)?;
             self.proposal
                 .validate_static(&state_transaction.network_id)
@@ -3402,7 +3411,11 @@ pub mod isi {
                     InstructionExecutionError::InvariantViolation(error.to_string().into())
                 })?;
             if !cfg!(all(test, sumeragi_core_mutation = "HC284"))
-                && !super::sccp::parliament_iface::parliament_binding_ballot_available()
+                && !super::sccp::parliament_iface::parliament_binding_ballot_available(
+                    &*state_transaction.world,
+                    &state_transaction.chain_id,
+                    state_transaction.network_id,
+                )
             {
                 return Err(InstructionExecutionError::InvariantViolation(
                     "ParliamentBallotUnavailable".into(),
@@ -9223,6 +9236,19 @@ pub mod isi {
             // SCCP attempts are permissionless and core-derived (`specs/sccp.md` §4.14.5).
             if !matches!(self.proposal, ProposalKind::SccpRouteGovernance(_)) {
                 require_parliament_manager(authority, state_transaction)?;
+            } else if crate::runtime::parliament_anonymous_installed(
+                state_transaction.world.runtime_selection(),
+            )
+            .map_err(|error| InstructionExecutionError::InvariantViolation(error.into()))?
+            {
+                // The baseline ballot has no casting-open anchor, so its SCCP certificate can
+                // only fail; where the root installs the anonymous family, that family's binding
+                // ballot alone decides SCCP proposals, and a baseline attempt could only change
+                // the shared proposal record under it.
+                return Err(InstructionExecutionError::InvariantViolation(
+                    "SCCP proposals are decided by the anonymous Parliament family on this root"
+                        .into(),
+                ));
             }
             if let Some(reason) = self.proposal.first_release_exact_json_u64_invariant_error() {
                 return Err(InstructionExecutionError::InvariantViolation(reason.into()));
@@ -9438,7 +9464,10 @@ pub mod isi {
         let mut snapshot_bytes = norito::core::seq_len_prefix_len(0);
         let mut candidates = Vec::new();
         for (account_id, record) in state_transaction.world.citizens.iter() {
-            if record.amount < *required_bond {
+            if !crate::state::parliament_anonymous_tables::meets_citizenship_bond(
+                record,
+                required_bond,
+            ) {
                 continue;
             }
             let account_bytes = norito::core::encoded_payload_len(account_id).map_err(|_| {
@@ -17720,7 +17749,13 @@ pub mod isi {
                 })?;
             }
             if let Parameter::Custom(custom) = parameter {
-                use iroha_data_model::parameter::GovernanceClockParametersV1;
+                use iroha_data_model::parameter::{GovernanceClockParametersV1, sccp_operator};
+                if custom.id().name().as_ref() == sccp_operator::PARAMETER_ID_STR {
+                    super::sccp::governance::admit_test_network_operator(
+                        state_transaction,
+                        custom,
+                    )?;
+                }
                 if custom.id() == GovernanceClockParametersV1::parameter_id() {
                     let current = state_transaction.world.parameters.get().sumeragi();
                     GovernanceClockParametersV1::from_custom_parameter(custom)
@@ -18152,6 +18187,12 @@ pub mod isi {
             {
                 return Err(InstructionExecutionError::InvariantViolation(
                     "not permitted: CanUpgradeExecutor".into(),
+                ));
+            }
+            // An executor is VM code: under Taira's retired host profile none is installed.
+            if crate::smartcontracts::ivm::retired_host_profile_selected(&state_transaction.world) {
+                return Err(InstructionExecutionError::InvariantViolation(
+                    crate::runtime::retired_host_profile::REFUSAL.into(),
                 ));
             }
             let raw_executor = self.executor();

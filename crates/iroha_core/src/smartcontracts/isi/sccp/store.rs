@@ -25,8 +25,8 @@ use iroha_data_model::{
         governance::SccpGovernanceSubjectV1,
         inbound::SccpInboundRecordV1,
         light_client::{
-            SCCP_LC_GENESIS_PROFILE_VERSION_V1, SccpLcCheckpointV1, SccpLcProfileActivationV1,
-            SccpLightClientV1,
+            SccpLcCheckpointV1, SccpLcProfileActivationV1, SccpLightClientV1,
+            sccp_genesis_profile_version,
         },
         outbound::SccpOutboundMessageRecordV1,
         params::{SCCP_MESSAGES_MAX_PER_BLOCK_V1, SccpParametersV1},
@@ -384,7 +384,7 @@ storage_map! {
     /// an external network, a version above the genesis version 1 and a nonzero profile hash.
     light_client_profiles => sccp_light_client_profiles: (SccpNetworkV1, u32) => SccpLcProfileActivationV1,
     valid((network, version), activation) => network.is_external()
-        && *version > SCCP_LC_GENESIS_PROFILE_VERSION_V1
+        && *version > sccp_genesis_profile_version(*network)
         && activation.profile_hash != [0; 32]
 }
 

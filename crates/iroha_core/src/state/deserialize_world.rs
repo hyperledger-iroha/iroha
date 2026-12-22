@@ -132,6 +132,50 @@ fn proposal_status_matches_latest_attempt_v1(
     )
 }
 
+/// The record status the latest binding anonymous Parliament attempt leaves on its proposal
+/// (`governance::parliament_anonymous::enactment`): creating an attempt resets the record to
+/// `Proposed`, a rejection leaves it there for the next retry, and only an executed
+/// certificate writes its outcome.
+fn proposal_status_matches_latest_binding_anonymous_attempt_v1(
+    proposal_status: GovernanceProposalStatus,
+    attempt_status: iroha_data_model::governance::types::GovernanceAttemptStatusV1,
+) -> bool {
+    use iroha_data_model::governance::types::GovernanceAttemptStatusV1 as Attempt;
+    proposal_status
+        == match attempt_status {
+            Attempt::Active | Attempt::Certified | Attempt::Rejected => {
+                GovernanceProposalStatus::Proposed
+            }
+            Attempt::Enacted => GovernanceProposalStatus::Enacted,
+            Attempt::Superseded => GovernanceProposalStatus::Superseded,
+            Attempt::ExecutionFailed => GovernanceProposalStatus::ExecutionFailed,
+        }
+}
+
+/// Whether a proposal record holds exactly the status its Parliament attempts left.
+/// `generic_matches` is the exact check against the latest generic attempt (`Proposed` when
+/// there is none). Both families can decide one proposal in turn: a generic attempt starts
+/// on the `Proposed` record a rejected anonymous attempt leaves, and a binding anonymous
+/// attempt resets any record it has not seen enacted. The record mirrors whichever family
+/// wrote last, so with attempts in both families either exact outcome holds.
+fn proposal_status_matches_parliament_attempts_v1(
+    proposal_status: GovernanceProposalStatus,
+    has_generic_attempt: bool,
+    generic_matches: bool,
+    latest_binding_anonymous_attempt: Option<
+        iroha_data_model::governance::types::GovernanceAttemptStatusV1,
+    >,
+) -> bool {
+    let anonymous_matches = |status| {
+        proposal_status_matches_latest_binding_anonymous_attempt_v1(proposal_status, status)
+    };
+    match latest_binding_anonymous_attempt {
+        None => generic_matches,
+        Some(status) if has_generic_attempt => generic_matches || anonymous_matches(status),
+        Some(status) => anonymous_matches(status),
+    }
+}
+
 fn validate_no_standalone_governance_state_for_typed_proposals_v1(
     world: &World,
 ) -> Result<(), json::Error> {
@@ -9772,6 +9816,27 @@ fn parse_world(
                 .or_default()
                 .push(attempt);
         }
+        // A binding anonymous attempt writes its proposal record too; candidate testing never
+        // does. Its own tables are checked where the restored cut is admitted.
+        let parliament_anonymous_attempts_view = world.parliament_anonymous_attempts.view();
+        let mut latest_binding_anonymous_attempts = BTreeMap::<
+            iroha_data_model::governance::types::ProposalContentId,
+            &iroha_data_model::governance::anonymous_ballot::AnonymousGovernanceAttemptV1,
+        >::new();
+        for (_, attempt) in parliament_anonymous_attempts_view.iter() {
+            if !attempt.purpose().is_binding() {
+                continue;
+            }
+            let attempt = attempt.attempt();
+            latest_binding_anonymous_attempts
+                .entry(attempt.proposal_content_id)
+                .and_modify(|latest| {
+                    if attempt.sequence > latest.sequence {
+                        *latest = attempt;
+                    }
+                })
+                .or_insert(attempt);
+        }
         validate_tle_ovn_persistence(&world)?;
         validate_global_beacon_persistence(&world)?;
         for (proposal_id, proposal) in governance_proposals_view.iter() {
@@ -9893,7 +9958,7 @@ fn parse_world(
             }
             }
             let latest_attempt = proposal_attempts.last().copied();
-            let status_matches_attempt = proposal_status_matches_latest_attempt_v1(
+            let generic_matches = proposal_status_matches_latest_attempt_v1(
                 proposal.status,
                 latest_attempt.map(|attempt| attempt.attempt().status),
             ) && latest_attempt.is_none_or(|attempt| {
@@ -9902,6 +9967,14 @@ fn parse_world(
                         attempt.terminal_height() == Some(certificate.enact_at_height)
                     })
             });
+            let status_matches_attempt = proposal_status_matches_parliament_attempts_v1(
+                proposal.status,
+                latest_attempt.is_some(),
+                generic_matches,
+                latest_binding_anonymous_attempts
+                    .get(&proposal_content_id)
+                    .map(|attempt| attempt.status),
+            );
             if !status_matches_attempt {
                 return Err(json::Error::InvalidField {
                 field: "governance_proposals".into(),
@@ -11706,6 +11779,67 @@ mod decode_tests {
         assert!(!proposal_status_matches_latest_attempt_v1(
             GovernanceProposalStatus::Rejected,
             Some(Attempt::ExecutionFailed),
+        ));
+    }
+
+    #[test]
+    fn restored_proposal_status_follows_its_binding_anonymous_attempt() {
+        use GovernanceProposalStatus as Status;
+        use iroha_data_model::governance::types::GovernanceAttemptStatusV1 as Attempt;
+
+        // Only anonymous attempts: the record is what the anonymous enactment wrote.
+        let anonymous = |status, attempt| {
+            proposal_status_matches_parliament_attempts_v1(
+                status,
+                false,
+                proposal_status_matches_latest_attempt_v1(status, None),
+                Some(attempt),
+            )
+        };
+        for (status, attempt) in [
+            (Status::Enacted, Attempt::Enacted),
+            (Status::Proposed, Attempt::Active),
+            (Status::Proposed, Attempt::Certified),
+            (Status::Proposed, Attempt::Rejected),
+            (Status::Superseded, Attempt::Superseded),
+            (Status::ExecutionFailed, Attempt::ExecutionFailed),
+        ] {
+            assert!(anonymous(status, attempt), "{status:?} after {attempt:?}");
+        }
+        for (status, attempt) in [
+            (Status::Proposed, Attempt::Enacted),
+            (Status::Rejected, Attempt::Rejected),
+            (Status::Enacted, Attempt::Certified),
+            (Status::Enacted, Attempt::ExecutionFailed),
+        ] {
+            assert!(!anonymous(status, attempt), "{status:?} after {attempt:?}");
+        }
+
+        // No anonymous attempt keeps the generic rule exactly.
+        assert!(!proposal_status_matches_parliament_attempts_v1(
+            Status::Enacted,
+            false,
+            false,
+            None,
+        ));
+        // Both families: either exact outcome, never a third status.
+        assert!(proposal_status_matches_parliament_attempts_v1(
+            Status::Enacted,
+            true,
+            false,
+            Some(Attempt::Enacted),
+        ));
+        assert!(proposal_status_matches_parliament_attempts_v1(
+            Status::Rejected,
+            true,
+            true,
+            Some(Attempt::Active),
+        ));
+        assert!(!proposal_status_matches_parliament_attempts_v1(
+            Status::Superseded,
+            true,
+            false,
+            Some(Attempt::Enacted),
         ));
     }
 

@@ -79,6 +79,9 @@ pub struct SccpClientEndpointsUser {
     /// TON liteservers as `<ipv4>:<port>:<base64 ed25519 public key>`.
     #[config(default)]
     pub ton_liteservers: Vec<String>,
+    /// TON testnet endpoints as `<ipv4>:<port>:<base64 Ed25519 public key>`.
+    #[config(default)]
+    pub ton_testnet_liteservers: Vec<String>,
 }
 
 /// `[sccp.fee_caps]`: the most one EIP-1559 transaction may charge its payer, in wei. Fees
@@ -131,7 +134,7 @@ pub struct SccpTonCodeEntry {
 pub struct SccpPinnedDeploymentEntry {
     /// Taira `NetworkId` the deployment belongs to.
     pub network_id: NetworkId,
-    /// External profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).
+    /// External profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).
     pub network: String,
     /// Route revision (at least 1).
     pub revision: u32,

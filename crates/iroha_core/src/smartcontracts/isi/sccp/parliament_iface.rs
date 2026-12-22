@@ -5,8 +5,10 @@
 //! never calls the ballot code directly. The positioned pass is Parliament's: SCCP lists its
 //! rank-three and pause items into the cursor that owner begins ([`ForeignPassOwnerV1`]),
 //! and reads Parliament's terms of the due predicate through [`governance_due`]. The binding
-//! ballot stays unavailable until the Parliament workstream qualifies and activates it, so
-//! the launch gate stays closed. Unavailable latency is never read as zero.
+//! ballot is available only where the root installs the anonymous family and its attempts are
+//! binding: under the release's qualification, or on the Taira testnet under its testnet
+//! ballot profile. Everywhere else the launch gate stays closed. Unavailable latency is never
+//! read as zero.
 
 use crate::state::WorldReadOnly;
 
@@ -18,17 +20,29 @@ pub(crate) use crate::governance::parliament_anonymous::{
     pass::GovernancePassItemV1, world_pass::ForeignPassOwnerV1,
 };
 
-/// Return whether the qualified post-quantum binding ballot is active on the chain (§10.2).
+/// Return whether a binding Parliament ballot is active on the chain (§10.2): the root's
+/// selection installs the anonymous Parliament family, and the attempts it creates now are
+/// binding, under the release's qualification or the Taira testnet authority
+/// ([`crate::runtime::taira_keyed_state::taira_testnet_parliament_authority`]).
 ///
 /// While it is false the SCCP launch gate is closed: no route is registered and the genesis
-/// parameters hold, with no interim governance.
-///
-/// TODO: Parliament workstream (design §12.3 slices 4 and 5): this stays `false` until the
-/// ballot profile is qualified, signerless execution exists and a production attempt can be
-/// certified. The positioned pass alone does not make the ballot available.
+/// parameters hold, with no interim governance. A State that cannot be read is unavailable.
 #[must_use]
-pub const fn parliament_binding_ballot_available() -> bool {
-    false
+pub fn parliament_binding_ballot_available(
+    world: &(impl WorldReadOnly + ?Sized),
+    chain_id: &iroha_model_base::chain::ChainId,
+    network: iroha_data_model::NetworkId,
+) -> bool {
+    let installed =
+        crate::runtime::parliament_anonymous_installed(world.runtime_selection()).unwrap_or(false);
+    installed
+        && (iroha_data_model::governance::anonymous_ballot::parliament_ballot_qualified_v1()
+            || matches!(
+                crate::runtime::taira_keyed_state::taira_testnet_parliament_authority(
+                    world, chain_id, network,
+                ),
+                Ok(Some(_))
+            ))
 }
 
 /// Return the worst-case latency of one full-track SCCP Parliament attempt to a terminal
@@ -272,7 +286,14 @@ mod tests {
 
     #[test]
     fn the_binding_ballot_is_unavailable_until_the_parliament_provides_it() {
-        assert!(!parliament_binding_ballot_available());
+        use crate::smartcontracts::isi::sccp::test_support::blank_state;
+        let state = blank_state();
+        let view = state.view();
+        assert!(!parliament_binding_ballot_available(
+            view.world(),
+            &view.chain_id,
+            view.network_id,
+        ));
     }
 
     #[test]

@@ -297,11 +297,31 @@ fn rotations(query: &RotationsQuery) -> Result<Selection, Response> {
     })
 }
 
-pub(super) fn source_error(error: &SccpNativeReadError) -> Response {
+/// A read refused by the allocation corridors of the owner that admitted it. A larger owner
+/// may serve the same read, so the admission that chose this owner may retry with one.
+fn owner_capacity(error: &SccpNativeReadError) -> bool {
     use iroha_core::sumeragi::finality::NativeCommitCertificateReadErrorV1;
     use iroha_data_model::sumeragi_finality::{
         CommitmentError, certified_result::CertifiedResultError,
     };
+    match error {
+        SccpNativeReadError::Allocation(_)
+        | SccpNativeReadError::PhysicalAllocation
+        | SccpNativeReadError::PairingAllocation(_)
+        | SccpNativeReadError::DecodeResource(_)
+        | SccpNativeReadError::Source(NativeCommitCertificateReadErrorV1::Allocation)
+        | SccpNativeReadError::CertifiedResult(CertifiedResultError::Body(
+            CommitmentError::Resource(_),
+        )) => true,
+        SccpNativeReadError::Source(NativeCommitCertificateReadErrorV1::Frame(frame)) => {
+            frame.decode_resource_error().is_some()
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn source_error(error: &SccpNativeReadError) -> Response {
+    use iroha_core::sumeragi::finality::NativeCommitCertificateReadErrorV1;
     // Only an original publishing/reader owner with a release source is transient.
     // Keep the one-shot acquisition and all permanent source classifications intact.
     if matches!(
@@ -335,19 +355,7 @@ pub(super) fn source_error(error: &SccpNativeReadError) -> Response {
         | SccpNativeReadError::Source(NativeCommitCertificateReadErrorV1::Deadline) => {
             (StatusCode::REQUEST_TIMEOUT, "request_timeout")
         }
-        SccpNativeReadError::Allocation(_)
-        | SccpNativeReadError::PhysicalAllocation
-        | SccpNativeReadError::PairingAllocation(_)
-        | SccpNativeReadError::DecodeResource(_)
-        | SccpNativeReadError::Source(NativeCommitCertificateReadErrorV1::Allocation)
-        | SccpNativeReadError::CertifiedResult(CertifiedResultError::Body(
-            CommitmentError::Resource(_),
-        )) => (StatusCode::SERVICE_UNAVAILABLE, "sccp_capacity"),
-        SccpNativeReadError::Source(NativeCommitCertificateReadErrorV1::Frame(frame))
-            if frame.decode_resource_error().is_some() =>
-        {
-            (StatusCode::SERVICE_UNAVAILABLE, "sccp_capacity")
-        }
+        error if owner_capacity(error) => (StatusCode::SERVICE_UNAVAILABLE, "sccp_capacity"),
         // No local source failure or unimplemented source is evidence of pruning or absence.
         _ => (StatusCode::SERVICE_UNAVAILABLE, "sccp_unavailable"),
     };
@@ -627,10 +635,18 @@ async fn serve(
         }
         match output {
             Ok(response) => response,
-            Err(error) => Ok(PreparedResponse {
-                response: source_error(&(error)),
-                bytes: 0,
-            }),
+            Err(error) => {
+                // The routed-read admission of message and control proofs starts with its
+                // smallest owner, which cannot hold one Commit-certificate read. Report the
+                // owner's own refusal so that admission serves the read with a larger owner.
+                if owner_capacity(&error) {
+                    owner.note_owner_limit_refused();
+                }
+                Ok(PreparedResponse {
+                    response: source_error(&error),
+                    bytes: 0,
+                })
+            }
         }
     })
     .await?;

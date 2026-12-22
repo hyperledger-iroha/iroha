@@ -16,7 +16,7 @@ use super::{NativeFinalityProofBudget, ProofDestinationError, proof_destination:
 #[cfg(not(all(test, sumeragi_core_mutation = "HC211")))]
 use crate::{
     execution_attempt::kura_read_attempt_error,
-    sumeragi::certified_chain::{proof_source_append, proof_source_start},
+    sumeragi::certified_chain::{portable_proof_source, proof_source_append, proof_source_start},
 };
 use crate::{
     execution_attempt::{ExecutionAttemptError, ExecutionDeferred},
@@ -73,6 +73,71 @@ impl<'source> NativeFinalityProofSource<'source> {
             kura,
             checkpoints: None,
         }
+    }
+
+    /// Rejoin the exact originally certified frame for a receipt-only read.
+    ///
+    /// Reauthenticates signed genesis in the caller's network, validates the retained
+    /// native authority and frame in the pinned cut, and then rereads its raw source.
+    /// No proof graph or request allocation from the earlier operation survives.
+    pub(crate) fn retained_tip_wire(
+        &self,
+        checkpoint: &ChargedShared<PrefixCheckpoint>,
+        state_budget: &AllocationBudget,
+        owner: &NativeFinalityProofBudget,
+        limits: &NativeFinalityProofIntervalLimits,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<(u64, Hash)>, NativeFinalityProofIntervalError> {
+        let frames = owner.frames();
+        frames.with_deferred_refund_notifications(|_| {
+            let mut progress = || limits.check(cancelled);
+            progress()?;
+            let workspace = owner.workspace()?;
+            let mut cursor = ChargedBuffer::<QueryCertifiedChain<'_>>::new(1, frames)?;
+            let reader = workspace.stage(|| {
+                QueryCertifiedChain::new(
+                    self.chain_id,
+                    self.network,
+                    self.hashes,
+                    self.kura,
+                    frames,
+                    limits.maximum_wire_bytes,
+                )
+            })?;
+            reader.configure_query_cache(QueryCacheOwner::new(state_budget.clone()));
+            cursor.push_reserved(reader);
+            let reader = &cursor.as_slice()[0];
+            progress()?;
+            if checkpoint.height() != limits.to
+                || !workspace.stage(|| reader.resume_proof_prefix(checkpoint))?
+            {
+                return Ok(None);
+            }
+            let (proof_bytes, wire) = checkpoint.verified_tip();
+            if proof_bytes > limits.maximum_response_bytes {
+                return Err(NativeFinalityProofIntervalError::Request);
+            }
+            let (height, source_digest) = reader
+                .proof_source_cut()
+                .ok_or(NativeFinalityProofIntervalError::Source { height: limits.to })?;
+            if height != limits.to {
+                return Err(NativeFinalityProofIntervalError::Source { height });
+            }
+            #[cfg(not(all(test, sumeragi_core_mutation = "HC211")))]
+            join_source(
+                self,
+                owner,
+                limits,
+                checkpoint.join_start(),
+                source_digest,
+                &mut progress,
+                &workspace,
+            )?;
+            #[cfg(all(test, sumeragi_core_mutation = "HC211"))]
+            let _ = source_digest;
+            progress()?;
+            Ok(Some(wire))
+        })
     }
 
     /// Resume walks from, and retain completed walks in, the owning State's ladder.
@@ -434,6 +499,7 @@ fn build_interval_in_cache_scope(
                 .map_err(|_| NativeFinalityProofIntervalError::Request)?;
             let mut proofs = ChargedBuffer::new(count, budget)?;
             let mut response_bytes = 0usize;
+            let mut final_proof_bytes = 0;
             let reader = &cursor.as_slice()[0];
             // Continue from the nearest retained prefix below the first target. A frame
             // that no longer matches its checkpoint retires that region and the walk
@@ -478,6 +544,7 @@ fn build_interval_in_cache_scope(
                 progress()?;
                 let length = norito::canonical_frame_len(&retained.proof)
                     .map_err(|_| NativeFinalityProofIntervalError::Request)?;
+                final_proof_bytes = length;
                 response_bytes = response_bytes
                     .checked_add(length)
                     .ok_or(NativeFinalityProofIntervalError::Request)?;
@@ -519,7 +586,7 @@ fn build_interval_in_cache_scope(
             // Optional persistent retention is independent of this proof's validity.
             let checkpoint = match parent_source.zip(source.checkpoints) {
                 Some((parent, (checkpoints, budget))) => {
-                    match reader.proof_prefix_checkpoint(parent) {
+                    match reader.proof_prefix_checkpoint(parent, final_proof_bytes) {
                         Ok(original) => original.map(|original| (checkpoints, budget, original)),
                         Err(original) => {
                             reader.refuse_query_cache(original);
@@ -572,7 +639,10 @@ fn check(
 // One complete byte pass over every frame this walk read, with original
 // namespace/index/object/start/length checks and a coherent journal-image bracket.
 // `start` is the fence before the first read frame: signed genesis for a fresh walk,
-// or the resumed checkpoint's parent. Loss never selects another source/pool or
+// or the resumed checkpoint's parent. A fresh walk over a portable checkpoint store starts
+// at the sealed checkpoint H instead, whose omitted bodies were never read: its fence is
+// recomputed from a fresh rewalk of the durable portable proof against the pinned
+// journal, so a changed proof fails the join. Loss never selects another source/pool or
 // returns previously verified graphs. This constant digest is only a local join.
 // Returns the fence through the final frame's parent for that frame's checkpoint.
 #[cfg(not(all(test, sumeragi_core_mutation = "HC211")))]
@@ -607,7 +677,10 @@ fn join_source(
     };
     progress()?;
     let first = get(1)?;
-    let (joined, mut digest) = start;
+    let (joined, mut digest) = match (start.0, source.kura.checkpoint_prefix_height()) {
+        (0, Some(height)) => (height, portable_join_start(source, height)?),
+        _ => start,
+    };
     if joined >= limits.to {
         return Err(unavailable(limits.to));
     }
@@ -644,6 +717,35 @@ fn join_source(
         return Err(unavailable(limits.to));
     }
     Ok(parent)
+}
+
+// The fence a portable query cursor started from, rederived from the durable proof files.
+#[cfg(not(all(test, sumeragi_core_mutation = "HC211")))]
+fn portable_join_start(
+    source: &NativeFinalityProofSource<'_>,
+    height: u64,
+) -> Result<Hash, NativeFinalityProofIntervalError> {
+    let unavailable = NativeFinalityProofIntervalError::Source { height };
+    let sealed = source
+        .kura
+        .walk_checkpoint_prefix_lookup(
+            source.chain_id,
+            *source.network,
+            source.hashes.hash_count(),
+            &|index| source.hashes.hash_at(index).copied(),
+            &mut |_| Ok(()),
+        )
+        .map_err(|error| match error {
+            ExecutionAttemptError::Deferred(local) => {
+                NativeFinalityProofIntervalError::Deferred(local)
+            }
+            ExecutionAttemptError::Rejected(_) => {
+                NativeFinalityProofIntervalError::Source { height }
+            }
+        })?
+        .filter(|sealed| sealed.checkpoint().header().height().get() == height)
+        .ok_or(unavailable)?;
+    Ok(portable_proof_source(&sealed))
 }
 
 #[cfg(test)]

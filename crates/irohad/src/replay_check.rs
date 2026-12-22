@@ -34,6 +34,8 @@ mod sorafs_authority_inspect;
 pub use sorafs_authority_inspect::run_sorafs_authority_inspection;
 mod ironwood_replay_export;
 pub use ironwood_replay_export::run_ironwood_replay_export;
+mod sccp_world_export;
+pub use sccp_world_export::run_sccp_world_export;
 mod world_payout_export;
 pub use world_payout_export::run_world_payout_export;
 mod runtime_checkpoint_receive;
@@ -656,6 +658,55 @@ pub fn run_check_activation_rehearsal(
     } else {
         Err(failure(
             "the activation rehearsal did not activate; inspect the report",
+        ))
+    }
+}
+
+/// Replay evidence plus one discarded, keyless rehearsal of the two keyed State steps.
+#[derive(Debug, JsonSerialize)]
+struct KeyedStateRehearsalReportV1 {
+    replay: ReplayCheckReportV1,
+    rehearsal: Option<iroha_core::state::TairaKeyedStateRehearsalReport>,
+}
+
+/// Run finite authenticated replay followed by the discarded keyed State steps on the temporary
+/// State.
+///
+/// # Errors
+/// Refuses incomplete historical replay or a selection that is neither Taira's Time and Ironwood
+/// selection nor its kernel adoption, and fails when the overlay does not reach the keyed profile
+/// or cannot capture it twice with the same root.
+pub fn run_check_keyed_state_rehearsal(config: &Config) -> ReportResult<(), MainError> {
+    let mut rehearsal = None;
+    let replay = check_replay_with_matched(config, |matched| {
+        rehearsal = Some(
+            matched
+                .state
+                .rehearse_taira_keyed_state()
+                .map_err(failure)?,
+        );
+        Ok(())
+    })?;
+    let report = KeyedStateRehearsalReportV1 { replay, rehearsal };
+    println!(
+        "{}",
+        norito::json::to_json(&report).map_err(|error| failure(error.to_string()))?
+    );
+    if report.replay.is_ok()
+        && report.rehearsal.as_ref().is_some_and(|rehearsal| {
+            rehearsal.keyed_selected
+                && !rehearsal.state_published
+                && rehearsal
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.second_capture_matches)
+        })
+    {
+        Ok(())
+    } else {
+        Err(failure(
+            "the keyed State rehearsal did not reach and capture the keyed profile; inspect the \
+             report",
         ))
     }
 }

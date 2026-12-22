@@ -27,12 +27,14 @@ pub(crate) mod native_escrow_capture;
 pub(crate) mod native_game_capture;
 pub(crate) mod obligations;
 pub(crate) mod restricted_dataspace_read;
+pub mod retired_host_profile;
 pub(crate) mod retirement;
 pub(crate) mod sorafs_authority;
 /// The owner-authorized, all-four-certified one-time Taira SoraFS transition.
 pub mod sorafs_repair;
 pub mod state_row_permission;
 pub mod taira_activation;
+pub mod taira_keyed_state;
 
 use iroha_data_model::runtime::{
     definition::{DefinitionDescriptorV1, DefinitionId, RestrictionV1, RootSelectionV1},

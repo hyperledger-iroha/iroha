@@ -11,6 +11,7 @@ mod address;
 mod audit;
 #[cfg(feature = "bridge")]
 mod bridge;
+mod busy_retry;
 mod cli_output;
 mod client_config;
 mod collection_list;
@@ -51,6 +52,7 @@ pub use taira_dataspace_deploy::{
 };
 #[cfg(test)]
 mod deployment_genesis_fixture;
+mod taira_keyed_state;
 #[cfg(unix)]
 mod taira_public_reset;
 mod taira_time_ironwood;
@@ -799,8 +801,17 @@ trait RunContext {
         let client = self.client_from_config()?;
         let blocking_client = BlockingClient::from_client(client.clone())
             .wrap_err("failed to initialize blocking transaction client")?;
+        // A busy node is asked again: quoting changes nothing, and a refusal of ingress
+        // proves the signed transaction was not admitted, so the same bytes are sent again.
         let (transaction, fee_quote) =
-            quote_and_sign_transaction(&blocking_client, executable, fee_payment, metadata)?;
+            busy_retry::retry(busy_retry::Call::Read, "quote the transaction", || {
+                quote_and_sign_transaction(
+                    &blocking_client,
+                    executable.clone(),
+                    fee_payment.clone(),
+                    metadata.clone(),
+                )
+            })?;
         let i18n = self.i18n().clone();
         let err_msg = if cfg!(debug_assertions) {
             let tx = format!("{transaction:?}");
@@ -812,17 +823,23 @@ trait RunContext {
             i18n.t("error.submit_transaction")
         };
         let (hash, confirmation_msg) = if wait_for_confirmation {
-            let hash = blocking_client
-                .submit_transaction_and_wait(&transaction)
-                .map_err(|err| map_account_admission_error(err, &i18n))
-                .wrap_err(err_msg.clone())?;
+            let hash = busy_retry::retry(
+                busy_retry::Call::Transaction,
+                "submit the transaction",
+                || blocking_client.submit_transaction_and_wait(&transaction),
+            )
+            .map_err(|err| map_account_admission_error(err, &i18n))
+            .wrap_err(err_msg.clone())?;
             (hash, i18n.t("info.tx_submitted"))
         } else {
             let hash = transaction.hash();
-            blocking_client
-                .submit_transaction(&transaction)
-                .map_err(|err| map_account_admission_error(err, &i18n))
-                .wrap_err(err_msg.clone())?;
+            busy_retry::retry(
+                busy_retry::Call::Transaction,
+                "submit the transaction",
+                || blocking_client.submit_transaction(&transaction),
+            )
+            .map_err(|err| map_account_admission_error(err, &i18n))
+            .wrap_err(err_msg.clone())?;
             (hash, i18n.t("info.tx_submitted_no_confirmation"))
         };
         match self.output_format() {
@@ -1633,6 +1650,11 @@ fn run() -> ReportResult<std::process::ExitCode, MainError> {
     }
     if let Command::Taira(taira::Command::TimeIronwood(command)) = &args.command {
         reject_irrelevant_local_tool_globals(&args, "taira time-ironwood")?;
+        return map_command_result(command.run_without_client_config(&mut io::stdout()))
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    if let Command::Taira(taira::Command::KeyedState(command)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira keyed-state")?;
         return map_command_result(command.run_without_client_config(&mut io::stdout()))
             .map(|()| std::process::ExitCode::SUCCESS);
     }
@@ -5467,25 +5489,34 @@ mod transaction {
                                 ));
                             }
                         };
-                        let (transaction, quote) = quote_and_sign_transaction(
-                            blocking_client,
-                            executable,
-                            fee_payment.clone(),
-                            metadata,
-                        )
-                        .wrap_err("Failed to quote and sign ping transaction")?;
+                        let (transaction, quote) =
+                            busy_retry::retry(busy_retry::Call::Read, "quote the ping", || {
+                                quote_and_sign_transaction(
+                                    blocking_client,
+                                    executable.clone(),
+                                    fee_payment.clone(),
+                                    metadata.clone(),
+                                )
+                            })
+                            .wrap_err("Failed to quote and sign ping transaction")?;
                         let mut quote_slot = first_quote.lock().expect("lock");
                         if quote_slot.is_none() {
                             *quote_slot = Some(quote);
                         }
                         drop(quote_slot);
-                        let submit = if no_wait {
-                            blocking_client.submit_transaction(&transaction).map(|_| ())
-                        } else {
-                            blocking_client
-                                .submit_transaction_and_wait(&transaction)
-                                .map(|_| ())
-                        };
+                        let submit = busy_retry::retry(
+                            busy_retry::Call::Transaction,
+                            "submit the ping",
+                            || {
+                                if no_wait {
+                                    blocking_client.submit_transaction(&transaction).map(|_| ())
+                                } else {
+                                    blocking_client
+                                        .submit_transaction_and_wait(&transaction)
+                                        .map(|_| ())
+                                }
+                            },
+                        );
                         submit.map_err(|err| {
                             let err = map_account_admission_error(err, &i18n);
                             let err_msg = if cfg!(debug_assertions) {

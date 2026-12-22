@@ -5,8 +5,9 @@
 //! [`run_governance_pass`] runs once per block of the global chain. It establishes the
 //! mandatory casting clocks, then drives G1 (the height-progress ticket and the family's
 //! draws), G2a (the family's lifecycle items merged with the other owner's rank-three
-//! items), G2b closures, G2c openings and G3 (the other owner's enactments) through the one
-//! [`SharedGovernancePassV1`] cursor. Each segment is listed from the State the earlier
+//! items), G2b closures, G2c openings and G3 (the family's enactments of certified binding
+//! attempts, then the other owner's enactments) through the one [`SharedGovernancePassV1`]
+//! cursor. Each segment is listed from the State the earlier
 //! segments left, so a closure frees its casting slot for an opening of the same pass and a
 //! Reflection entry whose opening time has been reached opens in that pass. Each item is
 //! applied in its own World transaction: an attempt, its board and their outputs change
@@ -30,8 +31,7 @@
 //! scan of `establish_casting_clocks`. It stopped here: nonterminal attempts are bounded by
 //! `K` only through the admission cap of the attempt-creation interface, which does not exist
 //! yet, and the index is a new World member with its own restore, snapshot and inventory
-//! owners. Production enactment (G3) belongs to slice 5; this release certifies no
-//! production attempt.
+//! owners. G3 enactment of a certified binding attempt is [`super::enactment`].
 
 use core::cell::RefCell;
 
@@ -95,6 +95,9 @@ pub(crate) enum AnonymousPassWorldErrorV1 {
     /// A receipt digest could not be framed with the node's pinned codec.
     #[error("receipt digest: {0}")]
     Receipt(AnonymousBallotCodecErrorV1),
+    /// An enactment's read or effect could not be decided by this node.
+    #[error("enactment deferred: {0}")]
+    EnactmentDeferred(String),
 }
 
 impl AnonymousPassWorldErrorV1 {
@@ -102,7 +105,7 @@ impl AnonymousPassWorldErrorV1 {
     /// frame or verifier backend the reducer could not use. The block is deferred.
     pub(crate) fn is_local(&self) -> bool {
         match self {
-            Self::Storage(_) | Self::Receipt(_) => true,
+            Self::Storage(_) | Self::Receipt(_) | Self::EnactmentDeferred(_) => true,
             Self::Reducer(error) => error.is_local(),
             Self::Output(error) => *error == GovernanceStartOutputBudgetErrorV1::Allocation,
             Self::Policy(_) | Self::World(_) => false,
@@ -725,9 +728,11 @@ fn occurrence(
         }
         // The ticket is derived for this block alone: nothing can end it within the pass.
         GovernancePassItemV1::HeightProgress => Ok(GovernanceOccurrenceV1::Live),
+        GovernancePassItemV1::EnactParliament { due_ms, attempt } => {
+            Ok(live(stored(attempt)?.enactment_due_ms() == Some(due_ms)))
+        }
         GovernancePassItemV1::PauseConclusion { .. }
         | GovernancePassItemV1::Reconciliation { .. }
-        | GovernancePassItemV1::EnactParliament { .. }
         | GovernancePassItemV1::EnactPause { .. } => Err(PassError::World(
             "an item of another owner reached Parliament",
         )),
@@ -974,13 +979,92 @@ fn apply(
         GovernancePassItemV1::Open { attempt, body, .. } => {
             apply_open(state, attempt, body, at, rows)
         }
+        GovernancePassItemV1::EnactParliament { attempt, .. } => {
+            apply_enact(state, attempt, at, rows)
+        }
         GovernancePassItemV1::PauseConclusion { .. }
         | GovernancePassItemV1::Reconciliation { .. }
-        | GovernancePassItemV1::EnactParliament { .. }
         | GovernancePassItemV1::EnactPause { .. } => Err(PassError::World(
             "an item of another owner reached Parliament",
         )),
     }
+}
+
+/// G3: the due enactments of certified binding attempts, at their due times.
+fn enactment_items(
+    attempts: &[(GovernanceAttemptId, &Attempt)],
+    now_ms: u64,
+) -> Vec<GovernancePassItemV1> {
+    attempts
+        .iter()
+        .filter_map(|(id, attempt)| {
+            let due_ms = attempt.enactment_due_ms()?;
+            (due_ms <= now_ms).then_some(GovernancePassItemV1::EnactParliament {
+                due_ms,
+                attempt: *id,
+            })
+        })
+        .collect()
+}
+
+fn enactment_error(error: super::enactment::EnactmentErrorV1) -> PassError {
+    use super::enactment::EnactmentErrorV1 as E;
+    match error {
+        E::Deferred(reason) => PassError::EnactmentDeferred(reason),
+        E::Reducer(error) => PassError::Reducer(Box::new(error)),
+        E::World(reason) => PassError::World(reason),
+    }
+}
+
+/// G3 `Enact`: the certified effect executes in its own World transaction, which is dropped
+/// when the effect is refused; a fresh transaction then records the execution failure.
+fn apply_enact(
+    state: &mut StateBlock<'_>,
+    id: GovernanceAttemptId,
+    at: GovernanceAnchorV1,
+    rows: &mut GovernanceStartOutputBudgetV1,
+) -> Result<(), PassError> {
+    use super::enactment::{EnactmentV1, enact_v1, record_failure_v1};
+
+    let mut effect = state.try_transaction().map_err(PassError::Storage)?;
+    let attempt = stored_attempt(&effect, id)?;
+    match enact_v1(&mut effect, id, attempt, at).map_err(enactment_error)? {
+        EnactmentV1::Applied(attempt) => {
+            rows.admit_item(
+                GovernanceStartItemCeilingV1::Receipt,
+                vec![receipt(
+                    at,
+                    GovernanceLifecycleItemV1::Enact,
+                    &attempt,
+                    None,
+                )?],
+            )
+            .map_err(PassError::Output)?;
+            store_attempt(&mut effect.world, id, *attempt);
+            effect.apply();
+        }
+        EnactmentV1::EffectFailed => {
+            // Dropping the effect's transaction is the atomic rollback boundary.
+            drop(effect);
+            let mut failure = state.try_transaction().map_err(PassError::Storage)?;
+            let attempt = stored_attempt(&failure, id)?;
+            let attempt =
+                record_failure_v1(&mut failure, id, attempt, at).map_err(enactment_error)?;
+            rows.admit_item(
+                GovernanceStartItemCeilingV1::Receipt,
+                vec![receipt(
+                    at,
+                    GovernanceLifecycleItemV1::Enact,
+                    &attempt,
+                    None,
+                )?],
+            )
+            .map_err(PassError::Output)?;
+            store_attempt(&mut failure.world, id, attempt);
+            failure.apply();
+        }
+    }
+    Ok(())
 }
 
 /// Whether `item` belongs to the other owner of the pass.
@@ -1105,7 +1189,7 @@ pub(crate) fn run_governance_pass<F: ForeignPassOwnerV1>(
                     opening_items(&*state.world.parliament_anonymous_attempts, boards, now_ms)
                         .map_err(parliament_error)?
                 }
-                Segment::G3 => Vec::new(),
+                Segment::G3 => enactment_items(attempts, now_ms),
             }
         } else {
             Vec::new()
@@ -1246,6 +1330,7 @@ pub(crate) fn parliament_due(
         .is_some()
         || !lifecycle_items(attempts, timestamp_ms)?.is_empty()
         || !closure_items(boards, timestamp_ms).is_empty()
+        || !enactment_items(attempts, timestamp_ms).is_empty()
     {
         return Ok(true);
     }
@@ -1302,6 +1387,9 @@ pub(crate) fn parliament_next_due_ms(
     for (_, attempt) in attempts {
         if let Some(item) = attempt.lifecycle_items()?.first() {
             consider(item.due_ms);
+        }
+        if let Some(due_ms) = attempt.enactment_due_ms() {
+            consider(due_ms);
         }
     }
     for item in closure_items(boards, u64::MAX) {

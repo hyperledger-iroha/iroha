@@ -4229,8 +4229,10 @@ pub fn execution_policy_digest_v1(
         "pipeline.quarantine_max_txs_per_block",
         &execution_policy_usize(pipeline.quarantine_max_txs_per_block),
     );
+    // The V1 commitment includes the field name. Signed ledgers used this wire label
+    // before the Rust member was renamed. The configured amount is still bound here.
     policy.push(
-        "pipeline.quarantine_tx_max_gas",
+        "pipeline.quarantine_tx_max_cycles",
         &pipeline.quarantine_tx_max_gas,
     );
     policy.push(
