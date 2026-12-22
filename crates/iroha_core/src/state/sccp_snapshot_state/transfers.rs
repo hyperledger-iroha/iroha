@@ -15,6 +15,8 @@ use iroha_data_model::{
 };
 use iroha_sccp::v1::{hashes, payload::SccpTransferPayloadRefV1};
 
+pub(in crate::state) mod taira;
+
 #[derive(Clone, Copy)]
 struct ChainTip<'a> {
     network_id: &'a NetworkId,
@@ -142,6 +144,7 @@ fn check_counts<'a>(
 /// transfers are permanent, every prior payload must still exist unchanged.
 fn check_outbox(
     tip: ChainTip<'_>,
+    historical: Option<taira::Owner>,
     routes: &Routes<'_>,
     outbound: &Outbox<'_>,
     nonces: &mv::storage::History<'_, (SccpNetworkV1, u32, u64), [u8; 32]>,
@@ -209,7 +212,12 @@ fn check_outbox(
             || p.nonce != record.nonce
             || p.deadline_ms != record.deadline_ms
             || p.amount != record.amount
-            || !AccountAddress::matches_account_id_bytes(&record.sender, p.sender.bytes)
+            || !match historical {
+                // The archived position is immutable in both images. No
+                // other transfer may use an archived account encoding.
+                Some(owner) if record.height <= taira::ANCHOR => owner.matches(id),
+                _ => AccountAddress::matches_account_id_bytes(&record.sender, p.sender.bytes),
+            }
             || record.leaf != hashes::transfer_leaf(id, &revision.destination_word)
             || !revision.ever_activated
             || record.nonce >= revision.next_outbound_nonce
@@ -402,6 +410,7 @@ pub(in crate::state) fn validate(
     world: &mut WorldData,
     network_id: &NetworkId,
     committed_height: u64,
+    taira_anchor: Option<&[u8; 32]>,
 ) -> Result<(), SccpRestoreError> {
     let tip = ChainTip {
         network_id,
@@ -454,11 +463,16 @@ pub(in crate::state) fn validate(
             .and_then(|r| r.rho)
     };
     let outbound = world.sccp_outbound_messages.history();
+    let nonces = world.sccp_outbound_by_nonce.history();
+    let historical = taira_anchor
+        .map(|anchor| taira::Owner::verify(network_id, anchor, &outbound, &nonces))
+        .transpose()?;
     let bounces = check_outbox(
         tip,
+        historical,
         &routes,
         &outbound,
-        &world.sccp_outbound_by_nonce.history(),
+        &nonces,
         &world.sccp_block_leaves.history(),
         |network, revision| rate(network, revision).is_some(),
     )?;

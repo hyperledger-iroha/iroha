@@ -879,12 +879,11 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
         }
         let originals = wallet_rows(&input, source.issue.controls.wallet_count)?;
         custody.revalidate()?;
-        let escrow_account = stakes
+        let escrow_asset = stakes
             .escrow_holdings
             .keys()
             .next()
-            .ok_or("missing escrow")?
-            .account();
+            .ok_or("missing escrow")?;
         let committee = rows
             .consensus
             .schedule
@@ -929,7 +928,7 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
             pin,
             catalog_pin,
             &files,
-            escrow_account,
+            escrow_asset,
             &originals,
             &committee,
             &mut manifests,

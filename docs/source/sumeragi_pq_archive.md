@@ -501,6 +501,13 @@ Full source replay produced the same pre-execution NPoS bytes for
 controller change for that height changed the selection identifier
 and retained the seven publication bodies.
 
+The signed checkpoint at 22,481 retains the original genesis and extends
+the receipt inventory to 24,649. Each of the 22 new decisions has three
+of four NPoS votes. The prior receipt positions and replay indexes match.
+The retained stake and validator tables agree across both checkpoints.
+The seven proposed publications are unchanged at the 22,482 review
+height. Recompute all height-dependent inputs at the actual transition.
+
 ##### Check custody of the three rejected stores
 
 Use `--rehearse-custody` in place of `--rehearse-runtime` on the pinned
@@ -607,21 +614,61 @@ height. Refuse any undo entry. Keep the original signed image, project
 only V2 into the activation table and reinsert V1 to prove byte-exact
 recovery. No network genesis or committee parameter changes.
 
-Codes 644–653 reject an inconsistent projection. Code 654 keeps the
-bridge blocked after this conversion. In particular, the single transfer
-at 21,679 has a permanent message ID and a signed predecessor address.
-The nonce index and the slot-zero transfer leaf refer to the original
-message. A replacement account cannot change these bytes. The current
-restore check compares the payload sender directly to the account ID.
-An authorized transition must bind the original controller, the mapped
-owner and the unchanged refund rights for that message. This rehearsal
-does not change sender validation or confer transfer authority.
+Codes 644–653 reject an inconsistent profile projection. For the single
+TON testnet transfer at 21,679, the original sender is part of the
+permanent message ID. The current refund account has a different
+encoding. Never rewrite the payload or issue a replacement message.
 
-Two fresh reads at 22,436 passed the profile conversion and advanced
-past code 289. Both recorded 654 and then Core's SCCP validation error
-204. Code 204 covers multiple invariants. The sender mismatch was
-reproduced separately against the original message and indexes at
-22,436 and 22,459. Neither read produced an executable snapshot.
+During custody review and again before commissioning, derive the owner
+from the original signed controller. Require an exact match with the
+mapped account, unchanged transfer status, no undo, identical leaf and
+nonce indexes, and unchanged inbound records without pending claims.
+Codes 654–659 report an absent table, wrong owner or position, changed
+outbox, changed index or burn record, pending burn or noncanonical
+inbound history. The four complete transfer tables agree at 22,436,
+22,459 and 22,481. A later donor needs a fresh check.
+
+Core verifies the original beneficiary through a single SHA-256
+commitment. Concatenate the domain `iroha:taira:outbound-owner:v1`
+and one zero byte, network ID, block hash at 22,436, big-endian height
+(u64) and position (u32), message ID, transfer leaf, SHA-256 of the
+original payload and SHA-256 of the native account ID bytes. The
+transfer must occupy slot zero of 21,679 and nonce zero of revision
+one in both images. Core recomputes the message ID and leaf, checks
+both nonce indexes and applies the ordinary status transition rules.
+Any later outbound still requires the exact current sender bytes.
+
+Cold review has no usable State. During restart only the installed
+Taira archive can select this check. Recovery requires the exact
+original prefix, the signed migration, both certified publications
+and keyed State authentication. A snapshot alone grants no authority.
+Code 282 now also covers nested outbound reconciliation failures.
+Unclassified SCCP validation errors remain blocking under 204.
+
+At 22,436 the next refusal was 261. The source and its undo lack a
+`public_lane_staking_v1` custom parameter. The original genesis instead
+commits the terms in its Nexus/AMX preimage. During the isolated custody
+check authenticate genesis, read its handshake and compare the complete
+preimage to the signed hash. Require the pre-policy layout and decode
+exactly eleven staking fields. Check both validator modes and the
+validator bound separately. Recover the monetary policy, requiring an
+exact conversion from nanoseconds to milliseconds. The historical
+unbonding delay is 1,814,400,000 ms.
+
+Derive the original non-signing escrow and the native protocol account
+from the same genesis authority. Match the original escrow and slash
+sink to that derivation. Check the mapped accounts and currency against
+the root fee record and the independently reconstructed escrow holding.
+Keep the full holding even when it exceeds the bonded principal. Refuse
+a changed context, an existing staking parameter in either version, or
+any failure to reproduce the complete typed parameter cell. Run Core's
+unchanged resource checks on both versions. This recovery grants no
+authority to activate a runtime or change the NPoS schedule.
+
+At commissioning, authenticate the same context independently and
+require the original pre-policy form on the source. The target must
+contain the exact native staking parameter in both current and undo
+images. Reject even a valid replacement with a changed monetary term.
 
 The custody rehearsal now tests a **separate archive** alongside the
 disposable World. Verify the six multisig commitments by replaying
@@ -638,7 +685,15 @@ controllers, preserving policy, home domain and lifetime. Compare their
 canonical bytes against the current executor. Never mark an expired
 proposal executed or transfer approvals to a changed account, instruction
 or occurrence. Code 1287 records that this separate historical archive
-lacks a governed publication and non-reuse rule.
+lacks a governed publication and non-reuse rule. In the isolated
+reader, join each approval outcome to its terminal record and execution
+receipt. Derive all 87 original occurrence IDs and the corresponding
+87 IDs under the mapped accounts, including the expired proposal.
+Check their instruction commitments, disjointness, owner membership
+and the ordered inventory digest before and after the cold read.
+The immutable source holds the evidence. The in-memory inventory
+cannot prevent a future submission until the governed executor
+checks these reservations.
 
 The temporary reader combines the closed journal with mapped metadata
 and discards the view after inspection. The `custody` report binds the
@@ -649,6 +704,14 @@ are checked again. Both `storage_read` and `executable` stay false.
 The reader cannot authorize a runtime, admit the
 old bytecode or sign replacement manifests. Never use its output as a
 successor or a signing request.
+
+Two isolated runs against the signed 22,436 donor reported
+`split_storage_read=true`. Each converted 47 fields, retained 184,
+added one, verified one and rejected four. The remaining refusals were
+contract code and manifests (1198), runtime changes (1239) and smart
+contract state (1287). The ordinary reader still rejected controllers,
+contract code, manifests and runtime changes. Repeat both runs from the
+actual final predecessor before relying on any of these comparisons.
 
 At commissioning, derive the retained journal again from the independently
 hashed source. This narrow profile requires the same four seats and the
@@ -679,6 +742,15 @@ code. Obtain matching sources, verify each rebuilt artifact under the target
 profile and reconcile the scopes, deployed instances, state, triggers and
 outstanding work before proposing any replacements. Matching the ABI alone
 does not establish artifact validity or authorize a replacement.
+
+Ten unsigned drafts for the bound images passed both admission APIs
+offline. Eight originals carry an ordinary cycle bound that the current
+host does not enforce in ordinary execution. Gas alone cannot reproduce
+the original prefetch trap. Check the old limit, gas accounting, side
+effects and fault ordering through every invocation path, including
+callbacks and nested calls. Verify the 298 durable declarations and
+their mapped state before requesting approval. Admission of a draft
+does not establish execution equivalence.
 
 Code 919 means the historical signature verified but the mapped callback
 requires a different signing body. Run the same command with

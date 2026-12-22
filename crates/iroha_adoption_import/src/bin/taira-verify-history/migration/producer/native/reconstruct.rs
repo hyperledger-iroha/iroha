@@ -105,12 +105,18 @@ fn join(table: &Parts<'_>, order: &[&str]) -> Checked<String> {
 // pending change and therefore no sixth Scheduled row to restore on undo.
 pub(in crate::migration) fn verify_transition(
     source: &str,
+    target_sccp: &str,
     target_world: &Parts<'_>,
     source_height: u64,
     committee: &[iroha_crypto::PublicKey],
 ) -> Checked<()> {
     let state = parts(source)?;
+    super::sccp::verify_transfers(state.get("sccp").ok_or(654u32)?, target_sccp)?;
     let original = parts(state.get("world").ok_or(1286u32)?)?;
+    super::policy::verify_staking_transition(
+        original.get("parameters").ok_or(1300u32)?,
+        target_world.get("parameters").ok_or(1300u32)?,
+    )?;
     let root = original.get("runtime_selection").ok_or(1286u32)?;
     let retained = super::runtime::historical::retained_journal(
         original.get("runtime_change_sets").ok_or(1286u32)?,
@@ -680,7 +686,7 @@ fn materialize(
     input: &str,
     g: &Generation,
     files: &Files,
-    escrow: &AccountId,
+    escrow: &super::AssetId,
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
     review: &mut super::contracts::Review,
@@ -692,12 +698,13 @@ fn materialize(
     let mut state = checked_source(input, "state", state_names, &mut status)?;
     let donor_world = state.remove("world").ok_or(44u32)?;
     let mut world = checked_source(&donor_world, "world", world_names, &mut status)?;
-    let ballots = historical_ballots(&world, state.get("sccp").ok_or(82u32)?, g.height);
+    let original_sccp = state.get("sccp").ok_or(82u32)?.clone();
+    let ballots = historical_ballots(&world, &original_sccp, g.height);
     let component = |name: &str| -> Checked<&str> {
         std::str::from_utf8(files.get(name).ok_or(45u32)?).map_err(|_| 46)
     };
     let staged = parts(component("world.json")?)?;
-    let census = owners(&mut world, &staged, escrow, &mut status)?;
+    let census = owners(&mut world, &staged, escrow.account(), &mut status)?;
     // Keep every unsuccessful conversion visible even when a later independent
     // diagnostic fails. A linked set of privacy stores is replaced atomically.
     for (scope, fields, name) in [
@@ -800,6 +807,14 @@ fn materialize(
     let mut multisig_archive = None;
     if let Some((count, commitment, journal)) = closed {
         require_blockers(&diagnostic)?;
+        // Only the independently authenticated closed donor may project the
+        // genesis-bound staking terms. Reopening them grants no authority.
+        if status.get("world.parameters") != Some(&"converted") {
+            return Err(1300);
+        }
+        let recovered =
+            super::policy::review_staking(world.get("parameters").ok_or(1300u32)?, escrow)?;
+        world.insert("parameters", Cow::Owned(recovered));
         let inspection = super::contracts::custody::inspect(
             world.get("contract_code").ok_or(1270u32)?,
             world.get(MANIFESTS).ok_or(1270u32)?,
@@ -895,7 +910,7 @@ fn materialize(
     }
     // Preserve immutable bridge messages and commitments. Rebind the
     // enclosing storage owners independently of the Core restore checks.
-    match super::sccp::convert(state.get("sccp").ok_or(82u32)?, &census.addresses) {
+    match super::sccp::convert(&original_sccp, &census.addresses) {
         Ok(rows) => {
             state.insert("sccp", Cow::Owned(rows));
             status.insert("state.sccp".into(), "converted");
@@ -998,14 +1013,17 @@ fn materialize(
         Ok(projected) if !owner_rejected => {
             // Only the independently checked closed decisions can explain
             // the redundant genesis entry. Keep the ordinary importer strict.
-            // Even a successful projection still needs the historical bridge
-            // sender to be bound to its mapped owner at a certified boundary.
+            // Verify the original message, its owner and every refund status
+            // before Core binds the projected sender to the historical leaf.
             if mode == Mode::Custody && status.get("state.sccp") == Some(&"converted") {
                 let raw = state.get("sccp").ok_or(82u32)?;
-                match super::sccp::project_profiles(raw) {
+                let projection = super::sccp::project_profiles(raw).and_then(|view| {
+                    super::sccp::verify_transfers(&original_sccp, &view)?;
+                    Ok(view)
+                });
+                match projection {
                     Ok(view) => {
                         state.insert("sccp", Cow::Owned(view));
-                        diagnostic.reject(&mut status, "state.sccp".into(), 654);
                     }
                     Err(code) => diagnostic.reject(&mut status, "state.sccp".into(), code),
                 }
@@ -1183,7 +1201,7 @@ pub(super) fn check(
     pin: [u8; 32],
     catalog: [u8; 32],
     files: &Files,
-    escrow: &AccountId,
+    escrow: &super::AssetId,
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
     review: &mut super::contracts::Review,

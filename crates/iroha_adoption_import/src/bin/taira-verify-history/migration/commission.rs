@@ -189,6 +189,7 @@ fn verify_target(
         }
         verify_transition(
             std::str::from_utf8(&source)?,
+            state.get("sccp").ok_or("missing target SCCP history")?,
             &world,
             review.source.height,
             next_committee,
