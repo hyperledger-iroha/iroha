@@ -378,6 +378,23 @@ completed changes in the original donor lack frozen support windows and
 carry committee-bound signatures. These records block the review. The
 reader neither infers a window nor rewrites the signed payloads.
 
+For the reviewed historical cuts, `--archive-terminal-support` verifies the
+original committee-bound frames, all five activations and the resulting
+selection. It binds each approved height, effective height and change ID
+to the archived schedule and checks the predecessor against the SoraFS
+repair at 10,471. The schedules at 12,754, 17,136, 17,150, 17,173 and 17,188
+took effect at 12,794, 17,149, 17,169, 17,186 and 17,201 respectively.
+The last two used the historical keyed scheduling instruction. Retain the
+original signed plans and committee proofs alongside the backup.
+
+Code 1239 means that the historical verification succeeded and
+the original rows still block current-format execution. The original storage
+stays intact. An archived support signature cannot approve a later selection.
+Core walks activated changes back to the founded selection to recover
+service activation heights. Removing terminal records would break this
+lineage. A governed migration needs a separate way to authenticate closed
+historical activations without opening any scheduled or future authority.
+
 By default the only output file is `state-review.json`. A successful command means
 the report was written and read back. Any `diagnostic` or `rejected` field
 blocks further use. Consult `field_codes` for each affected store. Multiple
@@ -404,7 +421,248 @@ together. The importer checks the original row bytes. Committed readers
 also require the commissioned Taira boundary, verified publications and a
 Global view on the original chain. A staging read grants no payment authority.
 
+##### Rehearse the controller installation
+
+Use the `native-successor` binaries on a private staging host. Obtain
+`runtime-review.json` from the separately checked public definition inventory.
+Use compact JSON with sorted object keys and no trailing newline. The file
+contains fingerprints of the selected definitions, bindings, affected
+implementations and published set. The verifier pins the complete inventory.
+The donor directory holds the canonical JSON values of the two `blocks`
+fields in `runtime-selection.json` and `runtime-definitions.json`. The latter
+uses the original storage map key encoding. Both files are required to
+rehearse the change set.
+
+```sh
+taira-review-runtime "$INVENTORY_DIR" "$PROSPECTIVE_HEIGHT" "$STAGING/reference"
+taira-review-runtime "$INVENTORY_DIR" "$PROSPECTIVE_HEIGHT" "$STAGING/donor" "$DONOR_DIR"
+cmp "$STAGING/reference/proposed-selection.norito" "$STAGING/donor/proposed-selection.norito"
+cmp "$STAGING/reference/proposed-publications.norito" "$STAGING/donor/proposed-publications.norito"
+```
+
+The donor path recomputes all 1,241 publication identities and the original
+selection. It checks all 416 prior bindings and applies the proposed changes
+under the ordinary lifecycle rules. The reference adds controller and
+Parliament storage. It replaces two instruction implementations, the IVM
+host and the services profile. It disables the additional Parliament operation
+and closes new admissions on two timed OVN interfaces at the proposed height.
+Review these policy decisions independently. The emitted
+`unqualified-change-set.norito` has zero qualification and no votes.
+An empty selection completion list says nothing about obligations elsewhere
+in the ledger.
+
+Use `--rehearse-runtime` immediately before the new output directory in
+`native-state` to check the proposed storage against the actual account
+projection. This option is exclusive with contract signing requests. The
+reader repeats the archive checks before projecting the release in memory.
+It discards the temporary State. Codes 1240–1258 identify a rejected
+projection. A projection cannot install the runtime, create a support
+window or certify either successor.
+
+Two cold runs at 22,436 reproduced the controller projection for 4,510
+controllers and 18 protocol accounts. The report still rejected
+`world.runtime_change_sets`, `world.contract_code` and
+`world.contract_manifests`. The comparison height 22,452 used by this
+rehearsal has already been committed on the original chain. Never submit
+these drafts. Rebuild against the actual final stop and qualify the
+governed changes separately.
+
+For the 22,454 source review, the donor and reference again produced
+identical selections and publications. The original chain finalized
+22,455 with the projected committee. This use of the proposed height
+on the predecessor chain rules out deploying that draft.
+
+The authenticated 22,457 cut extends that history by another two blocks.
+The source review verified 24,625 receipts and reproduced the independent
+pre-execution NPoS projection. The proposed 22,458 delta is an unqualified
+comparison point. Recompute it from the final stop before any approval.
+
+The next two decisions at 22,458 and 22,459 each have three of four
+NPoS votes. Their two accepted receipts extend the index to 24,627.
+The four snapshot signatures and retained bytes match at 22,459.
+Full source replay produced the same pre-execution NPoS bytes for
+22,460 as the independent extension check. Recomputing the unsigned
+controller change for that height changed the selection identifier
+and retained the seven publication bodies.
+
+##### Check custody of the three rejected stores
+
+Use `--rehearse-custody` in place of `--rehearse-runtime` on the pinned
+22,436 donor. This mode is mutually exclusive with author requests,
+approval input and other rehearsal options. Run the ordinary review first.
+Keep the original signed donor and archive on the isolated host.
+
+The reader requires the three original execution refusals. It verifies
+the five activated changes, their 20 committee-bound signatures and the
+trigger lifecycle activation at 12,794. It binds the original records,
+the schedule receipt digests and their activation order to an index of
+completed decisions. The historical rule checked eligibility at the
+effective height alone. Each of the 20 signed intervals is exactly
+`[effective_height, effective_height + 1)`. The native journal retains the
+five decisions, their identifiers, notices, clocks and activation heights
+with a one-block window. The signed message format changed. Keep the
+original evidence and its index with the journal. The current attestation
+lists are empty and the ordinary support verifier still rejects this
+journal in isolation.
+
+The same review checks 13 original code and manifest pairs and resolves
+each of the 13 deployed addresses against its scoped artifact. Ten distinct
+images are referenced. All three callbacks whose account encoding changes
+belong to referenced images. Verify the original signature before mapping
+each callback. The mapped descriptions carry no author signature.
+
+For independent reproduction, replay the accepted uploads, registrations,
+deployments and activations. Use the original manifest codec with chain
+discriminant 369. Compare the complete code, manifest and instance stores
+including the undo maps. Offline checks against the original profiles at
+`a7a1655746f7` and `1bfe32a7b802` admitted eleven and two images
+respectively. Verify each signed body against the interface derived from
+the admitted bytecode. These are archival checks only. Recheck executable
+admission on the proposed host separately.
+
+Check capacity declarations against the original provider owner in both
+storage images before converting that owner table. The embedded unsigned
+declaration and its retained metadata must agree with the registry.
+Validate the canonical payload again after mapping the account.
+
+For `smart_contract_state`, decode the native UID, enrollment and FI
+records with the original controller layout. Recompute each old path
+before changing the owner. Preserve usage, revision, limits, status and
+the original FI reference digest. Recheck reciprocal bindings and refuse
+colliding paths, unknown owners or touched native keys. Unrelated keys,
+the retained undo image and multisig messages stay unchanged.
+
+If the combined read stops at this shared field, the importer preserves
+the first failure and runs independent Core persistence checks on a
+disposable World. The additional codes report only which check failed.
+
+| Code | Core check |
+|---|---|
+| 246 | Multisig proposals and terminal occurrences |
+| 247 | Controlled asset locks |
+| 248 | UID policies, bindings and usage |
+| 249 | FI relationships and references |
+| 250 | UID enrollment and system accounts |
+| 251 | UID reader authorizations |
+| 252 | Retail daily limits |
+
+Failures can be related. An invalid binding can also invalidate enrollment.
+At the reviewed cut the asset checks passed, but ordinary proposal
+validation refused the historical messages (246).
+
+Some restore checks span multiple stores and have no single field in
+the snapshot. For those failures, consult the code under `state.world`.
+The reader only reports compiled field names and fixed categories.
+
+| Code | Restore check |
+|---|---|
+| 253 | Lane manifest baseline |
+| 254 | Quantity ledgers |
+| 255 | Validator committee progress |
+| 256 | Global beacon persistence |
+| 257 | Instruction payloads |
+| 258–260 | Privacy, private swap and private settlement state |
+| 261 | Resource policy, current or previous |
+| 262–263 | Account identity and scope indexes |
+| 264–265 | Kaigi relay registry and account dependencies |
+| 266 | Asset definition domain index |
+| 267 | Consensus schedule |
+| 268 | Game partitions |
+| 269 | Sumeragi AMX participant |
+| 270–271 | Unclassified field during storage or service restoration |
+| 272–275 | Validation rewards, rights or service height on either cut |
+| 276–278 | Current or previous pricing, or directory linkage |
+| 279–286 | SCCP committee, offences, commitments, messages, routes or reconciliation |
+| 287–289 | SCCP light clients, validator sets, or checkpoint, stride and profile tables |
+| 290 | Storage rejected after an independent World-only read succeeded |
+| 291 | The World-only read reproduced the same unclassified category |
+
+The restore phase alone does not identify an incompatible store.
+Keep unclassified failures blocking and inspect the failing invariant
+without emitting the source field path or any private values.
+
+At 22,436, code 289 led to the explicit TON testnet genesis profile.
+The historical registration at 18,071 activated both versions at 18,072.
+The current activation table requires a version above the implicit
+genesis version. In the custody view, check the original Parliament
+decision, both governance counters on both cuts, both profile hashes
+against the compiled catalog, both proposal IDs and the activation
+height. Refuse any undo entry. Keep the original signed image, project
+only V2 into the activation table and reinsert V1 to prove byte-exact
+recovery. No network genesis or committee parameter changes.
+
+Codes 644–653 reject an inconsistent projection. Code 654 keeps the
+bridge blocked after this conversion. In particular, the single transfer
+at 21,679 has a permanent message ID and a signed predecessor address.
+The nonce index and the slot-zero transfer leaf refer to the original
+message. A replacement account cannot change these bytes. The current
+restore check compares the payload sender directly to the account ID.
+An authorized transition must bind the original controller, the mapped
+owner and the unchanged refund rights for that message. This rehearsal
+does not change sender validation or confer transfer authority.
+
+Two fresh reads at 22,436 passed the profile conversion and advanced
+past code 289. Both recorded 654 and then Core's SCCP validation error
+204. Code 204 covers multiple invariants. The sender mismatch was
+reproduced separately against the original message and indexes at
+22,436 and 22,459. Neither read produced an executable snapshot.
+
+The custody rehearsal now tests a **separate archive** alongside the
+disposable World. Verify the six multisig commitments by replaying
+accepted instructions with the original codec. At each cut the 367 rows
+comprise 41 registrations, 68 signatory indexes, 85 approval outcomes,
+86 terminal records, 86 execution effects and one expired proposal.
+The nested cancellation at 6,693 explains the extra terminal record.
+The proposal at 698 expired without a terminal effect.
+
+Refuse any change to the source, clock, membership, digests or undo
+images. Keep the entire original record set in the archive. Rebuild only
+the registrations and reverse membership indexes for the mapped
+controllers, preserving policy, home domain and lifetime. Compare their
+canonical bytes against the current executor. Never mark an expired
+proposal executed or transfer approvals to a changed account, instruction
+or occurrence. Code 1287 records that this separate historical archive
+lacks a governed publication and non-reuse rule.
+
+The temporary reader combines the closed journal with mapped metadata
+and discards the view after inspection. The `custody` report binds the
+historical index, native journal, multisig and contract evidence by
+separate digests. The `split_storage_read` flag can be set only after
+Core accepts the disposable projection and the retained multisig bytes
+are checked again. Both `storage_read` and `executable` stay false.
+The reader cannot authorize a runtime, admit the
+old bytecode or sign replacement manifests. Never use its output as a
+successor or a signing request.
+
+At commissioning, derive the retained journal again from the independently
+hashed source. This narrow profile requires the same four seats and the
+same five terminal records. There was no pending sixth change to restore.
+Reapply the reviewed controller delta to the original selection and all
+1,241 publications. Compare the complete target map and selection, then
+check that undo restores the old root and removes exactly the seven new
+publications. These comparisons establish storage continuity only. A
+governed runtime boundary, executable contract admission and successor
+finality still need independent verification. A changed committee,
+catalog or journal requires a new review.
+
+##### Check the Stock lifecycle separately
+
+Stock requires separate lifecycle activation, migration start, cutover
+and retirement. Check both checkpoint and settlement bindings and their
+restrictions. Require certified completion before cutover and certified
+drain before retirement, even if the retained game session table was empty.
+
 ##### Reviewing contract author signatures
+
+Code 1198 blocks reuse of an artifact on an incompatible host. Both the
+importer and the author tool refuse signing requests for an incompatible ABI.
+Do not sign older requests for the three historical callbacks. On the reviewed
+source all 13 artifacts failed native admission. Ten had unsupported versions
+and three had a different ABI hash. Retain the original signed contracts and
+code. Obtain matching sources, verify each rebuilt artifact under the target
+profile and reconcile the scopes, deployed instances, state, triggers and
+outstanding work before proposing any replacements. Matching the ABI alone
+does not establish artifact validity or authorize a replacement.
 
 Code 919 means the historical signature verified but the mapped callback
 requires a different signing body. Run the same command with

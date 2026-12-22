@@ -427,6 +427,59 @@ pub(super) fn historical_revisions(raw: &str) -> Checked<[u64; 4]> {
     ])
 }
 
+/// Project the closed TON registration into the disposable custody view.
+/// Parliament at 18,071 recorded V1 and V2 with the same effective height.
+/// V1 is now implicit in the genesis catalog, which the current activation
+/// store cannot represent as a post-genesis change. Retain the signed source
+/// separately. Never turn this representation change into a new activation.
+pub(super) fn project_profiles(raw: &str) -> Checked<String> {
+    use iroha_data_model::sccp::light_client::SccpLcProfileActivationV1;
+    use iroha_sccp::light_client::profile::{COMPILED_CATALOG, TON_TESTNET};
+    const TON: SccpNetworkV1 = SccpNetworkV1::TonTestnet;
+    const PROPOSAL: &str = "1aa11c0a5a55fb03845e3c64f5eae3f2cbc31ec85e7699d6afa03a60cc96e9d4";
+    const V2: &str = "d21c1806c417edcaaada6bc7f583af2853ea2ddf3bb8531c7c42f52932ca5795";
+    if historical_revisions(raw)? != [2; 4] {
+        return Err(644);
+    }
+    let fields = spans(raw)?;
+    let span = fields.get("sccp_light_client_profiles").ok_or(645u32)?;
+    let original = &raw[span.clone()];
+    let profiles =
+        table::<(SccpNetworkV1, u32), SccpLcProfileActivationV1, _>(original, |_, v| Ok(v))?;
+    if profiles.text != original || profiles.blocks.len() != 2 || !profiles.revert.is_empty() {
+        return Err(646);
+    }
+    for version in [1, 2] {
+        let row = profiles.blocks.get(&(TON, version)).ok_or(647u32)?;
+        if row.activation_height != 18_072
+            || hex::encode(row.proposal_id) != PROPOSAL
+            || COMPILED_CATALOG.profile_hash(TON, version) != Some(row.profile_hash)
+            || (version == 1 && row.profile_hash != TON_TESTNET.profile_hash())
+            || (version == 2 && hex::encode(row.profile_hash) != V2)
+        {
+            return Err(648);
+        }
+    }
+    // Require canonical keys and prove that reinserting the exact V1 entry
+    // alongside the unchanged V2 recovers every original byte.
+    let mut image: Storage = json::from_str(original).map_err(|_| 649u32)?;
+    for (entry, version) in image.blocks.iter().zip([1u32, 2]) {
+        if entry.key.encoded_hex != Blob::write(&(TON, version))?.encoded_hex {
+            return Err(650);
+        }
+    }
+    let genesis = image.blocks.remove(0);
+    let projected = json::to_json_bounded(&image, STORE_LIMIT).map_err(|_| 651u32)?;
+    let mut roundtrip: Storage = json::from_str(&projected).map_err(|_| 652u32)?;
+    roundtrip.blocks.insert(0, genesis);
+    if json::to_json_bounded(&roundtrip, STORE_LIMIT).map_err(|_| 651u32)? != original {
+        return Err(653);
+    }
+    let mut output = raw.to_owned();
+    output.replace_range(span.clone(), &projected);
+    Ok(output)
+}
+
 /// Convert precisely the three stores containing direct historical account
 /// references. The caller authenticates the donor and performs cold restore.
 pub(super) fn convert(raw: &str, addresses: &BTreeMap<String, String>) -> Checked<String> {

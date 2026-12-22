@@ -55,10 +55,13 @@ WALLET_RUNTIME_AUTHORITY_INPUT = "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY"
 WALLET_RUNTIME_AUTHORITIES = frozenset({"boi-taira-v1", "cbsi-release-v1", "application-release-v1"})
 
 
-def wallet_runtime_authority(value: str) -> str:
+def wallet_runtime_authority(value: str, *, profile: str | None = None) -> str:
     """Validate the immutable application parser selected by the genuine build owner."""
-    if value not in WALLET_RUNTIME_AUTHORITIES:
-        raise RuntimeError("native wallet runtime authority must be boi-taira-v1, cbsi-release-v1, or application-release-v1")
+    allowed = WALLET_RUNTIME_AUTHORITIES
+    if profile in {"android-cargo", "android-armv7-diagnostic-cargo"}:
+        allowed = allowed | {"boi-taira-v2"}
+    if value not in allowed:
+        raise RuntimeError(f"native wallet runtime authority must be one of {sorted(allowed)}")
     return value
 
 
@@ -142,7 +145,7 @@ def validate_profile_environment(profile: str, environment: dict[str, str]) -> N
         )
     if profile in AUTHENTICATED_CARGO_PROFILES:
         wallet_runtime_trust(environment[WALLET_RUNTIME_TRUST_INPUT])
-        wallet_runtime_authority(environment[WALLET_RUNTIME_AUTHORITY_INPUT])
+        wallet_runtime_authority(environment[WALLET_RUNTIME_AUTHORITY_INPUT], profile=profile)
 
 
 def parse_assignment(raw: str) -> tuple[str, str]:

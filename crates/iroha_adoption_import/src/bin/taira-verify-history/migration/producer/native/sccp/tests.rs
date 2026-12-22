@@ -303,3 +303,93 @@ fn both_governance_subjects_are_checked_on_both_cuts() {
     store.revert[0].value = None;
     assert_eq!(historical_revisions(&full(&store)), Err(643));
 }
+
+#[test]
+fn ton_genesis_projection_retains_v2_and_rejects_another_history() {
+    use iroha_data_model::sccp::{
+        governance::SccpGovernanceSubjectV1 as Subject, light_client::SccpLcProfileActivationV1,
+    };
+    use iroha_sccp::light_client::profile::COMPILED_CATALOG;
+    let ProposalKind::SccpRouteGovernance(proposal) = ProposalKind::decode_all(
+        &mut include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/taira_parliament/effects/proposal-18071.bin"
+        ))
+        .as_slice(),
+    )
+    .unwrap() else {
+        panic!("TON registration")
+    };
+    let actions = &proposal.proposal.actions;
+    let activation = |index: usize| {
+        let SccpGovernanceActionV1::ActivateLightClientProfile(a) = &actions[index] else {
+            panic!("profile")
+        };
+        assert_eq!(a.network, NETWORK);
+        assert_eq!(a.version as usize, index + 1);
+        assert_eq!(
+            COMPILED_CATALOG.profile_hash(NETWORK, a.version),
+            Some(a.profile_hash)
+        );
+        SccpLcProfileActivationV1 {
+            profile_hash: a.profile_hash,
+            activation_height: 18072,
+            proposal_id: hex::decode(
+                "1aa11c0a5a55fb03845e3c64f5eae3f2cbc31ec85e7699d6afa03a60cc96e9d4",
+            )
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        }
+    };
+    let entry = |v: u32, a: &SccpLcProfileActivationV1| Entry {
+        key: Blob::write(&(NETWORK, v)).unwrap(),
+        value: Some(Blob::write(a).unwrap()),
+    };
+    let subject = |s| Entry {
+        key: Blob::write(&s).unwrap(),
+        value: Some(Blob::write(&2u64).unwrap()),
+    };
+    let revisions = Storage {
+        blocks: vec![
+            subject(Subject::Route(NETWORK)),
+            subject(Subject::LightClient(NETWORK)),
+        ],
+        revert: vec![],
+    };
+    let full = |store: &Storage| {
+        format!(
+            r#"{{"unrelated":[42],"sccp_governance_revisions":{},"sccp_light_client_profiles":{},"suffix":true}}"#,
+            json::to_json(&revisions).unwrap(),
+            json::to_json(store).unwrap()
+        )
+    };
+    let mut image = Storage {
+        blocks: vec![entry(1, &activation(0)), entry(2, &activation(1))],
+        revert: vec![],
+    };
+    let before = full(&image);
+    let view = project_profiles(&before).unwrap();
+    image.blocks.remove(0);
+    assert_eq!(view, full(&image));
+    assert_eq!(project_profiles(&view), Err(646));
+    image.blocks.insert(0, entry(1, &activation(0)));
+    image.revert.push(entry(1, &activation(0)));
+    assert_eq!(project_profiles(&full(&image)), Err(646));
+    image.revert.clear();
+    for index in 0..2 {
+        for mutation in 0..3 {
+            let mut row = activation(index);
+            match mutation {
+                0 => row.activation_height += 1,
+                1 => row.proposal_id[0] ^= 1,
+                _ => row.profile_hash[0] ^= 1,
+            }
+            image.blocks[index] = entry(index as u32 + 1, &row);
+            assert_eq!(project_profiles(&full(&image)), Err(648));
+        }
+        image.blocks[index] = entry(index as u32 + 1, &activation(index));
+    }
+    image.blocks.swap(0, 1);
+    assert_eq!(project_profiles(&full(&image)), Err(610));
+}

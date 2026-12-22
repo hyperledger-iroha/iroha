@@ -37,6 +37,25 @@ class RuntimeTrustTests(unittest.TestCase):
             for authority in ["", "bpng", "cbsi", "bpng-taira-v6", "bpng-taira-v7", "boi", "BOI-TAIRA-V1", "boi-taira-v1\n", " boi-taira-v1", "BPNG-TAIRA-V7", "bpng-taira-v7\n", "application", "ApplicationReleaseV1", "APPLICATION-RELEASE-V1", "application-release-v1\n", " application-release-v1", " cbsi-release-v1"]:
                 env=self.environment(profile);env[runner.WALLET_RUNTIME_AUTHORITY_INPUT]=authority
                 with self.assertRaises(RuntimeError):runner.validate_profile_environment(profile,env)
+    def test_boi_v2_is_an_exact_android_selection(self):
+        for profile in runner.AUTHENTICATED_CARGO_PROFILES:
+            with self.subTest(profile=profile):
+                env = self.environment(profile)
+                env[runner.WALLET_RUNTIME_AUTHORITY_INPUT] = "boi-taira-v2"
+                if profile in {"android-cargo", "android-armv7-diagnostic-cargo"}:
+                    runner.validate_profile_environment(profile, env)
+                    env[runner.WALLET_RUNTIME_TRUST_INPUT] = "0" * 64
+                    with self.assertRaises(RuntimeError):
+                        runner.validate_profile_environment(profile, env)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        runner.validate_profile_environment(profile, env)
+                for alias in ("BOI-TAIRA-V2", "boi-taira-v2\n", " boi-taira-v2"):
+                    env = self.environment(profile)
+                    env[runner.WALLET_RUNTIME_AUTHORITY_INPUT] = alias
+                    with self.assertRaises(RuntimeError):
+                        runner.validate_profile_environment(profile, env)
+
     def test_apple_builder_rejects_retired_authority_before_building(self):
         builder = Path(__file__).parents[1] / "build_norito_xcframework.sh"
         result = subprocess.run(

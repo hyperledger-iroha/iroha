@@ -73,6 +73,13 @@ pub mod predecessor;
 pub mod retained_history;
 pub mod sora2_claim;
 pub mod taira_parliament;
+/// ABI commitment for the ordinary contract host in the Taira account migration
+/// draft. A historical signature cannot authorize a replacement executable.
+/// This comparison is necessary but does not admit code or prove deployment.
+pub const TAIRA_DRAFT_HOST_ABI: [u8; 32] = [
+    0x53, 0x70, 0x4f, 0x53, 0xd8, 0xca, 0x5e, 0xef, 0x21, 0x07, 0x7f, 0x3f, 0x67, 0x8b, 0x89, 0xdc,
+    0xd3, 0xd2, 0x48, 0xa7, 0xad, 0x25, 0xeb, 0x5e, 0x33, 0x51, 0x47, 0x43, 0xdc, 0xd7, 0x2c, 0xa5,
+];
 pub mod transition_consensus;
 pub mod xor_balances;
 pub mod xor_checkpoint;

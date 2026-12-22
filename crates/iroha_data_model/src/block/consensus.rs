@@ -411,6 +411,9 @@ impl fmt::Debug for FundedEvidenceFrame {
 // This write-only projection keeps the native variant and field order. Borrow the
 // boxes themselves so Norito still emits their nested length prefixes. Swapping
 // two references never copies proposal graphs, timeout certificates or bitmaps.
+// On Android ARMv7 the borrows align to four bytes, while votes and QCs contain
+// eight-byte-aligned u64s. Match the native frame padding for this projection.
+#[cfg_attr(all(target_os = "android", target_arch = "arm"), repr(align(8)))]
 #[derive(norito::SerializePayload)]
 enum OrderedEvidence<'a> {
     ProposalEquivocation(

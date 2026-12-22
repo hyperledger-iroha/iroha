@@ -29,10 +29,16 @@ use iroha_data_model::{
 use norito::json::{self, JsonDeserialize, Value};
 use std::{collections::BTreeMap, io::BufReader, str};
 
+#[path = "native/asset_state.rs"]
+mod asset_state;
 #[path = "native/contracts.rs"]
 mod contracts;
 #[path = "native/identities.rs"]
 mod identities;
+#[path = "native/multisig_archive.rs"]
+mod multisig_archive;
+#[path = "native/multisig_registry.rs"]
+mod multisig_registry;
 #[path = "native/owners.rs"]
 mod owners;
 #[path = "native/parliament.rs"]
@@ -894,6 +900,7 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
         let flags = &options[5..options.len() - 1];
         let (mode, flags) = match flags {
             [flag] if flag == "--rehearse-runtime" => (reconstruct::Mode::Runtime, &flags[1..]),
+            [flag] if flag == "--rehearse-custody" => (reconstruct::Mode::Custody, &flags[1..]),
             [flag, rest @ ..] if flag == "--archive-terminal-support" => {
                 (reconstruct::Mode::Archive, rest)
             }

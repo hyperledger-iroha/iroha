@@ -62,8 +62,9 @@ private object NativeBridgeBuildContract {
     const val hermeticRunnerSchema = "iroha.mobile-hermetic-command.v1"
     const val walletRuntimeAuthorityInput = "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY"
     fun validateWalletRuntimeAuthority(value: String?): String {
-        require(value == "boi-taira-v1" || value == "cbsi-release-v1" || value == "application-release-v1") {
-            "$walletRuntimeAuthorityInput must be boi-taira-v1, cbsi-release-v1, or application-release-v1"
+        require(value == "boi-taira-v1" || value == "boi-taira-v2" ||
+            value == "cbsi-release-v1" || value == "application-release-v1") {
+            "$walletRuntimeAuthorityInput must be boi-taira-v1, boi-taira-v2, cbsi-release-v1, or application-release-v1"
         }
         return value
     }
@@ -2212,11 +2213,12 @@ tasks.register("verifyNativeRuntimeTrustContract") {
     doLast {
         val publicRoot = "3".repeat(64)
         NativeBridgeBuildContract.validateWalletRuntimeSelection(null, null)
-        for (authority in listOf("boi-taira-v1", "cbsi-release-v1", "application-release-v1")) {
+        for (authority in listOf("boi-taira-v1", "boi-taira-v2", "cbsi-release-v1", "application-release-v1")) {
             check(NativeBridgeBuildContract.validateWalletRuntimeAuthority(authority) == authority)
             NativeBridgeBuildContract.validateWalletRuntimeSelection(authority, publicRoot)
         }
-        for (authority in listOf(null, "", "bpng-taira-v7", "application", "ApplicationReleaseV1",
+        for (authority in listOf(null, "", "bpng-taira-v7", "BOI-TAIRA-V2", " boi-taira-v2", "boi-taira-v2\n",
+            "application", "ApplicationReleaseV1",
             "APPLICATION-RELEASE-V1", "application-release-v1\n", " application-release-v1")) {
             check(runCatching {
                 NativeBridgeBuildContract.validateWalletRuntimeAuthority(authority)

@@ -588,6 +588,36 @@ fn boi_signature_has_no_foreign_authority_or_key_fallback() {
 }
 
 #[test]
+fn boi_taira_v2_admits_the_signed_format_only_with_its_selected_key() {
+    let fixture = BoiFixture::new();
+    let (app, original, runtime) = fixture.originals();
+    let rotation = KeyPair::from_seed(vec![88; 32], Algorithm::Ed25519);
+    let rotated = boi_sign(&rotation, &app);
+    let v2 = RuntimeTrust {
+        authority: RuntimeAuthority::BoiTairaV2,
+        key: rotation.public_key().clone(),
+    };
+    let mut input = RuntimeOriginals {
+        app_manifest: &app,
+        envelope: &rotated,
+        wallet_runtime: &runtime,
+        verifier_pack: TEST_PACK,
+        producer_inventory: TEST_CATALOG,
+        signed_genesis: &fixture.0.genesis,
+        originals_root: TEST_ROOT,
+        registration_source: b"",
+    };
+    let selected = Selection::load(&v2, &input).unwrap();
+    assert!(matches!(
+        selected.application,
+        ApplicationBinding::Boi { .. }
+    ));
+    assert!(Selection::load(&fixture.trust(), &input).is_err());
+    input.envelope = &original;
+    assert!(Selection::load(&v2, &input).is_err());
+}
+
+#[test]
 fn boi_session_selection_refuses_duplicate_reordered_or_missing_rows() {
     for mode in 0..3 {
         let mut fixture = BoiFixture::new();
@@ -902,8 +932,18 @@ fn boi_candidate_runtime_installs_through_the_compiled_profile() {
         .unwrap()
         .as_bytes()
         .to_vec();
+    let authority = match std::env::var("BOI_OFFLINE_AUTHORITY").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("boi-taira-v1") => RuntimeAuthority::BoiTairaV1,
+        Ok("boi-taira-v2") => {
+            let (selected, public) = runtime_trust::installed().expect("v2 bridge trust");
+            assert_eq!(selected, RuntimeAuthority::BoiTairaV2);
+            assert_eq!(public.as_slice(), key.as_slice());
+            selected
+        }
+        _ => panic!("unrecognized BOI offline authority"),
+    };
     let trust = RuntimeTrust {
-        authority: RuntimeAuthority::BoiTairaV1,
+        authority,
         key: PublicKey::from_bytes(Algorithm::Ed25519, &key).unwrap(),
     };
     let input = RuntimeOriginals {
