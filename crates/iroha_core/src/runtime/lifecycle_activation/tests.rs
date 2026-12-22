@@ -792,3 +792,33 @@ fn private_swap_custom_value_never_substitutes_for_governed_provenance() {
         assert!(committed_policy(&world.view(), network, 2).is_err());
     }
 }
+
+#[test]
+fn uncommissioned_taira_receipt_is_inert_when_scoped_and_refused_when_native() {
+    let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+        iroha_crypto::Hash::from_marked_bytes(
+            iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
+        )
+        .unwrap(),
+    ));
+    let path = taira_migration::CERTIFICATE_PATH;
+    let mut world = World::new();
+    let initial = committed_policy(&world.view(), network, 22_484).unwrap();
+    let scoped: iroha_model_base::state_path::StatePath =
+        format!("sc/contract/{path}").parse().unwrap();
+    *world.smart_contract_state_mut_for_testing() = [(scoped, vec![0])].into_iter().collect();
+    assert_eq!(
+        committed_policy(&world.view(), network, 22_484).unwrap(),
+        initial
+    );
+    let native: iroha_model_base::state_path::StatePath = path.parse().unwrap();
+    *world.smart_contract_state_mut_for_testing() = [(native, vec![0])].into_iter().collect();
+    let before = norito::json::to_json(world.smart_contract_state_mut_for_testing()).unwrap();
+    for height in [22_483, 22_484, 22_485] {
+        assert!(committed_policy(&world.view(), network, height).is_err());
+    }
+    assert_eq!(
+        before,
+        norito::json::to_json(world.smart_contract_state_mut_for_testing()).unwrap()
+    );
+}

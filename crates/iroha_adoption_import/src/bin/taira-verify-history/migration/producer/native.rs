@@ -352,14 +352,9 @@ fn registration(
     })
 }
 
-// The old gas custody public key was a deterministic non-signing placeholder.
-// Recompute it from signed genesis. Only that exact historical ID can map
-// to this protocol account, which must match the independently staged reserve.
-fn currency_rekey(escrow: &AccountId) -> Result<iroha_adoption_import::AdoptionRekey> {
-    use iroha_adoption_import::{AdoptionRekey, DerivedRow, PredecessorDerivation};
-    use iroha_data_model::{
-        account::protocol_domains::LOCALNET_GAS_CUSTODY,
-        sumeragi_finality::{SumeragiFinalityProof, taira_history::TairaOriginV1},
+fn genesis_escrow_seed() -> Result<Vec<u8>> {
+    use iroha_data_model::sumeragi_finality::{
+        SumeragiFinalityProof, taira_history::TairaOriginV1,
     };
     let bytes = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -369,7 +364,16 @@ fn currency_rekey(escrow: &AccountId) -> Result<iroha_adoption_import::AdoptionR
         norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))?;
     let origin = TairaOriginV1::authenticate(&proof)
         .map_err(|_| "currency genesis authentication refused")?;
-    let seed = origin.authority().to_string().into_bytes();
+    Ok(origin.authority().to_string().into_bytes())
+}
+
+// The old gas custody public key was a deterministic non-signing placeholder.
+// Recompute it from signed genesis. Only that exact historical ID can map
+// to this protocol account, which must match the independently staged reserve.
+fn currency_rekey(escrow: &AccountId) -> Result<iroha_adoption_import::AdoptionRekey> {
+    use iroha_adoption_import::{AdoptionRekey, DerivedRow, PredecessorDerivation};
+    use iroha_data_model::account::protocol_domains::LOCALNET_GAS_CUSTODY;
+    let seed = genesis_escrow_seed()?;
     let expected = AccountId::protocol(LOCALNET_GAS_CUSTODY, &[&seed]);
     if escrow != &expected {
         return Err("unexpected currency escrow account".into());

@@ -613,6 +613,81 @@ fn fee_proposal_new_key_requires_both_physical_rows_absent() {
 }
 
 #[test]
+fn reservation_blocks_fee_admission_execution_and_settlement_without_granting_authority() {
+    with_fixture(|tx, native| {
+        let account = &native.account_id;
+        let p = proposal(tx, account);
+        let id = &p.proposal_id;
+        let key: StatePath = format!("multisig/reservation/{id}").parse().unwrap();
+        assert!(
+            crate::smartcontracts::ivm::host::validate_reserve_durable_state_path(&key).is_err()
+        );
+        // Presence is sufficient at execution even if the bytes are unreadable.
+        // Restoration separately requires a canonical authenticated inventory.
+        tx.world
+            .smart_contract_state
+            .insert(key.clone(), vec![0xff]);
+        assert!(!fee_proposal_key_is_unused(&tx.world, account, id));
+        assert!(!fee_proposal_key_is_unused(
+            &tx.world,
+            &fixture_member(),
+            id
+        ));
+        let fresh = MultisigProposalId::derive(
+            &tx.network_id,
+            account,
+            &MultisigProposalNonce::new([8; 32]).unwrap(),
+        );
+        assert!(fee_proposal_key_is_unused(&tx.world, account, &fresh));
+        for body in [
+            p.instructions.clone(),
+            vec![Log::new(Level::INFO, "different instructions".into()).into()],
+        ] {
+            let proposal = MultisigPropose::new(account.clone(), p.proposal_nonce, body, None);
+            assert!(matches!(
+                execute_propose(tx, &fixture_member(), &proposal),
+                Err(ValidationFail::NotPermitted(message)) if message.contains("already reserved")
+            ));
+        }
+        assert!(store_multisig_proposal_state(tx, &p).is_err());
+        let t = terminal(&p);
+        assert!(store_multisig_proposal_terminal_state(tx, &t).is_err());
+        assert!(store_multisig_proposal_terminal_execution_state(tx, &t, account).is_err());
+        assert!(
+            store_multisig_approval_outcome(
+                tx,
+                account,
+                account,
+                id,
+                &p.instructions_hash,
+                MultisigApprovalOutcomeStatusV1::Executed,
+            )
+            .is_err()
+        );
+        assert!(
+            read_pending_fee_proposal(&tx.world, account, id, &p.instructions_hash, 500).is_err()
+        );
+        assert!(
+            read_settled_fee_proposal(&tx.world, account, id, &p.instructions_hash, [1; 32], 1,)
+                .is_err()
+        );
+        assert_eq!(tx.world.smart_contract_state.get(&key), Some(&vec![0xff]));
+        assert!(
+            tx.world
+                .smart_contract_state
+                .get(&multisig_proposal_state_key(account, id))
+                .is_none()
+        );
+        assert!(
+            tx.world
+                .smart_contract_state
+                .get(&multisig_proposal_terminal_state_key(account, id))
+                .is_none()
+        );
+    });
+}
+
+#[test]
 fn fee_registered_metadata_refusal_retains_original_json_attempt() {
     with_fixture(|tx, native| {
         // The policy is stored only in the controller record, so the home domain is the one

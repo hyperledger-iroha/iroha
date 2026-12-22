@@ -6,6 +6,9 @@
 //! supplied with the candidate. No old vote is valid over a new identifier.
 //! The archive is only an in-memory counterpart of the retained signed donor.
 //! This module never provides a transaction, terminal effect or checkpoint.
+use iroha_core::smartcontracts::isi::multisig::{
+    taira_reservation_rows, verify_taira_reservations,
+};
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     NetworkId, account::AccountController, sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
@@ -62,11 +65,16 @@ const PROPOSAL_EXPIRY: u64 = 1_793_411_445_265;
 const DONOR_TIME: u64 = 1_797_808_764_231;
 
 fn verify_cut(height: u64, time: u64, digest: [u8; 32]) -> Checked<()> {
-    if height != 22_436
-        || time <= PROPOSAL_EXPIRY
-        || time != DONOR_TIME
-        || hex::encode(digest) != DONOR
-    {
+    // The later signed donor has identical commitments for all six
+    // multisig groups. Do not generalise its clock or digest to other cuts.
+    let expected = match (height, time) {
+        (22_436, DONOR_TIME) => DONOR,
+        (22_483, 1_797_925_265_155) => {
+            "a89a9c8e4c06f67320e0383ff6514eb04c13f3f398c524d8fa57590fcf16e1b2"
+        }
+        _ => return Err(1290),
+    };
+    if time <= PROPOSAL_EXPIRY || hex::encode(digest) != expected {
         return Err(1290);
     }
     Ok(())
@@ -145,7 +153,7 @@ fn commitment(rows: &Rows) -> Checked<[u8; 32]> {
 }
 
 // The registry changes the concrete account bytes and thus the proposal ID
-// even for a repeated nonce. Reserve both spellings in this offline inventory.
+// even for a repeated nonce. Reserve both spellings in the projected state.
 // Never construct a native pending or terminal state from a past approval.
 type Reservations = BTreeMap<Hash, (Hash, Hash)>;
 const RESERVATION_DOMAIN: &[u8] = b"iroha:taira:multisig-reservations:v1\0";
@@ -399,6 +407,9 @@ pub(super) struct Evidence {
 }
 
 impl Evidence {
+    pub(super) fn reservation_count(&self) -> usize {
+        self.reserved.len() * 2
+    }
     pub(super) fn recheck(&self) -> Checked<[u8; 32]> {
         if commitment(&self.originals)? != self.digest
             || hex::encode(reservation_digest(&self.reserved)) != RESERVATION_SHA256
@@ -409,12 +420,37 @@ impl Evidence {
     }
 }
 
+// Commitment to the 41 native registrations and 68 reverse indices projected
+// from the six pinned stores and decoded with current executor types. It is
+// specific to this cut. A later ordinary block can change these registrations.
+const REGISTRY_SHA256: &str = "5fc77e8fffc9bab5fb00e3f193e6da85c41cce8de80054d56538179fa43e0472";
+
+// A correct reservation inventory alone cannot justify installing invented
+// pending proposals, approvals, outcomes or a different multisig controller.
+// Inspect both images of the commissioned target, including null tombstones.
+pub(super) fn verify_transition<'a>(
+    rows: &Rows,
+    mut undo: impl Iterator<Item = &'a StatePath>,
+) -> Checked<()> {
+    if undo.any(reserved) {
+        return Err(1296);
+    }
+    verify_taira_reservations(rows).map_err(|_| 1320u32)?;
+    let (count, digest) = measure(rows.iter().filter(|(path, _)| {
+        reserved(path) && !path.as_ref().starts_with("multisig/reservation/")
+    }))?;
+    if count != 109 || hex::encode(digest) != REGISTRY_SHA256 {
+        return Err(1321);
+    }
+    Ok(())
+}
+
 // Untouched historical rows have the same before and after images. The
 // original signed donor remains authoritative for every one of them. Only
 // the 109 registry rows have an ordinary current representation. Keep the
 // 258 occurrence and outcome records in Evidence, with no conversion into
-// executable instructions or fresh approvals. A separate governed archive,
-// occurrence non-reuse rules and authenticated publication remain required.
+// executable instructions or fresh approvals. The 174 reservations carry
+// only occurrence and instruction hashes. Publication still needs governance.
 pub(super) fn split<'a>(
     height: u64,
     time: u64,
@@ -447,6 +483,13 @@ pub(super) fn split<'a>(
         return Err(1297);
     }
     let inventory = reservations(&originals, &registry)?;
+    let locks = taira_reservation_rows(&inventory).map_err(|_| 1320u32)?;
+    for (key, bytes) in locks {
+        if registry.insert(key, bytes).is_some() {
+            return Err(1320);
+        }
+    }
+    verify_transition(&registry, std::iter::empty())?;
     let evidence = Evidence {
         originals,
         digest: expected,
@@ -462,6 +505,24 @@ pub(super) fn split<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commissioned_cut_must_retain_all_reservations_in_both_images() {
+        let mut rows = Rows::new();
+        assert_eq!(verify_transition(&rows, std::iter::empty()), Err(1320));
+        for name in [
+            "account",
+            "signatory",
+            "reservation",
+            "proposal",
+            "approval-outcome",
+        ] {
+            let k = format!("multisig/{name}/unused").parse().unwrap();
+            assert_eq!(verify_transition(&rows, std::iter::once(&k)), Err(1296));
+        }
+        rows.insert("multisig/reservation/invalid".parse().unwrap(), vec![0xff]);
+        assert_eq!(verify_transition(&rows, std::iter::empty()), Err(1320));
+    }
 
     #[test]
     fn both_occurrence_spellings_are_reserved_even_for_equal_instructions() {
@@ -593,6 +654,20 @@ mod tests {
     fn no_split_on_an_unknown_cut_or_unverified_undo_or_missing_original() {
         let pin = hex::decode(DONOR).unwrap().try_into().unwrap();
         assert_eq!(verify_cut(22_436, DONOR_TIME, pin), Ok(()));
+        let later = hex::decode("a89a9c8e4c06f67320e0383ff6514eb04c13f3f398c524d8fa57590fcf16e1b2")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let clock = 1_797_925_265_155;
+        assert_eq!(verify_cut(22_483, clock, later), Ok(()));
+        for (h, t, d) in [
+            (22_483, clock, pin),
+            (22_436, DONOR_TIME, later),
+            (22_483, DONOR_TIME, later),
+            (22_482, clock, later),
+        ] {
+            assert_eq!(verify_cut(h, t, d), Err(1290));
+        }
         for (height, time, hash) in [
             (22_436, PROPOSAL_EXPIRY, pin),
             (22_436, DONOR_TIME - 1, pin),

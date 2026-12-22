@@ -4239,6 +4239,8 @@ dependencies = [
  "iroha_primitives",
  "iroha_sccp",
  "iroha_sumeragi",
+ "ivm_abi",
+ "ivm_artifact_admission",
  "norito",
  "sha2 0.11.1",
  "tempfile",

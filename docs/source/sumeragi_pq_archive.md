@@ -684,16 +684,20 @@ the registrations and reverse membership indexes for the mapped
 controllers, preserving policy, home domain and lifetime. Compare their
 canonical bytes against the current executor. Never mark an expired
 proposal executed or transfer approvals to a changed account, instruction
-or occurrence. Code 1287 records that this separate historical archive
-lacks a governed publication and non-reuse rule. In the isolated
+or occurrence. Code 1287 records that the historical archive and its
+reservations still need a certified publication. In the isolated
 reader, join each approval outcome to its terminal record and execution
 receipt. Derive all 87 original occurrence IDs and the corresponding
 87 IDs under the mapped accounts, including the expired proposal.
 Check their instruction commitments, disjointness, owner membership
 and the ordered inventory digest before and after the cold read.
-The immutable source holds the evidence. The in-memory inventory
-cannot prevent a future submission until the governed executor
-checks these reservations.
+The immutable source holds the original evidence. The native candidate
+keeps 174 reservations and 109 mapped registry entries in contract state.
+The executor checks reservations when resolving a proposal and its fees.
+Snapshot validation rejects a partial reservation table or a conflicting live
+occurrence. Commissioning also rejects removal of the entire table or a
+touched multisig undo entry. These checks take effect on the network only
+when an authorized successor is installed.
 
 The temporary reader combines the closed journal with mapped metadata
 and discards the view after inspection. The `custody` report binds the
@@ -743,8 +747,12 @@ profile and reconcile the scopes, deployed instances, state, triggers and
 outstanding work before proposing any replacements. Matching the ABI alone
 does not establish artifact validity or authorize a replacement.
 
-Ten unsigned drafts for the bound images passed both admission APIs
-offline. Eight originals carry an ordinary cycle bound that the current
+The isolated conversion checks all 13 originals and 13 instance bindings
+against the original signed interfaces. It derives 12 distinct host images.
+One detached and one bound artifact converge on byte-identical code, the
+same unsigned manifest and the same limit. Retain both origins and require
+each endorsement. Reject collisions between two active artifacts. Ten
+originals, including eight bound images, carry an ordinary cycle bound that the current
 host does not enforce in ordinary execution. Gas alone cannot reproduce
 the original prefetch trap. Check the old limit, gas accounting, side
 effects and fault ordering through every invocation path, including
@@ -828,8 +836,8 @@ target exports from actual candidate storage. The following inputs are required.
 
 ##### Prepare a release and its detached authorizations
 
-The `native-successor` build can prepare the two reviewed manifests. All
-three commands below repeat the authenticated archive walk. Give each
+The `native-successor` build can prepare the two reviewed manifests. Each
+commissioning command repeats the authenticated archive walk. Give each
 command a fresh destination under a private parent. Use the donor payload
 SHA-256 obtained independently from the four verified snapshot attestations.
 
@@ -843,8 +851,8 @@ supplied snapshot digest and the committee that actually finalized A. It
 cannot establish possession of the donor or independently verify snapshot
 signatures. Never use it as a release or execution approval.
 
-After the governed changes are authorized, assemble the reviewed package
-in a separate private directory. The four files below are in review order.
+Assemble the package for review in a separate private directory.
+The four files below are in review order.
 
 | File | Required content |
 |---|---|
@@ -859,8 +867,80 @@ filename above, terminated by LF. Verify the actual release and its provenance
 before approving these digests. An executable header, embedded version or
 matching inventory alone cannot establish what the binary will execute.
 
-Populate the local evidence directory as above, leaving the two manifests
-to be generated. Check the source and target roots independently against
+##### Review the proposed one-time runtime and contract authorizations
+
+The following offline workflow is specific to the original Taira cut at
+22,483. It requires ratification before use. A new tip, different committee
+or different release invalidates this review. Both the original and projected
+electorates must match in order. Verify the original signed source and place
+the exact `source.snapshot` and `pre-execution-npos.norito` under `$LOCAL`.
+Keep private artifacts on an isolated host.
+
+For an isolated check before collecting approvals, pass the lowercase hex
+of the public `source-review.norito` and a read-only view of the retained
+payload. The command takes no history prefix and writes only aggregate JSON.
+
+```sh
+taira-verify-history --migration native-boundary-review "$LOCAL/source.snapshot" "$SOURCE_REVIEW_HEX"
+```
+
+The reader checks the exact replayed source, payload digest and original
+clock. It verifies the retained journal, projected change, both multisig
+identities for every historical occurrence, contract images, manifests,
+instance bindings and unsigned signing frames. Repeat in a fresh process
+and compare the reported digests independently. This narrow test cannot
+restore a complete executable snapshot or authorize publication.
+
+Two independent processes reading the retained 22,483 payload reproduced
+the five closed decisions, the 174 reservations and all 13 unsigned author
+requests. Their 22,484 proposal matched the independent full-catalog
+projection. The broader storage rehearsal at 22,436 remains a separate
+result. Neither run installed the runtime or changed the validator set.
+
+Use `taira-review-runtime INVENTORY_DIR 22484 NEW_DIR DONOR_DIR --full-catalog`
+to prepare the unqualified selection, change and all 1,248 definitions. The
+seven additions alone cannot populate the reviewed package. Have the release
+reviewers independently verify the selection and full catalog. Place the
+exact evidence for that review and execution qualification at
+`$LOCAL/runtime-qualification.evidence`. The tool binds its digest. Reviewing
+the contents remains each ratifier's responsibility.
+
+```sh
+verify_taira_cut commission-runtime-request "$DONOR_SHA256" "$LOCAL" "$PACKAGE" "$STAGING/runtime-request"
+verify_taira_cut commission-runtime-assemble "$DONOR_SHA256" "$LOCAL" "$PACKAGE" "$RUNTIME_SIGNATURES" "$STAGING/runtime-receipt"
+```
+
+Each original seat must authorize the entire domain-separated
+`runtime-signing.bin` in its own right. Use the same raw signature file
+convention as below in a separate directory. Retain the resulting canonical
+`runtime-certificate.norito` under `runtime/taira_migration/certificate` with
+an explicit absent predecessor. The original five closed decisions stay
+unchanged. The special receipt covers the one reviewed edge only. It cannot
+supply an ordinary scheduled change, notice, support, or a Parliament vote.
+Ordinary governance continues to apply to later changes.
+
+```sh
+verify_taira_cut commission-author-request "$DONOR_SHA256" "$LOCAL" "$STAGING/author-request"
+verify_taira_cut commission-author-verify "$DONOR_SHA256" "$LOCAL" "$LOCAL/author-approvals.json" "$STAGING/author-review"
+```
+
+Keep `author-requests.json` private. Review all original signatures, scopes,
+callbacks, retained execution limits and signing preimages. For each original
+row digest the corresponding author must sign the decoded bytes of both
+`manifest_payload_hex` and `origin_payload_hex`. The canonical Norito JSON
+response maps every original row digest to `manifest` (the new
+`ManifestProvenance`) and `origin` (the separate signature). The second
+signature binds the original signing body, instance list, projected artifact,
+cycle limit and new signing body. Reusing an endorsement across origins fails.
+A verification receipt grants no installation authority.
+
+##### Review the complete transition
+
+After independent qualification and authorization, populate the local
+evidence directory as above, leaving the two manifests to be generated.
+Keep the qualification evidence and contract approvals there. The verifier
+recomputes all three target contract stores and verifies the exact stored
+runtime certificate against the reviewed package. Check the source and target roots independently against
 the execution and publication evidence. The request checks the target
 snapshot, installed controller store, keyed State, runtime closure and
 implementation support. It includes the reconciled history, monetary and
