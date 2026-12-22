@@ -198,6 +198,18 @@ pub fn restore_for_test(world: &crate::state::World) {
     block.commit();
 }
 
+/// End a test root's restoration: deactivate the original profile, as on Taira after its host
+/// profile cutover.
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub fn withdraw_for_test(transaction: &mut crate::state::StateTransaction<'_, '_>) {
+    transaction
+        .world
+        .runtime_selection
+        .get_mut()
+        .active
+        .retain(|id| *id != ID);
+}
+
 /// Select the retired profile in place of this release's own inside a test transaction, as on
 /// Taira before its host profile cutover.
 #[cfg(test)]

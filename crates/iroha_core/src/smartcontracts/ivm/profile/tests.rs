@@ -42,11 +42,21 @@ pub(in crate::smartcontracts::ivm) fn contract(profile: IvmProfileId) -> Vec<u8>
     let mut metadata = parsed.metadata;
     let mut code = source[parsed.code_offset..].to_vec();
     if profile.engine() == IvmEngine::Baseline {
-        // The baseline requires a cycle bound of every program and has its own HALT encoding.
+        // The baseline requires a cycle bound of every program and has its own instruction encodings.
         metadata.max_cycles = 1_000;
-        code = ivm_abi::baseline::encoding::encode_halt()
-            .to_le_bytes()
-            .to_vec();
+        code.clear();
+        use ivm_abi::baseline::{
+            encoding::wide,
+            instruction::wide::{arithmetic::ADDI, control::JALR, memory::STORE64},
+        };
+        for word in [
+            wide::encode_store(STORE64, 12, 0, 0),
+            wide::encode_ri(ADDI, 10, 12, 0),
+            wide::encode_ri(ADDI, 11, 0, 1),
+            wide::encode_ri(JALR, 0, 1, 0),
+        ] {
+            code.extend_from_slice(&word.to_le_bytes());
+        }
     }
     let mut artifact = metadata.encode_for_profile(profile, 0);
     artifact.extend(interface.encode_section());

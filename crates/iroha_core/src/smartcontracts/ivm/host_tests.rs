@@ -736,8 +736,13 @@ fn bind_nested_caller<QS: Default + QueryStateAccess>(
     let manifest = state.world().contract_manifests().get(&artifact).unwrap();
     let entries = manifest.entrypoints.as_ref().unwrap();
     let entry = entries.iter().find(|entry| entry.name == "main").or_else(|| entries.iter().find(|entry| !matches!(entry.authorization, iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::RuntimeLifecycle))).unwrap();
-    vm.load_program(state.world().contract_code().get(&artifact).unwrap())
-        .unwrap();
+    let code = state.world().contract_code().get(&artifact).unwrap();
+    let profile = crate::smartcontracts::ivm::artifact_profile(state.world(), code);
+    if profile.engine() == ivm::IvmEngine::Baseline {
+        vm.load_program_for_profile(code, profile).unwrap();
+    } else {
+        vm.load_program(code).unwrap();
+    }
     vm.select_entrypoint(&entry.name).unwrap();
     host.set_contract_runtime_context(Some(ContractRuntimeExecutionContext {
         contract_address: caller.clone(),
@@ -995,7 +1000,7 @@ fn rebind_test_contract_program(
     program: Vec<u8>,
 ) {
     let verified =
-        ivm::verify_contract_artifact(&program).expect("admit exact typed dispatch fixture");
+        ivm::verify_contract_artifact_with_declared_profile(&program).expect("admit exact typed dispatch fixture");
     let view = state.view();
     if view.world().contract_instances().get(caller) == Some(&verified.code_hash) {
         return;
@@ -5532,6 +5537,67 @@ seiyaku HeldCallee {
         "nested hold validation must precede callee argument decoding"
     );
     assert!(durable_state_overlay.is_empty());
+}
+/// Contracts of the two engines run side by side under the restoration and never call each other.
+#[test]
+fn a_nested_call_between_the_two_engines_is_refused_with_no_effect() {
+    let authority: AccountId = fixture_account("alice");
+    let state = contract_test_state(&authority);
+    crate::runtime::retired_host_profile::restore_for_test(&state.world);
+    let source = r"
+seiyaku Placeholder {
+  view fn inspect() authorize(anyone) { return; }
+}
+";
+    let engines = [
+        ivm::IvmProfileId::C10_ABI_V1,
+        ivm::IvmProfileId::BASELINE_ABI_V1,
+    ];
+    let mut nonce = 0;
+    let [c10, baseline] = engines.map(|profile| {
+        [(); 2].map(|()| {
+            let address = install_contract(&state, &authority, source, nonce);
+            nonce += 1;
+            rebind_test_contract_program(
+                &state,
+                &authority,
+                &address,
+                crate::smartcontracts::ivm::profile::tests::contract(profile),
+            );
+            address
+        })
+    });
+    let call = |caller: &ContractAddress, callee: &ContractAddress, cache: &PreparedContractCache| {
+        call_contract_syscall_with_prepared_cache(
+            &state,
+            &authority,
+            caller,
+            callee,
+            "inspect",
+            &Json::new(()),
+            cache.clone(),
+        )
+    };
+    for [caller, callee] in [&c10, &baseline] {
+        let cache = PreparedContractCache::with_capacity(4);
+        call(caller, callee, &cache).0.expect("same engine");
+    }
+    for (caller, callee) in [(&c10[0], &baseline[1]), (&baseline[0], &c10[1])] {
+        let cache = PreparedContractCache::with_capacity(4);
+        // The second call finds the callee prepared and is charged exactly as the first.
+        let [cold, warm] = [(); 2].map(|()| {
+            let (result, _, overlay) = call(caller, callee, &cache);
+            assert!(overlay.is_empty());
+            let error = result.expect_err("a mixed-engine call is refused");
+            assert!(
+                matches!(error.as_unmetered(), ivm::VMError::PermissionDenied),
+                "{error:?}"
+            );
+            format!("{error:?}")
+        });
+        assert_eq!(cold, warm);
+        assert_eq!(cache.stats().runtime_misses, 0, "no callee runtime was used");
+    }
 }
 #[test]
 fn call_contract_syscall_sets_nested_authority_to_caller_contract_subject() {

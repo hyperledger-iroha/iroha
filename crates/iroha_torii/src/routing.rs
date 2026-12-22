@@ -21491,7 +21491,7 @@ dataspace_catalog,
         Grant::account_permission(register_permission, authority.clone())
             .execute(authority, &mut stx)
             .expect("grant CanManageSmartContractCode");
-        let verified = ivm::verify_contract_artifact(&code).expect("verify contract artifact");
+        let verified = ivm::verify_contract_artifact_with_declared_profile(&code).expect("verify contract artifact");
         let code_hash = register_code_bytes(
             authority,
             contract_address
@@ -21568,6 +21568,101 @@ dataspace_catalog,
         block
             .commit_world_overlay_for_testing()
             .expect("commit block");
+    }
+    /// The four deployed Digital Shekel policy contracts answer their policy views, through the
+    /// function the public view route calls, exactly while the root has restored the host profile
+    /// they were admitted under.
+    ///
+    /// The artifacts are not part of this repository. Set `TAIRA_BOI_ARTIFACTS` to the directory
+    /// holding them, byte for byte as stored on chain.
+    #[test]
+    #[ignore = "needs TAIRA_BOI_ARTIFACTS, the retained on-chain artifacts"]
+    fn the_retained_boi_policy_views_execute_only_under_the_restored_host_profile() {
+        use iroha_core::runtime::retired_host_profile;
+        let directory = std::path::PathBuf::from(
+            std::env::var_os("TAIRA_BOI_ARTIFACTS").expect("TAIRA_BOI_ARTIFACTS names a directory"),
+        );
+        let _discriminant =
+            iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
+        let keypair = checked_multisig_selector_keypair(93, "retained policy views");
+        let authority = dm::AccountId::new(keypair.public_key().clone());
+        let world = World::with([], [dm::Account::new(authority.clone()).build(&authority)], []);
+        retired_host_profile::restore_for_test(&world);
+        let state = Arc::new(build_state(world));
+        let liquidity: &[&str] = &[
+            "policy_revision",
+            "policy_minimum",
+            "policy_target",
+            "policy_facility_limit",
+            "policy_enabled",
+        ];
+        let contracts: [(&str, &[&str]); 4] = [
+            ("court-mandate", &["court_policy"]),
+            ("uid-policy", &["policy_limits"]),
+            ("fi-liquidity-hapoalim", liquidity),
+            ("fi-liquidity-leumi", liquidity),
+        ];
+        let mut installed = Vec::new();
+        for (nonce, (name, views)) in (1_u64..).zip(contracts) {
+            let code = std::fs::read(directory.join(format!("{name}.to"))).expect(name);
+            let code_hash = ivm::contract_code_hash(&code);
+            let address = derived_universal_contract_address(&authority, nonce);
+            install_contract_instance_with_code(
+                &state, &authority, &keypair, &address, code, None, &[],
+            );
+            installed.push((name, address, code_hash, views));
+        }
+        let view = |address: &iroha_data_model::smart_contract::ContractAddress, entrypoint: &str| {
+            evaluate_contract_view_request(
+                &state,
+                ContractViewDto {
+                    authority: authority.clone(),
+                    contract_address: Some(address.clone()),
+                    contract_alias: None,
+                    entrypoint: entrypoint.to_owned(),
+                    payload: None,
+                    // The limit of the deployment diagnostic.
+                    gas_limit: 1_000_000,
+                },
+            )
+        };
+        for (name, address, code_hash, views) in &installed {
+            for entrypoint in *views {
+                let reply = view(address, entrypoint)
+                    .unwrap_or_else(|error| panic!("{name}.{entrypoint}: {error}"))
+                    .unwrap_or_else(|error| panic!("{name}.{entrypoint}: {}", error.error));
+                assert!(reply.ok);
+                assert_eq!(reply.code_hash_hex, hex::encode(code_hash.as_ref()));
+                assert_eq!(
+                    reply.abi_hash_hex,
+                    hex::encode(retired_host_profile::ABI_HASH)
+                );
+                println!("{name}.{entrypoint} = {:?}", reply.result);
+            }
+        }
+        // Without the restoration the same stored contracts are refused, as they are today.
+        let header = dm::BlockHeader::new(
+            NonZeroU64::new(state.latest_block_header_fast().expect("parent").height().get() + 1)
+                .expect("height"),
+            state.latest_block_header_fast().map(|parent| parent.hash()),
+            None,
+            1_700_000_000_000,
+            0,
+        );
+        let mut block = state.block(header);
+        let mut transaction = block.transaction();
+        retired_host_profile::withdraw_for_test(&mut transaction);
+        transaction.apply();
+        block.commit_world_overlay_for_testing().expect("commit");
+        for (name, address, _, views) in &installed {
+            for entrypoint in *views {
+                let refused = view(address, entrypoint);
+                assert!(
+                    !matches!(refused, Ok(Ok(_))),
+                    "{name}.{entrypoint} answers without the restoration"
+                );
+            }
+        }
     }
     #[test]
     fn lifecycle_simulation_checks_new_scalars_and_preserves_pending_on_err() {
