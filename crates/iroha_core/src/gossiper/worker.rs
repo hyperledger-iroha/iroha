@@ -122,15 +122,28 @@ async fn run<H: Handler>(
     let mut pending: Option<PendingIncoming> = None;
     // Armed by fresh admissions; cleared once a forward pass finds nothing left to send.
     let mut forward_at: Option<Instant> = None;
+    let mut outbound_last = false;
     loop {
-        let forward_due = tokio::time::sleep_until(forward_at.unwrap_or_else(Instant::now));
-        // A deadline outranks inbound work; the admission wake ranks last, so a stream of
-        // local admissions cannot starve inbound gossip. Every other event re-reads the
-        // fresh backlog below, so a busy mailbox cannot hide a waiting admission either.
+        // Yield one turn to a waiting message after a tick or forward. A retained
+        // source still owns the inbound slot until its periodic retry completes.
+        let inbound_turn = pending.is_none()
+            && (outbound_last || cfg!(all(test, sumeragi_core_mutation = "HC1044")))
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1043"))
+            && !messages.is_empty();
+        let forward_due = async {
+            // An already due deadline must beat a busy inbox on the outbound turn,
+            // even if the timer would round the deadline up to the next millisecond.
+            if let Some(at) = forward_at
+                && at > Instant::now()
+            {
+                tokio::time::sleep_until(at).await;
+            }
+        };
         let forwarded = tokio::select! {
             biased;
             () = shutdown.receive() => break,
-            _ = timer.tick() => {
+            _ = timer.tick(), if !inbound_turn => {
+                outbound_last = true;
                 tokio::task::block_in_place(|| {
                     if let Some(PendingIncoming { message, original }) = pending.take() {
                         // Keep the old cause until the same source actually starts its
@@ -142,12 +155,14 @@ async fn run<H: Handler>(
                 });
                 false
             }
-            () = forward_due, if forward_at.is_some() => {
+            () = forward_due, if forward_at.is_some() && !inbound_turn => {
+                outbound_last = true;
                 let backlog = tokio::task::block_in_place(|| handle.forward());
                 forward_at = forward_deadline(None, backlog, Instant::now(), linger);
                 true
             }
             Some(message) = messages.recv(), if pending.is_none() => {
+                outbound_last = false;
                 pending = tokio::task::block_in_place(|| attempt(message, &mut handle));
                 false
             }

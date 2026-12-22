@@ -927,18 +927,36 @@ fn check_movements(
             );
         }
     }
-    balances
-        .as_mut_slice()
-        .sort_unstable_by(|a, b| a.0.cmp(b.0));
-    let mut distinct = 0;
-    for i in 0..balances.as_slice().len() {
-        let entry = balances.as_slice()[i];
-        if distinct == 0 || balances.as_slice()[distinct - 1].0 != entry.0 {
-            balances.as_mut_slice()[distinct] = entry;
-            distinct += 1;
+    // One comparison orders both live balances and resolves both ports.
+    // Keep the sorted, distinct view for policy and escrow lookups. An
+    // alias must credit the slot just debited, even at the numeric limit.
+    let single = if let [movement] = movements {
+        Some(match movement.source.cmp(movement.destination) {
+            std::cmp::Ordering::Less => [0, 1],
+            std::cmp::Ordering::Equal => {
+                balances.truncate(1);
+                [0, 0]
+            }
+            std::cmp::Ordering::Greater => {
+                balances.as_mut_slice().swap(0, 1);
+                [1, 0]
+            }
+        })
+    } else {
+        balances
+            .as_mut_slice()
+            .sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut distinct = 0;
+        for i in 0..balances.as_slice().len() {
+            let entry = balances.as_slice()[i];
+            if distinct == 0 || balances.as_slice()[distinct - 1].0 != entry.0 {
+                balances.as_mut_slice()[distinct] = entry;
+                distinct += 1;
+            }
         }
-    }
-    balances.truncate(distinct);
+        balances.truncate(distinct);
+        None
+    };
     for movement in movements {
         let resolve = |id: &AssetId| {
             beneficial_policy(world, id, |account| {
@@ -970,10 +988,15 @@ fn check_movements(
         };
         // Debit first so a self-transfer credits the same updated balance.
         for (id, debit) in [(movement.source, true), (movement.destination, false)] {
-            let index = balances
-                .as_slice()
-                .binary_search_by(|(candidate, _)| (*candidate).cmp(id))
-                .expect("both movement keys were collected");
+            let index = single.map_or_else(
+                || {
+                    balances
+                        .as_slice()
+                        .binary_search_by(|(candidate, _)| (*candidate).cmp(id))
+                        .expect("both movement keys were collected")
+                },
+                |slots| slots[usize::from(!debit)],
+            );
             let value = &mut balances.as_mut_slice()[index].1;
             if debit {
                 value
@@ -1040,6 +1063,19 @@ fn last_uid_leg_still_checks_ordered_debits_aliases_and_credit_overflow() {
         Error::from(MathError::Overflow)
     );
     assert!(check(&[leg(&full, &full)]).unwrap().is_empty());
+    // Compare both key orders and aliases with the ordinary multi-leg
+    // simulation. A self-transfer of one at the limit is a neutral prefix.
+    for source in [&a, &b, &full] {
+        for destination in [&a, &b, &full] {
+            let single = check(&[leg(source, destination)]);
+            let batch = check(&[leg(&full, &full), leg(source, destination)]);
+            assert_eq!(single, batch);
+            assert_eq!(
+                precheck_movements(&tx, &[leg(source, destination)], 1),
+                single.map(drop)
+            );
+        }
+    }
     assert_eq!(tx.world.assets.get(&a).unwrap().as_ref(), &one);
     assert!(tx.world.assets.get(&b).is_none());
 }

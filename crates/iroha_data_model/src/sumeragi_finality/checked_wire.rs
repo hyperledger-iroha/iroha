@@ -209,7 +209,31 @@ impl MeasuredBlockWire {
         shell: ReservedSharedSignedBlock,
         wire: &[u8],
     ) -> Result<Self, core::DecodeAttemptError> {
-        Ok(CheckedWire::decode(wire)?.into_measured(shell))
+        if wire.len() < parent::MIN_OVERLAP_BYTES
+            || !parent::eligible_context(wire.len())
+            || wire.first() != Some(&SignedBlock::WIRE_VERSION)
+        {
+            return Ok(CheckedWire::decode(wire)?.into_measured(shell));
+        }
+        // A history walk always owns a fresh decode and never borrows a
+        // resident graph or cached frame. Share only the nonblocking parent
+        // projection slot while that decoder checks this exact source.
+        let registry = parent::Registry::capture();
+        let (checked, projections) =
+            parent::project_during(wire, false, || CheckedWire::decode(wire));
+        let checked = checked?;
+        if let Some((identities, _)) = projections
+            && registry.current()
+            && parent::eligible_context(wire.len())
+            && Self::projectable(&checked.block)
+        {
+            return Ok(Self {
+                block: shell.initialize(checked.block),
+                identities: Some(identities),
+                parent_image: None,
+            });
+        }
+        Ok(checked.into_measured(shell))
     }
 
     /// Measure a separately acquired immutable block only if the complete frame,
@@ -218,9 +242,7 @@ impl MeasuredBlockWire {
         if !Self::projectable(&block)
             || !wire
                 .strip_prefix(&[SignedBlock::WIRE_VERSION])
-                .is_some_and(|frame| {
-                    norito::verify_exact_canonical_frame(block.as_ref(), frame).is_ok()
-                })
+                .is_some_and(|frame| crate::block::verify_ordinary_frame(&block, frame).is_ok())
         {
             return block.into();
         }
@@ -329,6 +351,48 @@ mod tests {
         let budget =
             iroha_allocation::AllocationBudget::new(SharedSignedBlock::allocation_layout().size());
         SharedSignedBlock::try_new(block, &budget).unwrap()
+    }
+
+    #[test]
+    fn large_receipt_projections_require_strict_decode_even_when_the_worker_is_busy() {
+        let mut block = parent::tests::parent();
+        block.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
+            vec![1; parent::MIN_OVERLAP_BYTES],
+            vec![2],
+            vec![3],
+            vec![4],
+        )));
+        let wire = block.encode_wire().unwrap();
+        let pool =
+            iroha_allocation::AllocationBudget::new(SharedSignedBlock::allocation_layout().size());
+        let read = |input: &[u8]| {
+            MeasuredBlockWire::decode(SharedSignedBlock::reserve(&pool).unwrap(), input)
+        };
+        let expected = MeasuredBlockWire::identities(&wire).unwrap();
+        let verify = || {
+            let measured = read(&wire).unwrap();
+            assert_eq!(measured.block().as_ref(), &block);
+            assert_eq!(measured.proposal_identity(), Some(expected.proposal));
+            assert_eq!(measured.executed_identity().unwrap(), expected.executed);
+            assert!(measured.parent_image.is_none());
+            drop(measured);
+            // Both projections omit the certificate. A corruption there
+            // must still fail the complete frame check.
+            let mut damaged = wire.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            assert!(read(&damaged).is_err());
+            assert_eq!(pool.reserved_bytes(), 0);
+        };
+        verify();
+        // Nested work must make progress while this process's only
+        // projection slot is occupied.
+        let _ = parent::project_during(&wire, false, verify);
+        let refused = norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+            || read(&wire).err().expect("caller limit"),
+        );
+        assert_eq!(refused.kind(), core::DecodeAttemptErrorKind::EnclosingLimit);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 
     #[test]

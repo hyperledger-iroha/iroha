@@ -50,6 +50,158 @@ fn sweep_policy(lanes: usize) -> SumeragiLanePolicy {
     }
 }
 
+#[test]
+fn saturated_lane_prefix_keeps_ready_global_inputs_in_the_same_block() {
+    use crate::{queue::Queue, sumeragi::lanes::global::QueueLaneTransactions};
+
+    let mut fixture = Fixture::start_with_policy_and_configure(sweep_policy(3), |_| {});
+    fixture.chain.commit(Vec::new());
+    fixture.chain.commit(Vec::new());
+    let state = fixture.chain.state().clone();
+    let (_, time) = TimeSource::new_mock(Duration::from_millis(GENESIS_MS + 3_000));
+    let queue = Arc::new(Queue::test(Default::default(), &time));
+    let lane = QueueLaneTransactions::new(
+        &fixture.record(),
+        queue.clone(),
+        state.clone(),
+        time.clone(),
+    );
+    let capacity = block_capacity(&state.world_view());
+    assert_eq!(capacity, 11);
+    let admit = |key: &KeyPair, i: usize| {
+        let tx = fixture.log(key, &format!("saturated input {i}"), GENESIS_MS - 1);
+        let entry = TransactionEntrypoint::External(tx);
+        let accepted = AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(entry.clone()));
+        queue.push_with_lane_with_state(accepted, &state).unwrap();
+        entry
+    };
+    let carried: Vec<_> = (0..capacity).map(|i| admit(&lane_user(), i)).collect();
+    let original = |scope: &mut ProposalReadScope| {
+        scope
+            .reserve_direct_inputs(&queue, &state.view(), 4, time.now())
+            .unwrap();
+    };
+    let mut empty = ProposalReadScope::new();
+    let future = fixture.log(&other_user(), "future direct input", GENESIS_MS + 3_001);
+    queue
+        .push_with_lane_with_state(
+            AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(
+                TransactionEntrypoint::External(future),
+            )),
+            &state,
+        )
+        .unwrap();
+    original(&mut empty);
+    assert_eq!(empty.direct_inputs, Some(0));
+    let direct: Vec<_> = (0..4).map(|i| admit(&other_user(), i)).collect();
+    let mut request = ProposalReadScope::new();
+    original(&mut request);
+    // A previous selection looked past the direct rows. A suffix of new
+    // lane work alone would fill the remaining three slots by count.
+    drop(
+        queue
+            .pending_input_window(&state.view(), payload::queue_scan_limit(capacity), capacity)
+            .unwrap(),
+    );
+    for i in capacity..capacity + 3 {
+        admit(&lane_user(), i);
+    }
+    let (first, lease) = lane
+        .candidates(
+            4,
+            usize::MAX,
+            &BTreeSet::new(),
+            &state.ivm_execution_budget(),
+        )
+        .unwrap();
+    assert_eq!(
+        first.len(),
+        8,
+        "fresh lanes must leave a fair share for ready Global inputs"
+    );
+    assert_eq!(first, carried[..8]);
+    assert!(
+        lane.lease_is_current(&lease, &state.ivm_execution_budget())
+            .unwrap()
+    );
+    fixture.certify_entrypoints(1, 3, first);
+    fixture.certify_entrypoints(2, 3, carried[8..].to_vec());
+
+    // The older request retains its original all-lane offer even after new admissions.
+    original(&mut empty);
+    let choose =
+        |scope: &mut ProposalReadScope| propose(&state.view(), &*fixture.stores, 4, scope).unwrap();
+    assert_eq!(choose(&mut empty).transactions, capacity);
+    let merges = choose(&mut request);
+    assert_eq!(
+        merges.transactions, 8,
+        "optional lane frames must not starve the direct FIFO"
+    );
+    assert_eq!(merges.merges[0].to, 1);
+    let selected = payload::select_with_input_limit(
+        &state.view(),
+        &queue,
+        usize::MAX,
+        capacity,
+        &merges,
+        time.now(),
+    )
+    .unwrap();
+    assert_eq!(selected.transactions.len() + merges.transactions, capacity);
+    for (resident, expected) in selected.transactions.iter().zip(&direct) {
+        assert_eq!(resident.entrypoint(), expected);
+    }
+    queue.clear_all();
+    original(&mut request);
+    assert_eq!(choose(&mut request).merges, merges.merges);
+    let mut fresh = ProposalReadScope::new();
+    original(&mut fresh);
+    assert_eq!(choose(&mut fresh).transactions, capacity);
+}
+
+#[test]
+fn ready_rescue_shares_the_direct_budget_only_after_the_parent_cutoff() {
+    use crate::queue::Queue;
+
+    let mut fixture = Fixture::start_with_policy_and_configure(sweep_policy(3), |_| {});
+    fixture.chain.commit(Vec::new());
+    fixture.chain.commit(Vec::new());
+    let state = fixture.chain.state();
+    let created = GENESIS_MS + 1;
+    let (_, time) = TimeSource::new_mock(Duration::from_millis(created));
+    let queue = Queue::test(Default::default(), &time);
+    let entry = TransactionEntrypoint::External(fixture.log(&lane_user(), "stalled", created));
+    queue
+        .push_with_lane_with_state(
+            AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(entry)),
+            state,
+        )
+        .unwrap();
+    let view = state.view();
+    let budget = MergeBudget::at(view.world(), 4).unwrap();
+    assert_eq!(budget.direct_scan_limit().get(), 44);
+    let (pending, _) = queue
+        .bounded_lane_inputs(&view, budget.direct_scan_limit(), Default::default())
+        .unwrap();
+    let routing = crate::sumeragi::lanes::routing::RoutingSnapshot::of(&view).unwrap();
+    let mut inputs = routing.inputs(view.world());
+    let cadence = view.world().parameters().sumeragi().block_cadence_ms.get();
+    inputs.ledger_time_ms = created + 2 * inputs.policy.unwrap().anchor_freshness * cadence;
+    assert_eq!(
+        budget
+            .direct_share(&inputs, 4, &pending, time.now())
+            .unwrap(),
+        0
+    );
+    inputs.ledger_time_ms += 1;
+    assert_eq!(
+        budget
+            .direct_share(&inputs, 4, &pending, time.now())
+            .unwrap(),
+        1
+    );
+}
+
 /// One row of the sweep table.
 #[derive(Debug, PartialEq, Eq)]
 struct SweepRow {

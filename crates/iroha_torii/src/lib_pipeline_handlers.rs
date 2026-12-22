@@ -91,6 +91,13 @@ async fn handler_post_transactions_batch(
                     .signature_batch_max_ed25519,
                 admission.as_ref(),
                 Some(&worker_app.state),
+                // A stale signal can only change local cache retention. Verify
+                // every equation and run normal routing and queue admission.
+                worker_app
+                    .queue
+                    .backpressure_handle()
+                    .snapshot()
+                    .is_saturated(),
             );
             let mut accepted = Vec::with_capacity(transactions.len());
             // Authenticate the entire batch before any route selection or mutation.
@@ -151,8 +158,8 @@ type PreparedTransactionBatch = Vec<(HashOf<SignedTransaction>, PreparedFreshTra
 /// Each entry receives exactly [`prepare_fresh_transaction_ingress`] and lifecycle
 /// authentication. Routing and pending custody evaluate in shared admissions, so the batch
 /// acquires one lifecycle fence and one committed view instead of one per entry. An entry
-/// whose committed-replay check reads history, or any entry once no shared admission can
-/// start, is prepared separately.
+/// needing fresh membership, history or lifecycle reads leaves the shared
+/// admission first. If admission is unavailable the remaining entries run separately.
 fn prepare_fresh_transaction_batch_ingress(
     app: &SharedAppState,
     accepted: Vec<(
@@ -181,8 +188,8 @@ fn prepare_fresh_transaction_batch_ingress(
                 app.queue
                     .with_ingress_admission(app.state.as_ref(), operations, |admission| {
                         while let Some((hash, transaction)) = pending.pop_front() {
-                            if ordinary_transaction_ingress::may_replay_committed_input(
-                                app,
+                            if ordinary_transaction_ingress::requires_separate_batch_admission(
+                                admission,
                                 &transaction,
                             ) {
                                 pending.push_front((hash, transaction));
@@ -199,7 +206,8 @@ fn prepare_fresh_transaction_batch_ingress(
                                 |_| Ok(false),
                                 |transaction| admission.contains_exact_pending_input(transaction),
                             )?;
-                            authenticate(app, &entry)?;
+                            // Preflight enforced a single route. The immutable input
+                            // has no lifecycle instruction requiring authentication.
                             prepared.push((hash, entry));
                         }
                         Ok::<(), Error>(())
@@ -301,9 +309,9 @@ fn ordinary_transaction_admission_worker_failure() -> Response {
 /// within the batch deadline. Runs of locally executed entries share one physical worker,
 /// one ingress compute permit, one lifecycle fence and one committed view. An entry routed
 /// to another validator continues through its original proxy dispatch. An entry whose
-/// committed-replay check reads history takes its separate dispatch, and so does every
-/// remaining entry when no permit or shared admission is available; the separate dispatch
-/// reports that condition itself.
+/// committed-replay check needs a fresh membership or history read takes its separate
+/// dispatch. Remaining entries also use separate dispatch when no permit or shared
+/// admission is available, so each can report that condition.
 ///
 /// The first local run can continue on the same compute permit as preflight.
 /// The physical preflight worker has already returned. Releasing its permit
@@ -527,10 +535,7 @@ fn dispatch_local_transaction_run(
                             let response = transaction_batch_not_dispatched_response();
                             return Some(BatchEntryStatus::from_response(response));
                         }
-                        if ordinary_transaction_ingress::may_replay_committed_input(
-                            app,
-                            &prepared.transaction,
-                        ) {
+                        if ordinary_transaction_ingress::requires_separate_batch_admission(admission, &prepared.transaction) {
                             run.push_front((hash, prepared));
                             separate = true;
                             return None;

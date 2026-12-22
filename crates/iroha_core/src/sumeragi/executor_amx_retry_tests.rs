@@ -183,6 +183,10 @@ fn completed_amx_worker_bank_refuses_replaced_source_parent_and_foreign_pool() {
             bank.proposal_wire().unwrap(),
             source.payload().as_slice()
         ));
+        let pin = bank.proposal_wire_owner().unwrap();
+        assert!(std::ptr::eq(pin.as_slice(), bank.proposal_wire().unwrap()));
+        assert_eq!(pool.reserved_bytes(), baseline);
+        drop(pin);
         let replacement = original.clone();
         assert!(
             replacement

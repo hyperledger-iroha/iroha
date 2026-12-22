@@ -616,6 +616,80 @@ fn twin_batch_apps_for_test(keys: &[&KeyPair]) -> (SharedAppState, SharedAppStat
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transaction_batch_lifecycle_leaves_the_fence_and_preserves_the_suffix() {
+    use iroha_data_model::isi::consensus_keys::ApplyThresholdKeyLifecycleCertificateV1;
+
+    let (app, key, _, certificate) = lifecycle_ordinary_fixture(true);
+    let log = |label: &str| Log::new(Level::INFO, label.to_owned()).into();
+    let ordinary = lifecycle_ordinary_transaction(&app, &key, vec![log("before")]);
+    let lifecycle = ApplyThresholdKeyLifecycleCertificateV1 { certificate };
+    let exact = lifecycle_ordinary_transaction(&app, &key, vec![lifecycle.clone().into()]);
+    let mixed = lifecycle_ordinary_transaction(&app, &key, vec![log("mixed"), lifecycle.into()]);
+    let suffix = lifecycle_ordinary_transaction(&app, &key, vec![log("after")]);
+
+    let inputs = accepted_batch_inputs_for_test(&app, &[ordinary.clone(), mixed]);
+    app.queue
+        .with_ingress_admission(&app.state, 0, |admission| {
+            assert!(
+                !ordinary_transaction_ingress::requires_separate_batch_admission(
+                    admission,
+                    &inputs[0].1
+                )
+            );
+            assert!(
+                ordinary_transaction_ingress::requires_separate_batch_admission(
+                    admission,
+                    &inputs[1].1
+                )
+            );
+        })
+        .expect("admission");
+    assert!(
+        matches!(prepare_fresh_transaction_batch_ingress(&app, inputs),
+        Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(message)))
+            if message.contains("one exact certificate"))
+    );
+    assert_eq!(app.queue.active_len(), 0);
+
+    let hashes = [ordinary.hash(), exact.hash(), suffix.hash()];
+    let prepared = prepare_fresh_transaction_batch_ingress(
+        &app,
+        accepted_batch_inputs_for_test(&app, &[ordinary, exact, suffix]),
+    )
+    .expect("valid mixed batch");
+    let run = dispatch_local_transaction_run(
+        &app,
+        prepared.into(),
+        #[cfg(feature = "connect")]
+        batch_deadline_for_test(),
+    );
+    assert!(!run.unavailable);
+    assert!(run.separate);
+    assert_eq!(run.complete.len(), 1);
+    assert_eq!(run.complete[0].signed_transaction_hash, hashes[0]);
+    assert_eq!(run.complete[0].status, 202);
+    assert_eq!(app.queue.active_len(), 1);
+    assert_eq!(
+        run.rest.iter().map(|(h, _)| *h).collect::<Vec<_>>(),
+        hashes[1..]
+    );
+    let outcomes = dispatch_prepared_transaction_batch(
+        &app,
+        run.rest.into(),
+        None,
+        #[cfg(feature = "connect")]
+        batch_deadline_for_test(),
+    )
+    .await;
+    assert_eq!(outcomes.len(), 2);
+    for (entry, expected) in outcomes.iter().zip(&hashes[1..]) {
+        assert_eq!(entry.signed_transaction_hash, *expected);
+        assert_eq!(entry.status, 202);
+    }
+    assert_eq!(app.queue.active_len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transaction_batch_shared_dispatch_matches_separate_entry_dispatch() {
     use iroha_data_model::transaction::receipt::TransactionBatchEntryOutcome;
     let first = checked_torii_test_ed25519_keypair(0xd1, "shared batch first signer");
@@ -655,11 +729,15 @@ async fn transaction_batch_shared_dispatch_matches_separate_entry_dispatch() {
         .expect("separate preflight");
         assert_eq!(entry.routing_plan, reference.routing_plan, "{hash}");
         assert_eq!(entry.committed_replay, reference.committed_replay, "{hash}");
-        assert!(!ordinary_transaction_ingress::may_replay_committed_input(
-            &shared,
-            &entry.transaction
-        ));
     }
+    shared
+        .queue
+        .with_ingress_admission(&shared.state, 0, |admission| {
+            for (_, entry) in &preflight {
+                assert!(!admission.requires_separate_replay_check(&entry.transaction));
+            }
+        })
+        .expect("replay checks share the admission's committed view");
     drop(preflight);
     let response = super::handler_post_transactions_batch(
         State(shared.clone()),

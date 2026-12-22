@@ -19,8 +19,11 @@ fun sccpReturnsRefusal(body: slice): bool {
     if (sccpInMessageCanBounce()) {
         return false;
     }
+    if (body.remainingBitsCount() < 32) {
+        return true;
+    }
     // `excesses` (ReturnExcessesBack)
-    return (body.remainingBitsCount() < 32) | (body.preloadUint(32) != 0xd53276db);
+    return body.preloadUint(32) != 0xd53276db;
 }
 
 /// Drops every action registered so far (an empty `c5`).

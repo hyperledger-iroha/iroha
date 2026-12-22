@@ -168,6 +168,7 @@ impl<'state> IngressAdmission<'_, 'state> {
             self.queue,
             self.view,
             AdmissionResources {
+                gossip_frame: None,
                 retired: slot,
                 reads: &mut self.reads,
             },
@@ -192,6 +193,23 @@ impl<'state> IngressAdmission<'_, 'state> {
                 .local_routing_plan_in_view(tx, view)
                 .map(|local| local.plan)
         })
+    }
+
+    /// Whether a nonexpired input must leave the admission for a live replay check.
+    ///
+    /// A fresh membership reader could wait on a writer that needs this lane fence
+    /// to retire fees. Use the admission's pinned index only for a current miss.
+    /// For every other nonexpired input the caller must check membership and, on a
+    /// hit, authenticate the original carrier after releasing the fence.
+    pub fn requires_separate_replay_check(
+        &self,
+        transaction: &AcceptedTransaction<'static>,
+    ) -> bool {
+        !self.queue.is_expired(transaction)
+            && !self
+                .view
+                .transactions
+                .excludes_current_entrypoint(&transaction.hash_as_entrypoint())
     }
 
     /// [`Queue::contains_exact_pending_input`] for `transaction`.
@@ -265,6 +283,7 @@ impl<'state> IngressAdmission<'_, 'state> {
         &mut self,
         tx: AcceptedTransaction<'static>,
         advertised: &RoutingPlan,
+        gossip_frame: Option<&crate::gossiper::GossipFrame<'_>>,
     ) -> GossipAdmission {
         let local = match self.with_retirement(|queue, view, resources| {
             queue.sync_nexus_routing_with_view(view, resources.retired)?;
@@ -281,7 +300,10 @@ impl<'state> IngressAdmission<'_, 'state> {
                 tx,
                 view,
                 Some(local),
-                resources,
+                AdmissionResources {
+                    gossip_frame,
+                    ..resources
+                },
                 SubmissionOrigin::Remote,
                 TeuBacklogPublication::AfterBatch,
             )

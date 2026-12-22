@@ -30,6 +30,25 @@ impl OrderedDigest {
     }
 }
 
+// Both results belong to one immutable view of the exclusive proposal.
+// Keeping the original slice alive rules out address recycling. A scheduler
+// can decline or run the job, but cannot supply either result.
+pub(super) struct PreparedProposal<'wire> {
+    digest: OrderedDigest,
+    compared: Option<(&'wire [u8], ComparedBlockPayload<'wire>)>,
+}
+
+impl<'wire> PreparedProposal<'wire> {
+    pub(super) fn compared_payload(&self, wire: &[u8]) -> Option<ComparedBlockPayload<'wire>> {
+        let (original, payload) = self.compared.as_ref()?;
+        (std::ptr::eq(*original, wire)
+            && self.digest.current()
+            && !norito::core::prepaid_validation_active()
+            && norito::core::default_encode_flags() == norito::core::header_flags::COMPACT_LEN)
+            .then_some(ComparedBlockPayload(payload.0))
+    }
+}
+
 /// Holds a single block across the ordinary execution phases. There is no
 /// mutable projection, detached validation flag, clone or public way to swap
 /// the payload. Consuming the owner ends reuse before any mutation is exposed.
@@ -38,7 +57,7 @@ impl OrderedDigest {
 pub struct OutputProposal<'block> {
     block: &'block mut SignedBlock,
     verified: Cell<bool>,
-    ordered_digest: Option<OrderedDigest>,
+    prepared: Option<PreparedProposal<'block>>,
     #[cfg(test)]
     traversals: Cell<usize>,
 }
@@ -49,7 +68,7 @@ impl<'block> OutputProposal<'block> {
         Self {
             block,
             verified: Cell::new(false),
-            ordered_digest: None,
+            prepared: None,
             #[cfg(test)]
             traversals: Cell::new(0),
         }
@@ -92,11 +111,15 @@ impl<'block> OutputProposal<'block> {
     /// Offer a bounded, immutable transfer encoding job beside ordered execution.
     /// The scheduler can decline it. It cannot provide the digest or change the
     /// payload. No general instruction writer or retry is run on a worker.
+    /// When the original wire is available, the same job may compare its
+    /// complete frame. Installation rechecks the source and codec profile.
     pub fn prepare_ordered_digest_during<T>(
         &mut self,
+        proposal_wire: Option<&'block [u8]>,
         run: impl FnOnce(&Self, Option<&mut (dyn FnMut() + Send)>) -> T,
     ) -> T {
-        let entries = self.block.external_entrypoints_slice();
+        let block = &*self.block;
+        let entries = block.external_entrypoints_slice();
         if entries.len() < 256 || !self.verified.get() || !OrderedDigest::at_root() {
             return run(self, None);
         }
@@ -105,12 +128,15 @@ impl<'block> OutputProposal<'block> {
         let result = run(
             self,
             Some(&mut || {
-                if prepared.is_some() || !OrderedDigest::at_root()
-                || !entries.iter().all(|entry| matches!(entry,
-                    TransactionEntrypoint::External(tx) if tx.attachments().is_none() && tx.metadata().is_empty()))
-            {
-                return;
-            }
+                if prepared.is_some()
+                    || !OrderedDigest::at_root()
+                    || !entries.iter().all(|entry| {
+                        matches!(entry, TransactionEntrypoint::External(tx)
+                            if tx.attachments().is_none() && tx.metadata().is_empty())
+                    })
+                {
+                    return;
+                }
                 let _profile = ChainDiscriminantGuard::enter(chain);
                 let registry = installed_instruction_registry();
                 if let Some(hash) = crate::nexus::try_axt_transfer_digest(
@@ -122,13 +148,30 @@ impl<'block> OutputProposal<'block> {
                         chain,
                         hash,
                     };
+                    let compared = proposal_wire
+                        .filter(|_| {
+                            !norito::core::prepaid_validation_active()
+                                && norito::core::default_encode_flags()
+                                    == norito::core::header_flags::COMPACT_LEN
+                                && entries
+                                    .iter()
+                                    .all(prepared_signatures::payload_comparison::closed_transfer)
+                        })
+                        .and_then(|wire| {
+                            block
+                                .compared_proposal_payload(wire)
+                                .map(|payload| (wire, payload))
+                        });
                     if candidate.current() {
-                        prepared = Some(candidate);
+                        prepared = Some(PreparedProposal {
+                            digest: candidate,
+                            compared,
+                        });
                     }
                 }
             }),
         );
-        self.ordered_digest = prepared;
+        self.prepared = prepared;
         result
     }
 
@@ -140,7 +183,7 @@ impl<'block> OutputProposal<'block> {
     pub fn ordered_transaction_digest(
         &self,
     ) -> Result<Hash, crate::nexus::AxtOrderedTransactionSetErrorV1> {
-        if let Some(digest) = &self.ordered_digest
+        if let Some(PreparedProposal { digest, .. }) = &self.prepared
             && digest.current()
         {
             return Ok(digest.hash);
@@ -182,6 +225,7 @@ impl<'block> OutputProposal<'block> {
             axt_transitioned_dataspaces,
             limits,
             proposal_wire,
+            self.prepared.as_ref(),
             schedule,
         )?;
         Ok((self.block, measured))
@@ -255,11 +299,15 @@ mod tests {
         let expected =
             crate::nexus::axt_ordered_transaction_set_digest_v1(block.external_entrypoints_slice())
                 .unwrap();
+        let wire = block.encode_wire().unwrap();
+        let copy = wire.clone();
+        let mut changed = wire.clone();
+        *changed.last_mut().unwrap() ^= 1;
         {
             let mut owner = OutputProposal::new(&mut block);
-            owner.prepare_ordered_digest_during(|_, job| assert!(job.is_none()));
+            owner.prepare_ordered_digest_during(Some(&wire), |_, job| assert!(job.is_none()));
             owner.checked().unwrap();
-            let result = owner.prepare_ordered_digest_during(|proposal, job| {
+            let result = owner.prepare_ordered_digest_during(Some(&wire), |proposal, job| {
                 std::thread::scope(|scope| {
                     scope.spawn(job.unwrap());
                     assert_eq!(
@@ -274,7 +322,21 @@ mod tests {
                 })
             });
             assert_eq!(result, Err("caller refused"));
-            assert_eq!(owner.ordered_digest.as_ref().unwrap().hash, expected);
+            let ready = owner.prepared.as_ref().unwrap();
+            assert_eq!(ready.digest.hash, expected);
+            let original = ready.compared_payload(&wire).unwrap();
+            assert_eq!(
+                original.0,
+                owner.block.compared_proposal_payload(&wire).unwrap().0
+            );
+            assert!(ready.compared_payload(&copy).is_none());
+            assert!(ready.compared_payload(&wire[..wire.len() - 1]).is_none());
+            norito::core::with_decode_limits_scope(norito::canonical_decode_limits(65536), || {
+                assert!(ready.compared_payload(&wire).is_none());
+            });
+            owner.prepare_ordered_digest_during(Some(&changed), |_, job| job.unwrap()());
+            assert!(owner.prepared.as_ref().unwrap().compared.is_none());
+            owner.prepare_ordered_digest_during(Some(&wire), |_, job| job.unwrap()());
             assert_eq!(owner.ordered_transaction_digest().unwrap(), expected);
             let mut stale = OrderedDigest {
                 registry: Some(Arc::new(InstructionRegistry::new())),
@@ -285,17 +347,25 @@ mod tests {
             stale.registry = installed_instruction_registry();
             stale.chain ^= 1;
             assert!(!stale.current());
-            owner.ordered_digest = Some(stale);
+            owner.prepared.as_mut().unwrap().digest = stale;
+            assert!(
+                owner
+                    .prepared
+                    .as_ref()
+                    .unwrap()
+                    .compared_payload(&wire)
+                    .is_none()
+            );
             assert_eq!(owner.ordered_transaction_digest().unwrap(), expected);
-            owner.prepare_ordered_digest_during(|_, job| {
+            owner.prepare_ordered_digest_during(None, |_, job| {
                 norito::core::with_decode_limits_scope(
                     norito::canonical_decode_limits(65536),
                     job.unwrap(),
                 );
             });
-            assert!(owner.ordered_digest.is_none());
+            assert!(owner.prepared.is_none());
             norito::core::with_decode_limits_scope(norito::canonical_decode_limits(65536), || {
-                owner.prepare_ordered_digest_during(|_, job| assert!(job.is_none()));
+                owner.prepare_ordered_digest_during(None, |_, job| assert!(job.is_none()));
             });
         }
         block.payload.external_entrypoints[255] = log;
@@ -305,8 +375,8 @@ mod tests {
                 .unwrap();
         let mut owner = OutputProposal::new(&mut block);
         owner.checked().unwrap();
-        owner.prepare_ordered_digest_during(|_, job| job.unwrap()());
-        assert!(owner.ordered_digest.is_none());
+        owner.prepare_ordered_digest_during(None, |_, job| job.unwrap()());
+        assert!(owner.prepared.is_none());
         assert_eq!(owner.ordered_transaction_digest().unwrap(), expected);
     }
 

@@ -874,6 +874,13 @@ def replay_tree(state, selector, *, output=None, expected=None):
         need(info.st_uid == os.geteuid() and not info.st_mode & 0o022
              and (directory or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)),
              'unsafe replay input')
+        # Native check-replay leaves tiered state detached. The direct layout
+        # puts both cold and offloaded generations beside Kura, with shared
+        # manifest chunks. Never descend into these derived stores. All Kura
+        # and snapshot inputs still require independent, single-link files.
+        if relative in (Path('storage/tiered_state'), Path('storage/da_wsv_snapshots')):
+            need(directory, 'unsafe replay input: expected tiered store directory')
+            return
         row = observed[relative] = metadata(info)
         if output is not None:
             need(expected.get(relative) == row, 'replay input changed after sizing')
@@ -1927,6 +1934,63 @@ def retained_attempt(plan):
     return before, checkpoints
 
 
+# Only the signed template shipped beside these scripts can authorize a
+# release-specific namespace transition. Update guests have no checkout.
+INROU_TEMPLATE_SHA256 = 'ee3a0da024e01bf4fbbdfc9ca9c88de3cb941e8c74427bc6f03ec4ca3dabebdc'
+INROU_TEMPLATE = None
+APPARMOR_DIR = Path('/etc/apparmor.d')
+APPARMOR_PROFILES = Path('/sys/kernel/security/apparmor/profiles')
+
+
+def install_inrou_profile(template, commit, operation=None):
+    """Load only the four new native paths or one exact immutable update executable."""
+    need(isinstance(template, bytes) and hashlib.sha256(template).hexdigest() == INROU_TEMPLATE_SHA256,
+         'unexpected Taira Inrou profile template')
+    need(re.fullmatch('[0-9a-f]{40}', commit), 'invalid Taira release commit')
+    policy = template.replace(b'@COMMIT@', commit.encode())
+    suffix = commit
+    if operation is not None:
+        need(re.fullmatch('update-[0-9a-f]{32}', operation), 'invalid Taira update operation')
+        suffix += '-' + operation
+        native = f'/srv/taira/taira-validator-[1-4]/releases/{commit}/bin/iroha3d_taira'
+        daemon = f'/private/runtime/taira-public-reset/release-{suffix}/bin/iroha3d_taira'
+        need(policy.count(native.encode()) == 2, 'unexpected Taira executable binding')
+        policy = policy.replace(native.encode(), daemon.encode())
+        for prefix in ('taira-inrou-', 'taira-drop-'):
+            policy = policy.replace((prefix + commit).encode(), (prefix + suffix).encode())
+    name = 'taira-inrou-' + suffix
+    path = APPARMOR_DIR / name
+    stamp(APPARMOR_DIR, True)
+    distro = {'bwrap', 'unpriv_bwrap'}
+    targets = {name, name + '//wrap', 'taira-drop-' + suffix}
+    profiles = APPARMOR_PROFILES.read_text().splitlines()
+    need(all(p + ' (enforce)' in profiles for p in distro), 'expected OVH bubblewrap profiles missing')
+    loaded = {line.split(' (', 1)[0] for line in profiles} & targets
+    if os.path.lexists(path):
+        before = stamp(path)
+        need(before[6] == len(policy) and path.read_bytes() == policy and stamp(path) == before,
+             'existing Taira Inrou profile differs')
+    else:
+        need(not loaded, 'Taira Inrou profile already loaded without a retained file')
+        # Parse without loading. Publish by exclusive hard link so a concurrent
+        # installation can never be overwritten, even on a short write.
+        with tempfile.NamedTemporaryFile(dir=APPARMOR_DIR, prefix='.taira-', mode='wb') as staged:
+            staged.write(policy)
+            staged.flush()
+            os.fchmod(staged.fileno(), 0o644)
+            os.fsync(staged.fileno())
+            subprocess.run(['/usr/sbin/apparmor_parser', '-K', '-Q', staged.name],
+                           check=True, timeout=30, stdin=subprocess.DEVNULL, capture_output=True)
+            os.link(staged.name, path)
+        sync(APPARMOR_DIR)
+    if not loaded:
+        subprocess.run(['/usr/sbin/apparmor_parser', '-K', '-a', path],
+                       check=True, timeout=30, stdin=subprocess.DEVNULL, capture_output=True)
+    profiles = APPARMOR_PROFILES.read_text().splitlines()
+    need(all(p + ' (enforce)' in profiles for p in distro | targets),
+         'Taira Inrou confinement is incomplete')
+
+
 def apply(plan, capacity_source):
     global CONFIG_RETIREMENT
     validate_update_plan_shape(plan)
@@ -1997,6 +2061,7 @@ def apply(plan, capacity_source):
         record('incompatible.json', replayed)
         print(json.dumps(replayed), flush=True)
         return
+    install_inrou_profile(INROU_TEMPLATE, plan['commit'], plan['operation'])
     record('capacity-before-stop.json', storage_capacity(plan, capacity_source, 'apply'))
     installed = []
     new_start_attempted = False
@@ -2004,13 +2069,28 @@ def apply(plan, capacity_source):
     validator_stop_confirmed = False
     config_install_attempted = False
     try:
+        # systemd can clear InvocationID as soon as a unit becomes inactive.
+        # Recheck the retained running cohort under both locks immediately
+        # before stop. Only that invocation may supply its shutdown journal.
+        modern = plan['schema'].endswith('.v2')
+        if modern:
+            verify_cohort_processes(before)
         record('stop-intent.json', {'units': UNITS, 'configuration_or_ledger_mutation': False})
         validator_stop_attempted = True
         stopped = stop_all()
         validator_stop_confirmed = True
         record('stopped.json', {'all_four_stopped': True, 'observations': stopped})
-        for row, state in zip(before, stopped, strict=True):
-            row['systemd'] = state['systemd']
+        for row, state, unit in zip(before, stopped, UNITS, strict=True):
+            if modern:
+                # stopped.json is the unmodified terminal observation.
+                # before.json and checkpoint-stopped.json identify the
+                # verified pre-stop process even when its ID was cleared.
+                invocation = row['systemd']['InvocationID']
+                need(state['unit'] == unit and state['systemd']['InvocationID'] in ('', invocation),
+                     'stopped validator invocation changed: ' + unit)
+            else:
+                # Failed-start recovery has no running predecessor to attest.
+                row['systemd'] = state['systemd']
         record('before.json', before)
         checkpoints = [checkpoint_barrier(row, stopped=True, prior=prior)
                        for row, prior in zip(before, retained[1], strict=True)]
@@ -2207,6 +2287,10 @@ def verify_prepared_artifacts(plan):
         os.close(fd)
 
 
+class PendingReset(RuntimeError):
+    """A retained native owner must finish commissioning before another update."""
+
+
 @contextlib.contextmanager
 def deployment_locks(plan):
     """Hold the same two exact owner locks for storage admission and mutation."""
@@ -2236,8 +2320,8 @@ def deployment_locks(plan):
                  'guest deployment lock changed')
         DEPLOYMENT_LOCK_FD = held[-1]
         reject_retired_epoch_worker()
-        need(not os.path.lexists(DEPLOYMENT_STATE_ROOT / '.reset-owner.json'),
-             'retained reset owner blocks updater; never reclaim or clear it')
+        if os.path.lexists(DEPLOYMENT_STATE_ROOT / '.reset-owner.json'):
+            raise PendingReset('retained reset owner blocks updater')
         yield
     finally:
         DEPLOYMENT_LOCK_FD = None

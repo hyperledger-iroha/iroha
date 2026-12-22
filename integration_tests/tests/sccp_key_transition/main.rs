@@ -21,7 +21,7 @@ use iroha_sccp::{
     api::{SccpCertificateV1, SccpGenerationV1},
     v1::{
         committee::committee_root,
-        finality::{SccpFinalityHeaderV1, verify_certificate},
+        finality::{QcFixedV1, SccpFinalityHeaderV1, verify_certificate},
     },
 };
 use iroha_torii_shared::route_catalog::sccp as routes;
@@ -64,19 +64,23 @@ async fn advance_in_bounded_chunks(
     network: &sandbox::SerializedNetwork,
     voters: &[PeerId],
     target: u64,
-) -> Result<()> {
+) -> Result<ProgressWindow> {
     loop {
         let current =
             committee_status::height_until(network.client().client(), Instant::now() + WAIT)
                 .await?;
         if current >= target {
-            return Ok(());
+            return Ok(ProgressWindow::default());
         }
         // Eight genuine 56.25-second blocks fit the unchanged 600-second progress
         // deadline. Each paid transaction still waits for the exact preceding cut.
         let next = current.saturating_add(8).min(target);
-        advance_to_height(network, voters, next).await?;
+        let completed = advance_to_height(network, voters, next).await?;
         progress("ordinary_progress", next)?;
+        if next == target {
+            // Every voter has applied the checkpoint. Keep this exact submission.
+            return Ok(completed);
+        }
     }
 }
 
@@ -97,7 +101,24 @@ fn ordered_keys(block: &CertifiedBlock) -> Result<Vec<[u8; 48]>> {
         .collect()
 }
 
-type NativeCut = (u64, [u8; 221], [u8; 32], [u8; 32]);
+/// Common certified history, independent of the exact quorum stored by each peer.
+struct NativeCut {
+    height: u64,
+    header: [u8; 221],
+    block_hash: [u8; 32],
+    result: [u8; 32],
+    epoch: iroha_sumeragi::types::EpochId,
+}
+
+impl NativeCut {
+    fn matches(&self, header: &[u8; 221], qc: &QcFixedV1, result: &[u8; 32]) -> bool {
+        self.epoch.epoch == qc.epoch
+            && self.epoch.context.0 == qc.epoch_context
+            && self.block_hash == qc.block_hash
+            && &self.header == header
+            && &self.result == result
+    }
+}
 
 struct SccpObservations {
     certificates: Vec<SccpCertificateV1>,
@@ -256,8 +277,11 @@ fn original_sccp_observations(
         (CUTOFF, 1, old_keys, true),
         (TARGET_FIRST, 2, new_keys, false),
     ] {
+        let expected = native_cuts
+            .iter()
+            .find(|cut| cut.height == height)
+            .ok_or_else(|| eyre!("missing independent native certificate cut"))?;
         let mut first = None;
-        let mut certified = None;
         for client in clients {
             let certificate =
                 read_sccp_handoff_certificate(client, NonZeroU64::new(height).unwrap())?;
@@ -275,21 +299,11 @@ fn original_sccp_observations(
             if rotation {
                 ensure!(checked.header.next_committee_root() == new_root);
             }
-            let cut = (certificate.header, checked.qc.block_hash, checked.result);
-            let expected = native_cuts
-                .iter()
-                .find(|cut| cut.0 == height)
-                .ok_or_else(|| eyre!("missing independent native certificate cut"))?;
             ensure!(
-                cut == (expected.1, expected.2, expected.3),
+                expected.matches(&certificate.header, &checked.qc, &checked.result),
                 "SCCP API differs from the independently genesis-anchored native journal"
             );
-            if let Some(expected) = certified {
-                ensure!(cut == expected);
-            } else {
-                certified = Some(cut);
-                first = Some(certificate);
-            }
+            first.get_or_insert(certificate);
         }
         certificates.push(first.ok_or_else(|| eyre!("missing original peer certificate"))?);
     }
@@ -586,7 +600,7 @@ async fn run_key_change() -> Result<()> {
         // must also certify an E+1 block under the preparing authorization. The
         // progress helper stops exactly at its target, so pay for that successor
         // explicitly instead of relying on an accidental boundary overshoot.
-        advance_in_bounded_chunks(&network, &initial_roster, SELECTION + 1).await?;
+        let selecting = advance_in_bounded_chunks(&network, &initial_roster, SELECTION + 1).await?;
         let before = read_validator_committee(&admin, 2).await?;
         let selected = before
             .selected
@@ -643,7 +657,7 @@ async fn run_key_change() -> Result<()> {
         ensure!(prepared.target.len() == 7 && prepared.prepared.len() == 7);
         progress("all_seven_target_custodians_ready", SELECTION + 1)?;
         advance_in_bounded_chunks(&network, &initial_roster, CUTOFF).await?;
-        advance_to_height(&network, &prepared.target, TARGET_FIRST).await?;
+        let activation = advance_to_height(&network, &prepared.target, TARGET_FIRST).await?;
         let (_, chain) = read_on_dedicated_thread({
             let admin = admin.clone();
             move || {
@@ -673,7 +687,12 @@ async fn run_key_change() -> Result<()> {
                 == Some(&preparation),
             "SCCP preparation differs from the certified selection"
         );
-        verify_paid_successor(&chain, selection, &xor, None)?;
+        verify_paid_successor(
+            &chain,
+            selection,
+            &xor,
+            selecting.paid_input(SELECTION + 1)?,
+        )?;
         let boundary = chain
             .iter()
             .find(|block| block.height() == CUTOFF)
@@ -682,7 +701,7 @@ async fn run_key_change() -> Result<()> {
             .last()
             .ok_or_else(|| eyre!("missing new-committee successor"))?;
         verify_equal_vote_context(boundary, &genesis_voters)?;
-        verify_paid_successor(&chain, boundary, &xor, None)?;
+        verify_paid_successor(&chain, boundary, &xor, activation.paid_input(TARGET_FIRST)?)?;
         let next_voters = prepared.target.iter().cloned().collect::<BTreeSet<_>>();
         verify_equal_vote_context(successor, &next_voters)?;
         let next = &boundary
@@ -724,14 +743,18 @@ async fn run_key_change() -> Result<()> {
             .iter()
             .filter(|block| (CUTOFF - 1..=TARGET_FIRST).contains(&block.height()))
             .map(|block| {
-                (
-                    block.height(),
-                    *block.certified_result().header().as_bytes(),
-                    block.core_hash().0,
-                    block.result().0,
-                )
+                let qc = block.commit_qc().ok_or_else(|| {
+                    eyre!("missing native commit QC at height {}", block.height())
+                })?;
+                Ok(NativeCut {
+                    height: block.height(),
+                    header: *block.certified_result().header().as_bytes(),
+                    block_hash: block.core_hash().0,
+                    result: block.result().0,
+                    epoch: qc.epoch,
+                })
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         let observations = read_on_dedicated_thread({
             let old_keys = old_keys.clone();
             let new_keys = new_keys.clone();
@@ -809,6 +832,42 @@ async fn run_key_change() -> Result<()> {
 fn actual_native_key_change_rotates_sccp_four_to_seven() -> Result<()> {
     let _descriptor_slots = iroha_test_network::reserve_disposable_ceremony_descriptors()?;
     run_on_qualification_runtime(SCENARIO, run_key_change)
+}
+
+#[test]
+fn native_cut_requires_the_same_epoch_context_and_certified_result() {
+    use iroha_sumeragi::types::{EpochId, Hash32};
+
+    let cut = NativeCut {
+        height: CUTOFF,
+        header: [1; 221],
+        block_hash: [2; 32],
+        result: [3; 32],
+        epoch: EpochId {
+            epoch: 1,
+            context: Hash32([4; 32]),
+        },
+    };
+    // Each signature and exact signer set is checked before the history join.
+    let mut qc = QcFixedV1 {
+        epoch: 1,
+        epoch_context: [4; 32],
+        block_hash: [2; 32],
+        signers: 0b0111,
+        ..QcFixedV1::default()
+    };
+    assert!(cut.matches(&cut.header, &qc, &cut.result));
+    qc.signers = 0b1110;
+    assert!(cut.matches(&cut.header, &qc, &cut.result));
+    assert!(!cut.matches(&[0; 221], &qc, &cut.result));
+    assert!(!cut.matches(&cut.header, &qc, &[0; 32]));
+    let mut changed = [qc; 3];
+    changed[0].epoch += 1;
+    changed[1].epoch_context[0] ^= 1;
+    changed[2].block_hash[0] ^= 1;
+    for other in changed {
+        assert!(!cut.matches(&cut.header, &other, &cut.result));
+    }
 }
 
 #[test]

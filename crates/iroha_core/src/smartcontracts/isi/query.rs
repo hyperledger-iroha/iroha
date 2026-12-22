@@ -1248,20 +1248,31 @@ fn compare_sorted_query_keys<K: Ord>(
         }
     }
 }
-fn compare_sorted_query_indices<T: SortableQueryOutput>(
-    left_index: usize,
-    right_index: usize,
+// Both query paths sort indices into already charged keys. Keep selection and
+// sorting independent of the source iterator and the result value type.
+fn prepare_sorted_query_prefix<K: Ord>(
+    indices: &mut [usize],
+    keep: usize,
     sort_keys: &[Option<Json>],
-    tiebreak_keys: &[T::TiebreakKey],
+    tiebreak_keys: &[K],
     order: SortOrder,
-) -> core::cmp::Ordering {
-    compare_sorted_query_keys(
-        sort_keys[left_index].as_ref(),
-        &tiebreak_keys[left_index],
-        sort_keys[right_index].as_ref(),
-        &tiebreak_keys[right_index],
-        order,
-    )
+) {
+    if keep == 0 {
+        return;
+    }
+    let compare = |&left: &usize, &right: &usize| {
+        compare_sorted_query_keys(
+            sort_keys[left].as_ref(),
+            &tiebreak_keys[left],
+            sort_keys[right].as_ref(),
+            &tiebreak_keys[right],
+            order,
+        )
+    };
+    if keep < indices.len() {
+        indices.select_nth_unstable_by(keep - 1, compare);
+    }
+    indices[..keep].sort_by(compare);
 }
 struct EphemeralSortedEntry<T: SortableQueryOutput> {
     value: T,
@@ -2691,19 +2702,13 @@ impl<T: SortableQueryOutput> IncrementalSortedValues<T> {
         if required <= self.prepared {
             return;
         }
-        let sort_keys = &self.sort_keys;
-        let tiebreak_keys = &self.tiebreak_keys;
-        let order = self.order;
-        let additional = required - self.prepared;
-        let tail = &mut self.order_indices[self.prepared..];
-        if additional < tail.len() {
-            tail.select_nth_unstable_by(additional - 1, |left, right| {
-                compare_sorted_query_indices::<T>(*left, *right, sort_keys, tiebreak_keys, order)
-            });
-        }
-        tail[..additional].sort_by(|left, right| {
-            compare_sorted_query_indices::<T>(*left, *right, sort_keys, tiebreak_keys, order)
-        });
+        prepare_sorted_query_prefix(
+            &mut self.order_indices[self.prepared..],
+            required - self.prepared,
+            &self.sort_keys,
+            &self.tiebreak_keys,
+            self.order,
+        );
         self.prepared = required;
     }
 }
@@ -2929,27 +2934,14 @@ where
         let mut order_indices: Vec<_> = (0..values.len()).collect();
         if batch_len > 0 {
             let keep = offset.saturating_add(batch_len);
-            if keep < order_indices.len() {
-                order_indices.select_nth_unstable_by(keep - 1, |left, right| {
-                    compare_sorted_query_indices::<I::Item>(
-                        *left,
-                        *right,
-                        &sort_keys,
-                        &tiebreak_keys,
-                        order,
-                    )
-                });
-                order_indices.truncate(keep);
-            }
-            order_indices.sort_by(|left, right| {
-                compare_sorted_query_indices::<I::Item>(
-                    *left,
-                    *right,
-                    &sort_keys,
-                    &tiebreak_keys,
-                    order,
-                )
-            });
+            prepare_sorted_query_prefix(
+                &mut order_indices,
+                keep,
+                &sort_keys,
+                &tiebreak_keys,
+                order,
+            );
+            order_indices.truncate(keep);
         }
         let batch_values: Vec<_> = order_indices
             .into_iter()
@@ -5289,6 +5281,25 @@ mod tests {
             other => panic!("unexpected batch variant: {other:?}"),
         }
     }
+    #[test]
+    fn sorted_query_prefix_preserves_ties_and_missing_keys_across_pages() {
+        let keys =
+            [None, Some(2_u32), Some(1), None, Some(2), Some(1)].map(|key| key.map(Json::new));
+        let ties = [8, 6, 5, 3, 1, 7];
+        for (order, expected) in [
+            (SortOrder::Asc, [2, 5, 4, 1, 3, 0]),
+            (SortOrder::Desc, [4, 1, 2, 5, 3, 0]),
+        ] {
+            for keep in 0..=keys.len() {
+                let mut indices = [0, 1, 2, 3, 4, 5];
+                prepare_sorted_query_prefix(&mut indices, keep, &keys, &ties, order);
+                assert_eq!(indices[..keep], expected[..keep]);
+                let tail = &mut indices[keep..];
+                prepare_sorted_query_prefix(tail, tail.len(), &keys, &ties, order);
+                assert_eq!(indices, expected);
+            }
+        }
+    }
     fn sample_sorted_domains() -> Vec<Domain> {
         let mut d1 = Domain::new(DomainId::try_new("d1", "universal").unwrap()).build(&ALICE_ID);
         let mut d2 = Domain::new(DomainId::try_new("d2", "universal").unwrap()).build(&ALICE_ID);
@@ -5307,6 +5318,41 @@ mod tests {
         d5.metadata_mut()
             .insert("rank".parse().unwrap(), Json::from(norito::json!(2)));
         vec![d6, d5, d4, d3, d2, d1]
+    }
+    #[test]
+    fn ephemeral_sort_past_streaming_limit_keeps_page_and_charges_all_rows() {
+        use iroha_data_model::query::parameters::{FetchSize, Pagination, Sorting};
+        let key = "rank".parse::<Name>().unwrap();
+        let mut first =
+            Domain::new(DomainId::try_new("first", "universal").unwrap()).build(&ALICE_ID);
+        first.metadata_mut().insert(key.clone(), Json::new(0_u32));
+        let mut rows = vec![first; STREAMING_SORTED_PREFIX_LIMIT];
+        rows.extend(sample_sorted_domains());
+        let total = u64::try_from(rows.len()).unwrap();
+        let params = QueryParams {
+            pagination: Pagination {
+                offset: u64::try_from(STREAMING_SORTED_PREFIX_LIMIT).unwrap(),
+                limit: None,
+            },
+            sorting: Sorting::by_metadata_key(key),
+            fetch_size: FetchSize::new(NonZeroU64::new(2)),
+        };
+        let (output, stats) = apply_query_postprocessing_ephemeral_with_budget(
+            rows.into_iter(),
+            SelectorTuple::<Domain>::default(),
+            &params,
+            QueryLimits::default(),
+            None,
+        )
+        .expect("postprocess past the streaming prefix");
+        let (batch, remaining, cursor) = output.into_parts();
+        assert_eq!(stats.processed_items(), total);
+        assert_eq!(remaining, 4);
+        assert!(cursor.is_none());
+        assert_eq!(
+            domain_ids_from_batch(batch),
+            ["d2", "d3"].map(|name| DomainId::try_new(name, "universal").unwrap())
+        );
     }
     #[tokio::test]
     async fn stored_sorted_fast_start_matches_legacy_first_batch_variants() {

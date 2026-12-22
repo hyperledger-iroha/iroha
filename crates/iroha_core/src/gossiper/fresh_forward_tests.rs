@@ -169,6 +169,41 @@ fn forward_pass_leaves_due_resends_to_the_tick() {
 }
 
 #[test]
+fn full_fresh_batches_cannot_starve_due_resends() {
+    let mut gossiper = fresh_test_gossiper();
+    gossiper.gossip_size = NonZeroU32::MIN;
+    gossiper.tx_frame_cap = 1 << 20;
+    let (_, due) = admit_fresh(&gossiper, "due head");
+    let (_, next_due) = admit_fresh(&gossiper, "due tail");
+    let sampled = gossiper.queue.gossip_batch_with_state(2, &gossiper.state);
+    assert_eq!(sampled.len(), 2);
+    gossiper
+        .queue
+        .requeue_gossip_admissions(vec![due, next_due]);
+
+    let (_, fresh) = admit_fresh(&gossiper, "fresh head");
+    gossiper.gossip_transactions();
+    let (_, next_fresh) = admit_fresh(&gossiper, "fresh tail");
+    gossiper.gossip_transactions();
+
+    // Each tick used its single slot and advanced exactly one list head.
+    assert_eq!(gossiper.gossip_deferred[0], [fresh]);
+    assert_eq!(
+        gossiper.gossip_deferred[1],
+        [due],
+        "a due resend must advance despite continuous fresh admissions"
+    );
+    let waiting = gossiper.queue.gossip_batch_with_state(2, &gossiper.state);
+    assert_eq!(
+        waiting
+            .iter()
+            .map(|entry| entry.incarnation)
+            .collect::<Vec<_>>(),
+        [next_fresh, next_due]
+    );
+}
+
+#[test]
 fn forward_pass_refills_entries_its_frame_could_not_carry() {
     let mut gossiper = fresh_test_gossiper();
     let (first, _) = admit_fresh(&gossiper, "frame one");

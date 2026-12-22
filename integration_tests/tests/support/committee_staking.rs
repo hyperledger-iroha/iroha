@@ -1103,10 +1103,13 @@ impl WithdrawalLifecycle {
         network: &sandbox::SerializedNetwork,
         admin: &Client,
         voters: &[PeerId],
-        expected: &BTreeSet<PeerId>,
+        mut progress: ProgressWindow,
         nomination: NominationExit,
         offence: &UnbondingOffence,
     ) -> Result<()> {
+        // The caller verified this exact ordered roster against the return
+        // preparation and checked its first certified block against the draw.
+        let expected = voters.iter().cloned().collect::<BTreeSet<_>>();
         let after_replacement = self.observe(self.unbond_intent()).await?;
         ensure!(
             after_replacement.prepared.observed_height > TARGET_LAST
@@ -1116,7 +1119,7 @@ impl WithdrawalLifecycle {
         );
         verify_equal_vote_context(
             after_replacement.chain.last().expect("authenticated tip"),
-            expected,
+            &expected,
         )?;
         let release = self.pending.liability_release_height;
         let reason = format!(
@@ -1128,7 +1131,7 @@ impl WithdrawalLifecycle {
             .prepared
             .observed_height;
         advance_liability_horizon(observed, release, async |checkpoint, tick| {
-            advance_progress_window(
+            let window = advance_progress_window(
                 network,
                 voters,
                 checkpoint,
@@ -1137,7 +1140,8 @@ impl WithdrawalLifecycle {
                 None,
                 Instant::now() + WAIT,
             )
-            .await
+            .await?;
+            progress.finish_liability_window(window)
         })
         .await?;
         let release_at_ms = self.pending.release_at_ms.max(nomination.release_at_ms);
@@ -1351,7 +1355,7 @@ impl WithdrawalLifecycle {
                 &after_successor.chain,
                 cutoff,
                 self.escrow.definition(),
-                None,
+                progress.paid_input(height + 1)?,
             )?;
         }
         for block in after_successor
@@ -1359,7 +1363,7 @@ impl WithdrawalLifecycle {
             .iter()
             .filter(|block| block.height() > TARGET_LAST)
         {
-            verify_equal_vote_context(block, expected)?;
+            verify_equal_vote_context(block, &expected)?;
             ensure!(
                 block
                     .commitment()
@@ -1857,6 +1861,11 @@ mod tests {
         let release = 385;
         let mut windows = Vec::new();
         let mut signed = Vec::new();
+        let mut progress = ProgressWindow::default();
+        let mut originals = BTreeMap::new();
+        let returned = signed_progress_fixture(193)?;
+        originals.insert(193, returned.clone());
+        progress.record_submission(193, returned)?;
         advance_liability_horizon(applied, release, async |checkpoint, tick| {
             let steps = checkpoint - applied;
             ensure!(
@@ -1864,15 +1873,31 @@ mod tests {
                 "one window exhausted WAIT"
             );
             windows.push((checkpoint, tick));
+            let mut window = ProgressWindow {
+                next_tick: tick,
+                ..ProgressWindow::default()
+            };
             for i in 0..steps {
-                signed.push((applied + i + 1, tick + i));
+                let height = applied + i + 1;
+                signed.push((height, window.next_tick));
+                if [257, 321, 385].contains(&height) || height == checkpoint {
+                    let tx = signed_progress_fixture(height.try_into()?)?;
+                    originals.insert(height, tx.clone());
+                    window.record_submission(height, tx)?;
+                }
+                window.next_tick += 1;
             }
             applied = checkpoint;
-            Ok(tick + steps)
+            progress.finish_liability_window(window)
         })
         .await?;
         assert_eq!(windows, [(258, 0), (322, 64), (385, 128)]);
         assert_eq!(signed, (195..=release).zip(0..).collect::<Vec<_>>());
+        for height in [193, 257, 321, 385] {
+            assert!(progress.paid_input(height)? == originals[&height].as_ref());
+        }
+        assert!(progress.paid_input(258).is_err());
+        assert!(progress.paid_input(322).is_err());
         Ok(())
     }
 

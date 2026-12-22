@@ -710,6 +710,21 @@ impl<'owner> SignalAfterRelease<'owner> {
         let signal = std::mem::ManuallyDrop::new(self);
         (signal.notification, signal.poison)
     }
+
+    // The physical owner is gone. Capture its verdict before returning any
+    // cleanup to the caller, and keep delivery armed through the transfer.
+    fn defer(self) -> DeferredRelease {
+        let poisoned = self.poison.observe();
+        let deferred = DeferredRelease {
+            notification: ReleaseNotification {
+                state: self.notification.state.clone(),
+            },
+            poisoned,
+            armed: true,
+        };
+        self.into_parts();
+        deferred
+    }
 }
 
 impl Drop for SignalAfterRelease<'_> {
@@ -815,20 +830,10 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
     /// release allocates nothing and runs no wake callback; the returned owner is
     /// dropped only after every enclosing publication fence has released.
     pub fn release_deferred<R>(self, release: impl FnOnce(T) -> R) -> (R, DeferredRelease) {
-        let policy = self.signal.poison;
-        let retirement = self.release_retaining(release);
-        // Actual primitive poison is established when its guard is released.
-        let poisoned = policy.observe();
-        let notification = DeferredRelease {
-            notification: ReleaseNotification {
-                state: retirement.signal.notification.state.clone(),
-            },
-            poisoned,
-            armed: true,
-        };
-        // Keep the original signal armed until its successor exists.
-        retirement.signal.into_parts();
-        (retirement.inner, notification)
+        // On unwind the signal still drops after the consumed guard. On
+        // success the notification needs no intermediate ReleaseGuard<R>.
+        let cleanup = release(self.inner);
+        (cleanup, self.signal.defer())
     }
 
     /// Release this actual guard into its original batch with an exact poison verdict.

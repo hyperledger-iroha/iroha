@@ -114,7 +114,7 @@ impl Charges {
         tx: &SignedTransaction,
         payer: &AccountId,
     ) -> Result<Quantity> {
-        verify_paid_input(block, &self.root.fee_asset_id, Some(tx), None)?;
+        verify_paid_input(block, &self.root.fee_asset_id, tx, None)?;
         let Executable::Instructions(instructions) = tx.instructions() else {
             return Err(eyre!(
                 "staking fee test expected a direct signed instruction"

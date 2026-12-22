@@ -624,7 +624,6 @@ EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("iroha_musubi_service", "tls-native", "iroha/tls-native"),
     ("iroha_musubi_service", "tls-native-vendored", "iroha/tls-native-vendored"),
     ("iroha_musubi_service", "tls-rustls-webpki-roots", "iroha/tls-rustls-webpki-roots"),
-    ("iroha_sccp", "test-fixtures", "iroha_data_model/test-fixtures"),
     ("iroha_storage_client", "tls-native", "iroha/tls-native"),
     ("iroha_storage_client", "tls-native-vendored", "iroha/tls-native-vendored"),
     ("iroha_storage_client", "tls-rustls-webpki-roots", "iroha/tls-rustls-webpki-roots"),

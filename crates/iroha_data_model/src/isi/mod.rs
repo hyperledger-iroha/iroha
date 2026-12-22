@@ -873,9 +873,7 @@ where
         if norito::core::dense_layout_active() {
             return write_dense_instruction_pair(writer, wire_id, self);
         }
-        norito::core::write_frame_with_prefix(self, writer, |writer, frame_len| {
-            write_instruction_pair_prefix(writer, wire_id, frame_len)
-        })
+        norito::core::write_frame_with_prefix(self, writer, instruction_pair_prefix(wire_id))
     }
     fn dyn_frame_len(&self) -> Result<usize, norito::core::Error> {
         norito::core::encoded_frame_len(self)
@@ -895,6 +893,15 @@ where
 }
 fn instruction_tuple_flags() -> u8 {
     norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
+}
+// The prefix depends only on the registry name. Defining the closure outside
+// the blanket Instruction impl lets every instruction share its measurement
+// and prefix code without a boxed callback or a second serialization pass.
+fn instruction_pair_prefix(
+    wire_id: &str,
+) -> impl for<'w> FnOnce(&mut norito::core::Encoder<'w>, usize) -> Result<(), norito::core::Error> + '_
+{
+    move |writer, frame_len| write_instruction_pair_prefix(writer, wire_id, frame_len)
 }
 fn write_instruction_pair_prefix<W: std::io::Write>(
     mut writer: W,
@@ -3553,29 +3560,18 @@ mod checked_container_cleanup_tests {
 // These explicit transient validators share the sole built-in inventory. They
 // run only inside the lifecycle scanner's prepaid scope, never as fallback
 // decoders for ordinary instruction admission.
-fn validate_instruction_frame_for_lifecycle<T>(
-    frame: &[u8],
-    limits: norito::core::EncodeWorkLimits,
-) -> Result<(), norito::Error>
+fn validate_instruction_frame_for_lifecycle<T>(frame: &[u8]) -> Result<(), norito::Error>
 where
     T: Instruction + norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>,
 {
-    norito::core::with_bounded_encode_work(limits, || {
-        let payload =
-            norito::canonical_frame_payload::<T>(frame, norito::core::default_encode_flags())?;
-        let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-        let (value, used) = norito::core::decode_field_canonical::<T>(payload)?;
-        if used != payload.len() {
-            return Err(norito::Error::LengthMismatch);
-        }
-        norito::codec::verify_exact_payload(&value, payload)
-    })
-    .map_err(|error| match error {
-        norito::core::BoundedEncodeWorkError::Codec(error) => error,
-        norito::core::BoundedEncodeWorkError::Refused(_) => norito::Error::InvalidValue {
-            context: "instruction canonical comparison work limit",
-        },
-    })
+    let payload =
+        norito::canonical_frame_payload::<T>(frame, norito::core::default_encode_flags())?;
+    let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+    let (value, used) = norito::core::decode_field_canonical::<T>(payload)?;
+    if used != payload.len() {
+        return Err(norito::Error::LengthMismatch);
+    }
+    norito::codec::verify_exact_payload(&value, payload)
 }
 
 fn decode_instruction_frame_for_lifecycle<T>(frame: &[u8]) -> Result<InstructionBox, norito::Error>
@@ -3599,6 +3595,38 @@ where
 mod lifecycle_registry_identity_tests {
     use super::*;
     use iroha_allocation::AllocationBudget;
+
+    #[test]
+    fn lifecycle_dispatch_bounds_the_entire_canonical_comparison() {
+        let frame = norito::encode_canonical(&Log::new(Level::INFO, "bounded".into())).unwrap();
+        let pool = AllocationBudget::new(1_000_000);
+        let reservation = pool.try_reserve_bytes(500_000).unwrap();
+        let context = norito::core::DecodeBudgetContext::try_new_owned(
+            norito::core::DecodeLimits::new(100_000, 100_000, 100_000, 500_000, 64),
+            &pool,
+        )
+        .unwrap();
+        let limits = norito::core::EncodeWorkLimits {
+            max_frame_bytes: 100_000,
+            max_byte_visits: 1_000_000,
+            max_operations: 100_000,
+            max_depth: 64,
+        };
+        norito::core::with_prepaid_validation(&reservation, &context, || {
+            let refused = norito::core::EncodeWorkLimits {
+                max_operations: 0,
+                ..limits
+            };
+            assert!(matches!(
+                registry::validate_lifecycle_frame(Log::WIRE_ID, &frame, refused),
+                Err(norito::Error::InvalidValue {
+                    context: "instruction canonical comparison work limit"
+                })
+            ));
+            registry::validate_lifecycle_frame(Log::WIRE_ID, &frame, limits)
+        })
+        .unwrap();
+    }
 
     struct RegistryGuard(Option<Arc<InstructionRegistry>>);
     impl RegistryGuard {

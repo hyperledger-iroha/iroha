@@ -46,6 +46,7 @@ class ValidatorUnitTests(unittest.TestCase):
                 self.assertIn("[Service]\nType=exec\n", text)
                 self.assertEqual(text.count("ExecStart="), 1)
                 self.assertIn("ExecStart=/usr/bin/python3 -c ", text)
+                self.assertIn("MemoryMax=8589934592\n", text)
                 self.assertIn("UMask=0077\n", text)
 
     def test_generated_launcher_passes_independent_fds_and_cleans_failed_exec(self):

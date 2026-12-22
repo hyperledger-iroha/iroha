@@ -212,7 +212,8 @@ bytes = { workspace = true, optional = true, features = ["std"] }
 # The shared paid-recovery replay asserts the exact committed QC via the
 # simulator's read-only oracle, including in isolated Torii test builds.
 iroha_sumeragi = { workspace = true, features = ["sim"] }
-iroha_data_model = { workspace = true, default-features = false, features = ["identity-probe"] }
+# DA rejection tests count individual signature verifications.
+iroha_data_model = { workspace = true, default-features = false, features = ["identity-probe", "test-fixtures"] }
 crossbeam-epoch = "0.9.20"
 tracing-subscriber = { workspace = true, features = ["fmt", "json"] }
 iroha_p2p = { workspace = true, features = ["test-fixtures"] }

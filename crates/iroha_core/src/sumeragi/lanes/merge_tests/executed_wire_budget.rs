@@ -165,7 +165,9 @@ fn live_ballot_commitment_bounds_native_frames_and_the_optional_merge_prefix() {
     let choose =
         |scope: &mut ProposalReadScope| propose(&state.view(), &*fixture.stores, 4, scope).unwrap();
     let mut original = ProposalReadScope::new();
-    original.reserve_direct_inputs(slots);
+    original
+        .reserve_direct_inputs(&queue, &state.view(), 4, clock.source().now())
+        .unwrap();
     let reserved = choose(&mut original);
     assert_eq!(reserved.transactions, 8);
     assert_eq!(reserved.merges[0].to, 1);
@@ -174,12 +176,16 @@ fn live_ballot_commitment_bounds_native_frames_and_the_optional_merge_prefix() {
     assert_eq!(queue.active_len(), 11);
     assert_eq!(slots(), 0);
     assert_eq!(budget.fresh_capacity(slots()), 11);
-    original.reserve_direct_inputs(|| panic!("a retry must not re-probe the queue"));
+    original
+        .reserve_direct_inputs(&queue, &state.view(), 4, clock.source().now())
+        .unwrap();
     let retry = choose(&mut original);
     assert_eq!(retry.transactions, reserved.transactions);
     assert_eq!(retry.merges, reserved.merges);
     let mut fresh = ProposalReadScope::new();
-    fresh.reserve_direct_inputs(slots);
+    fresh
+        .reserve_direct_inputs(&queue, &state.view(), 4, clock.source().now())
+        .unwrap();
     let released = choose(&mut fresh);
     assert_eq!(released.transactions, 11);
     assert_eq!(released.merges[0].to, 2);
@@ -187,7 +193,7 @@ fn live_ballot_commitment_bounds_native_frames_and_the_optional_merge_prefix() {
 
 #[test]
 fn a_preexisting_full_width_certified_frame_keeps_its_original_merge_cost() {
-    let (fixture, queue, _, _) = with_verified_ballots(None, |fixture, genesis| {
+    let (fixture, queue, clock, _) = with_verified_ballots(None, |fixture, genesis| {
         let full = (0..11)
             .map(|i| fixture.log(&lane_user(), &format!("earlier input {i}"), genesis - 1))
             .collect();
@@ -195,7 +201,9 @@ fn a_preexisting_full_width_certified_frame_keeps_its_original_merge_cost() {
     });
     let view = fixture.chain.state().view();
     let mut request = ProposalReadScope::new();
-    request.reserve_direct_inputs(|| queue.reserved_ballot_slots(view.world().parameters()));
+    request
+        .reserve_direct_inputs(&queue, &view, 4, clock.source().now())
+        .unwrap();
     let proposed = propose(&view, &*fixture.stores, 4, &mut request).unwrap();
     assert_eq!(proposed.transactions, 11);
     assert_eq!(proposed.merges[0].to, 1);
@@ -243,10 +251,25 @@ fn reservation_defers_a_lane_singleton_without_early_global_rescue() {
     clock.advance(Duration::from_millis(96_001));
     assert_eq!(
         candidates().0,
-        [tx],
+        [tx.clone()],
         "the culling scan must release its own expired ballot reservation"
     );
     assert_eq!(queue.active_len(), 1);
+    for i in 0..3 {
+        let ordinary = fixture.log(&other_user(), &format!("direct {i}"), genesis + 2_000);
+        let entry = TransactionEntrypoint::External(ordinary);
+        queue
+            .push_with_lane_with_state(
+                AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(entry)),
+                &state,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        candidates().0,
+        [tx],
+        "ordinary demand cannot strand a bulky singleton"
+    );
 }
 
 #[test]

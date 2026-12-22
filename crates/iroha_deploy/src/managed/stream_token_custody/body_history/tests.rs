@@ -10,8 +10,11 @@ use crate::managed::stream_token_custody::{
 use iroha_wallet::operations::NativePreparationPhase;
 use std::time::Duration;
 
-fn ready() -> Fixture {
-    let fixture = Fixture::predecessor_with_renewal_validity(8_000);
+// The predecessor has half its validity plus two seconds left at selection.
+// Anchor tests allow twelve seconds for native setup. Tests that wait for
+// actual expiry keep their eight-second bodies and ten-second wait bounds.
+fn ready(validity_ms: u64) -> Fixture {
+    let fixture = Fixture::predecessor_with_renewal_validity(validity_ms);
     fixture.wait_renewable();
     fixture
 }
@@ -82,7 +85,7 @@ fn reopen(fixture: &Fixture) -> BodyHistory {
 #[test]
 fn completed_body_and_high_water_loss_refuse_and_scope_rechecks_outer_names() {
     let _guard = crate::managed::native_test_guard();
-    let fixture = ready();
+    let fixture = ready(20_000);
     let history = retain_body(&fixture);
     let completed_original = history
         .original()
@@ -392,7 +395,7 @@ fn expired_request_retirement_recovers_after_actual_wallet_retirement_before_clo
 #[test]
 fn unused_expired_reservation_retires_without_inventing_a_wallet_or_dispatch_history() {
     let _guard = crate::managed::native_test_guard();
-    let fixture = ready();
+    let fixture = ready(8_000);
     let unsigned = fresh_unsigned(&fixture).0;
     let end = unsigned.statement.expires_at_unix_ms;
     // The live selection turn lasts as long as the body it reserves.
@@ -559,7 +562,7 @@ fn closed_body_count_carries_into_next_body_and_never_refunds_sixty_four_origina
     use crate::managed::native_operation::authorization::DispatchAuthorization;
     let _guard = crate::managed::native_test_guard();
     let diagnostic = crate::managed::native_operation::deadline_diagnostics::Observer::begin();
-    let fixture = ready();
+    let fixture = ready(8_000);
     let history = retain_body(&fixture);
     let selected = retain_request(&fixture, &history, 3_000);
     wait_until(expiry(&history), Duration::from_secs(10));
@@ -795,9 +798,19 @@ fn same_body_retired_wallet_prefix_finishes_before_outer_terminal_closure() {
     let fixture = Fixture::predecessor_with_renewal_validity(30_000);
     fixture.wait_renewable();
     let history = retain_body(&fixture);
-    let first = retain_request(&fixture, &history, 3_000);
+    // Split the remaining signed interval between durable wallet setup and replacement.
+    // The first request must expire while the same body can still authorize its successor.
+    let start_ms = now_ms().unwrap();
+    let first_window_ms = expiry(&history).checked_sub(start_ms).unwrap() / 2;
+    assert!(first_window_ms > 0);
+    let first = retain_request(&fixture, &history, first_window_ms);
+    assert!(first.terms.signing_deadline_unix_ms >= start_ms + first_window_ms);
     let account = fixture.owner.wallet().unwrap();
     let request = first.request(fixture.deadline()).unwrap();
+    wait_until(
+        first.terms.signing_deadline_unix_ms,
+        Duration::from_millis(first_window_ms + 2_000),
+    );
     let mut attempt_turn = fixture.renewal_turn();
     let retained = reopen(&fixture);
     let live = attempt_turn
@@ -813,6 +826,8 @@ fn same_body_retired_wallet_prefix_finishes_before_outer_terminal_closure() {
                 .unwrap(),
         )
         .unwrap();
+    assert!(first.terms.signing_deadline_unix_ms < second.terms().signing_deadline_unix_ms);
+    assert!(second.terms().signing_deadline_unix_ms < expiry(&history));
     // Exact crash prefix: successor is retained, predecessor's genuine wallet is retired, and
     // its shared retirement component has not yet been published. No second wallet exists.
     request.retire(&account, first.directory()).unwrap();
@@ -891,7 +906,7 @@ fn same_body_retired_wallet_prefix_finishes_before_outer_terminal_closure() {
 #[test]
 fn original_before_completion_anchor_finishes_same_bytes_and_foreign_scope_refuses() {
     let _guard = crate::managed::native_test_guard();
-    let fixture = ready();
+    let fixture = ready(20_000);
     let history = retain_body(&fixture);
     let (body, original, scope) = history.dispatch().unwrap();
     assert!(
@@ -995,7 +1010,7 @@ fn body_ordinal_and_cumulative_frame_bounds_refuse_without_wrapping_or_mutating_
 #[test]
 fn expired_reserved_successor_keeps_one_claim_per_turn_and_later_fresh_turn_progresses() {
     let _guard = crate::managed::native_test_guard();
-    let fixture = ready();
+    let fixture = ready(8_000);
     let first = retain_body(&fixture);
     wait_until(expiry(&first), Duration::from_secs(10));
     let (_, current) = fixture.current();

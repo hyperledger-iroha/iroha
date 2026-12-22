@@ -162,12 +162,14 @@ the tokens, as does a transfer at a 30-fold rise: no contract rule removes
 that bound (specs/sccp.md §5.3.5 "Prices in flight").
 
 The sender's wallet sets a message's bounce flag, whatever a dApp asked for.
-A minter or wallet step that refuses a message that cannot bounce restores
-the data it found, drops its actions, returns the value above its prior
-balance (the wallet: above a bounce return's reserve) to the sender as
-non-bounceable excesses with the message's query id, commits that and ends
-with the refusal's exit code, so it keeps no value. A refused excesses message
-is kept, so two contracts never pass a return back and forth. Out-of-gas and
+When the minter or wallet refuses a non-bounceable message during dispatch,
+it restores the data it found, drops its actions and returns the value above
+its prior balance (for the wallet, above a bounce return's reserve) to the
+sender as non-bounceable `excesses`. It uses the message's query id or zero
+if the header is incomplete, commits the return and ends with the refusal's
+exit code. A refused `excesses` is kept to prevent a loop. The minter checks
+`burn_notification` funding before dispatch, so it also keeps the remaining
+value of an underfunded notification that cannot bounce. Out-of-gas and
 action-phase failures return nothing (§5.3.5 "Bounce flags").
 
 `raw_reserve` mode 2 retains

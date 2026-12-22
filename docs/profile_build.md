@@ -286,12 +286,22 @@ attempt and compare the slowest command and the largest compiler process
 against the budgets. Keep the paired results separate from standalone cold
 builds and warm checks.
 
+For everyday rebuilds, keep the ordinary target directory or reuse one
+stable target slot for the pair. Omit the `mktemp` assignment above. To
+distinguish more compilation from CPU contention, divide summed compiler
+CPU seconds by wall seconds for each command. This gives the average number
+of CPUs used by its compilers. A job limit does not reserve those CPUs.
+
 The harness uses the daemon library's portable defaults, including SIMD.
 On Apple targets Core requests the same `libc` traits as the harness's Unix
-process library. The release bundle uses SHA-2's digest interface without
-enabling its extra I/O adapter. These selections let Cargo reuse the shared
-dependencies while the model, Core and Torii still build with test fixtures
-only in the harness. Check both feature graphs with
+process library. The release bundle no longer requests the redundant
+`sha2` 0.10 `std` feature. Both products still enable `digest` 0.10's `std`
+I/O support. Both builds select the same data model. Core's test chain
+uses the model's shared signed fixture builder with the node's committee
+admission checks. The model verifier still checks the completed proof.
+SCCP, Core and Torii unit tests request the model's additional test
+constructors on their own dev dependencies. Those constructors stay out
+of both product builds. Check both feature graphs with
 `python3 -m pytest scripts/tests/daemon_nexus_reuse_test.py` using an offline
 cache populated for `aarch64-apple-darwin`.
 
@@ -302,6 +312,10 @@ discovery and execution. For independent cold release measurements, use the
 isolated profiler with separate targets, `--jobs 1` and the same Cargo selections
 with `--release` in place of `--profile local-release`. Record a compiler rejected
 by the lockfile as a failed attempt and label any toolchain change separately.
+The locked daemon and Nexus graphs include `bytes` 1.12.1, which requires
+Rust 1.99.1. Cargo rejects both on the historical Rust 1.93.1 toolchain.
+Keep the rejection and report current-toolchain release measurements
+separately from the historical architecture qualification below.
 
 Measure compiler work in consumers as well as in the defining crate. Norito
 shares frame checks and archived address handling, and selects scalar readers
@@ -315,12 +329,30 @@ These paths share the map insertion and row writer across concrete types.
 Generated code size can help explain a change but cannot establish a speedup.
 
 For ordinary World tables, measure `iroha_world_tables` together with
-`iroha_core`. The table crate compiles the concrete current and undo decoders
-and original writer initialization. A change to Core can reuse this work.
+`iroha_core`. The table crate compiles the concrete current and undo decoders,
+writer initialization, resumption, publication and frozen recovery. Core
+owns field order, phase checks and release custody. A Core edit can reuse
+the concrete operations. Trace the actual model and table artifacts passed
+to the Nexus dependencies with `--extern` when measuring follow-on builds.
 Compare wall time, per-unit peak RSS and combined compiler CPU for both
 products. Check that Core keeps the same field order, error paths, allocation
 policies and release order. Run `cargo test --locked -p iroha_world_tables --lib`
 and the Core snapshot and acquisition tests after changing the table list.
+
+Stored and ephemeral queries share index selection and sorting by tie-break
+key type. The caller still charges each row and constructs the keys before
+selection. Check both sort directions, missing metadata, page boundaries
+and the ephemeral path beyond the streaming prefix limit.
+
+For model changes, compare the generated adapters in the model archive
+and its consumers. The JSON tape reader, string writer and infallible
+binary reader delegate to checked implementations. Rust can now instantiate
+these adapters at their call sites. Include both byte and non-byte
+sequence tests, instruction-pair wire comparisons and resource refusals
+when validating the shared Norito paths. Lifecycle dispatch opens the
+bounded work scope after wire lookup and keeps it through typed decoding
+and exact payload comparison. Verify refusal and subsequent valid input
+under prepaid validation.
 
 ## Cold architecture qualification
 

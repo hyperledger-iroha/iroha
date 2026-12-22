@@ -387,6 +387,16 @@ pub(super) fn inherited_signing_key(_: u32, _: &PublicKey) -> Result<KeyPair> {
 }
 
 pub(super) fn write_new_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_new_private_bounded(path, bytes, MAX_JSON_BYTES)
+}
+
+/// Check the caller's artifact bound before publication and again on the pinned file.
+pub(super) fn write_new_private_bounded(path: &Path, bytes: &[u8], limit: u64) -> Result<()> {
+    if bytes.is_empty() || u64::try_from(bytes.len())? > limit {
+        return Err(eyre!(
+            "release output is empty or exceeds its {limit}-byte bound"
+        ));
+    }
     validate_absolute_normal_path(path, "release output")?;
     let parent = path
         .parent()
@@ -401,7 +411,7 @@ pub(super) fn write_new_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|_| eyre!("cannot publish fresh release output"))?;
     File::open(parent)?.sync_all()?;
     let pinned = pin_owner_private_file(path, "release output")?;
-    if zeroize::Zeroizing::new(pinned_bytes(&pinned, MAX_JSON_BYTES)?).as_slice() != bytes {
+    if zeroize::Zeroizing::new(pinned_bytes(&pinned, limit)?).as_slice() != bytes {
         return Err(eyre!(
             "published release output differs from the retained bytes"
         ));

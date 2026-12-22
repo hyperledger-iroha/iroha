@@ -288,7 +288,7 @@ mod transaction_ingress_decode_tests {
         batch_cap: usize,
     ) -> Vec<iroha_core::tx::Ed25519BatchVerdict> {
         let admission = TransactionAdmissionContext::for_test(signed_query_test_network_id());
-        precheck_transaction_batch_ed25519(decoded, batch_cap, Some(&admission), None)
+        precheck_transaction_batch_ed25519(decoded, batch_cap, Some(&admission), None, false)
     }
     const SMALL_ORDER_ED25519_SIGNATURE_R: [u8; 32] = [
         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -443,7 +443,7 @@ mod transaction_ingress_decode_tests {
         }
         for state in [Some(chain.state()), None] {
             let verdicts =
-                precheck_transaction_batch_ed25519(&decoded, 64, Some(&admission), state);
+                precheck_transaction_batch_ed25519(&decoded, 64, Some(&admission), state, false);
             assert_eq!(verdicts.len(), 2);
             assert!(verdicts[0].is_verified());
             assert!(matches!(
@@ -598,10 +598,27 @@ mod transaction_ingress_decode_tests {
             iroha_core::tx::AdmissionTime::capture(),
         )
         .expect("the fixture commits a crypto policy");
-        let serial = precheck_transaction_batch_ed25519(&decoded, 2, Some(&admission), None);
-        let pooled =
-            precheck_transaction_batch_ed25519(&decoded, 2, Some(&admission), Some(chain.state()));
+        let serial = precheck_transaction_batch_ed25519(&decoded, 2, Some(&admission), None, false);
+        // Exercise transient evidence before an ordinary batch can warm
+        // the same cache entries. Core separately checks non-retention.
+        let saturated = precheck_transaction_batch_ed25519(
+            &decoded,
+            2,
+            Some(&admission),
+            Some(chain.state()),
+            true,
+        );
+        let pooled = precheck_transaction_batch_ed25519(
+            &decoded,
+            2,
+            Some(&admission),
+            Some(chain.state()),
+            false,
+        );
+        assert_eq!(saturated.len(), decoded.len());
         for (index, (serial, pooled)) in serial.into_iter().zip(pooled).enumerate() {
+            assert_eq!(serial.is_verified(), saturated[index].is_verified());
+            assert_eq!(serial.failure_detail(), saturated[index].failure_detail());
             assert_eq!(pooled.is_verified(), matches!(index, 0..=2 | 8));
             assert_eq!(
                 pooled.failure_detail().is_some(),

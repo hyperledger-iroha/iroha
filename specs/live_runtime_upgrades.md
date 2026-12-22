@@ -864,9 +864,12 @@ functionality that stays live (7.4).
 
 A running network adopts the foundation once, at a checkpoint of its own chain that becomes its
 trust anchor. The network's authorization specifies what crosses that boundary. Taira preserved
-accounts, assets, contracts and block history at adoption. The Taira direction of 2026-12-16
-supersedes the proposed reset for the [account ID commitment](account_id_commitment.md#92-owner-decision-and-taira)
-cutover. Preserve Taira’s original network ID, genesis and complete ledger.
+accounts, assets, contracts and block history at adoption. Keep the original
+network ID, genesis and complete ledger for updates. A separate Taira network
+may start from a [full-state signed genesis](account_id_commitment.md#92-owner-decision-and-taira)
+only after independent verification of continuity and authorization. Retain
+the original ledger under its original identity. A new network cannot
+authorize a protocol change on either root.
 The current live selection stays immutable. Each incompatible definition
 requires a governed successor and each affected obligation requires a verified
 migration. A passing archive audit by itself grants no authority to install a

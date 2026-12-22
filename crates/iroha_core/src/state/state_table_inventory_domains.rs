@@ -715,6 +715,19 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[r"iroha:taira:monetary-migration:attest:v1\0"],
     },
     OtherDomains {
+        usage: Use::Name,
+        reason: "Prefix of the ordinary genesis log entry carrying the stopped source digest for a Taira opening.",
+        literals: &[r"iroha.taira.opening.v1/"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Taira opening evidence binds the network, certified tip, World root, policy and snapshot digest of one stopped execution. Validators sign the review of both source and target records.",
+        literals: &[
+            r"iroha.taira.genesis-review.v1\0",
+            r"iroha.taira.stopped-state.v1\0",
+        ],
+    },
+    OtherDomains {
         usage: Use::Seed,
         reason: "Temporary network ID for deriving network-independent genesis parameters. Execution rebuilds the keyed State profile with the signed network identity.",
         literals: &[r"iroha:keyed-state:genesis-draft:v1"],

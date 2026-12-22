@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,8 @@ class ResetTests(unittest.TestCase):
         self.output.mkdir(mode=0o700)
         self.commit = "a" * 40
         self.bins = root / f"release-import-{self.commit}-{'b' * 64}/artifacts/bin"
+        put(self.bins.parents[1] / "source/source/configs/soranexus/taira/inrou-ovh.apparmor.in", b"profile")
+        self.profile = self.enterContext(patch.object(reset.guest, "install_inrou_profile"))
         self.manifest = self.output / "source-manifest.json"
         self.genesis = {
             "network_id": "checked-network", "genesis_hash": "new-genesis",
@@ -131,13 +134,10 @@ class ResetTests(unittest.TestCase):
     def authorize(self, cli, assembly, local, plan, log):
         self.assertEqual(local, self.local)
         self.assertEqual(plan["signing_key"], self.custody / "owner-signing-key")
-        if self.deployment is None:
-            self.assertFalse(any(reset.UNITS.iterdir()))
-        else:
-            self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
-            if self.failure == "drift":
-                first = self.intent["validators"][0]["initial_state"]["value"]
-                put(Path(first["artifacts"][1]["path"]), b"changed")
+        self.assertIsNone(self.deployment)
+        self.assertFalse(any(reset.UNITS.iterdir()))
+        if self.failure == "drift":
+            put(reset.STATE / reset.ROLES[-1] / "blocks", b"existing ledger")
         self.commands.append("authorize")
         put(assembly / "authorization.json", {"owner": "signed"})
 
@@ -175,6 +175,8 @@ class ResetTests(unittest.TestCase):
                 raise RuntimeError("preflight failed")
         elif phase == "apply":
             self.assertTrue((self.output / "apply-started.json").is_file())
+            self.assertEqual(kwargs["journal_path"], reset.RUNTIME / "journal-v1" /
+                             (self.intent["deployment_id"] + ".journal.json"))
             self.assertIn("--inrou-stage-dir", args)
             self.assertNotIn("--beacon-inputs", args)
             if self.failure != "missing":
@@ -269,14 +271,15 @@ class ResetTests(unittest.TestCase):
         for name in ("NETWORK", "ROLES", "PORTS"):
             self.enterContext(patch.object(reset.guest, name, None, create=True))
 
-    def test_observed_running_predecessor_is_signed_and_handled_only_by_native_apply(self):
+    def test_observed_running_predecessor_can_only_be_previewed(self):
         self.occupied()
-        report = self.deploy()
-        self.assertTrue(report["completed"])
+        report = self.deploy(apply=False)
+        self.assertFalse(report["completed"])
+        self.assertEqual(self.commands, ["assemble"])
         self.assertEqual(report["previous_network_id"], NETWORK_ID)
         self.assertEqual(self.intent["previous_genesis_hash"], GENESIS_HASH)
         self.assertEqual(self.reloads, 0)
-        self.assertEqual(self.probe.call_count, 8)
+        self.assertEqual(self.probe.call_count, 4)
         self.assertNotIn("private-test-placeholder", json.dumps(self.intent))
         for i, row in enumerate(self.intent["validators"]):
             self.assertEqual(row["initial_state"]["state"], "admitted_release")
@@ -291,9 +294,8 @@ class ResetTests(unittest.TestCase):
 
     def test_updated_daemon_keeps_distinct_configuration_and_unit_provenance(self):
         self.occupied(updated=True)
-        self.failure = "preflight"
-        with self.assertRaisesRegex(RuntimeError, "preflight failed"):
-            self.deploy()
+        self.assertFalse(self.deploy(apply=False)["completed"])
+        self.assertEqual(self.commands, ["assemble"])
         self.assertEqual(self.reloads, 0)
         self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
         for row in self.intent["validators"]:
@@ -311,16 +313,16 @@ class ResetTests(unittest.TestCase):
         raw = cap.read_bytes()
         put(cap, raw.replace(GENESIS_HASH.encode(), b"1" * 64))
         with self.assertRaisesRegex(RuntimeError, "captured Taira"):
-            self.deploy()
+            self.deploy(apply=False)
         put(cap, raw)
         put(self.receipt, dict(json.loads(self.receipt.read_text()), state_preserved=False))
         with self.assertRaisesRegex(RuntimeError, "completed update"):
-            self.deploy()
+            self.deploy(apply=False)
         self.assertFalse(self.commands)
 
     def test_existing_v1_completed_update_uses_its_canonical_paths(self):
         self.occupied(updated=True, version="v1")
-        self.assertTrue(self.deploy()["completed"])
+        self.assertFalse(self.deploy(apply=False)["completed"])
         for row in self.intent["validators"]:
             prior = row["initial_state"]["value"]
             self.assertTrue(prior["artifacts"][1]["path"].endswith("/config/config.toml"))
@@ -332,11 +334,11 @@ class ResetTests(unittest.TestCase):
         state = next(iter(self.processes.values()))
         state["ActiveState"] = "failed"
         with self.assertRaisesRegex(RuntimeError, "running predecessor"):
-            self.deploy()
+            self.deploy(apply=False)
         state["ActiveState"] = "active"
         put(reset.PROC / "1000/cmdline", b"unrelated\0")
         with self.assertRaisesRegex(RuntimeError, "running command"):
-            self.deploy()
+            self.deploy(apply=False)
         self.assertFalse(self.commands)
 
     def test_occupied_requires_exact_prior_genesis_and_an_unused_candidate_release(self):
@@ -345,43 +347,56 @@ class ResetTests(unittest.TestCase):
         target = service / "releases" / self.commit
         target.mkdir()
         with self.assertRaisesRegex(RuntimeError, "distinct unoccupied"):
-            self.deploy()
+            self.deploy(apply=False)
         target.rmdir()
         genesis = service / "releases" / self.deployment["config_release"] / "genesis"
         put(genesis / "genesis.json", b"different wire", 0o644)
         with self.assertRaisesRegex(RuntimeError, "genesis bytes differ"):
-            self.deploy()
+            self.deploy(apply=False)
         put(genesis / "genesis.sha256", b"1" * 64 + b"\n", 0o644)
         with self.assertRaisesRegex(RuntimeError, "installed release differs"):
-            self.deploy()
+            self.deploy(apply=False)
         self.assertFalse(self.commands)
 
-    def test_updated_receipt_and_role_digests_are_pinned_before_signing(self):
+    def test_updated_receipt_and_role_digests_are_pinned_before_preview(self):
         self.occupied(updated=True)
         unit = next(iter(self.installed_units))
         put(unit, self.installed_units[unit] + b"\n", 0o644)
         with self.assertRaisesRegex(RuntimeError, "installed release differs"):
-            self.deploy()
+            self.deploy(apply=False)
         put(unit, self.installed_units[unit], 0o644)
         plan = self.receipt.parent / "intent.json"
         put(plan, plan.read_bytes() + b"\n")
         with self.assertRaisesRegex(RuntimeError, "digest differs"):
-            self.deploy()
+            self.deploy(apply=False)
         self.assertFalse(self.commands)
 
-    def test_occupied_cannot_be_signed_as_vacant(self):
+    def test_occupied_cannot_be_previewed_as_vacant(self):
         self.occupied()
         self.failure = "vacant"
         with self.assertRaisesRegex(RuntimeError, "validator bindings"):
-            self.deploy()
+            self.deploy(apply=False)
         self.assertEqual(self.commands, ["assemble"])
 
-    def test_changed_predecessor_after_authorization_aborts_before_preflight(self):
+    def test_occupied_apply_stops_before_assembly_or_authorization(self):
         self.occupied()
+        with self.assertRaisesRegex(RuntimeError, "certified full-State transition"):
+            self.deploy()
+        self.assertFalse(self.commands)
+        self.assertFalse((self.output / "assembly").exists())
+        self.assertEqual(self.reloads, 0)
+        self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
+        for slug in reset.ROLES:
+            ledger = reset.STATE / slug / self.deployment["kura_hash_journal"]
+            self.assertEqual(ledger.read_bytes(), b"old ledger")
+
+    def test_new_ledger_after_authorization_aborts_before_preflight(self):
         self.failure = "drift"
-        with self.assertRaisesRegex(RuntimeError, "predecessor or custody changed"):
+        with self.assertRaisesRegex(RuntimeError, "has existing state"):
             self.deploy()
         self.assertEqual(self.commands, ["assemble", "authorize"])
+        self.assertFalse(any(reset.UNITS.iterdir()))
+        self.assertEqual((reset.STATE / reset.ROLES[-1] / "blocks").read_bytes(), b"existing ledger")
 
     def test_first_install_assembles_all_artifacts_and_requires_native_proof(self):
         report = self.deploy()
@@ -414,8 +429,62 @@ class ResetTests(unittest.TestCase):
         self.assertFalse(self.deploy(False)["completed"])
         self.assertEqual(self.commands, ["assemble"])
         self.assertFalse(any(reset.UNITS.iterdir()))
+        self.assertFalse((reset.RUNTIME / "journal-v1").exists())
         self.assertIn("--beacon-validator-unit", self.local)
         self.assertIn("--inrou-stage-dir", self.local)
+
+    def test_apply_provisions_only_a_durable_private_journal_root_before_units(self):
+        journal = reset.RUNTIME / "journal-v1"
+        provision = reset._provision_units
+        with patch.object(native, "sync_directory", wraps=native.sync_directory) as sync:
+            def check_journal(*args):
+                info = journal.lstat()
+                self.assertTrue(stat.S_ISDIR(info.st_mode))
+                self.assertEqual(info.st_uid, reset.OWNER)
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
+                self.assertFalse(any(journal.iterdir()))
+                self.assertFalse((self.output / "apply-started.json").exists())
+                sync.assert_any_call(reset.RUNTIME)
+                return provision(*args)
+
+            with patch.object(reset, "_provision_units", side_effect=check_journal) as units:
+                self.assertTrue(self.deploy()["completed"])
+                units.assert_called_once()
+                self.profile.assert_called_once_with(b"profile", self.commit)
+
+    def test_existing_journal_preserves_prior_receipts(self):
+        journal = reset.RUNTIME / "journal-v1"
+        journal.mkdir(mode=0o700)
+        receipt = journal / "completed" / ("e" * 64 + ".json")
+        put(receipt, b"prior native receipt")
+        prior = receipt.stat()
+        self.assertTrue(self.deploy()["completed"])
+        self.assertTrue(os.path.samestat(prior, receipt.stat()))
+        self.assertEqual(receipt.read_bytes(), b"prior native receipt")
+
+    def test_unsafe_journal_mode_is_rejected_without_chmod_or_unit_changes(self):
+        journal = reset.RUNTIME / "journal-v1"
+        journal.mkdir()
+        journal.chmod(0o755)
+        with self.assertRaisesRegex(RuntimeError, "unsafe Taira directory"):
+            self.deploy()
+        self.assertEqual(stat.S_IMODE(journal.stat().st_mode), 0o755)
+        self.assertEqual(self.commands, ["assemble"])
+        self.assertFalse(any(reset.UNITS.iterdir()))
+        self.assertFalse((self.output / "apply-started.json").exists())
+
+    def test_journal_symlink_is_never_followed(self):
+        target = reset.RUNTIME / "other"
+        target.mkdir(mode=0o700)
+        journal = reset.RUNTIME / "journal-v1"
+        journal.symlink_to(target, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "direct and absolute"):
+            self.deploy()
+        self.assertTrue(journal.is_symlink())
+        self.assertFalse(any(target.iterdir()))
+        self.assertEqual(self.commands, ["assemble"])
+        self.assertFalse(any(reset.UNITS.iterdir()))
+        self.assertFalse((self.output / "apply-started.json").exists())
 
     def test_guard_drift_credentials_and_occupied_targets_fail_before_assembly(self):
         slug = reset.ROLES[-1]

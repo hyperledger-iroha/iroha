@@ -159,7 +159,7 @@ impl StateTransaction<'_, '_> {
     }
 
     fn prepare_transfer_occurrence(
-        &self,
+        &mut self,
         authority: &AccountId,
         batch_hash: Hash,
         deltas: Vec<TransferDeltaTranscript>,
@@ -169,10 +169,10 @@ impl StateTransaction<'_, '_> {
         }
         let authority_digest = self.prepared_transfer_digests.authority_digest(authority);
         let poseidon_preimage_digest = match deltas.as_slice() {
-            [delta] => Some(self.prepared_transfer_digests.digest(
+            [delta] => Some(self.prepared_transfer_digests.digest_occurrence(
                 delta,
                 &batch_hash,
-                &mut Default::default(),
+                self.world.transfer_digest_scratch,
             )),
             _ => None,
         };
@@ -198,7 +198,18 @@ impl StateTransaction<'_, '_> {
                 return Err(Error::InvariantViolation(error.to_string().into()));
             }
         };
-        if self.pending_transfer_transcripts.try_reserve(1).is_err() {
+        // The first ordinary call moves this allocation into the block
+        // unchanged. Do not retain spare occurrence slots at every key.
+        // Subsequent occurrences still get amortized growth.
+        let pending = &mut self.pending_transfer_transcripts;
+        let reserved = if pending.capacity() == 0
+            && self.tx_call_hash == Some(occurrence.transcript.batch_hash)
+        {
+            pending.try_reserve_exact(1)
+        } else {
+            pending.try_reserve(1)
+        };
+        if reserved.is_err() {
             let error = "host cannot retain FASTPQ pending transcript";
             self.refuse_fastpq_source_preparation(error.into());
             return Err(Error::InvariantViolation(error.into()));

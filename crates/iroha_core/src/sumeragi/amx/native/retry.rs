@@ -100,6 +100,13 @@ impl NativeAmxLegPreparations {
         Some(self.payload.charged_source(&self.pool)?.as_slice())
     }
 
+    /// Pin the original immutable, charged wire through ordered execution.
+    /// This shares its allocation while the bank lends mutable leg slots.
+    pub(crate) fn proposal_wire_owner(&self) -> Option<PayloadBytes> {
+        self.proposal_wire()?;
+        Some(self.payload.clone())
+    }
+
     /// A same-content substituted source or foreign pool is never reusable.
     /// State authority is reacquired by the native validator on every execution attempt.
     pub(crate) fn matches_original(

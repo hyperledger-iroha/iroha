@@ -9,9 +9,10 @@ license.workspace = true
 workspace = true
 
 [features]
+# Synthetic external source chains use the normal model construction APIs.
+# Native finality unit tests select model fixtures on the dev edge below.
 test-fixtures = [
     "dep:halo2curves",
-    "iroha_data_model/test-fixtures",
     "iroha_data_model/transparent_api",
 ]
 

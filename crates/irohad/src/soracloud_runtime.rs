@@ -3933,6 +3933,7 @@ pub struct SoracloudRuntimeManager {
     snapshot: Arc<RwLock<SoracloudRuntimeSnapshot>>,
     hosted_http_workers: SharedHostedHttpWorkers,
     mutation_sink: Option<Arc<dyn SoracloudRuntimeMutationSink>>,
+    awaiting_taira_beacon: bool,
     last_inrou_host_advert_attempt_ms: Mutex<Option<u64>>,
     pending_inrou_host_capability_advert: Mutex<Option<SoraInrouHostCapabilityRecordV1>>,
     inrou_startup_capability: Option<InrouStartupCapabilitySnapshot>,
@@ -4483,6 +4484,7 @@ impl SoracloudRuntimeManager {
     pub fn new(config: SoracloudRuntimeManagerConfig, state: Arc<State>) -> Self {
         Self {
             config,
+            awaiting_taira_beacon: iroha_data_model::is_taira_testnet(state.chain_id_ref()),
             #[cfg(windows)]
             state_root: std::sync::OnceLock::new(),
             state,
@@ -4589,6 +4591,29 @@ impl SoracloudRuntimeManager {
         let root = self.state_root.get().expect("state root initialized above");
         root.revalidate()?;
         Ok(root)
+    }
+    /// The Taira launcher resolves the local signer from FD 200 on the post-install
+    /// restart. Capture the session before consensus starts so the bootstrap
+    /// process stays quiet even when it observes that installation. The daemon's
+    /// mandatory preflight verifies custody before this manager can start.
+    #[must_use]
+    pub(crate) fn with_startup_beacon_provider(
+        mut self,
+        local_peer: &iroha_model_base::peer::PeerId,
+        signer: Option<&dyn iroha_core::beacon::GlobalThresholdBeaconPartialSignerV1>,
+    ) -> Self {
+        if self.awaiting_taira_beacon
+            && signer.is_some()
+            && self
+                .state
+                .world_view()
+                .active_global_beacon_key_session()
+                .is_some()
+            && self.state.commit_topology_snapshot().contains(local_peer)
+        {
+            self.awaiting_taira_beacon = false;
+        }
+        self
     }
     /// Attach the authoritative mutation sink used for runtime-originated Soracloud health reports.
     #[must_use]
@@ -6149,6 +6174,11 @@ impl SoracloudRuntimeManager {
         &self,
         view: &StateView<'_>,
     ) -> Option<SoraInrouHostCapabilityRecordV1> {
+        // An unsolicited advert would advance the signed DKG phase heights.
+        // Keep qualification, hosting, withdrawals and all other reconciliation live.
+        if self.awaiting_taira_beacon {
+            return None;
+        }
         let now_ms = soracloud_runtime_observed_at_ms();
         let desired = self.build_local_inrou_host_capability_record(now_ms)?;
         let authoritative = view

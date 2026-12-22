@@ -1,6 +1,9 @@
 //! Durable execution routing context committed by a block header.
 
-use super::OutputFieldRef;
+use super::{
+    OutputFieldRef,
+    lane_admission::{RoutingDecision, RoutingPlan},
+};
 use crate::transaction::signed::TransactionEntrypoint;
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use iroha_crypto::{Hash, HashOf};
@@ -102,7 +105,8 @@ impl ExternalExecutionContext {
             dataspace_id,
             ExternalExecutionRouteRole::Coordinator,
         )];
-        let routing_plan_digest = single_route_plan_digest(lane_id, dataspace_id);
+        let routing_plan_digest =
+            RoutingPlan::single(RoutingDecision::new(lane_id, dataspace_id)).digest();
         Self {
             entrypoint_hash,
             lane_id,
@@ -128,13 +132,6 @@ impl ExternalExecutionContext {
             routing_plan_legs,
         }
     }
-}
-fn single_route_plan_digest(lane_id: LaneId, dataspace_id: DataSpaceId) -> Hash {
-    let mut bytes = Vec::with_capacity(16 + 12);
-    bytes.extend_from_slice(b"iroha:routing-plan:v1");
-    bytes.extend_from_slice(&lane_id.as_u32().to_le_bytes());
-    bytes.extend_from_slice(&dataspace_id.as_u64().to_le_bytes());
-    Hash::new(bytes)
 }
 /// Ordered execution context for external entrypoints in a block payload.
 #[derive(
@@ -424,7 +421,7 @@ mod tests {
         assert_eq!(context.dataspace_id, dataspace_id);
         assert_eq!(
             context.routing_plan_digest,
-            single_route_plan_digest(lane_id, dataspace_id)
+            RoutingPlan::single(RoutingDecision::new(lane_id, dataspace_id)).digest()
         );
         assert_eq!(
             context.routing_plan_legs,

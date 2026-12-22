@@ -107,7 +107,7 @@ STATUSES = ("open", "done", "unsupported", "local_resource")
 # Production Rust sources scanned for gates: the crates on the proof,
 # privacy, FHE and execution path, the node with its configuration, P2P
 # handshake and Torii, the genesis and deployment tools, the test network, the
-# command line, the Rust SDK, the shared payment owner and the native bridges.
+# command line, the Rust SDK, shared payments, mobile sessions and native bridges.
 RUST_CRATES = (
     "connect_norito_bridge",
     "fastpq_isi",
@@ -127,6 +127,7 @@ RUST_CRATES = (
     "iroha_js_host",
     "iroha_kagami",
     "iroha_managed_ipc",
+    "iroha_mobile_payment",
     "iroha_p2p",
     "iroha_payment",
     "iroha_plonk",

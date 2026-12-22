@@ -311,6 +311,34 @@ fn instruction_box_direct_serialize_matches_tuple_wire_layout() {
     }
 }
 #[test]
+fn instruction_pair_prefix_borrows_each_name_and_measures_each_concrete_frame() {
+    let log = Log::new(Level::INFO, "x".repeat(128));
+    let receipt = RecordBridgeReceipt::new(bridge_receipt(&[0xaa, 0xbb]));
+    let cases: [(&str, &dyn Instruction); 2] = [
+        (Log::WIRE_ID, &log),
+        (RECORD_BRIDGE_RECEIPT_WIRE_ID, &receipt),
+    ];
+    for flags in [0, norito::core::header_flags::COMPACT_LEN] {
+        let _flags = norito::core::DecodeFlagsGuard::enter(flags);
+        for (wire_id, instruction) in cases {
+            let name = wire_id.to_owned();
+            let mut frame = Vec::new();
+            instruction.dyn_write_frame(&mut frame).unwrap();
+            let expected = bare_instruction_pair(&name, frame);
+            let mut buffered = Vec::new();
+            let mut streamed = Vec::new();
+            instruction
+                .dyn_write_pair(&mut norito::core::Encoder::for_buffer(&mut buffered), &name)
+                .unwrap();
+            instruction
+                .dyn_write_pair(&mut norito::core::Encoder::new(&mut streamed), &name)
+                .unwrap();
+            assert_eq!(buffered, expected);
+            assert_eq!(streamed, expected);
+        }
+    }
+}
+#[test]
 fn instruction_box_encoded_len_exact_matches_norito() {
     let boxed = InstructionBox::from(Log {
         level: Level::INFO,

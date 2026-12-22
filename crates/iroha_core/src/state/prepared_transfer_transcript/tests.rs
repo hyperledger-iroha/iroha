@@ -174,13 +174,47 @@ fn successful_callback_stages_one_exact_occurrence_after_the_movement() {
         .unwrap();
     assert_eq!(applied, 37);
     let expected = tx.pending_transfer_transcripts[0].clone();
+    assert_eq!(tx.pending_transfer_transcripts.capacity(), 1);
+    let allocation = tx.pending_transfer_transcripts.as_ptr();
     tx.apply();
+    assert_eq!(block.fastpq_transcripts[&hash].as_ptr(), allocation);
     assert_eq!(block.fastpq_transcripts[&hash], vec![expected.clone()]);
     assert_eq!(block.captured_fastpq_transcript_sources().unwrap().len(), 1);
     let witness = crate::exec_witness::drain_exec_witness();
     assert_eq!(witness.fastpq_transcripts.len(), 1);
     assert_eq!(witness.fastpq_transcripts[0].entry_hash, hash);
     assert_eq!(witness.fastpq_transcripts[0].transcripts, vec![expected]);
+}
+
+#[test]
+fn singleton_transcript_storage_grows_in_occurrence_order_before_apply() {
+    let _suppression = crate::exec_witness::suppress_recording_for_current_thread();
+    let state = state();
+    let mut block = state.block(header());
+    let call = Hash::new(b"several movements");
+    block.retain_fastpq_source_invocation(call).unwrap();
+    let mut tx = block.transaction();
+    tx.tx_call_hash = Some(call);
+    let mut expected = Vec::new();
+    for count in [1, 2, 1, 3, 2] {
+        assert_eq!(
+            tx.next_transfer_transcript_index(&call).unwrap(),
+            expected.len() as u64
+        );
+        let deltas = vec![delta(); count];
+        expected.push(
+            tx.prepare_transfer_occurrence(&ALICE_ID, call, deltas.clone())
+                .unwrap()
+                .transcript,
+        );
+        tx.apply_with_prepared_transfer_transcripts(&ALICE_ID, call, deltas, |_| Ok(()))
+            .unwrap();
+        assert_eq!(tx.pending_transfer_transcripts, expected);
+    }
+    let allocation = tx.pending_transfer_transcripts.as_ptr();
+    tx.apply();
+    assert_eq!(block.fastpq_transcripts[&call].as_ptr(), allocation);
+    assert_eq!(block.fastpq_transcripts[&call], expected);
 }
 
 #[test]
@@ -332,6 +366,38 @@ fn discarded_successful_movement_keeps_block_capture_and_transcripts_empty() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn sibling_after_rollback_packs_only_its_own_transfer() {
+    let _suppression = crate::exec_witness::suppress_recording_for_current_thread();
+    let state = state();
+    let mut block = state.block(header());
+    let hash = Hash::new(b"retry original invocation");
+    block.retain_fastpq_source_invocation(hash).unwrap();
+    let discarded = {
+        let mut tx = block.transaction();
+        tx.tx_call_hash = Some(hash);
+        tx.apply_with_prepared_transfer_transcripts(&ALICE_ID, hash, vec![delta()], |_| Ok(()))
+            .unwrap();
+        tx.pending_transfer_transcripts[0].poseidon_preimage_digest
+    };
+    let mut retry = delta();
+    retry.amount = Quantity::from(4_u32);
+    retry.from_balance_after = Quantity::from(6_u32);
+    retry.to_balance_after = Quantity::from(4_u32);
+    let expected = Some(crate::fastpq::poseidon_preimage_digest(&retry, &hash));
+    assert_ne!(discarded, expected);
+    let mut tx = block.transaction();
+    tx.tx_call_hash = Some(hash);
+    assert_eq!(tx.next_transfer_transcript_index(&hash).unwrap(), 0);
+    tx.apply_with_prepared_transfer_transcripts(&ALICE_ID, hash, vec![retry.clone()], |_| Ok(()))
+        .unwrap();
+    tx.apply();
+    let transcripts = &block.fastpq_transcripts[&hash];
+    assert_eq!(transcripts.len(), 1);
+    assert_eq!(transcripts[0].deltas, [retry]);
+    assert_eq!(transcripts[0].poseidon_preimage_digest, expected);
 }
 
 #[test]

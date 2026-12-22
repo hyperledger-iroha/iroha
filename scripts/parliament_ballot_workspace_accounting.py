@@ -46,9 +46,9 @@ TYPED_FILES = (
     "crates/iroha_data_model/src/parameter/parliament_lifecycle.rs",
     "Cargo.toml", "crates/iroha_primitives/Cargo.toml",
     *(f"vendor/num-bigint-0.5.1/src/{name}.rs"
-      for name in ("big_digit", "bigint", "biguint", "biguint/convert")),
+      for name in ("big_digit", "bigint", "biguint", "bigint/convert", "biguint/convert")),
 )
-TYPED_REVIEWED = "29af2dbfb80bcb0db916110719dd4ede4e9acb154b43c934a2e03ee31102f678"
+TYPED_REVIEWED = "dcfd424b581e12b5308abdd16ee3ceb70440e9846e27d20298b0ed92aa0be4d2"
 
 
 def source_digest(repo: Path, files: tuple[str, ...] = FILES) -> str:
@@ -248,6 +248,38 @@ def vote_frame_growth() -> list[int]:
     return maxima
 
 
+def bond_storage() -> dict:
+    """Bound the 64-bit Quantity backing separately at each admission step.
+
+    BigInt validates minimal signed bytes before filling CanonicalNativeDigits.
+    Its sole vector takes exactly the nonzero magnitude width. In particular,
+    a required positive sign byte never adds a retained limb. Numeric moves
+    this owner and rejects values outside its signed domain. Quantity then
+    rejects negative values. Neither conversion normalizes the input.
+    """
+    digit_bytes = 8
+    raw, numeric, accepted = 4096 // 8, 512 // 8, 128 // 8
+    # The first policy check may compare eight limbs against two. The
+    # second only sees accepted bonds. Both operands have scale zero by
+    # short circuit. cmp_mul_u64(1, 1) still visits ten aligned limbs
+    # per operand and emits an eleventh carry limb before comparison.
+    return {
+        "raw_backing_bytes": raw, "decoded_backing_bytes": numeric,
+        "valid_backing_bytes": accepted, "limit_backing_bytes_per_check": accepted,
+        "native_digit_bytes": digit_bytes,
+        "decode_chunks_upper": raw // digit_bytes,
+        "divisibility_probe_limbs_upper": numeric // digit_bytes,
+        "native_digits_inline_buffer_bytes": raw,
+        "serialize_inline_buffer_bytes_per_call": raw,
+        "comparison_aligned_limbs_per_operand": 10, "comparison_product_limbs_per_operand": 11,
+        "decimal_shift_passes": 0, "comparison_multiply_steps_per_check": 2 * 10,
+        "comparison_digit_copies_per_check_upper": [(numeric + accepted) // digit_bytes,
+                                                     2 * accepted // digit_bytes],
+        "decoded_and_limit_requested_bytes_upper": numeric + accepted,
+        "decoded_and_limit_buddy_bytes_upper": block_bytes(numeric, 8) + block_bytes(accepted, 8),
+    }
+
+
 def canonical_phases(retained: dict, widths: dict) -> dict:
     """Bound the named vote owners on both sides of the proof backend.
 
@@ -260,9 +292,10 @@ def canonical_phases(retained: dict, widths: dict) -> dict:
     backend returns with no live owners, so its scratch end does not
     propagate to result construction.
 
-    Named owners in a phase are charged together, even where their Rust
-    lifetimes are disjoint. This covers prefixes of the normal canonical
-    path under the stated premises, excluding additional failure work.
+    Byte totals charge named owners together, even where their Rust
+    lifetimes are disjoint. The simultaneous owner count uses the profile
+    lifetimes and the frame's allocate-copy-free replacement order. Both
+    cover normal prefixes under the stated premises, excluding failure work.
 
     A separate address-independent bound widens both caller inputs and
     the unvalidated context collections to their raw admission limits.
@@ -285,7 +318,20 @@ def canonical_phases(retained: dict, widths: dict) -> dict:
     # per-field padding even for these two plain integer fields.
     counters = [5 * 16] * 2
     spans = [1000 * 2 * 16, 10 * 2 * 16]
-    profile = [e["size"] for e in backend.profile_trace("candidate") if e["op"] == "alloc"]
+    trace = backend.profile_trace("candidate")
+    profile = [e["size"] for e in trace if e["op"] == "alloc"]
+    heap = Buddy()
+    heap.replay(trace)
+    profile_live = heap.report()["peak_live_objects"]
+    # Each successful context validation compares the frozen bond against
+    # Quantity::from(u128::MAX). BigDigits::push moves the second native
+    # limb into a two-u64 Vec. Quantity::cmp_mul_u64 uses inline products.
+    # This temporary dies before the next stage, independently of the
+    # decoded bond's own storage, which can still have the raw width.
+    bond = bond_storage()
+    if sizes["bond_digits"] != bond["valid_backing_bytes"]:
+        raise ValueError("inconsistent validated bond width")
+    bond_limit = bond["limit_backing_bytes_per_check"]
     # Enc(body) and its BodyContext copy. Enc(policy) has a two-byte
     # length prefix inside the largest context. Subtract the header and
     # every other field before adding the standalone header.
@@ -302,7 +348,9 @@ def canonical_phases(retained: dict, widths: dict) -> dict:
         ("input_copies", ["owned_envelope", "owned_context"], []),
         ("context_decode", [*hooks, "context_commitments", "required_bodies", "bond_digits"],
          counters + spans),
+        ("decoded_policy_validation", [], [bond_limit]),
         ("context_profile", [], profile),
+        ("derived_policy_validation", [], [bond_limit]),
         ("body_digest", [], [wire.HEADER + body] * 2),
         ("sealed_list_projection", ["proof_list"], [roster]),
         ("list_digest", [], [roster]),
@@ -326,7 +374,7 @@ def canonical_phases(retained: dict, widths: dict) -> dict:
     # aggregate. Bound both by 1000 independently. The 512-byte native
     # BigInt limit applies before Quantity and integral-bond checks.
     unvalidated = {"owned_envelope": wire.ENVELOPE_CAP, "owned_context": wire.CONTEXT_CAP,
-                   "required_bodies": 1000 * 4 * 16, "bond_digits": 512}
+                   "required_bodies": 1000 * 4 * 16, "bond_digits": bond["raw_backing_bytes"]}
     raw = dict(unvalidated)
     bin_bytes = block_bytes(wire.ENVELOPE_CAP, 16)
     live = set()
@@ -343,12 +391,20 @@ def canonical_phases(retained: dict, widths: dict) -> dict:
             end = high
         # Entering context_profile implies successful context validation.
         # The envelope can still have its full admission width until stamp.
+        if phase == "decoded_policy_validation":
+            raw["bond_digits"] = bond["decoded_backing_bytes"]
         if phase == "context_profile":
             raw = {"owned_envelope": wire.ENVELOPE_CAP}
         if phase == "stamp":
             raw = {}
         requests = [raw.get(name, owners[name]) for name in live]
         requests.extend(counters + [1000 * 2 * 16] * 2 if phase == "context_decode" else scratch)
+        scratch_live = len(scratch)
+        if phase in ("context_profile", "vote_profile"):
+            scratch_live = profile_live
+        elif phase == "vote_message":
+            # concat(L), the previous frame, and its replacement can overlap.
+            scratch_live = 3
         if max(requests) > bin_bytes:
             raise ValueError("frontend request exceeds one bin")
         phases[phase] = {
@@ -357,6 +413,7 @@ def canonical_phases(retained: dict, widths: dict) -> dict:
             "buddy_upper_bytes": sum(block_bytes(owners[key], 16) for key in live) + temporary,
             "including_prevalidation": {
                 "owner_count_upper": len(requests), "requested_upper_bytes": sum(requests),
+                "simultaneous_owner_count_upper": len(live) + scratch_live,
                 "buddy_upper_bytes": sum(block_bytes(n, 16) for n in requests),
             },
             "end_above_excluded_prefix_upper_bytes": high,
@@ -374,6 +431,7 @@ def canonical_phases(retained: dict, widths: dict) -> dict:
         raise ValueError("insufficient suffix for typed owner bound")
     return {
         "phase_order": list(phases), "phases": phases, "hook_requested_upper_bytes": hooks,
+        "bond_storage": bond,
         "outside_backend_requested_upper_bytes": max(p["requested_upper_bytes"] for p in phases.values()),
         "outside_backend_buddy_upper_bytes": max(p["buddy_upper_bytes"] for p in phases.values()),
         "backend_entry_requested_upper_bytes": sum(owners.values()),
@@ -398,7 +456,7 @@ def canonical_phases(retained: dict, widths: dict) -> dict:
             "Use the full arena quota and normal cleanup.",
         ],
         "exclusions": [
-            "Further codec and numeric scratch, runtime, TLS, platform hook internals and "
+            "Codec internals, error construction, runtime, TLS, platform hook internals and "
             "stack usage remain outside this calculation. Their addresses are unproved.",
             "Only including_prevalidation and the alternative bin bound cover the wider raw "
             "collections and inputs. The excluded owner count, diagnostics and abnormal exits "
@@ -410,16 +468,17 @@ def canonical_phases(retained: dict, widths: dict) -> dict:
 def scattered_placement(events: list[dict], retained_blocks: list[int]) -> dict:
     """Sufficient initially free regions, independent of typed owner addresses.
 
-    Use regions as large as the largest request after buddy rounding. Reserve
-    one initially free region per whole-region request plus one for smaller
-    requests. For any prefix of the trace, consider just the initially free
-    regions never touched by a whole-region request so far, in address order.
-    Concatenating them preserves every smaller block's alignment. The ordinary
-    end recurrence on the small trace bounds placements in that projection:
-    an allocation outside it only adds a conservative owner to the recurrence.
-    Before each whole request at least two such regions remain, and all small
-    occupants within the projection fit the first. Thus a whole region is
-    available. After the last whole request at least one remains for scratch.
+    Split at every release of a whole region. Within one such interval,
+    project onto the regions free at its start, removing any that receive
+    whole requests. Concatenation preserves all smaller buddy alignments.
+    The end recurrence on the entire small trace also bounds this projection.
+    Outside owners only raise the bound, and removing a vacant region can
+    only lower the projected addresses. If the recurrence fits one region,
+    only the first projected region can contain small occupants. Thus each
+    interval with small requests costs at most one further region. Keep
+    charging that region even after the interval, credit only whole frees,
+    and restart the projection on the remaining completely vacant regions.
+    The older bound ignoring every whole release also holds independently.
     """
     placement(events, 0)
     region = max(block_bytes(e["size"], e["align"]) for e in events if e["op"] == "alloc")
@@ -430,21 +489,31 @@ def scattered_placement(events: list[dict], retained_blocks: list[int]) -> dict:
     small = []
     whole = []
     live = set()
+    scratch_regions = 0
+    scratch_charged = False
+    peak = 0
     for e in events:
         if e["op"] == "alloc" and block_bytes(e["size"], e["align"]) == region:
             whole.append(e["id"])
             live.add(e["id"])
         elif e["op"] == "free" and e["id"] in live:
             live.remove(e["id"])
+            scratch_charged = False
         else:
             small.append(e)
+            if e["op"] != "free" and not scratch_charged:
+                scratch_regions += 1
+                scratch_charged = True
+        peak = max(peak, len(live) + scratch_regions)
     end = placement(small, 0)["max_block_end_upper_bound"]
-    required = len(whole) + 1
+    required = min(peak, len(whole) + int(bool(small)))
     extra = HEAP_BYTES // region - required - len(retained_blocks)
     if end > region or extra < 0:
         raise ValueError("insufficient free regions for scattered placement proof")
     return {
         "region_bytes": region, "whole_region_allocations": whole,
+        "intervals_charged_for_scratch": scratch_regions,
+        "peak_regions_with_release_credit": peak,
         "small_trace_end_upper_bytes": end, "initially_free_regions_required": required,
         "typed_regions_upper": len(retained_blocks), "additional_occupied_regions_allowed": extra,
         "premise": "At backend entry all other live owners, including hooks and codec controls, "
@@ -475,6 +544,20 @@ def report(repo: Path) -> dict:
                               "isolated_backend": replay, "with_frontend": placement(trace, prefix),
                               "largest_sufficient_prefix_bytes": largest_sufficient_prefix(trace)})
                 if row == "candidate" and role == "vote":
+                    scattered = scattered_placement(trace, list(retained["buddy_upper_bytes"].values()))
+                    # Frontend blocks stay inside this prefix by the same
+                    # one-vacant-bin induction as the 20 MiB end bound. The
+                    # untouched suffix supplies the required whole regions.
+                    bins = phases["alternative_bin_bound"]
+                    reserved = scattered["initially_free_regions_required"] * scattered["region_bytes"]
+                    prefix_bytes = HEAP_BYTES - reserved
+                    slots = prefix_bytes // bins["bin_bytes"]
+                    simultaneous = max(
+                        p["including_prevalidation"]["simultaneous_owner_count_upper"]
+                        for p in phases["phases"].values()
+                    )
+                    if slots < simultaneous:
+                        raise ValueError("insufficient bins before free regions")
                     cases[-1]["canonical_backend_phase"] = {
                         "with_hooks_requested_upper_bytes":
                             phases["backend_entry_requested_upper_bytes"] + replay["peak_requested_bytes"],
@@ -484,8 +567,13 @@ def report(repo: Path) -> dict:
                             retained["sum_requested_upper_bytes"] + replay["peak_requested_bytes"],
                         "typed_plus_backend_buddy_upper_bytes":
                             retained["sum_buddy_upper_bytes"] + replay["peak_block_bytes"],
-                        "scattered_placement": scattered_placement(
-                            trace, list(retained["buddy_upper_bytes"].values())),
+                        "scattered_placement": scattered,
+                        "frontend_bins_before_free_regions": {
+                            "prefix_bytes": prefix_bytes, "bin_bytes": bins["bin_bytes"],
+                            "slots": slots, "named_live_count_upper": simultaneous,
+                            "excluded_live_count_allowed": slots - simultaneous,
+                            "premise": bins["premise"],
+                        },
                     }
     return {
         "source_sha256": REVIEWED, "backend_source_sha256": sources["aggregate_sha256"],

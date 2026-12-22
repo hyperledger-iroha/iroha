@@ -239,7 +239,7 @@ mod tests {
             fixture
                 .frames
                 .iter()
-                .all(|frame| frame.hash().is_none() && frame.entrypoint.get().is_none())
+                .all(|frame| frame.hash().is_none() && frame.entrypoint.is_none())
         );
         fixture.receive(fixture.batch(4));
         assert_eq!(fixture.resident(), 8);
@@ -255,7 +255,7 @@ mod tests {
             fixture
                 .frames
                 .iter()
-                .all(|frame| frame.entrypoint.get().is_none())
+                .all(|frame| frame.entrypoint.is_none())
         );
     }
 }

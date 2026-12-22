@@ -255,8 +255,11 @@ then restarts bank B and requires delivery of that same decision. Before the
 final restart it waits for B's original authorized Prepare and its paid vote
 on Global. It checks the vote against B's independently certified Prepare
 block and result. A held Abort requires No. A Prepare executed first requires
-Yes for the exact funded leg followed by a refund. No unrelated transaction
-or empty block advances either test. Epoch handoff network qualification remains separate.
+Yes for the exact funded leg followed by a refund. After all three roots restart,
+the test verifies Global history again and compares the original Expire block,
+signed transaction bytes, execution output hash and fee receipt. No unrelated
+transaction or empty block advances either test. Epoch handoff network
+qualification remains separate.
 
 The ignored `sumeragi_npos_committee_transition` case
 `amx_rotation::original_epoch_zero_commit_releases_paid_escrow_after_real_four_seven_four_rotation_and_restart`

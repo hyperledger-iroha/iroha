@@ -359,7 +359,7 @@ private def window : LaneLiveness.Window where
   native _ := serviceHeight
   core _ := serviceHeight
   frontier k := k
-  selection _ _ := .rotated 0 2 [8, 3]
+  selection _ _ := .rotated 0 (LaneLiveness.directReservation 2 0) [8, 3]
   maxMerge _ := 4
   capacity _ := 11
 
@@ -371,7 +371,7 @@ private theorem served : LaneLiveness.Served window 1 1 where
     subst k
     intro _ _ _ _ _ _
     rfl
-  fairOrigin _ _ _ _ _ _ := ⟨0, 2, [8, 3], rfl⟩
+  fairOrigin _ _ _ _ _ _ := ⟨0, LaneLiveness.directReservation 2 0, [8, 3], rfl⟩
   positiveLimit _ _ := (by decide : 0 < 4)
 
 private theorem reads : LaneLiveness.ReadableThrough window 1 1 := by
@@ -383,15 +383,18 @@ private theorem reads : LaneLiveness.ReadableThrough window 1 1 := by
 full-width frame and zero-cost frames still advance. A new empty offer releases the prefix. -/
 theorem ballotReservation :
     LaneLiveness.packed 1 0 2 0 [1, 1] = 1 ∧
-    LaneLiveness.freshCapacity 11 2 = 8 ∧
-    LaneLiveness.packed 11 2 2 0 [8, 3] = 1 ∧
+    LaneLiveness.freshCapacity 11 (LaneLiveness.directReservation 2 0) = 8 ∧
+    LaneLiveness.directReservation 0 3 = 3 ∧
+    LaneLiveness.directReservation 2 3 = 3 ∧
+    LaneLiveness.directReservation 2 4 = 4 ∧
+    LaneLiveness.packed 11 3 2 0 [8, 3] = 1 ∧
     LaneLiveness.packed 11 0 2 0 [8, 3] = 2 ∧
-    LaneLiveness.packed 11 2 4 0 [0, 11, 0, 1] = 3 ∧
-    LaneLiveness.packed 11 2 3 0 [9, 0, 1] = 2 ∧
-    LaneLiveness.packed 11 2 3 0 [5, 3, 1] = 2 ∧
-    LaneLiveness.packed 11 2 1 0 [0, 1] = 1 ∧
+    LaneLiveness.packed 11 3 4 0 [0, 11, 0, 1] = 3 ∧
+    LaneLiveness.packed 11 3 3 0 [9, 0, 1] = 2 ∧
+    LaneLiveness.packed 11 3 3 0 [5, 3, 1] = 2 ∧
+    LaneLiveness.packed 11 3 1 0 [0, 1] = 1 ∧
     LaneLiveness.packed 11 12 2 0 [1, 1] = 1 ∧
-    LaneLiveness.Selection.count 2 11 false (.rotated 8 2 [0, 3]) = 1 := by decide +kernel
+    LaneLiveness.Selection.count 2 11 false (.rotated 8 3 [0, 3]) = 1 := by decide +kernel
 
 /-- The bounds and origin assumptions are jointly satisfiable at a real first
 turn of the abstract merge scheduler. The honest quorum commits after a failed

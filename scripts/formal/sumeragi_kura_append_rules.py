@@ -71,6 +71,7 @@ WIRING = {
     "kuraCheckStorageBudget": (KURA, "Kura", "fn check_storage_budget("),
     "kuraBlockRequiredBytes": (KURA, "Kura", "fn block_required_bytes("),
     "kuraProposalComparison": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub fn compare(block: &'a SignedBlock,"),
+    "kuraPublicationProjection": ("crates/iroha_data_model/src/block/prepared_signatures/payload_comparison.rs", "SignedBlock", "pub(crate) fn matches_publication_proposal_wire("),
     "kuraComparedWire": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub fn covers_stored_wire("),
     "kuraPublicationField": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub(crate) fn payload_for("),
     "kuraCanonicalStoredWire": (BLOCK, "SignedBlock", "pub fn canonical_wire_with_proposal("),
@@ -118,6 +119,9 @@ WIRING = {
     "kuraProposalChecked": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn checked(&self)"),
     "kuraProposalDigestSchedule": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn prepare_ordered_digest_during<T>("),
     "kuraProposalDigest": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn ordered_transaction_digest("),
+    "kuraPreparedPayload": (PROPOSAL_OWNER, "impl <'wire> PreparedProposal<'wire>", "pub(super) fn compared_payload("),
+    "kuraPayloadComparison": (BLOCK, "SignedBlock", "fn compared_proposal_payload<'a>("),
+    "kuraPayloadTransfer": ("crates/iroha_data_model/src/block/prepared_signatures/payload_comparison.rs", None, "pub(in crate::block) fn closed_transfer("),
     "kuraDigestAtRoot": (PROPOSAL_OWNER, "OrderedDigest", "fn at_root("),
     "kuraDigestCurrent": (PROPOSAL_OWNER, "OrderedDigest", "fn current("),
     "kuraTransferDigest": ("crates/iroha_data_model/src/nexus/axt.rs", None, "pub(crate) fn try_axt_transfer_digest("),
@@ -155,6 +159,7 @@ WIRING = {
 ATTRIBUTES = {key: "#[must_use]" for key in ("kuraStagingGet", "kuraConstruct", "kuraResultDigest", "kuraComparedWire")}
 
 ATTRIBUTES.update({
+    "kuraPayloadComparison": '#[cfg(any(test, feature = "transparent_api"))]',
     "kuraProposalInstall": "#[allow(clippy::too_many_arguments)]",
     "kuraProposalCommitRows": '#[cfg(any(test, feature = "transparent_api"))] #[allow(clippy::too_many_arguments)]',
 })

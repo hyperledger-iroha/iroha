@@ -148,6 +148,11 @@ const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 const FIXED_DISPATCHER: &str = "/usr/local/libexec/iroha-taira-public-reset-v1";
 const HOST_DISPATCH_SUFFIX: &str = "taira public-reset host-dispatch --protocol v1";
 const MAX_PROCESS_OUTPUT: usize = 4 * 1024 * 1024;
+// A height record contains the full prefix and two signed observations from each
+// of four peers. Each observation embeds both genesis and tip, so at height one
+// there are 17 full frames. Reserve room for decimal byte arrays, the later DKG
+// install carrier and its transaction. Only local, verified evidence uses this cap.
+const MAX_HEIGHT_EVIDENCE_JSON_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_HOST_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PREPARED_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PREPARED_TRANSACTION_BYTES: usize = 1024 * 1024;
@@ -5901,7 +5906,7 @@ fn verify_success_seal_postcondition(admitted: &HostAdmission) -> Result<()> {
     let candidate = Path::new(admitted.target.service_root())
         .join("releases")
         .join(&admitted.inventory.revision.commit);
-    verify_installed_release(admitted, &candidate)?;
+    let expected_root = verify_installed_artifacts(admitted, &candidate)?;
     if validated_current_release_target(admitted)? != candidate {
         return Err(eyre!(
             "success seal selector no longer selects the candidate"
@@ -5909,6 +5914,11 @@ fn verify_success_seal_postcondition(admitted: &HostAdmission) -> Result<()> {
     }
     match &admitted.target {
         HostTarget::Validator(validator) => {
+            // Only success sealing and its revalidation admit the DKG-derived file.
+            // Authenticate the retained installation proof and exact projection first.
+            let active = beacon::active_binding(admitted, validator)?
+                .ok_or_else(|| eyre!("success seal requires the active beacon provider"))?;
+            verify_exact_release_tree(admitted, &candidate, &expected_root, Some(&active))?;
             require_unit_active(&validator.systemd_unit, admitted.action_deadline)?;
             attest_validator_process(admitted, validator, &candidate, true)
         }
@@ -6929,6 +6939,11 @@ fn install_release(admitted: &HostAdmission) -> Result<()> {
 }
 
 fn verify_installed_release(admitted: &HostAdmission, root: &Path) -> Result<()> {
+    let expected_root = verify_installed_artifacts(admitted, root)?;
+    verify_exact_release_tree(admitted, root, &expected_root, None)
+}
+
+fn verify_installed_artifacts(admitted: &HostAdmission, root: &Path) -> Result<PathBuf> {
     verify_generated_marker(root, admitted, "release")?;
     let expected_root = Path::new(admitted.target.service_root())
         .join("releases")
@@ -6951,14 +6966,14 @@ fn verify_installed_release(admitted: &HostAdmission, root: &Path) -> Result<()>
         }
         verify_regular_hash(&path, &artifact.sha256)?;
     }
-    verify_exact_release_tree(admitted, root, &expected_root)?;
-    Ok(())
+    Ok(expected_root)
 }
 
 fn verify_exact_release_tree(
     admitted: &HostAdmission,
     root: &Path,
     expected_root: &Path,
+    active: Option<&beacon::ActiveBinding>,
 ) -> Result<()> {
     let mut files = BTreeSet::from([PathBuf::from(".public-reset-generated-v1.json")]);
     let mut directories = BTreeSet::new();
@@ -6973,6 +6988,31 @@ fn verify_exact_release_tree(
             directories.insert(path.to_path_buf());
             parent = path.parent();
         }
+    }
+    if let Some(binding) = active {
+        let relative = Path::new("config/beacon.toml");
+        if root != expected_root
+            || !matches!(&admitted.target, HostTarget::Validator(_))
+            || binding.config != root.join(relative)
+            || !files.insert(relative.to_path_buf())
+        {
+            return Err(eyre!(
+                "active beacon config is not the exact derived release file"
+            ));
+        }
+        let label = "sealed beacon config";
+        let (mut file, snapshot) = open_pinned_regular(&binding.config, label)?;
+        super::require_owner_private_snapshot(&snapshot, label)?;
+        #[cfg(unix)]
+        if snapshot.mode & 0o7777 != 0o600 {
+            return Err(eyre!("sealed beacon config mode drifted"));
+        }
+        if hash_reader(&mut file)? != binding.config_sha256 {
+            return Err(eyre!(
+                "sealed beacon config differs from its authenticated projection"
+            ));
+        }
+        ensure_pinned_unchanged(&binding.config, label, &file, &snapshot)?;
     }
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -7321,13 +7361,19 @@ fn reconcile_fresh_state(state: &Path, admitted: &HostAdmission) -> Result<()> {
         ensure_root_directory_with_mode(state, 0o700)?;
     }
     require_root_directory(state, true, "fresh validator state root")?;
+    reconcile_fresh_state_layout(state, admitted)?;
+    first_boot::arm_fresh_state(state, admitted)
+}
+
+/// Complete only authorization-bound directories and markers, never a launch token.
+fn reconcile_fresh_state_layout(state: &Path, admitted: &HostAdmission) -> Result<()> {
     require_reconcilable_fresh_state_entries(state)?;
     ensure_generated_directory(state, admitted, "fresh_state", 0o700)?;
     for name in RESET_GENERATED_ENTRIES {
         let path = state.join(name);
         ensure_generated_directory(&path, admitted, "fresh_state_entry", 0o700)?;
     }
-    first_boot::arm_fresh_state(state, admitted)
+    Ok(())
 }
 
 fn require_reconcilable_fresh_state_entries(state: &Path) -> Result<()> {
@@ -9057,12 +9103,13 @@ fn rollback_host(admitted: &HostAdmission) -> Result<()> {
                 require_state_identity(&previous, &intent)?;
                 let state = Path::new(&validator.state_root);
                 if state.exists() {
-                    // A crash may leave the exact post-move fresh-state
-                    // closure before its final marker publication. The
-                    // retained prior inode proves this path is the reset
-                    // destination; reconcile only the closed generated
-                    // layout before quarantining it.
-                    reconcile_fresh_state(state, admitted)?;
+                    // Only a crash before token publication can leave the
+                    // generated layout unfinished. Never re-arm a key or
+                    // reconstruct missing markers after Start.
+                    require_root_directory(state, true, "rollback validator state")?;
+                    first_boot::finish_interrupted_layout(state, admitted, || {
+                        reconcile_fresh_state_layout(state, admitted)
+                    })?;
                     verify_populated_fresh_state_for_quarantine(state, admitted)?;
                     if fresh_trash.exists() {
                         verify_generated_marker(&fresh_trash, admitted, "fresh_state")?;
@@ -14942,7 +14989,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
             "local reset receipt",
             file,
             &snapshot,
-            MAX_PROCESS_OUTPUT as u64,
+            local_receipt_limit(name),
         )?;
         let envelope: norito::json::Value = json::from_slice(&bytes).map_err(|error| {
             invalid_local_receipt_evidence(format!("local receipt envelope is invalid: {error}"))
@@ -15006,7 +15053,26 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
         );
         envelope.insert("report".to_owned(), report);
         let bytes = json::to_json(&norito::json::Value::Object(envelope))?.into_bytes();
+        ensure!(
+            u64::try_from(bytes.len())? <= local_receipt_limit(name),
+            "local reset receipt exceeds its V1 byte bound"
+        );
         publish_private_noreplace(&self.local_receipt_root, name, &bytes)
+    }
+}
+
+/// Use the same limit for publication, staged recovery and reopening a receipt.
+fn local_receipt_limit(name: &str) -> u64 {
+    match name {
+        "beacon-install-pre_edge.json"
+        | "candidate-frontier.json"
+        | "public-finality.json"
+        | "convergence-wave-0.json"
+        | "convergence-wave-1.json"
+        | "convergence-wave-2.json"
+        | "convergence-wave-3.json"
+        | "convergence-wave-4.json" => MAX_HEIGHT_EVIDENCE_JSON_BYTES + 4096, // Local receipt envelope.
+        _ => MAX_PROCESS_OUTPUT as u64,
     }
 }
 
@@ -15040,7 +15106,7 @@ fn reconcile_local_receipt_staging_at(
         "staged local reset receipt",
         file,
         &staging_snapshot,
-        MAX_PROCESS_OUTPUT as u64,
+        local_receipt_limit(name),
     )?;
     let destination = local_receipt_root.join(name);
     if destination.try_exists()? {
@@ -15051,7 +15117,7 @@ fn reconcile_local_receipt_staging_at(
             "local reset receipt",
             file,
             &destination_snapshot,
-            MAX_PROCESS_OUTPUT as u64,
+            local_receipt_limit(name),
         )?;
         if actual != bytes {
             return Err(invalid_local_receipt_evidence(
@@ -18742,6 +18808,58 @@ pub(super) mod tests {
             .to_string()
             .contains("outside the signed qualification plan")
         );
+    }
+
+    #[test]
+    fn only_local_height_receipts_get_the_evidence_budget() {
+        for name in [
+            "candidate-frontier.json",
+            "public-finality.json",
+            "beacon-install-pre_edge.json",
+        ] {
+            assert!(local_receipt_limit(name) > MAX_HEIGHT_EVIDENCE_JSON_BYTES);
+        }
+        for wave in 0..=4 {
+            assert!(
+                local_receipt_limit(&format!("convergence-wave-{wave}.json"))
+                    > MAX_HEIGHT_EVIDENCE_JSON_BYTES
+            );
+        }
+        for name in [
+            "convergence-wave-5.json",
+            "convergence-wave-01.json",
+            "inrou-restart-wave-1.json",
+            "write_canary-pre_edge.json",
+            "candidate-frontier.json.json",
+        ] {
+            assert_eq!(local_receipt_limit(name), MAX_PROCESS_OUTPUT as u64);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_height_receipt_survives_staging_and_recovery() {
+        let directory = super::super::private_custody_test_dir("taira-height-receipt-");
+        let root = directory.path();
+        let name = "convergence-wave-0.json";
+        let bytes = json::to_json(&norito::json!({
+            "schema": LOCAL_RECEIPT_SCHEMA_V1,
+            "authorization_sha256": "00",
+            "authorization_nonce": "nonce",
+            "receipt_name": name,
+            "report": {"evidence": ("x".repeat(MAX_PROCESS_OUTPUT))}
+        }))
+        .unwrap()
+        .into_bytes();
+        assert!(bytes.len() > MAX_PROCESS_OUTPUT);
+        let staging = format!(".{name}.next");
+        for _ in 0..2 {
+            // Both a fresh publish and a matching staged copy after publication.
+            super::super::inputs::write_new_private(&root.join(&staging), &bytes).unwrap();
+            reconcile_local_receipt_staging_at(root, "00", "nonce", name).unwrap();
+            assert!(!root.join(&staging).exists());
+            assert_eq!(fs::read(root.join(name)).unwrap(), bytes);
+        }
     }
 
     #[test]
@@ -24348,6 +24466,59 @@ time.sleep(30)
             assert!(!selector.exists());
             assert!(require_path_absent(&selector, "dangling selector").is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seal_admits_only_the_exact_authenticated_beacon_projection() {
+        let directory = super::super::private_custody_test_dir("taira-seal-");
+        let root = directory.path();
+        let mut admitted = progress_admission();
+        assert!(verify_installed_artifacts(&admitted, root).is_err());
+        let HostTarget::Validator(validator) = &mut admitted.target else {
+            unreachable!()
+        };
+        // Isolate the closure check from the separate root-owned artifact checks.
+        validator.artifacts.retain(|item| item.role == "config");
+        let original = root.join("config/config.toml");
+        validator.artifacts[0].remote_path = original.to_string_lossy().into_owned();
+        fs::create_dir(root.join("config")).unwrap();
+        fs::set_permissions(root.join("config"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join(".public-reset-generated-v1.json"), b"marker").unwrap();
+        fs::write(&original, b"signed").unwrap();
+        let config = root.join("config/beacon.toml");
+        let projected = b"derived config";
+        let active = beacon::ActiveBinding {
+            config: config.clone(),
+            config_sha256: sha256_hex(projected),
+            unit_sha256: "11".repeat(32),
+        };
+        let sealed = || verify_exact_release_tree(&admitted, root, root, Some(&active));
+        verify_exact_release_tree(&admitted, root, root, None).expect("initial release");
+        let _ = sealed().expect_err("missing derived file");
+        super::super::inputs::write_new_private(&config, projected).unwrap();
+        sealed().expect("only the authenticated derived file is added");
+        let _ = verify_exact_release_tree(&admitted, root, root, None)
+            .expect_err("install and staging still forbid the derived file");
+        let extra = root.join("config/other.toml");
+        fs::write(&extra, projected).unwrap();
+        let _ = sealed().expect_err("unbound sibling");
+        fs::remove_file(&extra).unwrap();
+        let foreign = beacon::ActiveBinding {
+            config: extra,
+            config_sha256: active.config_sha256.clone(),
+            unit_sha256: active.unit_sha256.clone(),
+        };
+        let _ = verify_exact_release_tree(&admitted, root, root, Some(&foreign))
+            .expect_err("different projected path");
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = sealed().expect_err("exposed config");
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&config, b"drifted config").unwrap();
+        let _ = sealed().expect_err("wrong projection hash");
+        fs::remove_file(&config).unwrap();
+        symlink(&original, &config).unwrap();
+        let _ = sealed().expect_err("symbolic link");
     }
 
     #[test]

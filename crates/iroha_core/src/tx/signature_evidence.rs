@@ -267,6 +267,7 @@ impl<'state> Ed25519EvidenceContext<'state> {
         policy: &CryptoAdmissionPolicyV1,
         signed: &SignedTransaction,
         prepared: &PreparedTransactionMetadata,
+        retain: bool,
     ) -> Option<Ed25519EquationEvidence> {
         if signed.network_id() != Some(state.network_id_ref())
             || !policy.allows(Algorithm::Ed25519)
@@ -290,6 +291,9 @@ impl<'state> Ed25519EvidenceContext<'state> {
         }
         let proof =
             key.verify_equation_for_evidence(identities.payload_hash.as_ref(), &signature)?;
+        if !retain {
+            return Some(proof);
+        }
         // The optional cache must remain bounded in bytes as well as entry count. Larger
         // metadata still receives a local equation proof for this ingress call.
         let Some(Ok(depths)) = prepared.metadata_depths_with_decoded_key(signed) else {
@@ -320,7 +324,20 @@ impl DecodedVersionedSignedTransaction {
         state: &Arc<State>,
         policy: &CryptoAdmissionPolicyV1,
     ) -> Option<Ed25519EquationEvidence> {
-        Ed25519EvidenceContext::record(state, policy, &self.tx, &self.prepared)
+        Ed25519EvidenceContext::record(state, policy, &self.tx, &self.prepared, true)
+    }
+
+    /// Establish the same strict evidence without evicting another envelope
+    /// from the local cache. A hit still needs the full policy and identity
+    /// match. Queue pressure never supplies a signature verdict.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn transient_ed25519_evidence(
+        &self,
+        state: &Arc<State>,
+        policy: &CryptoAdmissionPolicyV1,
+    ) -> Option<Ed25519EquationEvidence> {
+        Ed25519EvidenceContext::record(state, policy, &self.tx, &self.prepared, false)
     }
 }
 
@@ -354,7 +371,7 @@ impl PreSignatureChecked<'_> {
         {
             return None;
         }
-        Ed25519EvidenceContext::record(state, policy, self.tx, prepared)
+        Ed25519EvidenceContext::record(state, policy, self.tx, prepared, true)
     }
 }
 
@@ -541,11 +558,36 @@ mod tests {
         let foreign = decode(&build_for(foreign_network, "equation fixture"));
         assert!(foreign.record_verified_ed25519(&local, &policy).is_none());
         assert!(lookup(&ctx, foreign.signed()).is_none());
+        // A full queue can decline to retain a miss. The exact valid
+        // equation must still be established before any batch can use it.
+        let transient = signed.transient_ed25519_evidence(&local, &policy).unwrap();
+        assert!(
+            changed
+                .transient_ed25519_evidence(&local, &policy)
+                .is_none()
+        );
+        assert!(
+            foreign
+                .transient_ed25519_evidence(&local, &policy)
+                .is_none()
+        );
+        assert!(
+            signed
+                .transient_ed25519_evidence(&local, &no_ed25519)
+                .is_none()
+        );
+        assert!(lookup(&ctx, signed.signed()).is_none());
         // Only the valid envelope issues evidence; its signature-only variant verifies in full.
         assert!(signed.record_verified_ed25519(&local, &policy).is_some());
         assert!(changed.record_verified_ed25519(&local, &policy).is_none());
         assert!(lookup(&ctx, changed.signed()).is_none());
         let (single, proof) = lookup(&ctx, signed.signed()).unwrap();
+        assert_eq!(transient, proof);
+        assert_eq!(
+            signed.transient_ed25519_evidence(&local, &policy),
+            Some(proof)
+        );
+        assert_eq!(lookup(&ctx, signed.signed()).unwrap().1, proof);
         let single = single
             .derived_identities()
             .expect("a record carries its identities");

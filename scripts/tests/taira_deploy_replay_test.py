@@ -122,6 +122,38 @@ class PrestopReplayTests(unittest.TestCase):
         self.g.KURA_HASH_JOURNAL = 'storage/blocks/canonical/blocks.hashes'
         self.assertEqual(len(self.preflight()), 4)
 
+    def test_direct_layout_omits_only_detached_tiered_generations(self):
+        g = self.g
+        storage = self.state / 'storage'
+        (storage / 'kura').rename(self.state / 'direct')
+        storage.rmdir()
+        (self.state / 'direct').rename(storage)
+        g.KURA_HASH_JOURNAL = 'storage/blocks/canonical/blocks.hashes'
+        for name in ('tiered_state', 'da_wsv_snapshots'):
+            tier = storage / name
+            tier.symlink_to(self.state, target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError, 'unsafe replay input'):
+                g.replay_tree(self.state, SELECTED)
+            tier.unlink()
+            tier.touch()
+            with self.assertRaisesRegex(RuntimeError, 'unsafe replay input'):
+                g.replay_tree(self.state, SELECTED)
+            tier.unlink()
+            old, new = (tier / f'{i:020d}' / 'manifest' / '1.json' for i in (1, 2))
+            old.parent.mkdir(parents=True)
+            new.parent.mkdir(parents=True)
+            old.write_bytes(b'unchanged')
+            os.link(old, new)
+        inputs = g.replay_tree(self.state, SELECTED)
+        g.replay_tree(self.state, SELECTED, output=g.ATTEMPT, expected=inputs)
+        for name in ('tiered_state', 'da_wsv_snapshots'):
+            self.assertFalse((g.ATTEMPT / 'storage' / name).exists())
+        journal = self.state / g.KURA_HASH_JOURNAL
+        self.assertEqual((g.ATTEMPT / g.KURA_HASH_JOURNAL).read_bytes(), journal.read_bytes())
+        os.link(journal, storage / 'tiered_state' / 'alias')
+        with self.assertRaisesRegex(RuntimeError, 'unsafe replay input'):
+            g.replay_tree(self.state, SELECTED)
+
     def test_insufficient_space_stops_before_copy(self):
         self.space['available_bytes'] = 0
         with self.assertRaisesRegex(RuntimeError, 'insufficient guest capacity'):

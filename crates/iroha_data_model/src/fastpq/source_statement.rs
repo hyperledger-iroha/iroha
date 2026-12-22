@@ -8,7 +8,11 @@
 
 use std::num::NonZeroU64;
 
-use crate::{NetworkId, execution_witness::FASTPQ_ORDINARY_SOURCE_STATEMENTS_WITNESS_KEY_V1};
+use crate::{
+    NetworkId,
+    account::address::{ChainDiscriminantGuard, chain_discriminant},
+    execution_witness::FASTPQ_ORDINARY_SOURCE_STATEMENTS_WITNESS_KEY_V1,
+};
 use iroha_crypto::{Hash, HashOf, MerkleProof, MerkleTree, MerkleTreeCommitment};
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 use iroha_schema::IntoSchema;
@@ -420,6 +424,50 @@ pub fn build_fastpq_ordinary_source_statement_manifest_v1(
     max_executed_entries: u32,
     max_statements: u32,
 ) -> Option<FastpqOrdinarySourceStatementManifestV1> {
+    build_manifest(
+        source,
+        entries,
+        leaves,
+        max_executed_entries,
+        max_statements,
+        None,
+    )
+}
+
+/// Build the same manifest with bounded jobs on a caller's existing worker pool.
+///
+/// The scheduler may run either job on the caller or a worker, in either order,
+/// or decline work. It cannot supply a digest, a root or a different projection.
+/// Each pair must retire before the scheduler returns. An incomplete attempt
+/// discards both results and repeats the original ordered traversal.
+pub fn build_fastpq_ordinary_source_statement_manifest_scheduled_v1(
+    source: FastpqSourceStatementContextV1,
+    entries: &[FastpqSourceExecutionEntryV1],
+    leaves: &[FastpqOrdinarySourceStatementLeafV1],
+    max_executed_entries: u32,
+    max_statements: u32,
+    schedule: impl Fn(&mut (dyn FnMut() + Send), &mut (dyn FnMut() + Send)) + Sync,
+) -> Option<FastpqOrdinarySourceStatementManifestV1> {
+    build_manifest(
+        source,
+        entries,
+        leaves,
+        max_executed_entries,
+        max_statements,
+        Some(&schedule),
+    )
+}
+
+type Schedule<'a> = dyn Fn(&mut (dyn FnMut() + Send), &mut (dyn FnMut() + Send)) + Sync + 'a;
+
+fn build_manifest(
+    source: FastpqSourceStatementContextV1,
+    entries: &[FastpqSourceExecutionEntryV1],
+    leaves: &[FastpqOrdinarySourceStatementLeafV1],
+    max_executed_entries: u32,
+    max_statements: u32,
+    schedule: Option<&Schedule<'_>>,
+) -> Option<FastpqOrdinarySourceStatementManifestV1> {
     let executed_entry_count = u32::try_from(entries.len()).ok()?;
     if source.height == 0 || executed_entry_count > max_executed_entries {
         return None;
@@ -450,26 +498,112 @@ pub fn build_fastpq_ordinary_source_statement_manifest_v1(
         }
         previous = Some(leaf);
     }
-    let source_entries_digest =
-        fastpq_source_execution_entries_digest_v1(entries, max_executed_entries)?;
-    let mut hashing_failed = false;
-    let root = MerkleTree::root_from_typed_leaves(leaves.iter().filter_map(|leaf| {
-        let hash = fastpq_ordinary_source_statement_leaf_hash_v1(leaf);
-        hashing_failed |= hash.is_none();
-        hash
-    }));
-    if hashing_failed {
-        return None;
-    }
+    // No projection enters a worker until all source/entry checks succeed.
+    let digest = || fastpq_source_execution_entries_digest_v1(entries, max_executed_entries);
+    let prepared = schedule.and_then(|schedule| {
+        if leaves.len() < 2_048 || !unmetered_statement_root() {
+            return None;
+        }
+        let jobs = StatementJobs {
+            schedule,
+            chain: chain_discriminant(),
+            archive_limit: norito::core::max_archive_len(),
+        };
+        let pair = jobs.join(digest, || jobs.subtree(leaves))?;
+        (jobs.eligible() && jobs.chain == chain_discriminant()).then_some(pair)
+    });
+    let (source_entries_digest, statement_root) = match prepared {
+        Some((digest, tree)) => (digest, Hash::from(*tree.root())),
+        None => {
+            let digest = digest()?;
+            let root = if leaves.is_empty() {
+                fastpq_ordinary_source_statement_empty_root_v1()
+            } else {
+                Hash::from(*statement_tree(leaves)?.root())
+            };
+            (digest, root)
+        }
+    };
     Some(FastpqOrdinarySourceStatementManifestV1 {
         source,
         executed_entry_count,
         source_entries_digest,
         coverage: FastpqSourceEffectCoverageV1::Complete,
         statement_count,
-        statement_root: root
-            .map_or_else(fastpq_ordinary_source_statement_empty_root_v1, Hash::from),
+        statement_root,
     })
+}
+
+fn unmetered_statement_root() -> bool {
+    norito::core::unmetered_encode_root()
+        && !norito::core::prepaid_validation_active()
+        && norito::core::effective_decode_flags().is_none()
+}
+
+type StatementTree = MerkleTreeCommitment<FastpqOrdinarySourceStatementLeafV1>;
+
+// Use the same bounded canonical leaf writer and streaming frontier for both paths.
+fn statement_tree(leaves: &[FastpqOrdinarySourceStatementLeafV1]) -> Option<StatementTree> {
+    let count = NonZeroU64::new(u64::try_from(leaves.len()).ok()?)?;
+    let mut hashing_failed = false;
+    let root = MerkleTree::root_from_typed_leaves(leaves.iter().filter_map(|leaf| {
+        let hash = fastpq_ordinary_source_statement_leaf_hash_v1(leaf);
+        hashing_failed |= hash.is_none();
+        hash
+    }))?;
+    (!hashing_failed).then(|| StatementTree::new(root, count))
+}
+
+struct StatementJobs<'a> {
+    schedule: &'a Schedule<'a>,
+    chain: u16,
+    archive_limit: u64,
+}
+
+impl StatementJobs<'_> {
+    fn eligible(&self) -> bool {
+        unmetered_statement_root() && self.archive_limit == norito::core::max_archive_len()
+    }
+
+    fn join<L: Send, R: Send>(
+        &self,
+        left: impl FnOnce() -> Option<L> + Send,
+        right: impl FnOnce() -> Option<R> + Send,
+    ) -> Option<(L, R)> {
+        let mut left_job = Some(left);
+        let mut right_job = Some(right);
+        let (mut left_result, mut right_result) = (None, None);
+        (self.schedule)(
+            &mut || {
+                if let Some(run) = left_job.take()
+                    && self.eligible()
+                {
+                    let _profile = ChainDiscriminantGuard::enter(self.chain);
+                    left_result = run();
+                }
+            },
+            &mut || {
+                if let Some(run) = right_job.take()
+                    && self.eligible()
+                {
+                    let _profile = ChainDiscriminantGuard::enter(self.chain);
+                    right_result = run();
+                }
+            },
+        );
+        Some((left_result?, right_result?))
+    }
+
+    fn subtree(&self, leaves: &[FastpqOrdinarySourceStatementLeafV1]) -> Option<StatementTree> {
+        if leaves.len() <= 512 {
+            return statement_tree(leaves);
+        }
+        // The largest power of two strictly below n fixes the perfect left
+        // subtree. Promotion along the ragged right edge leaves its root intact.
+        let (left, right) = leaves.split_at(1usize << (leaves.len() - 1).ilog2());
+        let (left, right) = self.join(|| self.subtree(left), || self.subtree(right))?;
+        left.join_application_subtrees(right)
+    }
 }
 
 /// Maximum complete canonical manifest bytes; all fields have fixed bounded shapes.
@@ -653,6 +787,135 @@ mod tests {
                 tx_set_hash: Hash::new(b"original ordered transaction wires").into(),
             })
             .collect()
+    }
+
+    fn scheduled_inputs(
+        count: u32,
+    ) -> (
+        Vec<FastpqSourceExecutionEntryV1>,
+        Vec<FastpqOrdinarySourceStatementLeafV1>,
+    ) {
+        let base = leaves()[0];
+        let rows: Vec<_> = (0..count)
+            .map(|i| FastpqOrdinarySourceStatementLeafV1 {
+                entry_hash: Hash::new(i.to_le_bytes()),
+                entry_index: i,
+                statement_index: i,
+                ..base
+            })
+            .collect();
+        let entries = rows
+            .iter()
+            .map(|leaf| FastpqSourceExecutionEntryV1 {
+                entry_hash: leaf.entry_hash,
+                execution_kind: leaf.execution_kind,
+                route: leaf.route,
+                dataspace_id: leaf.dataspace_id,
+            })
+            .collect();
+        (entries, rows)
+    }
+
+    #[test]
+    fn scheduled_manifest_keeps_perfect_and_ragged_roots_and_rejects_before_dispatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (entries, mut rows) = scheduled_inputs(2_051);
+        let source = rows[0].source;
+        let calls = AtomicUsize::new(0);
+        for (n, joins) in [(0, 0), (2_047, 0), (2_048, 4), (2_051, 5)] {
+            let serial = build_fastpq_ordinary_source_statement_manifest_v1(
+                source,
+                &entries,
+                &rows[..n],
+                2_051,
+                2_051,
+            )
+            .unwrap();
+            let result = build_fastpq_ordinary_source_statement_manifest_scheduled_v1(
+                source,
+                &entries,
+                &rows[..n],
+                2_051,
+                2_051,
+                |left, right| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    right();
+                    left();
+                    // Invoking a retired job cannot schedule its subtree twice.
+                    right();
+                },
+            );
+            assert_eq!(result, Some(serial));
+            assert_eq!(calls.swap(0, Ordering::Relaxed), joins);
+        }
+        rows.last_mut().unwrap().entry_hash = entries[0].entry_hash;
+        assert!(
+            build_fastpq_ordinary_source_statement_manifest_scheduled_v1(
+                source,
+                &entries,
+                &rows,
+                2_051,
+                2_051,
+                |_, _| panic!("invalid final source was scheduled"),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn scheduled_manifest_declines_partial_jobs_and_preserves_codec_refusal() {
+        use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+        let (entries, rows) = scheduled_inputs(2_048);
+        let source = rows[0].source;
+        let serial = build_fastpq_ordinary_source_statement_manifest_v1(
+            source, &entries, &rows, 2_048, 2_048,
+        )
+        .unwrap();
+        let build = |join: &Schedule<'_>| {
+            build_fastpq_ordinary_source_statement_manifest_scheduled_v1(
+                source, &entries, &rows, 2_048, 2_048, join,
+            )
+        };
+        assert_eq!(build(&|left, _| left()), Some(serial));
+        assert_eq!(
+            build(&|left, right| {
+                left();
+                norito::core::with_decode_limits_scope(
+                    norito::canonical_decode_limits(4096),
+                    right,
+                );
+            }),
+            Some(serial)
+        );
+        let serial_only = || build(&|_, _| panic!("scheduled work escaped caller limits"));
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            assert_eq!(serial_only(), Some(serial));
+        });
+        {
+            let _depth = norito::core::EncodeValueDepthGuard::enter().unwrap();
+            assert_eq!(serial_only(), Some(serial));
+        }
+        {
+            let _layout =
+                norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            assert_eq!(serial_only(), Some(serial));
+        }
+        let refusal = with_bounded_encode_work(
+            EncodeWorkLimits {
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: usize::MAX,
+                max_operations: 1,
+                max_depth: 256,
+            },
+            || Ok(serial_only()),
+        );
+        assert!(matches!(
+            refusal,
+            Err(norito::core::BoundedEncodeWorkError::Refused(
+                norito::core::EncodeWorkRefusal::Operations
+            ))
+        ));
     }
 
     #[test]

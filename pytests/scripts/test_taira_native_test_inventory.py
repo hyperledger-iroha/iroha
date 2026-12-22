@@ -183,7 +183,7 @@ class NativeInventoryTests(unittest.TestCase):
     def test_real_checkout_matches_every_reviewed_owner(self):
         names = inventory.validate_native_source_inventory(ROOT)
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
-        self.assertEqual(len(names), 715)
+        self.assertEqual(len(names), 718)
         self.assertIn(
             "sumeragi::epoch_beacon::producer::tests::every_partial_requires_the_exact_sender_in_the_original_epoch",
             names,
@@ -328,6 +328,8 @@ class NativeInventoryTests(unittest.TestCase):
                 ('queue.rs', 'queue/resident_owner_tests.rs', 'resident_owner_tests', 'queue::tests::resident_owner_tests'),
                 ('removed_pending_owner_retains_original_resident_credit_until_last_reader', 'original_queue_shell_refusal_preserves_graph_and_exact_release_then_retries', 'first_queue_resident_ledger_refusal_keeps_original_input_and_retry_pool', 'every_queue_retirement_defers_original_refund_until_its_mutation_fence_releases', 'equal_limit_foreign_state_cannot_replace_original_queue_resident_pool', 'queue_drop_keeps_original_shell_and_ledger_charges_until_detached_last_owner', 'cold_queue_retirement_holds_original_fence_until_first_admission_can_publish',
                  'single_admission_publishes_one_event_and_gossip_position_only_on_success',
+                 'ingress_capacity_uses_resident_counters_while_selection_holds_the_fifo',
+                 'ingress_capacity_matches_full_pressure_on_count_and_byte_boundaries',
                  'local_keepalive_refresh_releases_writer_before_original_shell_refund')),
             'native driver kernel': (
                 ('sumeragi/driver/tests/mod.rs', 'sumeragi/driver/tests/kernel.rs',
@@ -611,7 +613,8 @@ class NativeInventoryTests(unittest.TestCase):
             "tests",
             "state::storage_transactions::history::tests",
         ))
-        self.assertEqual(len(owner[-1]), 22)
+        self.assertEqual(len(owner[-1]), 23)
+        self.assertEqual(owner[-1].count("ingress_admission_misses_use_the_pinned_membership_until_it_changes"), 1)
         self.assertEqual(owner[-1][:4], (
             "initial_native_tree_and_identity_have_one_exact_finite_admission",
             "independent_history_release_controls_stay_funded_through_last_observation",

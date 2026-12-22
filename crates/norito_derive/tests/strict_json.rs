@@ -121,6 +121,27 @@ fn decode_fast<'a, T: FastFromJson<'a>>(input: &'a str) -> Result<T, norito::Err
     let mut arena = Arena::new();
     T::parse(&mut walker, &mut arena)
 }
+
+#[test]
+fn string_writer_and_tape_reader_preserve_nested_strict_values() {
+    use norito::json::FastJsonWrite as _;
+
+    let value = StrictOuter {
+        child: StrictInner { value: 7 },
+        children: vec![StrictInner { value: 11 }],
+    };
+    let mut output = String::from("prefix:");
+    value.write_json(&mut output);
+    let written = output.strip_prefix("prefix:").unwrap();
+    assert_eq!(
+        written,
+        r#"{"child":{"value":7},"children":[{"value":11}]}"#
+    );
+    assert_eq!(decode_fast::<StrictOuter>(written).unwrap(), value);
+    let unknown = written.replace(r#""value":11"#, r#""value":11,"extra":0"#);
+    assert!(decode_fast::<StrictOuter>(&unknown).is_err());
+}
+
 fn assert_missing_field(error: impl core::fmt::Display, field: &str) {
     let message = error.to_string();
     assert!(

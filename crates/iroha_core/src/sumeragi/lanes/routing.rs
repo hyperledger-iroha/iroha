@@ -52,6 +52,27 @@ impl<W> Clone for RoutingInputs<'_, W> {
 impl<W> Copy for RoutingInputs<'_, W> {}
 
 impl<W: WorldReadOnly> RoutingInputs<'_, W> {
+    /// Apply the same committed rescue boundary to the local packing hint
+    /// and the final Global selection. The caller must resolve the route first.
+    pub(in crate::sumeragi) fn global_candidate(
+        &self,
+        lane: LaneId,
+        created_ms: Option<u64>,
+    ) -> bool {
+        let (Some(policy), Some(created)) = (self.policy, created_ms) else {
+            return true;
+        };
+        if lane == GLOBAL_LANE || self.lanes.lanes.is_empty() {
+            return true;
+        }
+        let cadence = self.world.parameters().sumeragi().block_cadence_ms.get();
+        let wait = policy
+            .anchor_freshness
+            .saturating_mul(2)
+            .saturating_mul(cadence);
+        created < self.ledger_time_ms.saturating_sub(wait)
+    }
+
     /// Whether `lane` receives transactions at global height `height`: authenticated lane `0`, any
     /// other lane while its record admits blocks anchored at `height - 1`, the tip a block at
     /// `height` is built on (a lane carries nothing before the global chain has applied its

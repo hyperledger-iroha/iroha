@@ -5243,7 +5243,7 @@ pub mod trigger {
     //!
     //! Trigger-related queries.
     use derive_more::Display;
-    use std::{string::String, vec::Vec};
+    use std::string::String;
     queries! {
         /// Find all currently active (as in not disabled and/or expired) trigger IDs.
         #[derive(Copy, Display)]
@@ -5302,7 +5302,7 @@ pub mod transaction {
     //! Queries related to transactions.
     #![allow(clippy::missing_inline_in_public_items)]
     use derive_more::Display;
-    use std::{string::String, vec::Vec};
+    use std::string::String;
     queries! {
         /// [`FindTransactions`] Iroha Query lists all transactions included in a blockchain
         #[derive(Copy, Display)]
@@ -5321,7 +5321,7 @@ pub mod block {
     //! Queries related to blocks.
     #![allow(clippy::missing_inline_in_public_items)]
     use derive_more::Display;
-    use std::{string::String, vec::Vec};
+    use std::string::String;
     queries! {
         /// [`FindBlocks`] Iroha Query lists all blocks sorted by height in descending order
         #[derive(Copy, Display)]

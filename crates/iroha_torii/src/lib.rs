@@ -30053,9 +30053,9 @@ enum SharedTransactionDispatch {
 
 /// [`submit_prepared_transaction_ingress`] for one entry evaluated in a shared admission.
 ///
-/// The caller observed `!`[`ordinary_transaction_ingress::may_replay_committed_input`] for
-/// this entry in this admission. Every check runs in the original order against the
-/// admission's single committed view: route support, lifecycle authentication, exact retry
+/// [`ordinary_transaction_ingress::requires_separate_batch_admission`] excluded
+/// lifecycle instructions and live replay reads for this entry. The remaining checks
+/// run in the original order against one committed view, including route support, exact retry
 /// custody, rate reservation, local authority and the physical queue push. The caller
 /// commits the returned reservation after an accepted response that it reports, exactly as
 /// the separate dispatch commits it.
@@ -30073,15 +30073,6 @@ fn submit_prepared_transaction_in_admission(
         |result| SharedTransactionDispatch::Complete(BatchEntryStatus::local(result), None);
     if let Err(error) = require_current_transaction_route(&routing_plan) {
         return complete(Err(error));
-    }
-    if let Err(message) = ordinary_transaction_ingress::authenticate_lifecycle_certificate(
-        app,
-        transaction.entrypoint(),
-        &routing_plan,
-    ) {
-        return complete(Err(Error::Query(
-            iroha_data_model::ValidationFail::NotPermitted(message),
-        )));
     }
     if (committed_replay && !app.queue.is_expired(&transaction))
         || admission.contains_exact_pending_input(&transaction)
@@ -30667,6 +30658,7 @@ fn precheck_transaction_batch_ed25519(
     batch_cap: usize,
     admission: Option<&TransactionAdmissionContext>,
     state: Option<&Arc<CoreState>>,
+    queue_saturated: bool,
 ) -> Vec<iroha_core::tx::Ed25519BatchVerdict> {
     // Without a committed policy admission defers every input, so no batch forms.
     let (Some(admission), Some(batch_cap)) = (admission, NonZeroUsize::new(batch_cap)) else {
@@ -30697,7 +30689,11 @@ fn precheck_transaction_batch_ed25519(
     // only for an input whose key the gated parts decoded.
     let issue = |input: usize| {
         let state = state?;
-        let evidence = transactions[input].record_verified_ed25519(state, &admission.policy);
+        let evidence = if queue_saturated {
+            transactions[input].transient_ed25519_evidence(state, &admission.policy)
+        } else {
+            transactions[input].record_verified_ed25519(state, &admission.policy)
+        };
         #[cfg(test)]
         if evidence.is_some() {
             note_ed25519_evidence_issued_for_test(state, transactions[input].signed());

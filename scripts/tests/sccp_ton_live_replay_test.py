@@ -6,6 +6,7 @@ submitted to Acton or reported as native cryptographic qualification.
 
 from __future__ import annotations
 
+import binascii
 import copy
 import dataclasses
 import json
@@ -97,9 +98,29 @@ def key_change(heartbeat: dict) -> dict:
     del result["heartbeat"]
     result["certificate_roles"] = list(replay.KEY_CHANGE_ROLES)
     result["certificates"][1]["header"] = boundary.encode().hex()
+    preparing = replay.parse_qc_fixed(decoded.certificates[1].qc)
+    successor_qc = dataclasses.replace(preparing, epoch=preparing.epoch + 1,
+                                       epoch_context=bytes(byte ^ 1 for byte in preparing.epoch_context),
+                                       signers=31)
     result["certificates"][2].update({"header": successor.encode().hex(), "committee": keys,
-                                      "qc": (decoded.certificates[2].qc[:112] + (31).to_bytes(4, "big")).hex()})
+                                      "qc": successor_qc.encode().hex()})
+    literal = "hash:" + decoded.network.hex().upper()
+    length = 64
     result["transition"] = {
+        "selection_height": boundary.height - length,
+        "target_epoch": successor_qc.epoch,
+        "preparation": {
+            "version": 1,
+            "network_id": f"{literal}#{binascii.crc_hqx(literal.encode('ascii'), 0xffff):04X}",
+            "authority_generation": 1,
+            "selection_height": boundary.height - length,
+            "selection_epoch": preparing.epoch - 1,
+            "target_epoch": successor_qc.epoch,
+            "first_height": successor.height,
+            "last_height": successor.height + length - 1,
+            "eligibility": {"epoch_length_blocks": length, "max_validators": 7},
+            "committee": [{"validator": "ea0130" + key.upper()} for key in keys],
+        },
         "ordered_old_committee": result["initial_generation"]["keys"],
         "ordered_new_committee": keys,
         "boundary_height": boundary.height,
@@ -316,6 +337,73 @@ def test_key_change_checks_new_keys_quorum_and_retained_generations(key_change: 
         replay.decode_bundle(bad)
 
 
+@pytest.mark.parametrize("field", [
+    "version", "network_id", "authority_generation", "selection_height", "selection_epoch",
+    "target_epoch", "first_height", "last_height", "eligibility", "committee",
+])
+def test_key_change_requires_original_preparation(key_change: dict, field: str) -> None:
+    frozen = key_change["transition"]["preparation"]
+    del frozen[field]
+    with pytest.raises(ValueError):
+        replay.decode_bundle(key_change)
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_key_change_rejects_displaced_epoch(key_change: dict, index: int) -> None:
+    row = key_change["certificates"][index]
+    qc = replay.parse_qc_fixed(replay.raw_bytes(row["qc"], 116, "QC"))
+    row["qc"] = dataclasses.replace(qc, epoch=qc.epoch + 1).encode().hex()
+    with pytest.raises(ValueError, match="checkpoint epochs"):
+        replay.decode_bundle(key_change)
+
+
+@pytest.mark.parametrize("index,donor", [(0, 2), (1, 2), (2, 1)])
+def test_key_change_rejects_displaced_epoch_context(key_change: dict, index: int, donor: int) -> None:
+    rows = key_change["certificates"]
+    qc = replay.parse_qc_fixed(replay.raw_bytes(rows[index]["qc"], 116, "QC"))
+    other = replay.parse_qc_fixed(replay.raw_bytes(rows[donor]["qc"], 116, "QC"))
+    assert qc.epoch_context != other.epoch_context
+    rows[index]["qc"] = dataclasses.replace(qc, epoch_context=other.epoch_context).encode().hex()
+    with pytest.raises(ValueError, match="epoch context"):
+        replay.decode_bundle(key_change)
+
+
+@pytest.mark.parametrize("limit", [None, True, 4, 8, 34])
+def test_key_change_rejects_invalid_frozen_ceiling(key_change: dict, limit: int | None) -> None:
+    policy = key_change["transition"]["preparation"]["eligibility"]
+    if limit is None:
+        del policy["max_validators"]
+    else:
+        policy["max_validators"] = limit
+    with pytest.raises(ValueError, match="validator ceiling"):
+        replay.decode_bundle(key_change)
+
+
+@pytest.mark.parametrize("limit", [7, 10, 31])
+def test_key_change_allows_a_larger_valid_ceiling(key_change: dict, limit: int) -> None:
+    key_change["transition"]["preparation"]["eligibility"]["max_validators"] = limit
+    assert len(replay.decode_bundle(key_change).certificates[2].committee) == 7
+
+
+def test_key_change_rejects_reroll_and_incomplete_preparation(key_change: dict) -> None:
+    transition = key_change["transition"]
+    frozen = transition["preparation"]
+    frozen["committee"].reverse()
+    with pytest.raises(ValueError, match="ordered successor"):
+        replay.decode_bundle(key_change)
+    frozen["committee"].reverse()
+    transition["selection_height"] += 1
+    with pytest.raises(ValueError, match="selection height mismatch"):
+        replay.decode_bundle(key_change)
+    frozen["selection_height"] += 1
+    with pytest.raises(ValueError, match="height interval"):
+        replay.decode_bundle(key_change)
+    frozen["target_epoch"] -= 1
+    transition["target_epoch"] -= 1
+    with pytest.raises(ValueError, match=r"E\+2"):
+        replay.decode_bundle(key_change)
+
+
 def test_key_change_cannot_replace_boundary_signers_or_successor_root(key_change: dict) -> None:
     with pytest.raises(ValueError, match="ambiguous"):
         replay.decode_bundle({**key_change, "idle": {}})
@@ -373,6 +461,20 @@ def test_output_cannot_replace_prior_receipts(tmp_path: Path, monkeypatch: pytes
     prior.mkdir(parents=True)
     with pytest.raises(ValueError, match="new output"):
         replay.replay(source, prior, acton)
+
+
+def test_replay_rejects_duplicate_transition_fields_before_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(replay, "ROOT", tmp_path)
+    source = tmp_path / "export.json"
+    source.write_text(r'{"transition":{"target_epoch":1,"target_\u0065poch":2}}')
+    output = tmp_path / "target" / "replay"
+    with pytest.raises(ValueError, match="duplicate JSON object key"):
+        replay.replay(source, output, tmp_path / "unused-acton")
+    assert not output.exists()
+
+
+def test_snapshot_includes_export_validation_source() -> None:
+    assert "scripts/norito_fixture_validation.py" in replay.source_snapshot()
 
 
 @pytest.fixture

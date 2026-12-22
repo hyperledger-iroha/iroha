@@ -2195,6 +2195,14 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
         Ok(attrs) => attrs,
         Err(err) => return err.to_compile_error().into(),
     };
+    // Keep the bounded writer concrete. Only callers of the String adapter
+    // need its per-type specialization of write_json_unbounded.
+    let unbounded_writer = quote! {
+        #[inline]
+        fn write_json(&self, out: &mut ::std::string::String) {
+            norito::json::write_json_unbounded(self, out);
+        }
+    };
     match data {
         Data::Struct(ds) => match ds.fields {
             Fields::Named(named) => {
@@ -2273,9 +2281,7 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                                 #field_order
                             }
 
-                            fn write_json(&self, out: &mut ::std::string::String) {
-                                norito::json::write_json_unbounded(self, out);
-                            }
+                            #unbounded_writer
 
                             fn write_json_to(
                                 &self,
@@ -2329,9 +2335,7 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                 quote! {
                         #[automatically_derived]
                         impl #impl_generics norito::json::FastJsonWrite for #ident #ty_generics #where_clause {
-                            fn write_json(&self, out: &mut ::std::string::String) {
-                                norito::json::write_json_unbounded(self, out);
-                            }
+                            #unbounded_writer
 
                             fn write_json_to(
                                 &self,
@@ -2353,9 +2357,7 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                 quote! {
                         #[automatically_derived]
                         impl #impl_generics norito::json::FastJsonWrite for #ident #ty_generics #where_clause {
-                            fn write_json(&self, out: &mut ::std::string::String) {
-                                norito::json::write_json_unbounded(self, out);
-                            }
+                            #unbounded_writer
 
                             fn write_json_to(
                                 &self,
@@ -2511,9 +2513,7 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
             quote! {
                 #[automatically_derived]
                 impl #impl_generics norito::json::FastJsonWrite for #ident #ty_generics #where_clause {
-                    fn write_json(&self, out: &mut ::std::string::String) {
-                        norito::json::write_json_unbounded(self, out);
-                    }
+                    #unbounded_writer
 
                     fn write_json_to(
                         &self,
@@ -3150,6 +3150,9 @@ fn derive_fast_from_json_fallback(input: &DeriveInput) -> TokenStream2 {
     let (_, ty_generics, _) = input.generics.split_for_impl();
     quote! {
         impl #impl_generics norito::json::FastFromJson<'_> for #ident #ty_generics #where_clause {
+            // A forwarding adapter. Let callers instantiate the typed tape
+            // reader only for types actually decoded through this entry point.
+            #[inline]
             fn parse(
                 w: &mut norito::json::TapeWalker<'_>,
                 _: &mut norito::json::Arena,

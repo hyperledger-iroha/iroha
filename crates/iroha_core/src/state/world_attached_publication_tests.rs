@@ -155,7 +155,7 @@ fn world_publication_handle_keeps_one_allocation_across_moves_and_phases() {
     // The handle contains the publication phase, the actual budgeted
     // OriginalWorldFields control owner, native binding run and deferred-refund scope.
     // The fields owner retains its backing charge and initialization cursor.
-    // Include both empty journal vector handles and the shared policy controls.
+    // Include the journal and transfer packing handles and the shared policy controls.
     // The complete World inventory must remain in the same external allocation.
     let handle_layout =
         std::alloc::Layout::new::<Option<world_acquisition::OriginalWorldFields<'_>>>()

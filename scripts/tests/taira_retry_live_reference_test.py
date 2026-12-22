@@ -35,6 +35,16 @@ class RetireLiveReferenceTests(unittest.TestCase):
         escape = lambda value: str(value).replace("\\", "\\134").replace(" ", "\\040")
         return f"1 0 {os.major(self.device)}:{os.minor(self.device)} {escape(root)} {escape(target)} rw - ext4 /dev/root rw\n"
 
+    def test_namespace_root_preserves_the_mountpoint_only_for_kernel_nsfs(self):
+        line = b"48 12 0:5 mnt:[4026532818] /run/snapd/ns/lxd.mnt rw - nsfs nsfs rw\n"
+        self.assertEqual(retry._retire_mount_rows(line),
+                         [(os.makedev(0, 5), Path("/mnt:[4026532818]"), Path("/run/snapd/ns/lxd.mnt"))])
+        for bad in (line.replace(b"0:5", b"8:5"), line.replace(b"nsfs", b"ext4"),
+                    line.replace(b"mnt:[4026532818]", b"mnt:[1]/.."),
+                    line.replace(b"/run/", b"run/")):
+            with self.subTest(line=bad), self.assertRaisesRegex(retry._retire_RebindError, "mount path"):
+                retry._retire_mount_rows(bad)
+
     def process(self, pid=987654321, *, mounts=None, maps=""):
         path = self.proc / str(pid)
         (path / "fd").mkdir(parents=True)

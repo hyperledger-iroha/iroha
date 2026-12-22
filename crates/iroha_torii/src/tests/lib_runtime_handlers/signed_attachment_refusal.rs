@@ -132,6 +132,7 @@ mod signed_attachment_refusal {
                 8,
                 Some(&admission),
                 None,
+                false,
             )
             .remove(0);
             assert!(verdict.is_verified());

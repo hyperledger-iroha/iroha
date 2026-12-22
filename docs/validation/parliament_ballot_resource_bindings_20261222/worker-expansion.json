@@ -1,0 +1,154 @@
+{
+  "actual_dispatch_verified": false,
+  "boundary": "32-byte key, successful ARM64 paths after length dispatch and before allocation. Assumes the provider audit's entry labels, stub labels and valid ABI. Native calls include only their BL and byte count. No native body, allocation or unwind cost.",
+  "complete_native_cost_certificate": false,
+  "complete_workspace_certificate": false,
+  "independent_review": false,
+  "production_qualified": false,
+  "proof_and_provider_sha256": "ed6e4ba1cef4ff51f98f95a7fb3c5c7928f22e964118758b64c0436ec68b718d",
+  "tool_sha256": {
+    "check_parliament_ballot_canonical_resources.py": "0f136757bad68bad5b902aa5a88591aabb7827eabeec94bb418da42b8c64d0e3",
+    "check_parliament_ballot_resource_accounting.py": "6f44f1e383ffb38e28aa1d07d87b4864f652c3548c569715e63b3b3c914d869f",
+    "parliament_ballot_current_correspondence.py": "3c90c6805dbba9da5b9b1d9beb8fcf612557c815f6f5bbdb8b58602bfc413953",
+    "parliament_ballot_exception_coverage.py": "3693abdecf793fc2d1aac32679cf394c9843c5c3dcbc0befb74510a61db94c4d",
+    "parliament_ballot_verifier_schedule.py": "b05cc74f17ff2b0ec722b21a82fb741efaeb9548a4b614625c41ff6ab37cb262",
+    "parliament_ballot_worker_expansion.py": "3c4cced95bfd2a233852f6ee060defdf10dd32aac4aaf979d75a4400fb8de37d",
+    "parliament_ballot_worker_provider.py": "e9028daacfe7f99cf84e228e563576a3bcd2ad948e9d311760bb3c2ae1255503",
+    "parliament_ballot_worker_tls.py": "0b7a24e8146cb2d15b657095dcffa0f1fd2cb89c20cd0a0a96b2ad166e480f4e"
+  },
+  "worker_executed": false,
+  "workers": {
+    "canonical/accel": {
+      "binary_sha256": "75a643c9a7f10219a554b33659780c7acfc76b0a8c858fc68653367f514233b4",
+      "ordinary_case_ceilings": {
+        "candidate/vote": {
+          "instruction_visits": 15478597,
+          "inverse_mix_columns": 248729,
+          "keys": 19133,
+          "sub_word_aese": 248729
+        }
+      },
+      "per_key": {
+        "instruction_visits": 809,
+        "inverse_mix_columns": 13,
+        "sub_word_aese": 13
+      },
+      "stubs_sha256": "ab2d626e61237546c8e20a07ea54b6aa53e9129462f185571dc4776d20680c8c"
+    },
+    "canonical/portable": {
+      "binary_sha256": "af2b6dc5f85cf86d0aa733f29cf3626d4ce1e07a3aa19018f097a02ae1fe83d3",
+      "ordinary_case_ceilings": {
+        "candidate/vote": {
+          "bitslices": 38266,
+          "instruction_visits": 115601586,
+          "keys": 19133,
+          "memshift32": 248729,
+          "native_bzero_bytes": 18367680,
+          "native_memcpy_bytes": 18367680,
+          "sub_bytes": 248729,
+          "xor_columns": 248729
+        }
+      },
+      "per_key": {
+        "bitslices": 2,
+        "instruction_visits": 6042,
+        "memshift32": 13,
+        "native_bzero_bytes": 960,
+        "native_memcpy_bytes": 960,
+        "sub_bytes": 13,
+        "xor_columns": 13
+      },
+      "stubs_sha256": "5194a26ee15e3fe116f98c967ca811e3ca6770f5c074d42e115264f60d2cf2dc"
+    },
+    "charged/accel": {
+      "binary_sha256": "89dc3665c7b9457227590aa797037af6339c50261500e3b4ea3b41fde2cceb32",
+      "ordinary_case_ceilings": {
+        "candidate/registration": {
+          "instruction_visits": 15478597,
+          "inverse_mix_columns": 248729,
+          "keys": 19133,
+          "sub_word_aese": 248729
+        },
+        "candidate/vote": {
+          "instruction_visits": 15478597,
+          "inverse_mix_columns": 248729,
+          "keys": 19133,
+          "sub_word_aese": 248729
+        },
+        "comparator/registration": {
+          "instruction_visits": 149078475,
+          "inverse_mix_columns": 2395575,
+          "keys": 184275,
+          "sub_word_aese": 2395575
+        },
+        "comparator/vote": {
+          "instruction_visits": 149078475,
+          "inverse_mix_columns": 2395575,
+          "keys": 184275,
+          "sub_word_aese": 2395575
+        }
+      },
+      "per_key": {
+        "instruction_visits": 809,
+        "inverse_mix_columns": 13,
+        "sub_word_aese": 13
+      },
+      "stubs_sha256": "b884ba991c2b213ba18060ea3c3686dbbaff01da7358d3a6adafc06917b171cb"
+    },
+    "charged/portable": {
+      "binary_sha256": "cf00059102289b0fb62e9d32a13a32e331cbe82f2731f792418d16daa1085463",
+      "ordinary_case_ceilings": {
+        "candidate/registration": {
+          "bitslices": 38266,
+          "instruction_visits": 115601586,
+          "keys": 19133,
+          "memshift32": 248729,
+          "native_bzero_bytes": 18367680,
+          "native_memcpy_bytes": 18367680,
+          "sub_bytes": 248729,
+          "xor_columns": 248729
+        },
+        "candidate/vote": {
+          "bitslices": 38266,
+          "instruction_visits": 115601586,
+          "keys": 19133,
+          "memshift32": 248729,
+          "native_bzero_bytes": 18367680,
+          "native_memcpy_bytes": 18367680,
+          "sub_bytes": 248729,
+          "xor_columns": 248729
+        },
+        "comparator/registration": {
+          "bitslices": 368550,
+          "instruction_visits": 1113389550,
+          "keys": 184275,
+          "memshift32": 2395575,
+          "native_bzero_bytes": 176904000,
+          "native_memcpy_bytes": 176904000,
+          "sub_bytes": 2395575,
+          "xor_columns": 2395575
+        },
+        "comparator/vote": {
+          "bitslices": 368550,
+          "instruction_visits": 1113389550,
+          "keys": 184275,
+          "memshift32": 2395575,
+          "native_bzero_bytes": 176904000,
+          "native_memcpy_bytes": 176904000,
+          "sub_bytes": 2395575,
+          "xor_columns": 2395575
+        }
+      },
+      "per_key": {
+        "bitslices": 2,
+        "instruction_visits": 6042,
+        "memshift32": 13,
+        "native_bzero_bytes": 960,
+        "native_memcpy_bytes": 960,
+        "sub_bytes": 13,
+        "xor_columns": 13
+      },
+      "stubs_sha256": "2356a17f0f1cbbe59eeda9c192286892d5724e88cd6fa6c8191053dee242cdbe"
+    }
+  }
+}

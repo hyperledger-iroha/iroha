@@ -164,3 +164,88 @@ fn queue_backlog_reports_available_lane_headroom() {
     assert_eq!(lane.committed, 0);
     assert_eq!(lane.buckets.headroom, lane_capacity);
 }
+
+#[cfg(feature = "telemetry")]
+#[test]
+fn committed_dequeue_keeps_each_saturated_warning_and_unwind_prefix() {
+    let state = State::new(
+        world_with_explicit_queue_fees(world_with_test_domains(), zero_rate_routing_fees()),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
+    let queue = Queue::test(
+        Config {
+            capacity_per_user: nonzero!(8_usize),
+            ..config_factory()
+        },
+        &time_source,
+    );
+    let hashes: [_; 4] = std::array::from_fn(|_| {
+        let tx = accepted_tx_by_someone(&time_source);
+        let hash = tx.hash_as_entrypoint();
+        queue.push(tx, state.view()).expect("admission");
+        hash
+    });
+    let [first, second, third, last] = hashes;
+    let missing = accepted_tx_by_someone(&time_source).hash_as_entrypoint();
+    let costs = hashes.map(|hash| *queue.tx_teu.get(&hash).unwrap());
+    let lane = costs[0].lane_id;
+    let space = costs[0].dataspace_id;
+    assert!(
+        costs
+            .iter()
+            .all(|info| info.lane_id == lane && info.dataspace_id == space && info.teu > 0)
+    );
+    *queue.nexus_limits.write() = QueueLimits {
+        fallback: LaneSchedulingLimits::new(1, 3),
+        per_lane: BTreeMap::new(),
+    };
+
+    let metrics = Arc::new(Metrics::default());
+    let telemetry = StateTelemetry::new(metrics.clone(), true);
+    let warnings = metrics
+        .nexus_scheduler_lane_headroom_events_total
+        .with_label_values(&[&lane.as_u32().to_string()]);
+    let check = |remaining: usize, events: u64| {
+        let backlog = costs[4 - remaining..]
+            .iter()
+            .map(|info| info.teu)
+            .sum::<u64>();
+        assert_eq!(warnings.get(), events);
+        assert_eq!(queue.active_len(), remaining);
+        assert_eq!(queue.queued_len(), remaining);
+        assert_eq!(
+            queue.lane_teu_pending.get(&lane).unwrap().tx_count,
+            remaining
+        );
+        let data = *queue.dataspace_teu_pending.get(&(lane, space)).unwrap();
+        assert_eq!((data.tx_count, data.teu), (remaining, backlog));
+        let lanes = metrics.nexus_scheduler_lane_teu_status.read().unwrap();
+        let snapshot = &lanes[&lane.as_u32()];
+        assert_eq!(snapshot.committed, backlog.min(1));
+        assert_eq!(snapshot.buckets.headroom, 1 - backlog.min(1));
+        drop(lanes);
+        let spaces = metrics.nexus_scheduler_dataspace_teu_status.read().unwrap();
+        assert_eq!(spaces[&(lane.as_u32(), space.as_u64())].backlog, backlog);
+    };
+    assert_eq!(
+        queue.remove_committed_hashes([missing, first, first, second], Some(&telemetry)),
+        2
+    );
+    check(2, 2);
+    // The original writer/refund scope must release on unwind, after publishing the prefix.
+    let interrupted = std::iter::once(third).chain(std::iter::once_with(|| -> EntrypointHash {
+        panic!("iterator")
+    }));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        queue.remove_committed_hashes(interrupted, Some(&telemetry))
+    }));
+    assert!(result.is_err());
+    check(1, 3);
+    assert_eq!(
+        queue.remove_committed_hashes([third, last], Some(&telemetry)),
+        1
+    );
+    check(0, 3);
+}

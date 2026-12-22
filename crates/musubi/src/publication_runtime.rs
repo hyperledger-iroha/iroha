@@ -2139,6 +2139,7 @@ mod tests {
         fs,
         io::{self, Write as _},
         net::TcpListener,
+        sync::mpsc,
         thread,
     };
     use tempfile::tempdir;
@@ -2229,32 +2230,47 @@ private_key = "{}"
         RegistrySigningClientV1::load_with_publication_config(Some(path))
             .expect("load signer with typed publication config")
     }
-    fn serve_archive_page_once(
-        page: &MusubiArchiveLocationPageV1,
-    ) -> (Url, thread::JoinHandle<Vec<u8>>) {
+    // A finalized query can follow durable fixture setup and a native custody census.
+    // Keep accepting until the caller finishes. Dropping the handle also releases the
+    // listener if a test unwinds before it sends the request.
+    pub(super) struct QueryServer {
+        active: mpsc::Sender<()>,
+        worker: thread::JoinHandle<Option<Vec<u8>>>,
+    }
+    impl QueryServer {
+        pub(super) fn join(self) -> Option<Vec<u8>> {
+            drop(self.active);
+            self.worker.join().expect("finalized query worker")
+        }
+    }
+    #[test]
+    fn finalized_query_server_reports_missing_request_on_join() {
+        let (_, server) = serve_json_once("200 OK", Vec::new());
+        assert!(server.join().is_none());
+    }
+    fn serve_archive_page_once(page: &MusubiArchiveLocationPageV1) -> (Url, QueryServer) {
         let response = {
             let _guard = ChainDiscriminantGuard::enter(369);
             norito::json::to_vec(page).expect("encode archive page")
         };
         serve_json_once("200 OK", response)
     }
-    pub(super) fn serve_json_once(
-        status: &'static str,
-        response: Vec<u8>,
-    ) -> (Url, thread::JoinHandle<Vec<u8>>) {
+    pub(super) fn serve_json_once(status: &'static str, response: Vec<u8>) -> (Url, QueryServer) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().expect("loopback address");
-        let server = thread::spawn(move || {
-            let end = std::time::Instant::now() + Duration::from_secs(3);
+        let (active, caller) = mpsc::channel();
+        let worker = thread::spawn(move || {
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
-                    Err(error)
-                        if error.kind() == io::ErrorKind::WouldBlock
-                            && std::time::Instant::now() < end =>
-                    {
-                        thread::sleep(Duration::from_millis(2))
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if !matches!(
+                            caller.recv_timeout(Duration::from_millis(2)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            return None;
+                        }
                     }
                     Err(error) => panic!("one finalized query: {error}"),
                 }
@@ -2309,11 +2325,11 @@ private_key = "{}"
             )
             .expect("write response headers");
             stream.write_all(&response).expect("write response body");
-            request_body
+            Some(request_body)
         });
         (
             format!("http://{address}/").parse().expect("loopback URL"),
-            server,
+            QueryServer { active, worker },
         )
     }
     fn rebase_commitment() -> MusubiArchiveCommitmentV1 {
@@ -2628,7 +2644,7 @@ private_key = "{}"
         .set_digest
     }
 
-    fn serve_rebase_fixture_page(fixture: &mut RebaseFixture) -> thread::JoinHandle<Vec<u8>> {
+    fn serve_rebase_fixture_page(fixture: &mut RebaseFixture) -> QueryServer {
         fixture
             .page
             .validate()

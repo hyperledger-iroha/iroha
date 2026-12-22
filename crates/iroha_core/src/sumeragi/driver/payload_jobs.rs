@@ -323,12 +323,11 @@ impl PayloadDissemination {
                 crypto,
             )
             .map_err(invalid)?;
-            for index in 0..shape.chunk_count() {
-                let range = shape.chunk_range(index).expect("bounded original codeword");
-                if !verified.accepts_row(index, &codeword.codeword()[range], crypto) {
-                    return Err(invalid(AvailabilityError::Digest));
-                }
-            }
+            // No row, even a valid prefix, may leave before the complete
+            // funded codeword matches this body's authenticated manifest.
+            verified
+                .check_dissemination_rows(codeword.codeword(), crypto)
+                .map_err(invalid)?;
             self.verified = true;
         }
         if index >= shape.chunk_count() {
@@ -437,6 +436,32 @@ mod indexed_tests {
 
             let header = pooled.body.header();
             let frame = pooled.body.availability();
+            // Outgoing re-dissemination uses the same signed table. A
+            // corrupt final parity row must still prevent sending row zero.
+            let mut bad = pooled.codeword.codeword().to_vec();
+            *bad.last_mut().unwrap() ^= 1;
+            for crypto in [&serial, &parallel] {
+                let manifest =
+                    verify_manifest(header.instance, &config, header, frame, &f.budget, crypto)
+                        .unwrap();
+                assert_eq!(
+                    manifest.check_dissemination_rows(pooled.codeword.codeword(), crypto),
+                    Ok(())
+                );
+                assert_eq!(
+                    manifest.check_dissemination_rows(&bad, crypto),
+                    Err(AvailabilityError::Digest)
+                );
+                let mut outgoing = PayloadDissemination::new(
+                    pooled.body.source().clone(),
+                    pooled.body.clone(),
+                    None,
+                );
+                let row = outgoing.chunk(0, &f.budget, crypto).unwrap().unwrap();
+                let range = pooled.codeword.shape().chunk_range(0).unwrap();
+                assert_eq!(row.bytes.as_slice(), &pooled.codeword.codeword()[range]);
+                assert!(outgoing.verified);
+            }
             let restored = BodyRestoration::new(
                 pooled.body.source().clone(),
                 header.clone(),

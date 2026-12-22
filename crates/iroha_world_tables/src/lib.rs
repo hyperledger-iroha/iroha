@@ -1,6 +1,6 @@
-//! Canonical Norito restoration and writer acquisition for ordinary model-owned World tables.
+//! Canonical Norito restoration and writer operations for ordinary model-owned World tables.
 //!
-//! This crate compiles current and undo readers and initializes the original
+//! This crate compiles current and undo readers and operates on the original
 //! writer slots for ordinary tables with model-owned types. Core selects fields,
 //! enforces their order and validates the restored state against its chain.
 //! Core also retains every writer during acquisition, publication and retirement.
@@ -60,12 +60,71 @@ pub trait AcquireTable: mv::BlockAcquisition {
     fn initialize_table(&mut self, mode: mv::BlockMode);
 }
 
+/// Physical reacquisition of a suspended, still mutable table.
+///
+/// Only the original execution slot has this authority. It cannot be obtained
+/// by releasing a frozen reader or recovering a publication attempt.
+pub trait ResumeTable: mv::BlockResumption {
+    /// Try to resume the exact suspended pair in its caller-owned slot.
+    ///
+    /// # Errors
+    /// Propagates the original physical refusal, including its release wait.
+    fn try_resume_table(
+        &mut self,
+    ) -> Result<(), mv::PublicationPreparationError<core::convert::Infallible>>;
+}
+
+/// Publication operations on the original attached or frozen table slot.
+///
+/// Core still owns the enclosing field and all ordering and retirement fences.
+pub trait PublishTable: mv::FrozenBlockPublication {
+    /// Prepare an attached writer, retaining both generations in the slot.
+    fn prepare_attached_table(&mut self);
+
+    /// Attempt the original frozen pair without allocating a new writer.
+    ///
+    /// # Errors
+    /// Propagates the original physical refusal, including its release wait.
+    fn try_prepare_frozen_table(
+        &mut self,
+    ) -> Result<(), mv::PublicationPreparationError<core::convert::Infallible>>;
+
+    /// Recover the original immutable journal before terminal release.
+    fn recover_frozen_table(&mut self) -> Self::Frozen;
+
+    /// Install this prepared pair under the caller's joint publication fence.
+    fn publish_table(&mut self);
+}
+
 macro_rules! acquire_tables {
     ($($field:ident: ($key:ty, $value:ty),)*) => {
         $(
             impl AcquireTable for mv::storage::BlockAcquisitionSlot<'_, $key, $value> {
                 fn initialize_table(&mut self, mode: mv::BlockMode) {
                     mv::BlockAcquisition::initialize(self, mode);
+                }
+            }
+            impl ResumeTable for mv::storage::BlockResumptionSlot<'_, $key, $value> {
+                fn try_resume_table(
+                    &mut self,
+                ) -> Result<(), mv::PublicationPreparationError<core::convert::Infallible>> {
+                    mv::BlockResumption::try_resume(self)
+                }
+            }
+            impl PublishTable for mv::storage::BlockPublicationSlot<'_, $key, $value> {
+                fn prepare_attached_table(&mut self) {
+                    mv::BlockPublication::prepare_publication(self);
+                }
+                fn try_prepare_frozen_table(
+                    &mut self,
+                ) -> Result<(), mv::PublicationPreparationError<core::convert::Infallible>> {
+                    mv::FrozenBlockPublication::try_prepare_frozen(self)
+                }
+                fn recover_frozen_table(&mut self) -> Self::Frozen {
+                    mv::FrozenBlockPublication::recover_frozen(self)
+                }
+                fn publish_table(&mut self) {
+                    mv::BlockPublication::publish_prepared(self);
                 }
             }
         )*
@@ -101,6 +160,18 @@ macro_rules! world_tables {
             $(($shared) => { true };)*
             ($other:ident) => { false };
         }
+
+        /// Invoke the concrete table operation or the field's own operation.
+        ///
+        /// Select before type checking so no ordinary operation is available
+        /// for a Cell, a prepaid map or a trigger aggregate.
+        #[macro_export]
+        macro_rules! world_field_operation {
+            $(($target:ident.$persisted, $table:ident, $local:ident) => { $target.$persisted.$table() };)*
+            $(($target:ident.$derived, $table:ident, $local:ident) => { $target.$derived.$table() };)*
+            $(($target:ident.$shared, $table:ident, $local:ident) => { $target.$shared.$table() };)*
+            ($target:ident.$other:ident, $table:ident, $local:ident) => { $target.$other.$local() };
+        }
     };
 }
 
@@ -111,3 +182,6 @@ mod tests;
 
 #[cfg(test)]
 mod acquisition_tests;
+
+#[cfg(test)]
+mod publication_tests;

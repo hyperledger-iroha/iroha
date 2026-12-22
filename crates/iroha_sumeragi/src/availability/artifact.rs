@@ -421,6 +421,20 @@ impl VerifiedManifest<'_> {
     pub fn accepts_row(&self, index: usize, row: &[u8], crypto: &dyn Crypto) -> bool {
         self.table.accepts_row(index, row, crypto)
     }
+    /// Compare every outgoing row with its signed commitment in index order.
+    /// This checks bytes only. It grants no custody, reconstruction or signing authority.
+    ///
+    /// # Errors
+    /// Returns a shape error for a different total size or a digest error for
+    /// a mismatching row, including parity or padding.
+    pub fn check_dissemination_rows(
+        &self,
+        codeword: &[u8],
+        crypto: &dyn Crypto,
+    ) -> Result<(), AvailabilityError> {
+        self.table.check_codeword(codeword, crypto)
+    }
+
     /// Exact original authenticated header identity.
     pub fn block_hash(&self) -> Hash32 {
         self.table.block_hash()
@@ -572,6 +586,30 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    #[test]
+    fn outgoing_manifest_checks_every_signed_row_and_exact_extent() {
+        let f = Fixture::new();
+        let manifest = f.verify().unwrap();
+        let shape = f.encoded.shape();
+        let original = f.encoded.codeword();
+        let check = |word: &[u8]| manifest.check_dissemination_rows(word, &f.keys.crypto);
+        assert_eq!(check(original), Ok(()));
+        assert_eq!(check(&original[1..]), Err(AvailabilityError::Shape));
+        let mut changed = original.to_vec();
+        changed.push(0);
+        assert_eq!(check(&changed), Err(AvailabilityError::Shape));
+        changed.pop();
+        for i in 0..shape.chunk_count() {
+            let range = shape.chunk_range(i).unwrap();
+            let last = range.end - 1;
+            changed[last] ^= 1;
+            assert!(!manifest.accepts_row(i, &changed[range], &f.keys.crypto));
+            assert_eq!(check(&changed), Err(AvailabilityError::Digest));
+            changed[last] ^= 1;
+        }
+        assert_eq!(check(&changed), Ok(()));
     }
 
     #[test]

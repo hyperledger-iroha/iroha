@@ -1147,8 +1147,9 @@ enforces it when a user executor dispatches the instruction. Ownership alone gra
 access, and existing tokens remain effective until revoked.
 
 The catalog compiles distinct successors for the exact baseline, lifecycle, Ironwood,
-Ironwood/lifecycle and signed child foundation bundles. The child composition retains
-the installed administrator service. Each preserves its predecessor's interfaces, storage, services,
+Ironwood/lifecycle and signed child foundation bundles. For the first four bundles, selecting
+native escrow capture and read delegation in either order produces the same selection. The
+child composition retains the installed administrator service. Each successor preserves its predecessor's interfaces, storage, services,
 and containment. An unknown or partially rebound predecessor fails drafting. No storage is
 installed, no token is issued by activation, and a binary upgrade does not select the addition.
 Use the ordinary authenticated runtime draft, governance notice, provenance, validator

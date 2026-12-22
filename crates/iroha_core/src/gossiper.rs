@@ -39,7 +39,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroU32, NonZeroUsize},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
@@ -91,11 +91,34 @@ type EntrypointHash = HashOf<TransactionEntrypoint>;
 /// lifecycle publication also take, while still replacing per-input views with one.
 const GOSSIP_ADMISSION_CHUNK: usize = 64;
 /// Gossip metadata of one accepted input, kept for its outcome after queue admission.
-struct AcceptedGossipInput {
+struct AcceptedGossipInput<'a> {
+    frame: GossipFrame<'a>,
     route: GossipRoute,
-    advertised_plan: RoutingPlan,
+    advertised_plan: &'a RoutingPlan,
     entrypoint_hash: EntrypointHash,
 }
+/// One immutable transport frame borrowed from the live inbound message.
+/// Its digest indexes exact bytes only. It never supplies a transaction identity.
+pub(crate) struct GossipFrame<'a> {
+    bytes: &'a Arc<Vec<u8>>,
+    digest: Hash,
+}
+
+impl<'a> GossipFrame<'a> {
+    /// Bind the digest to a borrowed frame for this admission attempt only.
+    pub(crate) fn measure(bytes: &'a Arc<Vec<u8>>) -> Self {
+        Self {
+            bytes,
+            digest: Hash::new(bytes.as_slice()),
+        }
+    }
+
+    /// Reuse the pre-decode measurement only for the same immutable allocation.
+    pub(crate) fn digest_for(&self, bytes: &Arc<Vec<u8>>) -> Option<Hash> {
+        Arc::ptr_eq(self.bytes, bytes).then_some(self.digest)
+    }
+}
+
 const DROP_REASON_NO_RESTRICTED_TARGETS: &str = "no_restricted_targets";
 const DROP_REASON_ROUTE_MISMATCH: &str = "route_mismatch";
 const DROP_REASON_NONCANONICAL_ROUTING_PLAN: &str = "noncanonical_routing_plan";
@@ -144,11 +167,31 @@ fn active_gossip_lane_ids(nexus: &Nexus, is_active: impl Fn(LaneId) -> bool) -> 
         .filter_map(|lane| is_active(lane.id).then_some(lane.id))
         .collect()
 }
+/// Every key, including a stale one, occupies one ring position charged to ingress.
+/// Only the first position of each contiguous group owns the peer and expiry.
 #[derive(Debug, Clone)]
 struct PeerRecentSuppressionEntry {
-    peer_id: PeerId,
+    group: Option<(PeerId, u64)>,
     key: PeerRecentSendKey,
-    expires_tick: u64,
+}
+impl PeerRecentSuppressionEntry {
+    /// Filtering can drop the original first key, including on a later ring rotation.
+    /// Attach the header to the first surviving key and skip empty groups entirely.
+    fn append_group(
+        slot: &mut Vec<Self>,
+        peer: &PeerId,
+        expires_tick: u64,
+        mut keys: impl Iterator<Item = PeerRecentSendKey>,
+    ) {
+        let Some(key) = keys.next() else {
+            return;
+        };
+        slot.push(Self {
+            group: Some((peer.clone(), expires_tick)),
+            key,
+        });
+        slot.extend(keys.map(|key| Self { group: None, key }));
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct PeerRecentSendKey {
@@ -570,37 +613,39 @@ impl TransactionGossiper {
         }
         let slot_idx = self.peer_recent_slot_for_tick(self.gossip_tick);
         let expiring = std::mem::take(&mut self.peer_recent_ring[slot_idx]);
-        if expiring.is_empty() {
-            return;
-        }
-        let mut empty_peers = BTreeSet::new();
-        let mut deferred = Vec::new();
-        for entry in expiring {
-            let peer_id = entry.peer_id.clone();
-            if let Some(peer_map) = self.peer_recently_sent.get_mut(&peer_id) {
-                match peer_map.get(&entry.key).copied() {
-                    Some(expiry) if expiry == entry.expires_tick && expiry <= self.gossip_tick => {
-                        peer_map.remove(&entry.key);
-                    }
-                    Some(expiry) if expiry == entry.expires_tick => {
-                        deferred.push(entry);
-                    }
-                    Some(_) | None => {
-                        // A newer send replaced this peer/hash expiry, or the
-                        // hash was already removed. Drop the stale ring entry.
-                    }
-                }
-                if peer_map.is_empty() {
-                    empty_peers.insert(peer_id);
+        for group in expiring.chunk_by(|_, next| next.group.is_none()) {
+            let (peer, expires_tick) = group[0]
+                .group
+                .as_ref()
+                .expect("ring group starts with a peer");
+            let Some(peer_map) = self.peer_recently_sent.get_mut(peer) else {
+                continue;
+            };
+            if *expires_tick > self.gossip_tick {
+                // Extended TTLs rotate through this same slot. A replacement
+                // can invalidate any subset of the group before its next turn.
+                let live = group.iter().filter_map(|entry| {
+                    (peer_map.get(&entry.key) == Some(expires_tick)).then_some(entry.key)
+                });
+                PeerRecentSuppressionEntry::append_group(
+                    &mut self.peer_recent_ring[slot_idx],
+                    peer,
+                    *expires_tick,
+                    live,
+                );
+                continue;
+            }
+            for entry in group {
+                if let std::collections::btree_map::Entry::Occupied(current) =
+                    peer_map.entry(entry.key)
+                    && current.get() == expires_tick
+                {
+                    current.remove();
                 }
             }
-        }
-        for peer in empty_peers {
-            self.peer_recently_sent.remove(&peer);
-        }
-        for entry in deferred {
-            let deferred_slot = self.peer_recent_slot_for_tick(entry.expires_tick);
-            self.peer_recent_ring[deferred_slot].push(entry);
+            if peer_map.is_empty() {
+                self.peer_recently_sent.remove(peer);
+            }
         }
     }
     fn peer_recently_seen_all_keys(&self, peer_id: &PeerId, keys: &[PeerRecentSendKey]) -> bool {
@@ -733,15 +778,11 @@ impl TransactionGossiper {
         let slot = &mut self.peer_recent_ring[slot_idx];
         for peer_id in targets {
             let peer_map = self.peer_recently_sent.entry(peer_id.clone()).or_default();
-            for key in keys {
-                if peer_map.insert(*key, expires_tick) != Some(expires_tick) {
-                    slot.push(PeerRecentSuppressionEntry {
-                        peer_id: peer_id.clone(),
-                        key: *key,
-                        expires_tick,
-                    });
-                }
-            }
+            let changed = keys
+                .iter()
+                .copied()
+                .filter(|key| peer_map.insert(*key, expires_tick) != Some(expires_tick));
+            PeerRecentSuppressionEntry::append_group(slot, peer_id, expires_tick, changed);
         }
     }
     /// Hold offered admissions for their first resend, never earlier than
@@ -853,6 +894,14 @@ impl TransactionGossiper {
                             if !cfg!(all(test, sumeragi_core_mutation = "HC1028")) =>
                         {
                             self.queue.fresh_gossip_batch(size, view)
+                        }
+                        // Alternate the first FIFO so both advance even with a one-entry
+                        // batch, continuous admissions and no time for forwards between ticks.
+                        GossipPass::Tick
+                            if !self.gossip_tick.is_multiple_of(2)
+                                && !cfg!(all(test, sumeragi_core_mutation = "HC1042")) =>
+                        {
+                            self.queue.due_first_gossip_batch(size, view)
                         }
                         GossipPass::Tick | GossipPass::Forward => {
                             self.queue.gossip_batch(size, view)
@@ -1664,11 +1713,12 @@ impl TransactionGossiper {
         enqueued: &mut usize,
         large_frames: &mut Vec<(Hash, usize)>,
     ) -> Result<(), ExecutionDeferred> {
-        struct MaterializedGossipCandidate {
+        struct MaterializedGossipCandidate<'a> {
+            frame: GossipFrame<'a>,
             /// The decoded entrypoint, its frame and, for an external transaction, its framing.
             input: PreparedGossipEntrypoint,
             route: GossipRoute,
-            plan: RoutingPlan,
+            plan: &'a RoutingPlan,
         }
         let TransactionGossip {
             txs,
@@ -1805,7 +1855,7 @@ impl TransactionGossiper {
                 );
                 continue;
             };
-            let Some(plan) = plans.get(idx).cloned() else {
+            let Some(plan) = plans.get(idx) else {
                 iroha_logger::warn!("routing plan metadata missing for transaction gossip entry");
                 self.record_drop_metric(
                     plane,
@@ -1819,7 +1869,7 @@ impl TransactionGossiper {
                 );
                 continue;
             };
-            if let Err(error) = crate::queue::validate_current_admission_route(&plan) {
+            if let Err(error) = crate::queue::validate_current_admission_route(plan) {
                 iroha_logger::warn!(%error, "dropping unsupported_transaction_admission gossip");
                 continue;
             }
@@ -1866,7 +1916,7 @@ impl TransactionGossiper {
                 &lane_catalog,
                 &dataspace_catalog,
                 &active_lane_ids,
-                &plan,
+                plan,
             ) {
                 iroha_logger::warn!(
                     lane_id = %route.lane_id,
@@ -1974,10 +2024,11 @@ impl TransactionGossiper {
                 );
                 continue;
             }
-            // Skip filter only: a byte-identical canonical frame is exactly an input this node
-            // already holds. Every other frame is decoded canonically below and identified by
-            // its decoded entrypoint, never by these transport bytes.
-            let frame_digest = Hash::new(tx.encoded.as_slice());
+            // A resident frame can be skipped. Every other frame is decoded canonically
+            // and identified by its decoded entrypoint. If accepted, the identical frame
+            // can reuse its digest in the Queue's resident frame index.
+            let frame = GossipFrame::measure(&tx.encoded);
+            let frame_digest = frame.digest;
             let first_frame = batch_seen_frames.insert(frame_digest);
             if first_frame && tx.encoded.len() > GOSSIP_RESEND_PACING_QUANTUM_BYTES {
                 large_frames.push((frame_digest, tx.encoded.len()));
@@ -2029,7 +2080,12 @@ impl TransactionGossiper {
             // Every entrypoint is owned as decoded, an external transaction framed only. No
             // entrypoint is hashed or looked up before its gate below
             // (`specs/account_id_commitment.md` section 9.4, D3).
-            materialized.push(MaterializedGossipCandidate { input, route, plan });
+            materialized.push(MaterializedGossipCandidate {
+                input,
+                route,
+                plan,
+                frame,
+            });
         }
         // Every candidate's gate runs once at the batch's one admission instant, before its
         // identity, known-status lookup, cache reuse, key decoding or batch signature work
@@ -2188,6 +2244,7 @@ impl TransactionGossiper {
                     accepted_inputs.push(Ok((
                         tx,
                         AcceptedGossipInput {
+                            frame: candidate.frame,
                             route: candidate.route,
                             advertised_plan: candidate.plan,
                             entrypoint_hash,
@@ -2227,6 +2284,7 @@ impl TransactionGossiper {
             };
             for (input, admission) in outcomes {
                 let AcceptedGossipInput {
+                    frame: _,
                     route,
                     advertised_plan,
                     entrypoint_hash,
@@ -2399,11 +2457,11 @@ impl TransactionGossiper {
     ///
     /// Each input's outcome is exactly [`Queue::admit_gossip_with_state`]'s. If the shared
     /// admission cannot start, every input takes that separate operation instead.
-    fn admit_gossip_chunk(
+    fn admit_gossip_chunk<'a>(
         &self,
         state: &State,
-        chunk: Vec<(AcceptedTransaction<'static>, AcceptedGossipInput)>,
-    ) -> Vec<(AcceptedGossipInput, GossipAdmission)> {
+        chunk: Vec<(AcceptedTransaction<'static>, AcceptedGossipInput<'a>)>,
+    ) -> Vec<(AcceptedGossipInput<'a>, GossipAdmission)> {
         fn deferred(admission: &GossipAdmission) -> bool {
             matches!(
                 admission,
@@ -2423,7 +2481,8 @@ impl TransactionGossiper {
             self.queue
                 .with_unpublished_ingress_admission(state, operations, |admission| {
                     for (tx, input) in pending.by_ref() {
-                        let outcome = admission.admit_gossip(tx, &input.advertised_plan);
+                        let outcome =
+                            admission.admit_gossip(tx, input.advertised_plan, Some(&input.frame));
                         stopped = deferred(&outcome);
                         outcomes.push((input, outcome));
                         if stopped {
@@ -2435,7 +2494,7 @@ impl TransactionGossiper {
             for (tx, input) in pending {
                 let outcome = self
                     .queue
-                    .admit_gossip_with_state(tx, state, &input.advertised_plan);
+                    .admit_gossip_with_state(tx, state, input.advertised_plan);
                 let stop = deferred(&outcome);
                 outcomes.push((input, outcome));
                 if stop {
@@ -2675,21 +2734,14 @@ impl<'a> ncore::DecodeFromSlice<'a> for TransactionGossip {
 /// only the exact frame: its identity is derived when admission decodes it, once.
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::gossiper::GossipTransaction")]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct GossipTransaction {
-    entrypoint: Arc<OnceLock<Arc<TransactionEntrypoint>>>,
+    // Local constructors populate this once. Peer frames and lazy Queue handles
+    // never install a decoded value, so they need no separate cache allocation.
+    entrypoint: Option<Arc<TransactionEntrypoint>>,
     // Exactly one canonical Norito transaction entrypoint frame.
     encoded: Arc<Vec<u8>>,
     entrypoint_hash: Option<EntrypointHash>,
-}
-impl Clone for GossipTransaction {
-    fn clone(&self) -> Self {
-        Self {
-            entrypoint: Arc::clone(&self.entrypoint),
-            encoded: Arc::clone(&self.encoded),
-            entrypoint_hash: self.entrypoint_hash,
-        }
-    }
 }
 const GOSSIP_KNOWN_ENTRYPOINT_HASH_CACHE_LIMIT: usize = 8192;
 #[derive(Default)]
@@ -2812,10 +2864,8 @@ impl GossipTransaction {
         let encoded = tx.entrypoint_bytes();
         let entrypoint_hash = tx.hash_as_entrypoint();
         let entrypoint = tx.into_entrypoint();
-        let entrypoint_cache = OnceLock::new();
-        let _ = entrypoint_cache.set(Arc::new(entrypoint));
         Self {
-            entrypoint: Arc::new(entrypoint_cache),
+            entrypoint: Some(Arc::new(entrypoint)),
             encoded,
             entrypoint_hash: Some(entrypoint_hash),
         }
@@ -2833,10 +2883,8 @@ impl GossipTransaction {
             canonical
         };
         let entrypoint_hash = entrypoint.hash();
-        let entrypoint_cache = OnceLock::new();
-        let _ = entrypoint_cache.set(Arc::new(entrypoint));
         Self {
-            entrypoint: Arc::new(entrypoint_cache),
+            entrypoint: Some(Arc::new(entrypoint)),
             encoded,
             entrypoint_hash: Some(entrypoint_hash),
         }
@@ -2845,7 +2893,7 @@ impl GossipTransaction {
     /// such as one retained by the local queue. Nothing is decoded or re-encoded.
     fn lazy_from_encoded(encoded: Arc<Vec<u8>>, entrypoint_hash: EntrypointHash) -> Self {
         Self {
-            entrypoint: Arc::new(OnceLock::new()),
+            entrypoint: None,
             encoded,
             entrypoint_hash: Some(entrypoint_hash),
         }
@@ -2853,7 +2901,7 @@ impl GossipTransaction {
     /// Retain one peer frame whose identity is derived only by its canonical decode.
     fn undecoded_frame(encoded: Arc<Vec<u8>>) -> Self {
         Self {
-            entrypoint: Arc::new(OnceLock::new()),
+            entrypoint: None,
             encoded,
             entrypoint_hash: None,
         }
@@ -2861,7 +2909,7 @@ impl GossipTransaction {
     /// Whether this gossip item has already materialized its transaction entrypoint.
     #[cfg(test)]
     fn is_entrypoint_materialized(&self) -> bool {
-        self.entrypoint.get().is_some()
+        self.entrypoint.is_some()
     }
     /// Share the exact canonical transaction entrypoint frame with a test.
     #[cfg(test)]
@@ -2876,8 +2924,7 @@ impl GossipTransaction {
     /// Consume the wrapper and return its entrypoint and exact cached canonical frame.
     ///
     /// An entrypoint this wrapper owns is moved out without copying. A peer frame is decoded
-    /// canonically into an owned entrypoint without populating a cache shared with other
-    /// holders of the same frame.
+    /// canonically into an owned entrypoint without changing other holders of the frame.
     ///
     /// # Errors
     /// Returns the original Norito error if the cached canonical frame cannot be
@@ -2890,11 +2937,7 @@ impl GossipTransaction {
             encoded,
             entrypoint_hash: _,
         } = self;
-        let materialized = match Arc::try_unwrap(entrypoint) {
-            Ok(owned) => owned.into_inner(),
-            Err(shared) => shared.get().cloned(),
-        };
-        let entrypoint = match materialized {
+        let entrypoint = match entrypoint {
             Some(entrypoint) => Arc::try_unwrap(entrypoint).unwrap_or_else(|arc| (*arc).clone()),
             None => decode_framed_transaction_entrypoint(&encoded)?,
         };
@@ -2906,10 +2949,8 @@ impl From<SignedTransaction> for GossipTransaction {
         let entrypoint = TransactionEntrypoint::External(signed);
         let entrypoint_hash = entrypoint.hash();
         let encoded = Arc::new(encode_transaction_entrypoint(&entrypoint));
-        let entrypoint_cache = OnceLock::new();
-        let _ = entrypoint_cache.set(Arc::new(entrypoint));
         Self {
-            entrypoint: Arc::new(entrypoint_cache),
+            entrypoint: Some(Arc::new(entrypoint)),
             encoded,
             entrypoint_hash: Some(entrypoint_hash),
         }
@@ -3482,6 +3523,24 @@ mod tests {
         assert!(!decoded.is_entrypoint_materialized());
     }
     #[test]
+    fn gossip_frame_digest_requires_the_original_allocation_through_decode() {
+        let (signed, _) = build_transaction("gossip-digest-owner");
+        let encoded = payload_for(&signed);
+        let original = GossipFrame::measure(&encoded);
+        let lazy = GossipTransaction::undecoded_frame(Arc::clone(&encoded));
+        assert!(!lazy.is_entrypoint_materialized());
+        let (entrypoint, frame) = lazy.into_entrypoint_with_payload().unwrap();
+        assert_eq!(entrypoint, TransactionEntrypoint::External(signed));
+        assert_eq!(
+            original.digest_for(&frame),
+            Some(Hash::new(frame.as_slice()))
+        );
+        let copy = Arc::new(frame.as_ref().clone());
+        assert_eq!(original.digest_for(&copy), None);
+        let (other, _) = build_transaction("gossip-other-frame");
+        assert_eq!(original.digest_for(&payload_for(&other)), None);
+    }
+    #[test]
     fn gossip_item_materialization_moves_unique_entrypoints_and_copies_shared_ones() {
         let (signed, _accepted) = build_transaction("owned-gossip-entrypoint");
         let expected = TransactionEntrypoint::External(signed.clone());
@@ -3494,9 +3553,9 @@ mod tests {
             "a remaining holder keeps its own materialized entrypoint"
         );
         assert_eq!(
-            Arc::strong_count(&item.entrypoint),
+            Arc::strong_count(item.entrypoint.as_ref().unwrap()),
             1,
-            "the consumed holder released the shared cell"
+            "the consumed holder released the shared entrypoint"
         );
         let (moved, _) = item.into_entrypoint_with_payload().unwrap();
         assert_eq!(moved, expected);
@@ -4605,6 +4664,82 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         );
     }
     #[test]
+    fn peer_recent_suppression_groups_changed_keys_in_target_order() {
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(2).unwrap());
+        let peers: [PeerId; 2] = [
+            ALICE_KEYPAIR.public_key().clone().into(),
+            BOB_KEYPAIR.public_key().clone().into(),
+        ];
+        let [a, b, c] = ["first", "second", "third"]
+            .map(|name| ordinary_send_key(build_transaction(name).0.hash_as_entrypoint()));
+        let ttl = gossiper.peer_recent_ttl_ticks(1);
+        let slot = gossiper.peer_recent_slot_for_tick(ttl);
+        gossiper.remember_peer_recent_sends(&peers[..1], &[a], 1);
+        for _ in 0..2 {
+            gossiper.remember_peer_recent_sends(&peers, &[a, b, a, c], 1);
+        }
+        let entries = &gossiper.peer_recent_ring[slot];
+        assert_eq!(
+            entries.iter().map(|e| e.key).collect::<Vec<_>>(),
+            [a, b, c, a, b, c],
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| e.group.as_ref().map(|(peer, expiry)| (i, peer, *expiry)))
+                .collect::<Vec<_>>(),
+            [
+                (0, &peers[0], ttl),
+                (1, &peers[0], ttl),
+                (3, &peers[1], ttl)
+            ],
+        );
+        gossiper.gossip_tick = ttl;
+        gossiper.expire_peer_recent_suppression();
+        assert!(gossiper.peer_recent_ring[slot].is_empty());
+        assert!(gossiper.peer_recently_sent.is_empty());
+    }
+    #[test]
+    fn peer_recent_suppression_rotates_only_live_keys_when_first_is_stale() {
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(2).unwrap());
+        let peers: [PeerId; 2] = [
+            ALICE_KEYPAIR.public_key().clone().into(),
+            BOB_KEYPAIR.public_key().clone().into(),
+        ];
+        let [a, b, c] = ["first", "second", "third"]
+            .map(|name| ordinary_send_key(build_transaction(name).0.hash_as_entrypoint()));
+        let bytes = GOSSIP_RESEND_PACING_QUANTUM_BYTES + 1;
+        let ttl = gossiper.peer_recent_ttl_ticks(bytes);
+        let slot = gossiper.peer_recent_slot_for_tick(ttl);
+        gossiper.remember_peer_recent_sends(&peers, &[a, b, c], bytes);
+        gossiper.advance_gossip_tick();
+        gossiper.remember_peer_recent_sends(&peers[..1], &[a, c], bytes);
+        // All stale markers count until the original slot is visited.
+        assert_eq!(gossiper.peer_recent_ring[slot].len(), 6);
+        gossiper.gossip_tick = GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS as u64;
+        gossiper.expire_peer_recent_suppression();
+        let entries = &gossiper.peer_recent_ring[slot];
+        assert_eq!(
+            entries.iter().map(|e| e.key).collect::<Vec<_>>(),
+            [b, a, b, c]
+        );
+        assert_eq!(entries[0].group, Some((peers[0].clone(), ttl)));
+        assert_eq!(entries[1].group, Some((peers[1].clone(), ttl)));
+        assert!(entries[2..].iter().all(|e| e.group.is_none()));
+        gossiper.advance_gossip_tick();
+        gossiper.expire_peer_recent_suppression();
+        gossiper.gossip_tick = ttl;
+        gossiper.expire_peer_recent_suppression();
+        assert!(!gossiper.peer_recently_sent.contains_key(&peers[1]));
+        assert!(!gossiper.peer_recently_seen_all_keys(&peers[0], &[b]));
+        assert!(gossiper.peer_recently_seen_all_keys(&peers[0], &[a, c]));
+        gossiper.advance_gossip_tick();
+        gossiper.expire_peer_recent_suppression();
+        assert!(gossiper.peer_recently_sent.is_empty());
+        assert!(gossiper.peer_recent_ring.iter().all(Vec::is_empty));
+    }
+    #[test]
     fn peer_recent_suppression_drops_stale_replaced_ring_entries() {
         let resend_ticks = NonZeroU32::new(2).expect("nonzero resend ticks");
         let mut gossiper = closed_test_gossiper(resend_ticks);
@@ -5621,12 +5756,12 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         assert!(!gossiper.peer_recently_seen_all_keys(via.id(), &[large_key]));
         // Backpressure can pause expiry ticks while authenticated ingress keeps arriving.
         // Stale markers occupying the ring must still count against its receive budget.
-        let stale = PeerRecentSuppressionEntry {
-            peer_id: origin.id().clone(),
-            key: small_key,
-            expires_tick: gossiper.gossip_tick,
-        };
-        gossiper.peer_recent_ring[0].resize(GOSSIP_KNOWN_ENTRYPOINT_HASH_CACHE_LIMIT, stale);
+        PeerRecentSuppressionEntry::append_group(
+            &mut gossiper.peer_recent_ring[0],
+            origin.id(),
+            gossiper.gossip_tick,
+            std::iter::repeat_n(small_key, GOSSIP_KNOWN_ENTRYPOINT_HASH_CACHE_LIMIT),
+        );
         gossiper.handle_retained_gossip(&message).unwrap();
         assert!(!gossiper.peer_recently_seen_all_keys(via.id(), &[large_key]));
         gossiper.peer_recent_ring[0].clear();

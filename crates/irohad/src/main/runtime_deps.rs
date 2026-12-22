@@ -807,6 +807,31 @@ mod threshold_signer_startup_tests {
     fn threshold_signer_readiness_fixture_v1(
         committed_height: u64,
     ) -> ThresholdSignerReadinessFixture {
+        threshold_signer_readiness_fixture_on_chain(committed_height, "threshold-readiness-test")
+    }
+
+    pub(super) fn attested_taira_beacon_fixture() -> (State, PeerId, PeerId, IrohaRuntimeDeps) {
+        let fixture = threshold_signer_readiness_fixture_on_chain(
+            13,
+            iroha_primitives::chain_id::TAIRA_CHAIN_ID,
+        );
+        let deps = IrohaRuntimeDeps::default().with_sumeragi_global_beacon_partial_signer(
+            Arc::new(BeaconCapabilityProbeSigner::new(CapabilityMode::Exact)),
+        );
+        validate_threshold_signer_startup_readiness_v1(&fixture.state, &fixture.local_peer, &deps)
+            .expect("active Taira seat has exact live custody");
+        (
+            fixture.state,
+            fixture.local_peer,
+            fixture.observer_peer,
+            deps,
+        )
+    }
+
+    fn threshold_signer_readiness_fixture_on_chain(
+        committed_height: u64,
+        chain: &str,
+    ) -> ThresholdSignerReadinessFixture {
         // The exact committee of `signed_persisted_pulse_fixture_for_world`: four BLS validators
         // from seeds 1..=4 in canonical public-key order. It is the startup topology.
         let mut validator_keys = (1_u8..=4)
@@ -841,9 +866,7 @@ mod threshold_signer_startup_tests {
             World::new(),
             Kura::blank_kura_for_testing(),
             LiveQueryStore::start_test(),
-            "threshold-readiness-test"
-                .parse()
-                .expect("fixture chain id"),
+            chain.parse().expect("fixture chain id"),
             network_id,
         );
         let header = BlockHeader::new(

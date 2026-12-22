@@ -7234,7 +7234,13 @@ because only `iroha_crypto` produces that transcript.
    The EDR consumers `contracts/evm/sccp/test/sccp_live_fourpeer.js` and
    `sccp_live_heartbeat.js`, and the Acton consumer
    `scripts/sccp_ton_live_replay.py`, replay native checkpoints, key-change or
-   heartbeat rotations and successor/refusal cases. Their latch certificate is
+   heartbeat rotations and successor/refusal cases. For the fixed-length 4→7
+   export, the Acton adapter checks the network, E+2 schedule, complete E+1
+   interval, frozen 3f+1 validator ceiling and ordered target keys. The
+   predecessor and boundary QCs share the E+1 epoch and context digest.
+   The successor QC must use E+2 and a different context digest.
+   The native producer authenticates the full prefix and possession proofs.
+   Their latch certificate is
    explicitly malicious test evidence (`runtime_test_quorum_not_chain_output`),
    not a finalized chain output; these replays have no monetary effects.
    The idle fast-pause lifecycle (acceptance, endorsements, certification,

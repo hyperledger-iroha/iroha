@@ -10519,13 +10519,15 @@ mod tests {
             b"POST /cancelled HTTP/1.1\r\nContent-Length: 4\r\n\r\nab",
         ] {
             let mut cancelled = TcpStream::connect(address).expect("connect cancelled request");
+            // The server may close as soon as it observes EOF. Set the socket
+            // option before the half-close so it cannot race that teardown.
+            cancelled
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("bound cancelled read");
             cancelled.write_all(partial).expect("send partial request");
             cancelled
                 .shutdown(std::net::Shutdown::Write)
                 .expect("close incomplete request");
-            cancelled
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .expect("bound cancelled read");
             let mut response = Vec::new();
             cancelled
                 .read_to_end(&mut response)

@@ -565,7 +565,7 @@ async fn prove_retained_successor_after_restart(
     cancelled: &ValidatorCommitteePreparationV1,
     cutoff: &CertifiedBlock,
     signed_genesis_hash: iroha::crypto::HashOf<iroha::data_model::block::BlockHeader>,
-) -> Result<()> {
+) -> Result<SignedTransaction> {
     let root_scope = iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?
         .sumeragi_context
         .root_scope;
@@ -654,7 +654,7 @@ async fn prove_retained_successor_after_restart(
         &chain,
         cutoff,
         &cancelled.eligibility.xor_asset_definition_id,
-        Some(&transaction),
+        &transaction,
     )?;
     let fresh = read_validator_committee(admin, 3).await?;
     verify_committee_observation(&chain, &fresh, replacement, TARGET_FIRST)?;
@@ -664,7 +664,7 @@ async fn prove_retained_successor_after_restart(
         }),
         "retained-generation restart must preserve the exact fresh E+3 preparation"
     );
-    Ok(())
+    Ok(transaction)
 }
 
 /// A paid business refusal must come from the expected instruction invariant.
@@ -720,7 +720,7 @@ fn paid_outcome_requires_the_exact_instruction_invariant() {
 fn verify_paid_input(
     proof: &CertifiedBlock,
     xor: &AssetDefinitionId,
-    submitted: Option<&SignedTransaction>,
+    submitted: &SignedTransaction,
     rejection: Option<&str>,
 ) -> Result<()> {
     let block = proof.block();
@@ -729,8 +729,7 @@ fn verify_paid_input(
         return Err(eyre!("missing external paid work"));
     };
     ensure!(
-        block.network_entrypoint_count() == 1
-            && submitted.is_none_or(|expected| transaction == expected),
+        block.network_entrypoint_count() == 1 && transaction == submitted,
         "expected exactly the newly signed paid input"
     );
     let (_, output) = block
@@ -756,7 +755,7 @@ fn verify_paid_successor(
     chain: &[CertifiedBlock],
     cutoff: &CertifiedBlock,
     xor: &AssetDefinitionId,
-    submitted: Option<&SignedTransaction>,
+    submitted: &SignedTransaction,
 ) -> Result<()> {
     let index = usize::try_from(cutoff.height())?;
     let successor = chain
@@ -1114,7 +1113,47 @@ fn progress_action(
     ))
 }
 
-async fn advance_to_height(network: &Network, voters: &[PeerId], target: u64) -> Result<()> {
+/// Liability windows can end mid-epoch. Retain the signed first successor even
+/// when more payments follow it before the next checkpoint. AMX owns its SDK receipts.
+#[derive(Default)]
+struct ProgressWindow {
+    next_tick: u64,
+    successors: BTreeMap<u64, Box<SignedTransaction>>,
+}
+
+impl ProgressWindow {
+    fn record_submission(&mut self, height: u64, input: Box<SignedTransaction>) -> Result<()> {
+        if height > 1 && height % EPOCH == 1 {
+            ensure!(
+                height <= MAX_QUALIFICATION_HEIGHT && !self.successors.contains_key(&height),
+                "unexpected or duplicate paid successor at height {height}"
+            );
+            self.successors.insert(height, input);
+        }
+        Ok(())
+    }
+
+    fn paid_input(&self, height: u64) -> Result<&SignedTransaction> {
+        self.successors
+            .get(&height)
+            .map(Box::as_ref)
+            .ok_or_else(|| eyre!("missing original signed input at height {height}"))
+    }
+
+    #[cfg(unix)]
+    fn finish_liability_window(&mut self, window: Self) -> Result<u64> {
+        for (height, input) in window.successors {
+            self.record_submission(height, input)?;
+        }
+        Ok(window.next_tick)
+    }
+}
+
+async fn advance_to_height(
+    network: &Network,
+    voters: &[PeerId],
+    target: u64,
+) -> Result<ProgressWindow> {
     advance_to_height_with_workload(network, voters, target, None).await
 }
 async fn advance_to_height_with_workload(
@@ -1122,7 +1161,7 @@ async fn advance_to_height_with_workload(
     voters: &[PeerId],
     target: u64,
     workload: Option<&rotation_payments::CustomerWorkload>,
-) -> Result<()> {
+) -> Result<ProgressWindow> {
     advance_progress_window(
         network,
         voters,
@@ -1133,7 +1172,6 @@ async fn advance_to_height_with_workload(
         Instant::now() + WAIT,
     )
     .await
-    .map(|_| ())
 }
 
 /// Wait for every voter at the checkpoint while preserving the signed progress sequence.
@@ -1142,16 +1180,20 @@ async fn advance_progress_window(
     voters: &[PeerId],
     checkpoint: u64,
     target: u64,
-    mut tick: u64,
+    tick: u64,
     workload: Option<&rotation_payments::CustomerWorkload>,
     deadline: Instant,
-) -> Result<u64> {
+) -> Result<ProgressWindow> {
     let peers = exact_process_roster(network, voters)?;
     let clients = peers
         .iter()
         .map(|peer| peer.client().client().clone())
         .collect::<Vec<_>>();
     let mut pending_height = None;
+    let mut window = ProgressWindow {
+        next_tick: tick,
+        ..ProgressWindow::default()
+    };
     loop {
         let heights = committee_status::heights_until(&clients, deadline).await?;
         ensure!(
@@ -1159,17 +1201,20 @@ async fn advance_progress_window(
             "current validator quorum stalled before height {checkpoint}; heights={heights:?}"
         );
         match progress_action(&heights, checkpoint, pending_height)? {
-            ProgressAction::Complete => return Ok(tick),
+            ProgressAction::Complete => return Ok(window),
             ProgressAction::AwaitCatchup => {}
             ProgressAction::SubmitAt(height) => {
-                let client = peers[usize::try_from(tick)? % peers.len()].client();
+                let client = peers[usize::try_from(window.next_tick)? % peers.len()].client();
                 if let Some(workload) = workload {
                     workload.submit(&client, height, deadline).await?;
                     pending_height = Some(height);
                 } else {
-                    let message = format!("committee transition progress {target}:{tick}");
+                    let message = format!(
+                        "committee transition progress {target}:{}",
+                        window.next_tick
+                    );
                     pending_height = Some(height);
-                    committee_status::submit_async_until(
+                    let submitted = committee_status::submit_async_until(
                         client.client().clone(),
                         deadline,
                         |bounded| async move {
@@ -1193,13 +1238,14 @@ async fn advance_progress_window(
                             payload.fee_payment = quote.intent;
                             let transaction = account.sign_transaction(payload)?;
                             account.submit_transaction_and_wait(&transaction).await?;
-                            Ok::<_, eyre::Report>(())
+                            Ok::<_, eyre::Report>(Box::new(transaction))
                         },
                     )
                     .await
                     .wrap_err("committee progress transaction failed")?;
+                    window.record_submission(height, submitted)?;
                 }
-                tick += 1;
+                window.next_tick += 1;
             }
         }
         sleep(POLL).await;
@@ -2487,6 +2533,7 @@ struct QualificationInputs<'a> {
     genesis_voters: &'a BTreeSet<PeerId>,
     pool: &'a BTreeSet<PeerId>,
     first_preparation: &'a ValidatorCommitteePreparationV1,
+    selection_input: &'a SignedTransaction,
     signed_genesis_hash: iroha::crypto::HashOf<iroha::data_model::block::BlockHeader>,
 }
 
@@ -2505,6 +2552,7 @@ async fn run_custody_or_activation_scenario(
         genesis_voters,
         pool,
         first_preparation,
+        selection_input,
         signed_genesis_hash,
     } = *inputs;
 
@@ -2700,7 +2748,7 @@ async fn run_custody_or_activation_scenario(
         "the complete selected preparation must be frozen in the incumbent boundary QC"
     );
     let xor = &first_preparation.eligibility.xor_asset_definition_id;
-    verify_paid_successor(&cutoff_chain, selection, xor, None)?;
+    verify_paid_successor(&cutoff_chain, selection, xor, selection_input)?;
     let preparing = &selection
         .commitment()
         .schedule
@@ -2794,7 +2842,7 @@ async fn run_custody_or_activation_scenario(
                 == ranked_target(next, &available, scenario.selected_seats()),
             "a missing seat must skip the next draw without weakening the retained committee"
         );
-        prove_retained_successor_after_restart(
+        let retained_input = prove_retained_successor_after_restart(
             network,
             admin,
             genesis_voters,
@@ -2845,7 +2893,7 @@ async fn run_custody_or_activation_scenario(
         })
         .await
         .wrap_err("readiness renewal history worker failed")?;
-        verify_paid_successor(&renewed, cutoff, xor, None)?;
+        verify_paid_successor(&renewed, cutoff, xor, &retained_input)?;
         for (block, transaction, rejection) in [
             (&renewed[usize::try_from(TARGET_FIRST)?], &applied, None),
             (
@@ -2859,7 +2907,7 @@ async fn run_custody_or_activation_scenario(
                 block.commitment().schedule.current == snapshot.next,
                 "renewal changed the retained authority"
             );
-            verify_paid_input(block, xor, Some(transaction), rejection)?;
+            verify_paid_input(block, xor, transaction, rejection)?;
         }
         for (epoch, frozen) in [(2, first_preparation), (3, next)] {
             let status = read_validator_committee(admin, epoch).await?;
@@ -2887,7 +2935,7 @@ async fn run_custody_or_activation_scenario(
         "complete seven-seat custody must activate as one certified boundary effect"
     );
     verify_activation(&snapshot.next, first_preparation, &first)?;
-    advance_to_height(network, &first.target, TARGET_FIRST).await?;
+    let activation = advance_to_height(network, &first.target, TARGET_FIRST).await?;
     // Progress waits for the current voters. The original admin ingress
     // may now be an observer. Read through a voter on both paid rosters.
     let survivor = survivors
@@ -2913,7 +2961,12 @@ async fn run_custody_or_activation_scenario(
     })
     .await
     .wrap_err("seven-seat activation finality worker failed")?;
-    verify_paid_successor(&activated_chain, cutoff, xor, None)?;
+    verify_paid_successor(
+        &activated_chain,
+        cutoff,
+        xor,
+        activation.paid_input(TARGET_FIRST)?,
+    )?;
     let seven = activated_chain
         .last()
         .ok_or_else(|| eyre!("seven-seat activation lacks finality"))?;
@@ -3089,7 +3142,7 @@ async fn run_custody_or_activation_scenario(
     );
     verify_activation(&return_snapshot.next, &return_preparation, &second)?;
     let four_first = second_cutoff + 1;
-    advance_to_height(network, &second.target, four_first).await?;
+    let returned = advance_to_height(network, &second.target, four_first).await?;
     let (_, four_chain) = read_on_dedicated_thread({
         let admin = admin.clone();
         let network_id = network.network_id();
@@ -3105,7 +3158,12 @@ async fn run_custody_or_activation_scenario(
     })
     .await
     .wrap_err("four-seat return finality worker failed")?;
-    verify_paid_successor(&four_chain, return_boundary, xor, None)?;
+    verify_paid_successor(
+        &four_chain,
+        return_boundary,
+        xor,
+        returned.paid_input(four_first)?,
+    )?;
     let terminal = read_validator_committee(admin, 3).await?;
     let selected = terminal
         .selected
@@ -3148,7 +3206,7 @@ async fn run_custody_or_activation_scenario(
         network,
         admin,
         &second.target,
-        &return_target,
+        returned,
         nomination,
         &offence,
     ))
@@ -3432,7 +3490,7 @@ async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<(
         // must also certify an E+1 block under the preparing authorization. The
         // progress helper stops exactly at its target, so pay for that successor
         // explicitly instead of relying on an accidental boundary overshoot.
-        advance_to_height(&network, &initial_roster, SELECTION + 1).await?;
+        let selection = advance_to_height(&network, &initial_roster, SELECTION + 1).await?;
         let before = read_validator_committee(&admin, 2).await?;
         let selected = before
             .selected
@@ -3482,6 +3540,7 @@ async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<(
                 genesis_voters: &genesis_voters,
                 pool: &pool,
                 first_preparation: &preparation,
+                selection_input: selection.paid_input(SELECTION + 1)?,
                 signed_genesis_hash: genesis_bundle.block_hash,
             },
             parliament_proposal,
@@ -3653,6 +3712,51 @@ fn progress_waits_for_each_submitted_height_and_stops_at_the_first_target_observ
     Ok(())
 }
 
+fn signed_progress_fixture(nonce: u32) -> Result<Box<SignedTransaction>> {
+    use iroha::data_model::{
+        block::BlockHeader,
+        transaction::{FeeChargeKind, FeeChargeLimit, TransactionBuilder},
+    };
+
+    let network = NetworkId::from_genesis_hash(
+        iroha::crypto::HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(b"progress")),
+    );
+    let limit = FeeChargeLimit::new(FeeChargeKind::Nexus, TAIRA_XOR.parse()?, 2_u64.into());
+    let mut builder = TransactionBuilder::new(
+        network,
+        ALICE_ID.clone(),
+        FeePaymentIntent::authority(vec![limit], None),
+    );
+    builder.set_nonce(nonce.try_into()?);
+    Ok(Box::new(builder.try_sign(
+        iroha_test_samples::ALICE_KEYPAIR.private_key(),
+    )?))
+}
+
+#[test]
+fn paid_checkpoint_requires_its_own_signed_submission() -> Result<()> {
+    let input = signed_progress_fixture(1)?;
+    let mut window = ProgressWindow::default();
+    window.record_submission(SELECTION, input.clone())?;
+    assert!(window.paid_input(SELECTION + 1).is_err());
+    assert!(window.paid_input(SELECTION).is_err());
+    window.record_submission(SELECTION + 1, input.clone())?;
+    window.record_submission(SELECTION + 2, input.clone())?;
+    assert!(
+        window
+            .record_submission(SELECTION + 1, signed_progress_fixture(2)?)
+            .is_err()
+    );
+    assert!(
+        window
+            .record_submission(MAX_QUALIFICATION_HEIGHT + 1, input.clone())
+            .is_err()
+    );
+    assert!(window.paid_input(SELECTION + 1)? == input.as_ref());
+    assert!(window.paid_input(TARGET_FIRST).is_err());
+    Ok(())
+}
+
 #[test]
 fn exact_quorum_uses_only_three_f_plus_one_equal_vote_geometry() {
     for seats in 0..=64 {
@@ -3799,9 +3903,10 @@ fn committee_history_public_proofs_require_the_exact_genesis_anchored_prefix() -
     assert_eq!(requested, [1, 2, 3]);
     assert_eq!(certified.len(), 3);
     let xor = TAIRA_XOR.parse()?;
-    assert!(verify_paid_input(&certified[1], &xor, None, None).is_err());
-    assert!(verify_paid_successor(&certified, &certified[1], &xor, None).is_err());
-    assert!(verify_paid_successor(&certified, &certified[2], &xor, None).is_err());
+    let submitted = signed_progress_fixture(1)?;
+    assert!(verify_paid_input(&certified[1], &xor, &submitted, None).is_err());
+    assert!(verify_paid_successor(&certified, &certified[1], &xor, &submitted).is_err());
+    assert!(verify_paid_successor(&certified, &certified[2], &xor, &submitted).is_err());
     for (artifact, proof) in journal.blocks.iter().zip(&proofs) {
         assert_eq!(artifact.block_wire, proof.block_wire);
     }
@@ -4096,9 +4201,8 @@ fn committee_rotation_history_refuses_changed_prefix_missing_rows_and_expired_de
 
 #[test]
 fn native_finality_rejects_wrong_independent_genesis_before_query() {
-    let native = iroha::data_model::testing::native_finality::NativeFinalityFixture::start(
-        "committee-history-refusal",
-    );
+    let native =
+        iroha_core::sumeragi::test_chain::NativeFinalityFixture::start("committee-history-refusal");
     let root_scope = native.root_scope();
     let config = iroha::config::Config {
         chain: "committee-transition-unit".into(),
@@ -4139,9 +4243,8 @@ fn native_finality_rejects_wrong_independent_genesis_before_query() {
 
 #[test]
 fn committee_history_observation_keeps_original_read_deadline_before_query() -> Result<()> {
-    let native = iroha::data_model::testing::native_finality::NativeFinalityFixture::start(
-        "committee-history-refusal",
-    );
+    let native =
+        iroha_core::sumeragi::test_chain::NativeFinalityFixture::start("committee-history-refusal");
     let root_scope = native.root_scope();
     let config = iroha::config::Config {
         chain: "committee-deadline-unit".into(),

@@ -2508,7 +2508,10 @@ transaction starts from; a queue-time quote is only a pre-filter.
   reserves only then. Execution reserves the same writes, so the charge equals
   the quote when every instruction succeeds, and a failure charges the work and
   the reservations made before it. `L` bounds the instruction gas only; record
-  gas is on top of it.
+  gas is on top of it. The quote uses the converter's concrete type check
+  before attempting multisig conversion. Both typed multisig instructions
+  and every `CustomInstruction` still pass through the selected grammar
+  at their original position, including inside approved proposals.
 - Contract code (`Ivm`, `IvmProved`, `ContractCall`, a `Batch` with a contract
   call, and a generic carrier, whose quote also prices `L`): the quote is
   `L + w`. `L` bounds the recorded work and the instruction-level record gas
@@ -2992,17 +2995,79 @@ Networks:
 
 | Network | Foundation today | Cutover for this change | Pending |
 | --- | --- | --- | --- |
-| Taira (testnet) | adopted at its upgrade checkpoint (a660d601da) | preserve compatible history or start a fresh signed testnet and archive BPNG transactions (section 9.2) | open items 25 and 26 |
+| Taira (testnet) | adopted at its upgrade checkpoint (a660d601da) | preserve compatible history or prove a full-state signed genesis (section 9.2) | open items 25 and 26 |
 | Minamoto (mainnet) | not adopted | adopts the foundation and this layout at its own checkpoint, preserving XOR balances and claimability (section 9.3) | items 13, 14, 17, 19, 20, 24, 27 and 47 |
 
 ### 9.2 Owner decision and Taira
 
 The [deployment command](../docs/source/taira_release.md#deploy-taira) preserves
-the ledger on compatible updates. If all four validators confirm the same
-incompatibility, start a **new Taira testnet** with fresh signed genesis.
-Retain the original signed history for BPNG transaction recovery where available.
-Do not re-execute payments, copy balances or reinterpret prior signatures under
-the new NetworkId. Other testnet state need not migrate.
+the ledger on compatible updates. Four matching incompatibility reports stop
+deployment. They grant no authority to replace an occupied seat.
+
+A separately authorized **new Taira genesis** may start a distinct network
+only if it preserves the complete current State. Rehearse on four disposable
+validators first. Freeze writes and independently replay all four stopped
+copies to the same authenticated final tip. Bind the exact source identity,
+height, commitments and complete State image into the signed opening. Verify
+the result of ordinary genesis execution against every current record,
+including permissions, supply and custody, selections, contract code, pending
+obligations and service indexes. Reject omissions, additions, changes in
+access or execution, and time, height or identity dependencies without a
+proved migration. A balance reconciliation alone cannot qualify a cutover.
+
+Retain the original genesis, signed blocks across all data spaces (including
+BPNG), transaction membership, undo history and checkpoint evidence under
+their original identity. Keep rollback custody. Only the new chain's own
+history starts at height one. Never reissue payments or reinterpret old
+signatures. Require separate owner authorization and all four incumbent
+validator attestations to the exact source and signed destination, fresh
+stores, verified restart and certified successor replay before handover.
+An offline rehearsal grants no installation authority. Empty genesis remains
+limited to a verified vacant installation.
+
+The [Core rehearsal](../crates/iroha_core/src/snapshot/taira_genesis.rs)
+uses a four-seat founding committee, World commitment and inactive
+autoscaling. It accepts a static permissioned schedule or the first NPoS
+epoch before any beacon pulse or succession. Verify both signed genesis
+epochs, including all validator keys and proofs, DA layout, mode, beacon
+policy, lagged parameters and NPoS seed. A signed log instruction commits
+to the complete predecessor snapshot and native tip. Ordinary genesis
+opens scoped holdings, registers users, artifacts and permissions, and
+supplies the reviewed definitions and policy.
+
+The [comparison](../crates/iroha_core/src/state/taira_opening.rs) checks
+the certified schedule, the unused Musubi resolver's genesis checkpoint
+and a one-to-one mapping of genesis asset incarnations. A genesis-funded
+native lock can survive if it has no expiry, conditions, evidence, prior
+drawdown or runtime capture. Reopen it through the original seller and
+the native lock instruction. Verify the entire locked balance, recipient
+and release authority. Only its genesis time and derived custody keys
+change. Restore the verified donor coordinates on an unpublished overlay
+and cold-hash the entire World against the stopped source. Check the
+unmodified destination root against its certified successor. The inactive
+autoscaler's previous samples remain bound to the donor image.
+
+A new deployment would derive a different address. For one active direct
+ABI V1 deployment the offline rehearsal requires a separate bootstrap
+from the authenticated donor on every start, including replay. Retain
+only the original subject, single-key deployer and reserved nonce, first
+revision lifecycle, permanent alias, verified bytecode and at most one
+address-scoped canonical state record. Bytecode must already exist when
+the binding is reconstructed. Both signed genesis blocks must run the
+ordinary bytecode check and exact manifest registration, in order.
+Four incumbents and the deployer sign the frozen source
+and proposed time before bootstrap. All five must separately approve
+the exact signed destination and both execution cuts. This leaves the
+three-vote consensus quorum unchanged. A target store alone cannot
+reconstruct that bootstrap. No daemon switch or public installer exists.
+
+The [NPoS fixture](../crates/iroha_core/src/sumeragi/node/tests/history_cutover_tests/taira_genesis.rs)
+checks a paid write before the freeze, a successor payment, restart
+from each seat's own safety records, a second write at the same address,
+and authorized drawdown. Keep different contract lifecycles, selected
+runtime captures, reused asset IDs, later NPoS epochs and threshold
+beacon handover outside this profile. No rehearsal receipt authorizes
+a public reset.
 
 This decision applies to Taira alone. Changes within a running network still
 require governed successors for immutable definitions. Keep the

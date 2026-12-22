@@ -167,6 +167,13 @@ fn write_public_transcript_entries<'a>(
     let mut batch = LastFrame::new();
     let mut asset = LastFrame::new();
     let mut amount = LastFrame::new();
+    // Adjacent calls can share starting balances or exact successors.
+    // Each position is independent. Never derive a balance from an
+    // earlier call, even when the accounts and amounts match.
+    let mut from_before = LastFrame::new();
+    let mut from_after = LastFrame::new();
+    let mut to_before = LastFrame::new();
+    let mut to_after = LastFrame::new();
     let mut recipient = LastFrame::new();
     for (key, bundle) in entries {
         batch.write(&mut fields, key)?;
@@ -185,10 +192,10 @@ fn write_public_transcript_entries<'a>(
                 recipient.write(&mut fields, &delta.to_account)?;
                 asset.write(&mut fields, &delta.asset_definition)?;
                 amount.write(&mut fields, &delta.amount)?;
-                fields.write(&delta.from_balance_before)?;
-                fields.write(&delta.from_balance_after)?;
-                fields.write(&delta.to_balance_before)?;
-                fields.write(&delta.to_balance_after)?;
+                from_before.write(&mut fields, &delta.from_balance_before)?;
+                from_after.write(&mut fields, &delta.from_balance_after)?;
+                to_before.write(&mut fields, &delta.to_balance_before)?;
+                to_after.write(&mut fields, &delta.to_balance_after)?;
             }
         }
     }

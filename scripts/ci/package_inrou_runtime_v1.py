@@ -3,8 +3,8 @@
 
 The production CLI intentionally has one destination and no compatibility
 options.  It copies the host-ISA QEMU binary, ``setpriv``, their complete
-dynamic-loader closure, and the fixed bind-mount placeholders into an atomic,
-root-owned tree consumed by ``iroha3d_taira``.
+dynamic-loader closure, machine firmware, and the fixed bind-mount placeholders
+into an atomic, root-owned tree consumed by ``iroha3d_taira``.
 """
 
 from __future__ import annotations
@@ -46,6 +46,17 @@ RENAME_NOREPLACE = 1
 
 QEMU_TARGET = PurePosixPath("/inrou/bin/qemu")
 SETPRIV_TARGET = PurePosixPath("/inrou/bin/setpriv")
+EM_X86_64 = 62
+# The stopped q35 probe needs SeaBIOS. Direct kernel boot and the virtio NIC
+# also load ROMs by name from QEMU's distro data paths, outside the ELF closure.
+Q35_FIRMWARE = (
+    PurePosixPath("/usr/share/seabios/bios-256k.bin"),
+    PurePosixPath("/usr/share/qemu/linuxboot.bin"),
+    PurePosixPath("/usr/share/qemu/linuxboot_dma.bin"),
+    PurePosixPath("/usr/share/qemu/efi-virtio.rom"),
+    PurePosixPath("/usr/share/qemu/kvmvapic.bin"),
+    PurePosixPath("/usr/share/qemu/pvh.bin"),
+)
 FIXED_HOST_TOOLS = (
     Path("/usr/bin/bwrap"),
     Path("/usr/bin/nsenter"),
@@ -609,7 +620,7 @@ def collect_runtime_files(
     owner_uid: int = 0,
     owner_gid: int = 0,
 ) -> tuple[RuntimeFile, ...]:
-    """Resolve QEMU, setpriv, their interpreters, and their full ldd closure."""
+    """Resolve QEMU, setpriv, their ELF closure, and the host machine's firmware."""
 
     ldd_resolved = validate_regular_source(
         ldd,
@@ -666,6 +677,17 @@ def collect_runtime_files(
             ):
                 raise PackagingError(f"dynamic dependency target has conflicting sources: {target}")
             files[target] = record
+    if elf_identities[0].machine == EM_X86_64:
+        for target in Q35_FIRMWARE:
+            source = validate_regular_source(
+                Path(target),
+                owner_uid=owner_uid,
+                owner_gid=owner_gid,
+                executable=False,
+                allow_symlink=True,
+                label=f"q35 firmware {target}",
+            )
+            files[target] = RuntimeFile(target, source, 0o444)
     _validate_qemu_capability(files[QEMU_TARGET], owner_uid=owner_uid, owner_gid=owner_gid)
     return tuple(sorted(files.values(), key=lambda item: item.target.as_posix().encode("ascii")))
 

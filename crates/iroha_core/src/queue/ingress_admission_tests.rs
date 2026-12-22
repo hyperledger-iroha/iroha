@@ -95,6 +95,49 @@ fn ingress_admission_routes_and_pushes_exactly_like_separate_operations() {
 }
 
 #[test]
+fn ingress_admission_separates_live_replays_and_changed_membership_but_observes_expiry() {
+    let state = State::new(
+        world_with_test_domains(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let (clock, time) = TimeSource::new_mock(Duration::default());
+    let queue = Queue::test(
+        Config {
+            transaction_time_to_live: Duration::from_secs(1),
+            ..config_factory()
+        },
+        &time,
+    );
+    let first = accepted_tx_by_someone(&time);
+    clock.advance(Duration::from_millis(5));
+    let second = accepted_tx_by_someone(&time);
+    assert_ne!(first.hash_as_entrypoint(), second.hash_as_entrypoint());
+    queue
+        .with_ingress_admission(&state, 0, |admission| {
+            assert!(!admission.requires_separate_replay_check(&first));
+            state
+                .transactions
+                .record_committed_entrypoint_membership_for_tests(
+                    [first.hash_as_entrypoint()],
+                    std::num::NonZeroUsize::MIN,
+                );
+            assert!(admission.requires_separate_replay_check(&first));
+            assert!(admission.requires_separate_replay_check(&second));
+        })
+        .expect("a changed membership invalidates the shared negative observation");
+    queue
+        .with_ingress_admission(&state, 0, |admission| {
+            assert!(admission.requires_separate_replay_check(&first));
+            assert!(!admission.requires_separate_replay_check(&second));
+            clock.advance(Duration::from_secs(2));
+            assert!(!admission.requires_separate_replay_check(&first));
+        })
+        .expect("only an unexpired hit needs a separate check in a current admission");
+    assert_eq!(queue.queued_len(), 0);
+}
+
+#[test]
 fn ingress_admission_observes_its_own_earlier_pushes() {
     let fixture = view_counting_gossip_fixture();
     let signed = signed_ingress_inputs(1, &fixture.time_source).remove(0);
@@ -242,6 +285,41 @@ fn ingress_admission_refuses_more_operations_than_declared() {
 }
 
 #[test]
+fn ingress_gossip_frame_measurement_cannot_replace_another_input() {
+    let fixture = view_counting_gossip_fixture();
+    let signed = signed_ingress_inputs(2, &fixture.time_source);
+    let first = accept_ingress_input(&signed[0], &fixture.time_source);
+    let second = accept_ingress_input(&signed[1], &fixture.time_source);
+    let first_frame = first.entrypoint_bytes();
+    let second_frame = second.entrypoint_bytes();
+    let original = crate::gossiper::GossipFrame::measure(&first_frame);
+    let first_hash = first.hash_as_entrypoint();
+    let second_hash = second.hash_as_entrypoint();
+    assert_ne!(first_hash, second_hash);
+    let plan = single_default_plan();
+    fixture
+        .queue
+        .with_ingress_admission(&fixture.state, 4, |admission| {
+            for tx in [first, second] {
+                // Intentionally offer the previous frame again on the second admission.
+                assert!(matches!(
+                    admission.admit_gossip(tx, &plan, Some(&original)),
+                    GossipAdmission::Pushed(Ok(_))
+                ));
+            }
+        })
+        .expect("shared ingress admission");
+    for (frame, hash) in [(first_frame, first_hash), (second_frame, second_hash)] {
+        assert_eq!(
+            fixture
+                .queue
+                .resident_hash_for_frame(&iroha_crypto::Hash::new(frame.as_slice())),
+            Some(hash)
+        );
+    }
+}
+
+#[test]
 fn ingress_gossip_admission_matches_separate_gossip_admission() {
     let shared = view_counting_gossip_fixture();
     let separate = view_counting_gossip_fixture();
@@ -275,7 +353,11 @@ fn ingress_gossip_admission_matches_separate_gossip_admission() {
                 .map(|(tx, plan)| {
                     format!(
                         "{:?}",
-                        admission.admit_gossip(accept_ingress_input(tx, &shared.time_source), plan)
+                        admission.admit_gossip(
+                            accept_ingress_input(tx, &shared.time_source),
+                            plan,
+                            None
+                        )
                     )
                 })
                 .collect::<Vec<_>>()
@@ -298,6 +380,7 @@ fn ingress_gossip_admission_matches_separate_gossip_admission() {
             admission.admit_gossip(
                 accept_ingress_input(&refused, &shared.time_source),
                 &mismatch,
+                None,
             )
         })
         .expect("ingress admission starts");

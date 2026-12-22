@@ -3258,6 +3258,19 @@ operator_private_key_file = "provider.key"
                     Err(error) => panic!("loopback accept failed: {error}"),
                 }
             };
+            // A response sent immediately on accept can reach Hyper before it has
+            // dispatched the request. Only the partial response body should time out.
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(limit)).unwrap();
+            let mut request = [0_u8; 4096];
+            let mut used = 0;
+            while !request[..used].ends_with(b"\r\n\r\n") {
+                assert!(used < request.len(), "oversized loopback request");
+                let n = stream.read(&mut request[used..]).unwrap();
+                assert_ne!(n, 0, "incomplete loopback request");
+                used += n;
+            }
+            assert!(request[..used].starts_with(b"GET / HTTP/1.1\r\n"));
             stream.set_write_timeout(Some(limit)).unwrap();
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n{").unwrap();
             keep_open.recv_timeout(limit).unwrap();
