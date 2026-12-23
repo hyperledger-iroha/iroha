@@ -358,6 +358,50 @@ def test_shipping_timeout_terminates_the_complete_process_group(
     assert signals == [(4343, signal.SIGTERM), (4343, signal.SIGKILL)]
 
 
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="Unix process-group test")
+def test_an_exited_shipping_program_that_nobody_waited_for_is_no_error() -> None:
+    process = subprocess.Popen(["/bin/sh", "-c", "exit 0"], start_new_session=True)
+    state = ""
+    while not state.startswith("Z"):
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(process.pid)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    # macOS answers EPERM for this group, Linux delivers the signal.
+    SHIPPER._terminate_shipping_process_group(process)
+    assert process.returncode == 0
+
+
+@pytest.mark.parametrize("still_exiting", [0, 3])
+def test_a_process_group_may_take_a_moment_to_end(
+    monkeypatch: pytest.MonkeyPatch, still_exiting: int
+) -> None:
+    calls = 0
+
+    class ExitedProcess:
+        pid = 4444
+
+        def poll(self):
+            return 0
+
+    def killpg(_group, _signal):
+        nonlocal calls
+        calls += 1
+        raise PermissionError if calls <= still_exiting else ProcessLookupError
+
+    monkeypatch.setattr(SHIPPER.os, "killpg", killpg)
+    SHIPPER._signal_shipping_process_group(ExitedProcess(), signal.SIGKILL)
+    assert calls == still_exiting + 1
+
+    # A process of another user does not go away and must be reported.
+    calls, still_exiting = 0, sys.maxsize
+    monkeypatch.setattr(SHIPPER, "GROUP_EXIT_SECONDS", 0.05)
+    with pytest.raises(PermissionError):
+        SHIPPER._signal_shipping_process_group(ExitedProcess(), signal.SIGKILL)
+
+
 def test_shipping_environment_is_allowlisted(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     archive = tmp_path / "archive.jsonl"
     monkeypatch.setenv("SHIP_TOKEN", "runtime-only")

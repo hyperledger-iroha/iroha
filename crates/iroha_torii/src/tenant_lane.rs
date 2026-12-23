@@ -2,10 +2,12 @@
 //!
 //! Tenant code and tenant clients decide how long a hosted exchange lasts, so their requests
 //! never share permits with transactions, queries or reads. A lane limits all requests together,
-//! each service and each remote end. A response body returns its permit when it ends, when the
-//! client goes away, or when the hold deadline passes, whichever comes first.
+//! each service and each client. The lanes between nodes limit each peer too. A response body
+//! returns its permit when it ends, when the client goes away, or when the hold deadline passes,
+//! whichever comes first.
 
 use std::{
+    net::IpAddr,
     pin::Pin,
     sync::{Arc, Weak},
     task::{Context, Poll, Waker},
@@ -17,10 +19,12 @@ use axum::{
     response::Response,
 };
 use hyper::body::{Frame, SizeHint};
+#[cfg(feature = "connect")]
+use iroha_model_base::peer::PeerId;
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::shares::{Share, Shares};
+use crate::shares::{Share, Shares, client_key};
 
 /// Largest piece of a buffered body handed to the HTTP writer at once.
 ///
@@ -35,24 +39,23 @@ pub struct LaneLimits {
     pub total: usize,
     /// Requests of one service.
     pub per_service: usize,
-    /// Requests of one remote end: a client address, or the peer at the other end.
-    pub per_remote: usize,
+    /// Requests of one client address. Requests without an address count together.
+    pub per_client: usize,
 }
 
 /// Permits for one direction of tenant traffic.
 #[derive(Clone, Debug)]
 pub struct TenantLane {
     global: Arc<Semaphore>,
-    capacity: usize,
     services: Shares,
-    remotes: Shares,
+    clients: Shares,
 }
 
-/// One of the lane's global permits, counted against its remote end. The service is not known yet.
+/// One of the lane's global permits, counted against its client. The service is not known yet.
 #[derive(Debug)]
 pub struct TenantLaneSlot {
     _global: OwnedSemaphorePermit,
-    _remote: Share,
+    _client: Share,
 }
 
 /// One request's place in the lane, counted against its service too.
@@ -62,24 +65,27 @@ pub struct TenantLanePermit {
     _service: Share,
 }
 
+/// Count single requests against shares of `limit`.
+fn request_shares(limit: usize) -> Shares {
+    Shares::new(u64::try_from(limit).unwrap_or(u64::MAX))
+}
+
 impl TenantLane {
     /// Create a lane within `limits`.
     pub fn new(limits: LaneLimits) -> Self {
-        let share = |limit: usize| Shares::new(u64::try_from(limit).unwrap_or(u64::MAX));
         Self {
             global: Arc::new(Semaphore::new(limits.total)),
-            capacity: limits.total,
-            services: share(limits.per_service),
-            remotes: share(limits.per_remote),
+            services: request_shares(limits.per_service),
+            clients: request_shares(limits.per_client),
         }
     }
 
-    /// Take a global permit and the share of `remote` without waiting.
-    pub fn try_enter(&self, remote: impl Into<String>) -> Option<TenantLaneSlot> {
+    /// Take a global permit and the share of `client` without waiting.
+    pub fn try_enter(&self, client: Option<IpAddr>) -> Option<TenantLaneSlot> {
         let permit = Arc::clone(&self.global).try_acquire_owned().ok()?;
         Some(TenantLaneSlot {
             _global: permit,
-            _remote: self.remotes.try_take(remote, 1)?,
+            _client: self.clients.try_take(client_key(client), 1)?,
         })
     }
 
@@ -91,26 +97,73 @@ impl TenantLane {
         })
     }
 
-    /// Take a global permit and the shares of `remote` and `service` without waiting.
-    pub fn try_acquire(
-        &self,
-        remote: impl Into<String>,
-        service: &str,
-    ) -> Option<TenantLanePermit> {
-        self.try_enter(remote)
+    /// Take a global permit and the shares of `client` and `service` without waiting.
+    #[cfg(any(test, feature = "connect"))]
+    pub fn try_acquire(&self, client: Option<IpAddr>, service: &str) -> Option<TenantLanePermit> {
+        self.try_enter(client)
             .and_then(|slot| self.try_claim(slot, service))
-    }
-
-    /// Most requests the lane holds at once.
-    #[cfg(feature = "connect")]
-    pub fn capacity(&self) -> usize {
-        self.capacity
     }
 
     /// Global permits nobody holds.
     #[cfg(test)]
     pub fn available_permits(&self) -> usize {
         self.global.available_permits()
+    }
+}
+
+/// Permits for one direction of the tenant traffic between nodes.
+///
+/// The client counts here as it does at the public gateway. Without its share, a few slow clients
+/// could occupy the exchange between two nodes for every service whose replicas run elsewhere.
+#[cfg(feature = "connect")]
+#[derive(Clone, Debug)]
+pub struct PeerLane {
+    lane: TenantLane,
+    peers: Shares,
+    capacity: usize,
+}
+
+/// One request's place in a [`PeerLane`], counted against its client, its service and its peer.
+#[cfg(feature = "connect")]
+#[derive(Debug)]
+pub struct PeerLanePermit {
+    _permit: TenantLanePermit,
+    _peer: Share,
+}
+
+#[cfg(feature = "connect")]
+impl PeerLane {
+    /// Create a lane within `limits` that holds at most `per_peer` requests of one peer.
+    pub fn new(limits: LaneLimits, per_peer: usize) -> Self {
+        Self {
+            lane: TenantLane::new(limits),
+            peers: request_shares(per_peer),
+            capacity: limits.total,
+        }
+    }
+
+    /// Take a permit and the shares of `peer`, `client` and `service` without waiting.
+    pub fn try_acquire(
+        &self,
+        peer: &PeerId,
+        client: Option<IpAddr>,
+        service: &str,
+    ) -> Option<PeerLanePermit> {
+        Some(PeerLanePermit {
+            _permit: self.lane.try_acquire(client, service)?,
+            _peer: self.peers.try_take(peer.to_string(), 1)?,
+        })
+    }
+
+    /// Most requests the lane holds at once.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Permits nobody holds.
+    #[cfg(test)]
+    pub fn available_permits(&self) -> usize {
+        self.lane.available_permits()
     }
 }
 
@@ -132,6 +185,8 @@ struct HeldState<G> {
 
 struct Held<G> {
     state: Option<HeldState<G>>,
+    /// The body ended by itself, and not at a bound.
+    finished: bool,
     waker: Option<Waker>,
 }
 
@@ -158,6 +213,7 @@ pub fn hold_in_response_body<G: Send + 'static>(
             remaining: bounds.max_bytes,
             _guard: guard,
         }),
+        finished: false,
         waker: None,
     }));
     let expiry = tokio::spawn(expire(Arc::downgrade(&held), bounds.hold)).abort_handle();
@@ -193,8 +249,15 @@ impl<G: Send + 'static> HttpBody for HeldBody<G> {
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let mut held = self.held.lock();
-        let Held { state, waker } = &mut *held;
+        let Held {
+            state,
+            finished,
+            waker,
+        } = &mut *held;
         let Some(live) = state.as_mut() else {
+            if *finished {
+                return Poll::Ready(None);
+            }
             return Poll::Ready(Some(Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "the tenant response body ended at its hold deadline",
@@ -211,6 +274,7 @@ impl<G: Send + 'static> HttpBody for HeldBody<G> {
                 }
                 Poll::Ready(None) => {
                     *state = None;
+                    *finished = true;
                     return Poll::Ready(None);
                 }
                 Poll::Ready(Some(Err(error))) => break std::io::Error::other(error),
@@ -237,17 +301,20 @@ impl<G: Send + 'static> HttpBody for HeldBody<G> {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.held
-            .lock()
-            .state
-            .as_ref()
-            .is_some_and(|state| state.queued.is_empty() && state.body.is_end_stream())
+        let held = self.held.lock();
+        held.state.as_ref().map_or(held.finished, |state| {
+            state.queued.is_empty() && state.body.is_end_stream()
+        })
     }
 
     fn size_hint(&self) -> SizeHint {
         let held = self.held.lock();
         let Some(state) = held.state.as_ref() else {
-            return SizeHint::default();
+            return if held.finished {
+                SizeHint::with_exact(0)
+            } else {
+                SizeHint::default()
+            };
         };
         let queued = u64::try_from(state.queued.len()).unwrap_or(u64::MAX);
         let body = state.body.size_hint();
@@ -294,61 +361,121 @@ mod tests {
         ))
     }
 
-    fn lane(total: usize, per_service: usize, per_remote: usize) -> TenantLane {
+    fn lane(total: usize, per_service: usize, per_client: usize) -> TenantLane {
         TenantLane::new(LaneLimits {
             total,
             per_service,
-            per_remote,
+            per_client,
         })
+    }
+
+    /// The address of one test client.
+    fn client(last: u8) -> Option<IpAddr> {
+        Some(IpAddr::from([192, 0, 2, last]))
     }
 
     #[test]
     fn one_service_cannot_take_another_services_permits() {
         let lane = lane(4, 2, 4);
         let busy = [
-            lane.try_acquire("client", "a").unwrap(),
-            lane.try_acquire("client", "a").unwrap(),
+            lane.try_acquire(client(1), "a").unwrap(),
+            lane.try_acquire(client(1), "a").unwrap(),
         ];
         assert!(
-            lane.try_acquire("client", "a").is_none(),
+            lane.try_acquire(client(1), "a").is_none(),
             "service `a` has its share"
         );
         assert_eq!(lane.available_permits(), 2, "the refused slot was returned");
-        assert_eq!(lane.remotes.held("client"), 2, "and so was its share");
+        assert_eq!(
+            lane.clients.held(&client_key(client(1))),
+            2,
+            "and so was its share"
+        );
         let other = lane
-            .try_acquire("client", "b")
+            .try_acquire(client(1), "b")
             .expect("service `b` still has room");
         drop(busy);
-        assert!(lane.try_acquire("client", "a").is_some());
+        assert!(lane.try_acquire(client(1), "a").is_some());
         drop(other);
         assert_eq!(lane.available_permits(), 4);
     }
 
     #[test]
-    fn one_remote_end_cannot_fill_the_lane_through_many_services() {
+    fn one_client_cannot_fill_the_lane_through_many_services() {
         let lane = lane(4, 2, 2);
         let _slow = [
-            lane.try_acquire("slow", "a").unwrap(),
-            lane.try_acquire("slow", "b").unwrap(),
+            lane.try_acquire(client(1), "a").unwrap(),
+            lane.try_acquire(client(1), "b").unwrap(),
         ];
-        assert!(lane.try_enter("slow").is_none());
+        assert!(lane.try_enter(client(1)).is_none());
         assert_eq!(
             lane.available_permits(),
             2,
             "the refused permit was returned"
         );
-        assert!(lane.try_acquire("other", "a").is_some());
+        assert!(lane.try_acquire(client(2), "a").is_some());
+    }
+
+    #[test]
+    fn a_whole_ipv6_network_and_all_unknown_addresses_are_one_client_each() {
+        let lane = lane(4, 4, 1);
+        let host = |address: &str| Some(address.parse::<IpAddr>().unwrap());
+        let _held = [
+            lane.try_enter(host("2001:db8:1:2::1")).unwrap(),
+            lane.try_enter(None).unwrap(),
+        ];
+        assert!(lane.try_enter(host("2001:db8:1:2:ffff::9")).is_none());
+        assert!(lane.try_enter(None).is_none());
+        assert!(lane.try_enter(host("2001:db8:1:3::1")).is_some());
     }
 
     #[test]
     fn the_global_limit_bounds_all_requests_together() {
         let lane = lane(2, 2, 2);
         let _held = [
-            lane.try_acquire("client", "a").unwrap(),
-            lane.try_acquire("other", "b").unwrap(),
+            lane.try_acquire(client(1), "a").unwrap(),
+            lane.try_acquire(client(2), "b").unwrap(),
         ];
-        assert!(lane.try_enter("third").is_none());
-        assert_eq!(lane.remotes.held("third"), 0);
+        assert!(lane.try_enter(client(3)).is_none());
+        assert_eq!(lane.clients.held(&client_key(client(3))), 0);
+    }
+
+    #[cfg(feature = "connect")]
+    #[test]
+    fn a_lane_between_nodes_limits_the_client_the_service_and_the_peer() {
+        let peer = |seed: u8| {
+            let key =
+                iroha_crypto::KeyPair::from_seed(vec![seed; 32], iroha_crypto::Algorithm::Ed25519);
+            PeerId::from(key.public_key().clone())
+        };
+        let lane = PeerLane::new(
+            LaneLimits {
+                total: 6,
+                per_service: 3,
+                per_client: 1,
+            },
+            2,
+        );
+        assert_eq!(lane.capacity(), 6);
+        let first = lane.try_acquire(&peer(1), client(1), "a").unwrap();
+        assert!(
+            lane.try_acquire(&peer(2), client(1), "b").is_none(),
+            "a client keeps its one share whichever peer and service it uses"
+        );
+        let _second = lane.try_acquire(&peer(1), client(2), "a").unwrap();
+        assert!(
+            lane.try_acquire(&peer(1), client(3), "b").is_none(),
+            "the peer has its share"
+        );
+        assert_eq!(lane.available_permits(), 4, "a refusal returns every share");
+        let _third = lane.try_acquire(&peer(2), client(3), "a").unwrap();
+        assert!(
+            lane.try_acquire(&peer(2), client(4), "a").is_none(),
+            "the service has its share"
+        );
+        assert!(lane.try_acquire(&peer(2), client(4), "b").is_some());
+        drop(first);
+        assert!(lane.try_acquire(&peer(1), client(1), "a").is_some());
     }
 
     #[tokio::test]
@@ -356,16 +483,16 @@ mod tests {
         let lane = lane(1, 1, 1);
         let response = hold_in_response_body(
             endless(b"partial"),
-            lane.try_acquire("client", "a").unwrap(),
+            lane.try_acquire(client(1), "a").unwrap(),
             bounds(1_024),
         );
         let mut body = response.into_body();
         let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(frame.as_ref(), b"partial");
-        assert!(lane.try_enter("client").is_none());
+        assert!(lane.try_enter(client(1)).is_none());
         drop(body);
         assert!(
-            lane.try_enter("client").is_some(),
+            lane.try_enter(client(1)).is_some(),
             "dropping the body is enough"
         );
     }
@@ -375,14 +502,20 @@ mod tests {
         let lane = lane(1, 1, 1);
         let response = hold_in_response_body(
             Response::new(Body::from("done")),
-            lane.try_acquire("client", "a").unwrap(),
+            lane.try_acquire(client(1), "a").unwrap(),
             bounds(4),
         );
         assert_eq!(response.body().size_hint().exact(), Some(4));
         let mut body = response.into_body();
         assert!(body.frame().await.unwrap().is_ok());
         assert!(body.frame().await.is_none());
-        assert!(lane.try_enter("client").is_some());
+        assert!(lane.try_enter(client(1)).is_some());
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert!(
+            body.frame().await.is_none(),
+            "a finished body stays finished, and does not turn into an expired one"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -390,7 +523,7 @@ mod tests {
         let lane = lane(1, 1, 1);
         let response = hold_in_response_body(
             endless(b"first"),
-            lane.try_acquire("client", "a").unwrap(),
+            lane.try_acquire(client(1), "a").unwrap(),
             bounds(1_024),
         );
         let mut body = response.into_body();
@@ -403,7 +536,7 @@ mod tests {
             .expect_err("the hold deadline ends the stream");
         assert_eq!(started.elapsed(), HOLD);
         assert!(error.to_string().contains("hold deadline"));
-        assert!(lane.try_enter("client").is_some());
+        assert!(lane.try_enter(client(1)).is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -411,13 +544,13 @@ mod tests {
         let lane = lane(1, 1, 1);
         let _unread = hold_in_response_body(
             Response::new(Body::from("unread")),
-            lane.try_acquire("client", "a").unwrap(),
+            lane.try_acquire(client(1), "a").unwrap(),
             bounds(1_024),
         );
         tokio::time::sleep(HOLD - Duration::from_millis(1)).await;
-        assert!(lane.try_enter("client").is_none());
+        assert!(lane.try_enter(client(1)).is_none());
         tokio::time::sleep(Duration::from_millis(2)).await;
-        assert!(lane.try_enter("client").is_some());
+        assert!(lane.try_enter(client(1)).is_some());
     }
 
     #[tokio::test]

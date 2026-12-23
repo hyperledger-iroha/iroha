@@ -5856,8 +5856,9 @@ fn split_public_handler_path(request_path: &str, full_route: &str) -> Option<Str
 /// public ingress. An atomic revision selection can precede every healthy report.
 ///
 /// A slot also has to run the current config entries and to be reachable from this node. A host
-/// does not repeat an unchanged report, so the age of the ledger row says nothing. The answer
-/// can therefore differ between nodes, as their ability to serve the application does.
+/// does not repeat an unchanged report, so the age of the ledger row says nothing. A node that
+/// the ledger does not list reaches only its own replicas. The answer can therefore differ
+/// between nodes, as their ability to serve the application does.
 pub(super) fn inrou_readiness(
     app: &SharedAppState,
     view: &iroha_core::state::StateView<'_>,
@@ -5889,6 +5890,7 @@ pub(super) fn inrou_readiness(
     )
     .map_err(SoracloudError::internal)?;
     let accounted_storage_bytes = deployment.accounted_storage_bytes()?;
+    let is_registered = super::hosted_http_ingress_is_registered(app, view);
     let desired_replicas = bundle.service.replicas.get();
     let mut slots = Vec::with_capacity(usize::from(desired_replicas));
     for replica_slot in 1..=desired_replicas {
@@ -5922,19 +5924,22 @@ pub(super) fn inrou_readiness(
                         report.config_generation, deployment.config_generation
                     )),
                 )
-            } else if super::hosted_http_replica_is_reachable(
+            } else if let Some(obstacle) = super::hosted_http_replica_obstacle(
                 app,
+                is_registered,
                 (service, version),
                 placement,
                 &bundle.container.bundle_hash,
                 deployment.process_generation,
             ) {
-                (InrouSlotState::Ready, None)
-            } else {
                 (
                     InrouSlotState::Unreachable,
-                    Some("the queried node cannot reach the replica".to_owned()),
+                    Some(format!(
+                        "the queried node cannot reach the replica: {obstacle}"
+                    )),
                 )
+            } else {
+                (InrouSlotState::Ready, None)
             }
         } else if let Some(assigned) = assigned {
             unhealthy_slot_state(
@@ -6003,7 +6008,10 @@ fn unhealthy_slot_state(
         );
     }
     match report {
-        None => (InrouSlotState::Unreported, None),
+        None => (
+            InrouSlotState::Unreported,
+            Some("the assigned host has not reported on the current process yet".to_owned()),
+        ),
         Some(report) => match report.health_status {
             Health::Hydrating => (InrouSlotState::Hydrating, report.last_error.clone()),
             Health::Degraded => (InrouSlotState::Degraded, report.last_error.clone()),

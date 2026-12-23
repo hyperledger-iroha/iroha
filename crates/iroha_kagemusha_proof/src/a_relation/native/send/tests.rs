@@ -1,10 +1,16 @@
 //! Pure exact-original and homogeneous-frame rejection tests, never an admitted Send.
 
 use super::*;
-use crate::operation_relation::objects::signed_message_native;
-use iroha_pasta::PastaAffine;
+use crate::{
+    a_relation::native::support::{
+        internal_public, omega_instances, push_pallas, terminal_digest, trivial_vesta_words,
+        vesta_words,
+    },
+    operation_relation::objects::signed_message_native,
+};
+use iroha_pasta::{Fq, PastaAffine};
 use iroha_plonk_gadgets::bytes::p_bytes_native;
-use iroha_plonk_recursion::K;
+use iroha_plonk_recursion::{AccumulatorT, FoldInput, K};
 
 fn original(mask: u8) -> Inputs {
     let state = StateWitness {

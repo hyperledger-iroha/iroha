@@ -4,9 +4,10 @@
 //! arises on its own, a host name without a usable address or a token outside its lifetime,
 //! leaves a provider out. A malformed or contradictory input still refuses the whole request.
 use super::{
-    GatewayBuildError, GatewayProviderInput, MAX_DNS_ADDRESSES_PER_HOST, is_public_ip,
-    parse_base_url, parse_privacy_url,
+    GatewayBuildError, GatewayProviderInput, MAX_DNS_ADDRESSES_PER_HOST, parse_base_url,
+    parse_privacy_url,
 };
+use iroha_crypto::is_public_ip;
 use std::{
     collections::BTreeMap,
     io,
@@ -36,7 +37,7 @@ impl GatewayBuildError {
     }
 }
 
-/// Providers whose host names all have public addresses, and those addresses.
+/// Providers whose content host has a public address, and those addresses.
 #[derive(Debug)]
 pub(super) struct ReachableProviders {
     pub(super) inputs: Vec<GatewayProviderInput>,
@@ -44,7 +45,10 @@ pub(super) struct ReachableProviders {
     pub(super) skipped: Vec<SkippedGatewayProvider>,
 }
 
-/// Look up every provider host within `limit`.
+/// Look up the content host of every provider within `limit`.
+///
+/// No transfer contacts a provider's telemetry endpoint. Its collector resolves and checks that
+/// host itself, so an unusable one must not cost the content a source.
 ///
 /// # Errors
 /// Refuses the request when an endpoint URL is invalid. An unresolved name only leaves its
@@ -65,19 +69,17 @@ fn resolve_providers_using(
 ) -> Result<ReachableProviders, GatewayBuildError> {
     let named = inputs
         .into_iter()
-        .map(|input| Ok((host_names(&input)?, input)))
+        .map(|input| Ok((content_host(&input)?, input)))
         .collect::<Result<Vec<_>, GatewayBuildError>>()?;
     let mut wanted = BTreeMap::new();
-    for (hosts, _) in &named {
-        for (host, port) in hosts {
-            wanted.entry(host.clone()).or_insert(*port);
-        }
+    for (host, port) in named.iter().filter_map(|(host, _)| host.as_ref()) {
+        wanted.entry(host.clone()).or_insert(*port);
     }
     let addresses = look_up(wanted, limit, lookup);
     let mut inputs = Vec::with_capacity(named.len());
     let mut skipped = Vec::new();
-    for (hosts, input) in named {
-        if hosts.keys().all(|host| addresses.contains_key(host)) {
+    for (host, input) in named {
+        if host.is_none_or(|(host, _)| addresses.contains_key(&host)) {
             inputs.push(input);
         } else {
             skipped.push(SkippedGatewayProvider {
@@ -93,30 +95,26 @@ fn resolve_providers_using(
     })
 }
 
-/// The DNS names in one provider's endpoints. The URL parsers check a literal address.
-fn host_names(input: &GatewayProviderInput) -> Result<BTreeMap<String, u16>, GatewayBuildError> {
+/// The DNS name and port that serve one provider's content, after checking both of its URLs.
+/// `None` means a literal address, which the URL parsers check.
+fn content_host(input: &GatewayProviderInput) -> Result<Option<(String, u16)>, GatewayBuildError> {
     let base =
         parse_base_url(&input.base_url).map_err(|source| GatewayBuildError::InvalidBaseUrl {
             provider_id: input.provider_id_hex.clone(),
             source,
         })?;
-    let privacy = input
-        .privacy_events_url
-        .as_deref()
-        .map(parse_privacy_url)
-        .transpose()
-        .map_err(|source| GatewayBuildError::InvalidPrivacyUrl {
+    if let Some(raw) = &input.privacy_events_url {
+        parse_privacy_url(raw).map_err(|source| GatewayBuildError::InvalidPrivacyUrl {
             provider_id: input.provider_id_hex.clone(),
             source,
         })?;
-    let mut hosts = BTreeMap::new();
-    for url in std::iter::once(&base).chain(&privacy) {
-        if let Some(url::Host::Domain(host)) = url.host() {
-            let port = url.port_or_known_default().unwrap_or(443);
-            hosts.entry(host.to_owned()).or_insert(port);
-        }
     }
-    Ok(hosts)
+    Ok(match base.host() {
+        Some(url::Host::Domain(host)) => {
+            Some((host.to_owned(), base.port_or_known_default().unwrap_or(443)))
+        }
+        _ => None,
+    })
 }
 
 /// Look up all hosts at once. The system resolver has no time limit of its own, so each host
@@ -230,23 +228,31 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_needs_every_host_that_it_names() {
+    fn a_telemetry_host_is_checked_but_never_looked_up() {
         let input = provider("one", "a.example", Some("b.example"));
-        assert_eq!(
-            host_names(&input).unwrap(),
-            BTreeMap::from([("a.example".to_owned(), 443), ("b.example".to_owned(), 443)])
-        );
+        let address = SocketAddr::from(([8, 8, 8, 8], 443));
         let reachable =
-            resolve_providers_using(vec![input], Duration::from_secs(5), |host, port| {
-                Ok(if host == "a.example" {
-                    vec![SocketAddr::from(([8, 8, 8, 8], port))]
-                } else {
-                    Vec::new()
-                })
+            resolve_providers_using(vec![input], Duration::from_secs(5), move |host, _| {
+                assert_eq!(host, "a.example");
+                Ok(vec![address])
             })
             .unwrap();
-        assert!(reachable.inputs.is_empty());
-        assert_eq!(reachable.skipped.len(), 1);
+        assert_eq!(names(&reachable.inputs), ["one"]);
+        assert!(reachable.inputs[0].privacy_events_url.is_some());
+        assert!(reachable.skipped.is_empty());
+        assert_eq!(
+            reachable.addresses,
+            BTreeMap::from([("a.example".to_owned(), vec![address])])
+        );
+
+        let mut insecure = provider("one", "a.example", None);
+        insecure.privacy_events_url = Some("http://b.example/privacy/events".to_owned());
+        assert!(matches!(
+            resolve_providers_using(vec![insecure], Duration::from_secs(5), |_, _| {
+                panic!("no lookup may precede URL validation")
+            }),
+            Err(GatewayBuildError::InvalidPrivacyUrl { .. })
+        ));
     }
 
     #[test]

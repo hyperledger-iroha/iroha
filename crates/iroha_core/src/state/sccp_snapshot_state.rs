@@ -113,7 +113,7 @@ fn validate_risk_deployments<C: Send + Sync + 'static>(
     let previous_rows = risk.iter_before_block().map(|(key, row)| (key, row, true));
     for (&encoded, row, before) in current_rows.chain(previous_rows) {
         let (network, revision) = deployment_key(encoded)?;
-        let subject = SccpGovernanceSubjectV1::LightClient(network);
+        let subject = SccpGovernanceSubjectV1::LightClient(network.source_chain());
         let (route, version, lc) = if before {
             (
                 routes.get_before_block(&network),

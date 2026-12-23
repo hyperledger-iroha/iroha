@@ -1,16 +1,15 @@
+//! Framing rules of single VPN cells.
 use iroha_data_model::soranet::vpn::{
     VPN_CELL_LEN, VpnCellClassV1, VpnCellError, VpnCellFlagsV1, VpnCellHeaderV1, VpnCellV1,
     VpnFlowLabelV1,
 };
 use soranet_relay::{
     config::{ConfigError, VpnConfig},
-    metrics::Metrics,
     vpn::{
         CoverFrameMeta, VpnFrameBuildError, VpnFrameIoError, VpnOverlay as RelayVpnOverlay,
-        VpnSessionStateError, read_frame, write_frame,
+        read_frame, write_frame,
     },
 };
-use std::sync::Arc;
 use tokio::{
     io::{AsyncWriteExt, duplex},
     runtime::Runtime,
@@ -80,132 +79,6 @@ fn overlay_rejects_flow_label_overflow_for_configured_width() {
         .expect_err("v1 must reject configurable flow-label widths");
     assert!(matches!(error, ConfigError::Vpn(message) if message.contains("must be 24")));
 }
-#[test]
-fn session_records_frame_ingress_and_egress() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-    let overlay = VpnOverlay::from_config(VpnConfig {
-        enabled: true,
-        padding_budget_ms: 5,
-        ..VpnConfig::default()
-    });
-    let session = overlay.start_session(Arc::clone(&metrics));
-    let header = VpnCellHeaderV1 {
-        version: 1,
-        class: VpnCellClassV1::Data,
-        flags: VpnCellFlagsV1::new(false, false, false, false),
-        circuit_id: [0x55; 16],
-        flow_label: VpnFlowLabelV1::from_u32(0x22).expect("flow"),
-        sequence: 10,
-        ack: 0,
-        padding_budget_ms: 5,
-        payload_len: 0,
-    };
-    let payload = vec![0xDE; 6];
-    let frame = VpnCellV1 { header, payload }
-        .into_padded_frame()
-        .expect("frame");
-    let parsed_in = session
-        .record_frame_ingress(&overlay, frame.as_ref())
-        .expect("ingress parsed");
-    assert_eq!(6, parsed_in.payload.len());
-    let parsed_out = session
-        .record_frame_egress(&overlay, frame.as_ref())
-        .expect("egress parsed");
-    assert_eq!(6, parsed_out.payload.len());
-    let snapshot = metrics.snapshot();
-    assert_eq!(1, snapshot.vpn_sessions);
-    assert_eq!(6, snapshot.vpn_ingress_bytes);
-    assert_eq!(6, snapshot.vpn_egress_bytes);
-    assert_eq!(12, snapshot.vpn_bytes);
-    assert_eq!(2, snapshot.vpn_frames);
-    assert_eq!(1, snapshot.vpn_ingress_frames);
-    assert_eq!(1, snapshot.vpn_egress_frames);
-}
-#[test]
-fn session_rejects_replayed_ingress_sequence() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-    let overlay = VpnOverlay::from_config(VpnConfig {
-        enabled: true,
-        padding_budget_ms: 5,
-        ..VpnConfig::default()
-    });
-    let session = overlay.start_session(metrics);
-    let header = VpnCellHeaderV1 {
-        version: 1,
-        class: VpnCellClassV1::Data,
-        flags: VpnCellFlagsV1::new(false, false, false, false),
-        circuit_id: [0x55; 16],
-        flow_label: VpnFlowLabelV1::from_u32(0x22).expect("flow"),
-        sequence: 10,
-        ack: 0,
-        padding_budget_ms: 5,
-        payload_len: 0,
-    };
-    let frame = VpnCellV1 {
-        header,
-        payload: vec![0xDE; 6],
-    }
-    .into_padded_frame()
-    .expect("frame");
-    session
-        .record_frame_ingress(&overlay, frame.as_ref())
-        .expect("first frame is accepted");
-    let err = session
-        .record_frame_ingress(&overlay, frame.as_ref())
-        .expect_err("duplicate sequence should be rejected");
-    assert!(matches!(
-        err,
-        VpnSessionStateError::Cell(VpnCellError::NonMonotonicSequence {
-            last: 10,
-            actual: 10
-        })
-    ));
-}
-
-#[test]
-fn maximum_sequence_does_not_reset_replay_tracking() {
-    let metrics = Arc::new(Metrics::new());
-    let overlay = VpnOverlay::from_config(VpnConfig {
-        enabled: true,
-        padding_budget_ms: 5,
-        ..VpnConfig::default()
-    });
-    let session = overlay.start_session(metrics);
-    let frame = |sequence| {
-        VpnCellV1 {
-            header: VpnCellHeaderV1 {
-                version: 1,
-                class: VpnCellClassV1::Data,
-                flags: VpnCellFlagsV1::new(false, false, false, false),
-                circuit_id: [0x55; 16],
-                flow_label: VpnFlowLabelV1::from_u32(0x22).expect("flow"),
-                sequence,
-                ack: 0,
-                padding_budget_ms: 5,
-                payload_len: 0,
-            },
-            payload: vec![0xDE],
-        }
-        .into_padded_frame()
-        .expect("frame")
-    };
-    session
-        .record_frame_ingress(&overlay, frame(u64::MAX).as_ref())
-        .expect("maximum sequence is accepted once");
-    let error = session
-        .record_frame_ingress(&overlay, frame(0).as_ref())
-        .expect_err("lower sequence must remain rejected");
-    assert!(matches!(
-        error,
-        VpnSessionStateError::Cell(VpnCellError::NonMonotonicSequence {
-            last: u64::MAX,
-            actual: 0
-        })
-    ));
-}
-
 #[test]
 fn overlay_rejects_padding_budget_mismatch() {
     let overlay = overlay();

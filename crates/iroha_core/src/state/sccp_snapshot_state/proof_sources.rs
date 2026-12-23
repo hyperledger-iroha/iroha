@@ -47,14 +47,15 @@ pub(super) fn validate(
         if previous.is_none_or(|r| r.rho.is_some()) {
             return Err(mismatch().into());
         }
+        let chain = key.0.source_chain();
         let client = clients
-            .get_before_block(&key.0)
+            .get_before_block(&chain)
             .filter(|c| !c.is_frozen())
             .ok_or_else(mismatch)?;
         let head = client.head.latest_finalized;
         let cut = window.source;
         let retained =
-            |cut: SccpLcPointV1| checkpoints.get_before_block(&(key.0, cut.source_height));
+            |cut: SccpLcPointV1| checkpoints.get_before_block(&(chain, cut.source_height));
         if let Some(old) = prior.filter(|old| old.source != cut) {
             // A later verifier revision moves the cut to its own head, and only when it
             // contradicts the cut it found.
@@ -99,8 +100,9 @@ pub(super) fn validate(
     Ok(())
 }
 
-/// A verified height never falls, except to the head of the client that Parliament installed in
-/// place of a frozen one in this block (`reconciliation::forget_unvetted_heights`).
+/// A verified height never falls, except to the head of the client that Parliament installed for
+/// the route's source chain in place of a frozen one in this block
+/// (`reconciliation::forget_unvetted_heights`).
 pub(super) fn validate_heights(
     risk: &mut Storage<u64, SccpRiskV1>,
     clients: &mut Storage<SccpNetworkV1, SccpLightClientV1>,
@@ -111,11 +113,11 @@ pub(super) fn validate_heights(
     let clients = clients.history();
     let strides = strides.history();
     let governance = governance.history();
-    let floor = |network: SccpNetworkV1| {
-        let subject = SccpGovernanceSubjectV1::LightClient(network);
+    let floor = |chain: SccpNetworkV1| {
+        let subject = SccpGovernanceSubjectV1::LightClient(chain);
         let (old, new) = (
-            clients.get_before_block(&network)?,
-            clients.current().get(&network)?,
+            clients.get_before_block(&chain)?,
+            clients.current().get(&chain)?,
         );
         // A freeze alone replaces nothing, also when it and a replacement share the block.
         let replaced = governance.current().get(&subject) != governance.get_before_block(&subject)
@@ -123,7 +125,7 @@ pub(super) fn validate_heights(
             && (old.is_frozen() || old.head != new.head);
         // The replacement stays frozen, with its head, until the block's last step. Only one
         // that takes over after a finished purge can advance, and prove heights, in the block.
-        let advancing = strides.get_before_block(&recovery_key(network)) == Some(&0);
+        let advancing = strides.get_before_block(&recovery_key(chain)) == Some(&0);
         replaced.then_some(if advancing {
             0
         } else {
@@ -138,7 +140,7 @@ pub(super) fn validate_heights(
             .map_or(0, |row| row.latest_verified_height);
         if new < old {
             let (network, _) = deployment_key(encoded)?;
-            if floor(network).is_none_or(|floor| new < floor) {
+            if floor(network.source_chain()).is_none_or(|floor| new < floor) {
                 return Err(invalid(
                     "sccp_risk",
                     "a verified source height fell without a replaced light client",
@@ -164,13 +166,24 @@ mod tests {
 
     #[test]
     fn a_verified_height_falls_only_to_the_head_of_a_replacing_client() {
-        use SccpNetworkV1::EthereumMainnet as NET;
-        let id = risk_key(NET, 1);
+        // A route's heights follow the client of its chain, which another route may name.
+        for route in [
+            SccpNetworkV1::EthereumMainnet,
+            SccpNetworkV1::TonTestnet,
+            SccpNetworkV1::TonTestnetKusd,
+        ] {
+            check_verified_heights(route);
+        }
+    }
+
+    fn check_verified_heights(route: SccpNetworkV1) {
+        let chain = route.source_chain();
+        let id = risk_key(route, 1);
         let freeze = Some(SccpLcFreezeReasonV1::Parliament(SccpLcParliamentFreezeV1 {
             proposal_id: [1; 32],
         }));
         let client = |height, frozen| SccpLightClientV1 {
-            params: SccpLightClientParamsV1::defaults_for(NET).unwrap(),
+            params: SccpLightClientParamsV1::defaults_for(chain).unwrap(),
             head: SccpLcHeadV1 {
                 latest_set_id: 1,
                 latest_finalized: SccpLcPointV1 {
@@ -267,27 +280,27 @@ mod tests {
             );
             block.commit();
             let mut clients = Storage::new();
-            clients.insert(NET, before);
+            clients.insert(chain, before);
             let mut block = clients.block();
-            block.insert(NET, after);
+            block.insert(chain, after);
             block.commit();
             let mut strides = Storage::new();
             if let Some(marker) = marker {
-                strides.insert(recovery_key(NET), marker);
+                strides.insert(recovery_key(chain), marker);
             }
             let mut block = strides.block();
-            block.remove(recovery_key(NET));
+            block.remove(recovery_key(chain));
             block.commit();
             let mut governance = Storage::new();
             let mut block = governance.block();
             if governed {
-                block.insert(SccpGovernanceSubjectV1::LightClient(NET), 1);
+                block.insert(SccpGovernanceSubjectV1::LightClient(chain), 1);
             }
             block.commit();
             assert_eq!(
                 validate_heights(&mut risk, &mut clients, &mut strides, &mut governance).is_ok(),
                 valid,
-                "{case}"
+                "{case} on {route:?}"
             );
         }
         let mut risk = Storage::new();

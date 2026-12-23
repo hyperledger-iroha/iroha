@@ -237,15 +237,21 @@ mod answers_from_a_peer {
         };
         for code in [
             "hosted_http_not_dispatched",
-            "hosted_http_request_invalid",
             "proxy_capacity_exceeded",
             "untrusted_proxy_ingress",
-            "invalid_proxy_request",
         ] {
             assert_failure(
                 refuse(&[code]),
                 StatusCode::SERVICE_UNAVAILABLE,
                 "hosted_http_not_dispatched",
+            );
+        }
+        // Repeating an invalid request cannot help, wherever it was found to be invalid.
+        for code in ["hosted_http_request_invalid", "invalid_proxy_request"] {
+            assert_failure(
+                refuse(&[code]),
+                StatusCode::BAD_REQUEST,
+                "hosted_http_request_invalid",
             );
         }
         for (code, status) in [
@@ -327,6 +333,52 @@ mod answers_from_a_peer {
             assert_eq!(
                 length(&Method::HEAD),
                 (HeaderValue::from_static(claimed), Some(0))
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_without_a_known_length_does_not_state_one() {
+        let target = target();
+        for (method, status, claimed) in [
+            (Method::HEAD, StatusCode::OK, None),
+            (Method::HEAD, StatusCode::NOT_MODIFIED, Some("4")),
+            (Method::GET, StatusCode::NOT_MODIFIED, Some("4")),
+            (Method::GET, StatusCode::NO_CONTENT, Some("4")),
+        ] {
+            let mut answer = tenant_answer(&target, status);
+            answer.headers_mut().remove(header::CONTENT_LENGTH);
+            if let Some(claimed) = claimed {
+                answer
+                    .headers_mut()
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from_static(claimed));
+            }
+            let response = peer::read_peer_answer(snapshot(&answer), &target, &method)
+                .expect("a tenant response");
+            assert_eq!(
+                response.headers().get(header::CONTENT_LENGTH),
+                None,
+                "{method} {status}"
+            );
+            // The router would otherwise state the exact length of an empty body, which is zero.
+            assert_eq!(
+                response.body().size_hint().exact(),
+                None,
+                "{method} {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_informational_status_is_not_an_answer() {
+        let target = target();
+        for status in [StatusCode::SWITCHING_PROTOCOLS, StatusCode::EARLY_HINTS] {
+            let answer = tenant_answer(&target, status);
+            assert_failure(
+                peer::read_peer_answer(snapshot(&answer), &target, &Method::GET)
+                    .expect_err("not a final status"),
+                StatusCode::BAD_GATEWAY,
+                "hosted_http_response_invalid",
             );
         }
     }

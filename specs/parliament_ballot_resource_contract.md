@@ -231,8 +231,13 @@ It separates expansion loops and helpers from length dispatch, allocation
 arguments, the schedule copy, provider pointer publication and return.
 Each successful constructor requests one 960-byte box and copies 960 bytes
 to it. That request is already in the backend allocation schedule. Count
-native zeroing and copying by bytes only. Allocator bodies, dynamic dispatch
-at use, alternate builds and exceptional exits remain open.
+native zeroing and copying by bytes only. The [dispatch audit](../scripts/parliament_ballot_worker_dispatch.py)
+checks the ordinary movement of the provider pair from the constructor
+through each of the five direct fill calls to the two encryption call
+sites in each rebuilt image. This assumes the selected constructor
+path, correct relocation, ABI preservation and no unmodeled entry.
+Allocator bodies, actual runtime selection, alternate builds and
+exceptional exits remain open.
 
 Charging every outer schema request as a cache miss gives 1,180 bytes
 across 16 SHA-256 inputs for registration and 1,711 bytes across 20
@@ -332,6 +337,15 @@ adds the landing pads of reached functions and checks direct branch
 destinations against the four ARM64 images. The analysis leaves indirect
 calls, unwind state, stack depth and native costs open. None of the
 subtotals proves whole-call completion.
+
+On the rebuilt canonical images the [free argument audit](../scripts/parliament_ballot_worker_release.py)
+checks 14 guarded native release sites, including both cleanup sites
+introduced by seeding landing pads. The unsigned difference test
+avoids forming a potentially overflowing end address. It excludes
+arena arguments under the recorded publication, layout and control-flow
+assumptions. The two System thread drops and ownership outside the
+arena remain open. The [codec inventory](../docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope.json)
+tracks subsequent source changes separately from the measured images.
 
 The worker records the greatest routed buddy-block end over the charged
 interval. That includes backend allocations. A larger observed end alone

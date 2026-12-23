@@ -25,8 +25,8 @@ use super::{
     ResolvedHostedHttpTarget, SharedAppState, canonicalize_soracloud_local_read_headers,
     execute_soracloud_local_read_off_reactor, limits, overwrite_soracloud_served_revision_headers,
     read_bounded_body, resolve_hosted_http_runtime_target, revalidate_hosted_http_target,
-    rewrite_taira_mon_public_runtime_headers, sanitize_soracloud_public_runtime_headers, shares,
-    soracloud, soracloud_local_read_error_response, soracloud_local_read_request_commitment,
+    rewrite_taira_mon_public_runtime_headers, sanitize_soracloud_public_runtime_headers, soracloud,
+    soracloud_local_read_error_response, soracloud_local_read_request_commitment,
     soracloud_local_read_response, spawn_soracloud_hosted_connection_driver,
     tenant_gateway::CommittedTenantResponse,
     tenant_lane::{ResponseBodyBounds, hold_in_response_body},
@@ -398,19 +398,17 @@ pub(crate) async fn dispatch_to_local_tenant(
             UndeliverableResponse::Invalid,
         ));
     }
-    let length = if request.method == Method::HEAD {
+    let mut length = body.size_hint().exact();
+    if length.is_some_and(|length| length > HostedHttpLimits::of(app).response_bytes as u64) {
+        return Err(HostedHttpFailure::Undeliverable(
+            UndeliverableResponse::TooLarge,
+        ));
+    }
+    if request.method == Method::HEAD {
         // The length of the body that a `GET` would return, unless other framing contradicts it.
-        declared_length(&parts.headers)
-            .filter(|_| !parts.headers.contains_key(header::TRANSFER_ENCODING))
-    } else {
-        let length = body.size_hint().exact();
-        if length.is_some_and(|length| length > HostedHttpLimits::of(app).response_bytes as u64) {
-            return Err(HostedHttpFailure::Undeliverable(
-                UndeliverableResponse::TooLarge,
-            ));
-        }
-        length
-    };
+        length = declared_length(&parts.headers)
+            .filter(|_| !parts.headers.contains_key(header::TRANSFER_ENCODING));
+    }
     // Start from an empty response. The version and extensions of the tenant's connection do not
     // apply to the client's: an HTTP/1.0 response, for example, would present a cut body as complete.
     let mut response = Response::new(Body::new(body.map_frame(move |frame| {
@@ -420,14 +418,21 @@ pub(crate) async fn dispatch_to_local_tenant(
     *response.status_mut() = parts.status;
     *response.headers_mut() = sanitize_soracloud_public_runtime_headers(&parts.headers)
         .map_err(|_| HostedHttpFailure::Undeliverable(UndeliverableResponse::Invalid))?;
-    set_content_length(&mut response, length);
+    frame_tenant_response(&mut response, &request.method, length);
     overwrite_soracloud_served_revision_headers(&mut response, target)
         .map_err(|_| HostedHttpFailure::Undeliverable(UndeliverableResponse::Invalid))?;
     // A peer envelope bounds the header section. Apply that bound here so that it does not
-    // depend on where the replica runs.
+    // depend on where the replica runs. A peer that has read the whole body also adds its length,
+    // so count that field even where it is still unknown.
     #[cfg(feature = "connect")]
-    super::bounded_torii_proxy_headers(response.headers())
-        .map_err(|_| HostedHttpFailure::Undeliverable(UndeliverableResponse::Invalid))?;
+    {
+        let mut headers = response.headers().clone();
+        headers
+            .entry(header::CONTENT_LENGTH)
+            .or_insert_with(|| HeaderValue::from(HostedHttpLimits::of(app).response_bytes));
+        super::bounded_torii_proxy_headers(&headers)
+            .map_err(|_| HostedHttpFailure::Undeliverable(UndeliverableResponse::Invalid))?;
+    }
     Ok(response)
 }
 
@@ -437,21 +442,34 @@ fn declared_length(headers: &HeaderMap) -> Option<u64> {
     lengths.next().is_none().then_some(length)
 }
 
-/// Replace the tenant's `Content-Length` with the length of the body that Torii sends.
+/// Replace the tenant's framing with Torii's own.
 ///
-/// A tenant can send a chunked body and a length that contradicts it. Passed on, that length would
+/// `length` is the length of the body, or for `HEAD` of the body that a `GET` would return. A
+/// tenant can send a chunked body and a length that contradicts it. Passed on, that length would
 /// make the client read the rest of the body as the next response on its connection, and that
 /// response could imitate any route of this node.
-fn set_content_length(response: &mut Response, length: Option<u64>) {
-    let status = response.status();
+fn frame_tenant_response(response: &mut Response, method: &Method, length: Option<u64>) {
+    // These statuses never have a body, and a length would describe something else.
+    let is_bodiless = matches!(
+        response.status(),
+        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+    );
+    let length = length.filter(|_| !is_bodiless);
     let headers = response.headers_mut();
     headers.remove(header::CONTENT_LENGTH);
-    // These statuses never have a body, and a length would describe something else.
-    if matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
-        return;
-    }
     if let Some(length) = length {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    }
+    if is_bodiless || method == Method::HEAD {
+        *response.body_mut() = if length.is_some() {
+            Body::empty()
+        } else {
+            // The router gives a response without a length the exact length of its body. That
+            // would be zero, which is not what a `GET` returns. A stream has no exact length.
+            Body::from_stream(futures::stream::empty::<
+                Result<Bytes, std::convert::Infallible>,
+            >())
+        };
     }
 }
 
@@ -585,10 +603,7 @@ pub(crate) async fn execute_soracloud_public_runtime_request(
         return response;
     }
     // Hold a permit before reading any body, so waiting uploads are bounded too.
-    let Some(slot) = app
-        .soracloud_public_lane
-        .try_enter(shares::client_key(client_ip))
-    else {
+    let Some(slot) = app.soracloud_public_lane.try_enter(client_ip) else {
         return public_lane_busy("Soracloud public runtime is busy");
     };
     let host = headers

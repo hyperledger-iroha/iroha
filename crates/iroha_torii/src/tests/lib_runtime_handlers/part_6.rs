@@ -2573,6 +2573,8 @@ fn seed_public_hosted_http_current_app_with_replica_plans_and_snapshot_peer_id(
     };
     let mut app = mk_hosted_http_app_with_world(world);
     seed_hosted_http_public_lane_validator(&app, &local_validator_account_id, &local_peer_id);
+    // This node is a validator too, so the hosting nodes accept what it forwards.
+    trust_hosted_http_ingress(&app, &local_peer_id);
     let app_mut = Arc::get_mut(&mut app).expect("unique app state");
     app_mut.local_peer_id = Some(local_peer_id);
     app_mut.soracloud_runtime = Some(Arc::new(runtime));
@@ -2817,8 +2819,27 @@ fn soracloud_public_runtime_headers_remove_platform_and_hop_by_hop_metadata() {
 }
 #[test]
 #[cfg(feature = "app_api")]
+fn soracloud_public_runtime_headers_ignore_empty_connection_options() {
+    for value in ["", ",", "close,", "x-hop,", ", x-hop", "close, ,x-hop"] {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [("connection", value), ("x-hop", "1"), ("x-end", "1")] {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        let sanitized = super::sanitize_soracloud_public_runtime_headers(&headers)
+            .expect("empty list elements carry no meaning");
+        assert!(!sanitized.contains_key("connection"), "{value:?}");
+        assert_eq!(
+            sanitized.contains_key("x-hop"),
+            !value.contains("x-hop"),
+            "{value:?}"
+        );
+        assert!(sanitized.contains_key("x-end"), "{value:?}");
+    }
+}
+#[test]
+#[cfg(feature = "app_api")]
 fn soracloud_public_runtime_headers_reject_invalid_connection_options() {
-    for value in [", x-hop", "x-hop,", "not a field name"] {
+    for value in ["not a field name", "x-hop, not a field name"] {
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::CONNECTION,

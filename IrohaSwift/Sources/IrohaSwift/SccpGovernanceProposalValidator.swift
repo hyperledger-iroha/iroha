@@ -10,7 +10,11 @@ struct SccpGovernanceProposalValidator {
         "route", "route_control", "light_client", "parameters", "forgery_hold",
         "fast_hold", "fast_pause_control",
     ]
-    private static let networks = ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]
+    private static let networks = [
+        "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "ton_testnet_kusd",
+    ]
+    // This route is verified by the light client of `ton_testnet` and has none of its own.
+    private static let networksWithoutLightClient: Set<String> = ["ton_testnet_kusd"]
     private static let actions: [String: (subject: String, fields: Set<String>)] = [
         "register_route": ("route", ["revision", "deployment", "initial_committee", "max_wrapped_supply"]),
         "activate_revision": ("route", ["revision"]),
@@ -86,7 +90,7 @@ struct SccpGovernanceProposalValidator {
 
     private func isTon(_ index: Int) -> Bool {
         let profile = Self.networks[index]
-        return profile == "ton_mainnet" || profile == "ton_testnet"
+        return ["ton_mainnet", "ton_testnet", "ton_testnet_kusd"].contains(profile)
     }
 
     private func network(_ value: ToriiJSONValue?, _ label: String) throws -> Int {
@@ -110,6 +114,10 @@ struct SccpGovernanceProposalValidator {
         let fields = shape.subject == "parameters" ? shape.fields : shape.fields.union(["network"])
         let body = try object(entry["payload"], fields, label)
         let net = shape.subject == "parameters" ? 0 : try network(body["network"], "\(label).network")
+        guard shape.subject != "light_client" || !Self.networksWithoutLightClient.contains(Self.networks[net])
+        else {
+            throw invalid("\(label).network must name a network with its own light client")
+        }
         if shape.fields.contains("revision") {
             try uint(body["revision"], "\(label).revision", 1...UInt64(UInt32.max))
         }

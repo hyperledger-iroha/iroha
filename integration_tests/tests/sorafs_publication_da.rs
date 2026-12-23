@@ -620,6 +620,7 @@ fn four_peer_multipart_da_publication_and_cold_parity_recovery() -> Result<()> {
         let published = Box::pin(create_publication_network(
             |builder| builder.with_genesis_instruction(paid),
             3,
+            ADMISSION_SECS,
             configure_da,
         ))
         .await?;

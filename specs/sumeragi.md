@@ -3126,6 +3126,11 @@ and dataspaces `D1..Dk`, each a separate core instance with its own committee.
    and again after transport preflight, before dispatch. The bank checks it again during
    execution, including after retry. A Global Begin alone never grants consent.
    Revocation before Prepare prevents escrow. An existing Yes survives revocation.
+   Before voting Yes the bank checks the exact scoped payment to the beneficiary as
+   well as the debit to custody. A closed receiver or insufficient holding capacity
+   produces No. Failed policy reads and resource refusals produce no vote.
+   Outstanding Yes records reserve holding capacity for delivery to the beneficiary
+   and refund to the payer until the bank applies a certified decision.
    DS execution checks the proof and that `x ∉ prepared_Di`, adds `x` to `prepared_Di`,
    and either escrows (locks) the touched state and records `Prepared{x, Di, Yes, effects_hash}`,
    or records `Prepared{x, Di, No}`; the record is committed in `R_Di`. A second inclusion of `x` is
@@ -3145,6 +3150,10 @@ and dataspaces `D1..Dk`, each a separate core instance with its own committee.
 6. **Settle (DS).** Each `Di` includes the decision proof (global header, global CommitQC, Merkle
    proof of the decision) in a later DS block; DS execution verifies it, checks
    `x ∈ prepared_Di \ settled_Di`, applies or releases the escrow, and adds `x` to `settled_Di`.
+   Only the original paid Yes permits a custody debit. Commit pays the recorded
+   beneficiary and Abort returns the funds to the original payer. Later ordinary
+   transfer controls cannot cancel or redirect this entitlement. The bank checks
+   the retained custody, balance scope, accounts, backing and exact arithmetic.
    **A DS MUST NOT release a `Yes` escrow by any other means** (no local timeout, no operator
    release). Escrow is bounded in global heights (`G` decides by `d + 1`) but not in wall-clock
    time: it lasts while `G` is halted or while no decision proof is relayed.
@@ -3310,7 +3319,12 @@ Choices beyond the rules above are Appendix E, E58 (node) and E59 (simulator).
   table may reuse an obsolete row on that transition. Every unresolved Yes stays
   protected, and a failed host call leaves both tables and the height unchanged.
   Native signed-genesis installation
-  retains the participant graph and exact escrows in its original State pool. The relay's
+  retains the participant graph and exact escrows in its original State pool.
+  The resident monetary table corresponds exactly to the retained Yes votes, including
+  their outcomes. An authenticated advance may retire a closed escrow only with its
+  expired prepared row. A late decision may close and retire it in one transition.
+  The signed blocks retain history. The custody account stays protected permanently.
+  Restore rejects a missing, detached or inconsistent original record. The relay's
   bounded journal and pending proof slots have separate custody from these monetary records.
   Root startup derives its Kura and configured chain identity from the original State; callers
   cannot supply a second store or chain identity. Component tests run separate signed
@@ -4835,6 +4849,10 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC50 | Original signed NPoS policy read turns a local decoder refusal into missing authority | `original_npos_parameter_refusal_does_not_become_missing_staking_policy`, `original_npos_exit_policy_refusal_keeps_stake_and_same_signed_retry`, `original_npos_reserve_validation_refuses_without_changing_current_or_undo`, `original_npos_policy_refusal_preserves_host_seed_projection_and_retries`, `original_npos_policy_refusal_cannot_prune_retained_evidence`, `late_original_npos_activation_read_refusal_rolls_back_and_same_signed_retry`, `original_lane_observer_late_policy_refusal_retains_observation_and_retries` | The same original policy remains available for retry through staking preparation and signed Exit, current and undo reserve validation, host seed projection and charged evidence pruning, including cumulative refusal after completed earlier activation or lane-observer policy reads. Refusal cannot publish a deterministic rejection, clear a completed projection or release retained proof bytes. Malformed policy remains terminal; complete graph funding and whole-State restoration remain separate obligations. |
 | HC52 | Original checkpoint binary decoding becomes completed invalidity | `original_checkpoint_binary_refusal_is_local_and_retries_exact_original_source` | Exact original decoder fields survive portable checkpoint import. Core applies the shared surviving-caller-limit classifier before any rejection diagnostic; a live caller refusal retains retry while a dropped inner format ceiling remains terminal. The independently selected original checkpoint remains byte-identical and retries. This does not fund the complete decoded graph or authenticate a remotely supplied checkpoint. |
 | HC54 | Bootstrap or restored beacon custody ignores the DKG transcript's authority generation | `committee_bootstrap_rejects_genuine_dkg_from_another_generation`, `committee_restore_rejects_genuine_dkg_from_another_generation` | Genuine signed DKG transcripts for the same ordered roster and network require the exact authenticated generation. Bootstrap and installed retention restore reject foreign generations; matching-generation transcripts remain accepted. This component check does not qualify whole-node restart or committee transitions. |
+| HC1061 | Native AMX participants admit a full receiver at Prepare | `native_amx_full_receiver_votes_no_and_certified_abort_reserves_refund_capacity` | A full receiver must refuse the leg before escrow. |
+| HC1062 | Native AMX participants let unrelated credits consume pending delivery or refund capacity | `native_amx_certified_commit_reserves_receiver_capacity_and_survives_tighter_limit` | Pending Yes must reserve delivery and refund capacity. |
+| HC1063 | Native AMX participants reapply mutable credit controls to certified settlement | `native_amx_certified_commit_reserves_receiver_capacity_and_survives_tighter_limit` | A tighter holding limit cannot veto an original certified settlement. |
+| HC1064 | Closed monetary records outlive their prepared votes | `native_amx_pruning_retires_only_closed_records_and_preserves_late_delivery` | An authenticated advance reclaims the closed row and keeps the other bank's outstanding payment through restart and late delivery. |
 | HC95 | Native AMX accepts a certified Begin for a different signed debit source | `native_amx_paid_commit_survives_certified_restart_and_rejects_bypass` | The authenticated Global Begin binds the exact transfer digest, signed source authority and dataspace custody. A genuine foreign certificate cannot authorize another signed debit. The original paid commit/restart control rejects the substituted source before escrow; local resource refusal retains the original owner for retry. This component rule does not qualify daemon supervision or validator relayers. |
 | HC55 | A fee reward claim ignores its signed custody, entitlement or beneficiary preconditions | `signed_fee_reward_claim_rejects_every_changed_binding_before_mutation` | Execution reproduces the exact lifecycle, recovered beneficiary revision, scoped XOR transfer, full accrued credit and the beneficiary’s next claim sequence before releasing reserves. Explicit absence of a fee claim authorizes no additional payout. This component control does not qualify fee enactment or the complete monetary network lifecycle. |
 | HC56 | Shared custody omits fee obligations from the combined staking and reward reserve floor | `shared_fee_stake_reward_custody_is_additive` | A source holding fee proceeds or fee rewards plus public-lane stake and rewards protects their sum. Individually backed obligations cannot authorize a debit that underfunds their combined liability. Network conservation and full restoration qualification remain separate gates. |

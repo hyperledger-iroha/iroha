@@ -21,7 +21,7 @@ use iroha_data_model::{
         light_client::{SccpLcCheckpointV1, SccpLcPointV1},
         params::{SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1, SCCP_MIN_HEARTBEAT_MS_V1},
         reconciliation::{SccpReconciliationRatioV1, SccpReconciliationStateV1},
-        registry::SccpRouteActivationV1,
+        registry::{SCCP_ROUTE_NETWORKS_V1, SccpRouteActivationV1},
         risk::SccpProofWindowV1,
     },
 };
@@ -105,19 +105,22 @@ fn is_at(checkpoint: &SccpLcCheckpointV1, point: SccpLcPointV1) -> bool {
         && checkpoint.data.source_time_ms == point.source_time_ms
 }
 
-/// Forget the heights that a discarded light client verified above its replacement's `head`.
+/// Forget the heights that the discarded light client of `chain` verified above its
+/// replacement's `head`, on every route of that chain.
 /// It was frozen because its data cannot be trusted, and nothing bounds a height it accepted:
 /// waiting for the honest chain to reach a forged one would close no window ever again.
 pub(super) fn forget_unvetted_heights(
     state: &mut StateTransaction<'_, '_>,
-    network: SccpNetworkV1,
+    chain: SccpNetworkV1,
     head: SccpLcPointV1,
 ) -> Result<(), Error> {
-    let revisions = store::routes::get(&*state.world, &network)
-        .map(|route| route.revisions.keys().copied().collect::<Vec<_>>())
-        .unwrap_or_default();
-    for revision in revisions {
-        let key = (network, revision);
+    let revisions = SCCP_ROUTE_NETWORKS_V1
+        .into_iter()
+        .filter(|network| network.source_chain() == chain)
+        .filter_map(|network| Some((network, store::routes::get(&*state.world, &network)?)))
+        .flat_map(|(network, route)| route.revisions.keys().map(move |id| (network, *id)))
+        .collect::<Vec<_>>();
+    for key in revisions {
         let mut row = risk::get(&*state.world, key);
         if row.latest_verified_height > head.source_height {
             row.latest_verified_height = head.source_height;
@@ -131,10 +134,10 @@ pub(super) fn forget_unvetted_heights(
 /// Checkpoints can expire, and TON has no per-height EVM checkpoint table.
 fn checkpoint_agrees(
     view: &impl SccpLcStateView,
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
     cut: SccpLcPointV1,
 ) -> bool {
-    view.checkpoint(network, cut.source_height)
+    view.checkpoint(route.source_chain(), cut.source_height)
         .is_none_or(|row| is_at(&row, cut))
 }
 
@@ -153,7 +156,7 @@ pub(super) fn check_cutoff(
     };
     let row = risk::get(world, key);
     let head = view
-        .light_client(key.0)
+        .light_client(key.0.source_chain())
         .map(|client| client.head.latest_finalized);
     if let Some(window) = row.proof_window {
         if !at_or_before(finality, window.source)
@@ -489,7 +492,8 @@ fn proof_grace(
     // outgoing verifier still executes. Neither can start or finish grace yet.
     let revision = light_clients::progress_revision(state, key.0);
     let mut moved_cut = false;
-    let point = store::light_clients::get(world, &key.0)
+    let chain = key.0.source_chain();
+    let point = store::light_clients::get(world, &chain)
         .filter(|_| usable)
         .map(|client| client.head.latest_finalized)
         .filter(|point| {
@@ -506,7 +510,7 @@ fn proof_grace(
                 && contradicts(
                     cut,
                     *point,
-                    store::light_client_checkpoints::get(world, &(key.0, cut.source_height)),
+                    store::light_client_checkpoints::get(world, &(chain, cut.source_height)),
                 );
             moved_cut
                 || (at_or_before(cut, *point)

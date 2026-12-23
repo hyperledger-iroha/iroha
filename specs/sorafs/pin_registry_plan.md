@@ -102,6 +102,19 @@ A partial selection or a return to the predecessor is refused.
   not change the stake pool or declared domain while a paid copy remains.
   The signer needs the matching provider permission. Operator labels
   are declarations, so this rule cannot establish physical independence.
+- **Admission.** A provider needs a current native admission to receive a copy
+  that it does not hold yet and to complete an assigned one. The ledger checks
+  this for automatic placement, for a replaced slot, for a supplemental order
+  and for `CompleteReplicationOrder`, at the time of the executing block. A
+  missing or revoked record, a block time outside the admission's window, an
+  owner other than the recorded one, or a council rotation that changed the
+  admission authority makes the provider ineligible. A pause changes nothing.
+  A damaged record fails the instruction, and a node that cannot finish reading
+  one defers its own attempt. Peers, gateways and routing refuse an unadmitted
+  provider, so a slot given to one would be paid for and never served. Orders
+  that the ledger already charged keep their rows when an admission ends. The
+  open slot can move to another provider, or the order expires at its deadline.
+  See [provider admission](provider_admission_policy.md#ledger-use).
 - **Unfinished ingestion.** A holder of `CanIssueSorafsReplicationOrder` can
   revise outstanding automatic slots during the original ingest window using
   exact revision compare-and-set. Keep all completed providers and their
@@ -183,7 +196,8 @@ to use its original price, placement and authorization rules until activation.
 requires the account controller or witness. On one certified ledger view,
 Torii checks the issuer's permission, ticket and original receipts. The Core
 planner checks for a surviving eligible source, ranks independent spares and
-checks capacity for the chosen spare. It shortens the original ingest window
+checks capacity for the chosen spare. The source and the spare both need a
+current native admission. It shortens the original ingest window
 to finish strictly before retention. The response is one unsigned Norito
 `IssueReplicationOrder` (64 KiB maximum). A refusal to plan leaves the ledger
 and provider reservations unchanged.

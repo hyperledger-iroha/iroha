@@ -4,7 +4,10 @@
 //! debited in payload bytes by provider and chunker. Rebuild only at activation/restore.
 pub(crate) mod recovery;
 use super::*;
-use crate::state::WorldReadOnly;
+use crate::{
+    query::provider_admission::{ExecutedAdmissionsV1, ProviderAdmissionErrorV1},
+    state::WorldReadOnly,
+};
 
 const ROOT: &str = "sorafs_pin_accounting_v1/replication/";
 type ResultOf<T> = Result<T, InstructionExecutionError>;
@@ -738,7 +741,40 @@ fn in_good_standing(world: &impl WorldReadOnly, id: ProviderId) -> ResultOf<bool
     )
 }
 
-/// A provider that can receive a copy it does not hold yet.
+/// Decides whether a provider's native admission is current. Every route a copy can arrive or be
+/// served by refuses an unadmitted provider, so a slot given to one is paid for and never filled.
+type Admission<'a> = &'a mut dyn FnMut(ProviderId) -> ResultOf<bool>;
+
+/// Read admissions at the consensus time of the executing block. A node that cannot finish the
+/// read defers its own attempt: rejecting the instruction would record a local shortage as a
+/// ledger outcome that no other node reaches.
+pub(super) fn executed_admission<'a>(
+    tx: &'a StateTransaction<'_, '_>,
+) -> impl FnMut(ProviderId) -> ResultOf<bool> + 'a {
+    let mut admissions = ExecutedAdmissionsV1::new(tx.world(), pin_consensus_epoch(tx));
+    move |id| {
+        admissions.admits(id).map_err(|error| {
+            if matches!(error, ProviderAdmissionErrorV1::Deferred) {
+                tx.world
+                    .record_execution_deferral(ivm::ExecutionDeferral::CanonicalHistoryCapacity);
+            }
+            unreadable_admission(id)
+        })
+    }
+}
+
+fn unreadable_admission(id: ProviderId) -> InstructionExecutionError {
+    InstructionExecutionError::InvariantViolation(
+        format!(
+            "cannot read the native admission of provider {}",
+            hex::encode(id.as_bytes())
+        )
+        .into(),
+    )
+}
+
+/// A provider with the standing, authority and room for a copy it does not hold yet. The caller
+/// also checks its admission, once it knows that this candidate would otherwise be chosen.
 fn new_candidate(
     world: &impl WorldReadOnly,
     pin: &PinManifestRecord,
@@ -821,10 +857,12 @@ fn candidate(
 }
 
 pub(super) fn select(
-    world: &impl WorldReadOnly,
+    tx: &StateTransaction<'_, '_>,
     pin: &PinManifestRecord,
     issued: u64,
 ) -> ResultOf<Vec<ProviderId>> {
+    let world = tx.world();
+    let mut admitted = executed_admission(tx);
     let mut candidates = Vec::new();
     for (id, declaration) in world.capacity_declarations().iter() {
         if let Some(candidate) = new_candidate(world, pin, issued, *id, declaration)? {
@@ -838,13 +876,14 @@ pub(super) fn select(
         if selected.len() == required {
             break;
         }
-        if independent(&selected, &item) {
+        // The rank order makes this the only point where an admission has to be decoded.
+        if independent(&selected, &item) && admitted(item.id)? {
             selected.push(item);
         }
     }
     if selected.len() != required {
         return Err(invalid_parameter(format!(
-            "automatic placement requires {required} independent providers covering full retention, found {}",
+            "automatic placement requires {required} admitted, independent providers covering full retention, found {}",
             selected.len()
         )));
     }
@@ -947,9 +986,15 @@ pub(super) fn replace(
             } else {
                 new_candidate(world, pin, record.issued_epoch, id, declaration)?
             };
-            item.ok_or_else(|| {
+            let item = item.ok_or_else(|| {
                 invalid_parameter("replacement lacks authorized capacity through retention")
-            })?
+            })?;
+            if !retained && !executed_admission(tx)(id)? {
+                return Err(invalid_parameter(
+                    "replacement provider has no current native admission",
+                ));
+            }
+            item
         };
         if !independent(&selected, &item) || !independent_of_completions(&item, &record) {
             return Err(invalid_parameter(

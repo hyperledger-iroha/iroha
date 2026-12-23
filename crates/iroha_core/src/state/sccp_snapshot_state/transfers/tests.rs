@@ -19,7 +19,7 @@ const DONE: Outbound = Outbound::Refunded(SccpStatusHeightV1 { height: 4 });
 
 fn route() -> SccpRouteV1 {
     let mut route = sample_route(NET);
-    route.escrow = sccp_xor_route_escrow_account_id_v1(&DEFAULT_TEST_NETWORK_ID, NET).unwrap();
+    route.escrow = sccp_network_escrow_account_id_v1(&DEFAULT_TEST_NETWORK_ID, NET).unwrap();
     let rev = route.revisions.get_mut(&1).unwrap();
     rev.activation = Activation::InboundOnly;
     rev.ever_activated = true;
@@ -576,7 +576,7 @@ fn empty_deployments_still_bind_the_registration_block() {
     ] {
         let mut world = World::default();
         let mut r = sample_route(NET);
-        r.escrow = sccp_xor_route_escrow_account_id_v1(&DEFAULT_TEST_NETWORK_ID, NET).unwrap();
+        r.escrow = sccp_network_escrow_account_id_v1(&DEFAULT_TEST_NETWORK_ID, NET).unwrap();
         r.revisions.get_mut(&1).unwrap().registered_at_height = registered;
         let mut block = world.block();
         block.sccp_routes.insert(NET, r.clone());

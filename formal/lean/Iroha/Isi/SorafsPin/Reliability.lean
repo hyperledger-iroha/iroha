@@ -83,6 +83,38 @@ theorem one_rounding (n d : Nat) (denom : 0 < d) :
 theorem small_pin_exact :
     byteSeconds 512 3 100 200 60 = some 153600 := by decide
 
+/-- The parts of a provider's native admission that can change after the transition that stored
+it. `honoured` says that every later council revision preserved the admissions made before it.
+Decoding, predecessor digests and the original signatures are premises. -/
+structure Admission where
+  owner : AccountId
+  revoked : Bool
+  issuedAt : Nat
+  retention : Nat
+  honoured : Bool
+
+/-- Read at the deterministic time of the executing block. A missing record admits nobody. -/
+def admitted (record : Option Admission) (owner : AccountId) (now : Nat) : Bool :=
+  match record with
+  | none => false
+  | some a => !a.revoked && decide (a.owner = owner) && decide (a.issuedAt ≤ now) &&
+      decide (now < a.retention) && a.honoured
+
+theorem admitted_current {r owner now} (h : admitted r owner now = true) :
+    ∃ a, r = some a ∧ a.revoked = false ∧ a.owner = owner ∧
+      a.issuedAt ≤ now ∧ now < a.retention ∧ a.honoured = true := by
+  cases r with
+  | none => simp [admitted] at h
+  | some a =>
+    simp only [admitted, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
+    exact ⟨a, rfl, h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, h.2⟩
+
+/-- Time alone ends an admission, for every later block. -/
+theorem ended_admission (a : Admission) (owner : AccountId) {now later : Nat}
+    (ended : a.retention ≤ now) (time : now ≤ later) : admitted (some a) owner later = false := by
+  have : ¬ later < a.retention := by omega
+  simp [admitted, this]
+
 structure Candidate where
   provider : Nat
   owner : AccountId
@@ -90,12 +122,14 @@ structure Candidate where
   pool : Nat
   domain : Option Nat
   validUntil : Nat
+  admission : Option Admission
 
 def independent (x y : Candidate) : Prop :=
   x.owner ≠ y.owner ∧ x.signer ≠ y.signer ∧ x.owner ≠ y.signer ∧ x.signer ≠ y.owner ∧
   x.pool ≠ y.pool ∧ (y.domain = none ∨ x.domain ≠ y.domain)
 
-/-- A successful insertion into the greedy ranked scan. -/
+/-- Term and independence of a set of copies, built one candidate at a time. A slot that the
+ledger already charged must keep both, whether or not its provider is still admitted. -/
 inductive Placement (termEnd : Nat) : List Candidate → Prop where
   | empty : Placement termEnd []
   | add {prior : List Candidate} {c : Candidate} : Placement termEnd prior → termEnd ≤ c.validUntil →
@@ -109,6 +143,22 @@ theorem placement_sound {t selected} (h : Placement t selected) :
   | empty => simp
   | add _ term sep ih =>
     exact ⟨by simpa using And.intro term ih.1, List.pairwise_cons.mpr ⟨sep, ih.2⟩⟩
+
+/-- A successful insertion into the greedy ranked scan of automatic placement. Every copy is
+new, so every provider needs a current admission at the executing block's time `now`. -/
+inductive Selection (now termEnd : Nat) : List Candidate → Prop where
+  | empty : Selection now termEnd []
+  | add {prior : List Candidate} {c : Candidate} : Selection now termEnd prior →
+      termEnd ≤ c.validUntil → (∀ p ∈ prior, independent p c) →
+      admitted c.admission c.owner now = true → Selection now termEnd (c :: prior)
+
+/-- Automatic placement is a sound placement on providers that are admitted when charged. -/
+theorem selection_sound {now t selected} (h : Selection now t selected) :
+    Placement t selected ∧ ∀ c ∈ selected, admitted c.admission c.owner now = true := by
+  induction h with
+  | empty => exact ⟨.empty, by simp⟩
+  | add _ term sep current ih =>
+    exact ⟨.add ih.1 term sep, by simpa using And.intro current ih.2⟩
 
 def releaseCount (u : Pin.Usage) : Pin.Usage := { u with count := u.count - 1 }
 

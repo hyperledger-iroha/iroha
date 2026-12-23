@@ -591,14 +591,25 @@ fn gateway_and_pop_wires_enforce_bounds_and_mutation_ambiguity() {
     };
     validate_gateway_compliance_fetch_request(&compliance_request_wire)
         .expect("canonical pinned public compliance request");
-    let mut private_address = compliance_request_wire.clone();
-    private_address.pinned_addresses = vec![IpAddressWireV1::from(
-        "127.0.0.1".parse::<std::net::IpAddr>().expect("loopback"),
-    )];
-    assert_eq!(
-        validate_gateway_compliance_fetch_request(&private_address),
-        Err(BrokerError::Rejected)
-    );
+    // A mapped address is refused even when its IPv4 form is public: the pin must be canonical.
+    for refused in [
+        "127.0.0.1",
+        "::ffff:8.8.8.8",
+        "64:ff9b::a00:1",
+        "2002:a00:1::",
+    ] {
+        let mut request = compliance_request_wire.clone();
+        request.pinned_addresses = vec![IpAddressWireV1::from(
+            refused
+                .parse::<std::net::IpAddr>()
+                .expect("address fixture"),
+        )];
+        assert_eq!(
+            validate_gateway_compliance_fetch_request(&request),
+            Err(BrokerError::Rejected),
+            "{refused}"
+        );
+    }
     let compliance_request = validated_operation(
         compliance_binding,
         OPERATION_GATEWAY_COMPLIANCE_FETCH_V1,

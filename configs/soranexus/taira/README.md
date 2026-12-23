@@ -1061,6 +1061,12 @@ The Taira rollout asset is Digital Shekel `7ZepsJTHCVLKsrFFNZGSRGZgvBhv`
 (`ds#boi.is`, scale 2); XOR `6TEAJqbb8oEPmLncoNiMRbLEK6tw` (scale 9) remains
 the transaction-fee asset.
 
+KUSD `4wunkFvKZdcBcHKFCQ9QHfAMy3p4` (`kusd#universal`, scale 9) is a test asset
+native to Taira. Genesis defines it and mints its whole supply of 1 000 000 000
+to the account that also holds the genesis XOR and Digital Shekel. SCCP carries
+it to TON testnet on the `ton-testnet-kusd` route (`specs/sccp.md` §2.3), whose
+Taira escrow accepts exactly this definition.
+
 The offline `taira inrou-stage` command assigns the canary an immutable
 `artifact-<digest>` service version derived from the complete canonical bundle
 with only the version field cleared. Final guest publication references are

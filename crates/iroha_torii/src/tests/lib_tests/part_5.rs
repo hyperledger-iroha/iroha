@@ -788,7 +788,7 @@ async fn soracloud_public_runtime_rate_and_inflight_limits_fail_closed() {
         super::tenant_lane::TenantLane::new(super::tenant_lane::LaneLimits {
             total: 0,
             per_service: 1,
-            per_remote: 1,
+            per_client: 1,
         });
     let busy = super::hosted_http::execute_soracloud_public_runtime_request(
         busy_app,

@@ -2671,10 +2671,12 @@ pub mod torii {
     pub const SORACLOUD_HOSTED_HTTP_MAX_REQUEST_BYTES: Bytes = Bytes(960 * 1024);
     /// Public requests one Soracloud service may hold at once under the global limit.
     pub const SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_SERVICE: NonZeroUsize = nonzero!(16usize);
-    /// Public requests one client address may hold at once under the global limit.
+    /// Requests one client address may hold at once at the gateway and in each direction between
+    /// nodes.
     ///
     /// A slow request keeps its permit until the hold deadline, so without this share a few
-    /// clients could occupy the gateway for every service.
+    /// clients could occupy the gateway for every service. Every other limit is larger, so one
+    /// client alone never uses up what a service, a peer or a whole lane may hold.
     pub const SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_CLIENT: NonZeroUsize = nonzero!(8usize);
     /// Absolute deadline for reading one public Soracloud request body.
     pub const SORACLOUD_HOSTED_HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2683,9 +2685,12 @@ pub mod torii {
     /// Hosted requests this node exchanges with peers at once, separately in each direction.
     pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT: NonZeroUsize = nonzero!(32usize);
     /// Hosted peer requests one service may hold at once in each direction.
-    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_SERVICE: NonZeroUsize = nonzero!(4usize);
+    ///
+    /// It equals the gateway's limit, so a service gets the same share whichever node hosts it.
+    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_SERVICE: NonZeroUsize =
+        nonzero!(16usize);
     /// Hosted requests this node exchanges with one peer at once in each direction.
-    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_PEER: NonZeroUsize = nonzero!(8usize);
+    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_PEER: NonZeroUsize = nonzero!(16usize);
     /// Time a tenant has to finish a body that this node returns to a peer in one message.
     pub const SORACLOUD_HOSTED_HTTP_PROXY_BODY_TIMEOUT: Duration = Duration::from_secs(15);
     /// Default signed Soracloud mutation rate per account+origin every second.

@@ -262,7 +262,12 @@ mod tests {
 
     #[test]
     fn signed_heartbeat_and_ton_shard_transaction_prove_installation_once_without_releasing() {
-        for network in [SccpNetworkV1::TonMainnet, SccpNetworkV1::TonTestnet] {
+        for network in [
+            SccpNetworkV1::TonMainnet,
+            SccpNetworkV1::TonTestnet,
+            // The proof is the shared chain's, the deployment and the row are the route's.
+            SccpNetworkV1::TonTestnetKusd,
+        ] {
             prove_installation(network, u64::from(TON_START + 2_000) * 1_000);
         }
     }
@@ -302,7 +307,7 @@ mod tests {
         };
         let emitter = match deployment {
             SccpDeploymentV1::Ton(ton) => {
-                let chain = match network {
+                let chain = match network.source_chain() {
                     SccpNetworkV1::TonMainnet => SyntheticTonChainV1::new([0x54; 32]),
                     SccpNetworkV1::TonTestnet => SyntheticTonChainV1::testnet([0x54; 32]),
                     _ => unreachable!(),
@@ -381,7 +386,7 @@ mod tests {
             block::BlockHeader,
             sccp::{
                 deployment::{SccpEvmDeploymentV1, SccpTonDeploymentV1},
-                escrow::sccp_xor_route_escrow_account_id_v1,
+                escrow::sccp_network_escrow_account_id_v1,
                 governance::SccpInitializeLightClientActionV1,
                 light_client::{SccpLcInitExpectationV1, SccpLightClientParamsV1},
                 params::SccpParametersV1,
@@ -428,7 +433,7 @@ mod tests {
             until_ms: x.timestamp_ms() + x.validity_ms(),
         };
         // Derive the escrow and emitter exactly as for a staged deployment.
-        let escrow = sccp_xor_route_escrow_account_id_v1(&taira.network_id(), network).unwrap();
+        let escrow = sccp_network_escrow_account_id_v1(&taira.network_id(), network).unwrap();
         let mut route = SccpRouteV1::empty(network, escrow).unwrap();
         let consensus_instance = taira.instance().0;
         let taira_network_id = x.network_id();
@@ -526,15 +531,15 @@ mod tests {
         light_clients::initialize(
             &mut stx,
             &SccpInitializeLightClientActionV1 {
-                network,
+                network: network.source_chain(),
                 expected: SccpLcInitExpectationV1::Absent,
-                params: SccpLightClientParamsV1::defaults_for(network).unwrap(),
+                params: SccpLightClientParamsV1::defaults_for(network.source_chain()).unwrap(),
                 bootstrap,
             },
             [0x44; 32],
         )
         .unwrap();
-        let subject = SccpGovernanceSubjectV1::LightClient(network);
+        let subject = SccpGovernanceSubjectV1::LightClient(network.source_chain());
         store::set_governance_revision(&mut stx, subject.clone(), 1);
         stx.apply();
         let mut changed = proof.clone();
@@ -575,7 +580,7 @@ mod tests {
             let activation_height = transition.block_height() + 1;
             store::light_client_profiles::insert(
                 &mut transition,
-                (network, 2),
+                (network.source_chain(), 2),
                 iroha_data_model::sccp::light_client::SccpLcProfileActivationV1 {
                     activation_height,
                     profile_hash: [3; 32],

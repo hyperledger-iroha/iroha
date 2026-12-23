@@ -213,6 +213,9 @@ isi "iroha.sumeragi.amx.settle.v1" where
   rust := ["crates/iroha_core/src/sumeragi/amx/native.rs::impl Execute for SettleAmxV1",
     "crates/iroha_core/src/sumeragi/amx/native.rs::pub fn execute_settle_original",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn settle",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn retained(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_transfer_delta_exact_with_control_policy(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_verified_amx_movement"]
   model := settle
   characterization := [settle_ok]

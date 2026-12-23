@@ -1,7 +1,7 @@
 //! High-level orchestrator facade wiring SoraFS scoreboards to the async
 //! multi-source fetch loop implemented in `sorafs_car`.
 use futures::future::join_all;
-use iroha_crypto::Hash;
+use iroha_crypto::{Hash, is_public_ip};
 use iroha_data_model::soranet::privacy_metrics::{
     SoranetPrivacyEventKindV1, SoranetPrivacyEventV1, SoranetPrivacyHandshakeFailureV1,
     SoranetPrivacyModeV1,
@@ -36,7 +36,7 @@ use sorafs_manifest::{
 use std::{
     cmp::Ordering as CmpOrdering,
     collections::{HashMap, VecDeque},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     sync::{
         Arc, Mutex,
@@ -134,53 +134,6 @@ enum OutboundTargetError {
     #[error("DNS lookup returned more than {HARD_MAX_DNS_ANSWERS} addresses")]
     TooManyDnsAnswers,
 }
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => is_public_ipv4(ip),
-        IpAddr::V6(ip) => is_public_ipv6(ip),
-    }
-}
-fn is_public_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !matches!(
-        (a, b, c),
-        (0, _, _)
-            | (10, _, _)
-            | (127, _, _)
-            | (169, 254, _)
-            | (192, 0, 0)
-            | (192, 0, 2)
-            | (192, 88, 99)
-            | (192, 168, _)
-            | (198, 18 | 19, _)
-            | (198, 51, 100)
-            | (203, 0, 113)
-            | (224..=255, _, _)
-            | (100, 64..=127, _)
-            | (172, 16..=31, _)
-    )
-}
-fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_public_ipv4(mapped);
-    }
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
-        return false;
-    }
-    let segments = ip.segments();
-    if segments[0] & 0xe000 != 0x2000
-        || segments[0] & 0xfe00 == 0xfc00
-        || segments[0] & 0xffc0 == 0xfe80
-        || segments[0] == 0x2002
-        || (segments[0] == 0x0064 && segments[1] == 0xff9b)
-        || (segments[0] == 0x0100 && segments[1] == 0)
-        || (segments[0] == 0x2001 && (segments[1] <= 0x01ff || segments[1] == 0x0db8))
-        || (segments[0] == 0x3fff && segments[1] & 0xf000 == 0)
-    {
-        return false;
-    }
-    true
-}
 fn validate_public_dns_name(host: &str) -> Result<(), OutboundTargetError> {
     if host.is_empty()
         || host.len() > 253
@@ -239,7 +192,7 @@ fn validate_outbound_url(
         }
         Host::Ipv6(ip) => {
             let ip = IpAddr::V6(ip);
-            if !policy.allow_non_public && !is_public_ip(ip) {
+            if !policy.allow_non_public && !is_public_ip(ip.to_canonical()) {
                 return Err(OutboundTargetError::UnsafeIp(ip));
             }
             ip.to_string()
@@ -271,7 +224,7 @@ fn validate_resolved_addresses(
     }
     if !policy.allow_non_public {
         for address in &addresses {
-            if !is_public_ip(address.ip()) {
+            if !is_public_ip(address.ip().to_canonical()) {
                 return Err(OutboundTargetError::UnsafeIp(address.ip()));
             }
         }
@@ -5812,6 +5765,8 @@ mod tests {
             "https://[fc00::1]/events",
             "https://[3fff::1]/events",
             "https://[4000::1]/events",
+            "https://[64:ff9b::a00:1]/events",
+            "https://[2002:a00:1::]/events",
         ] {
             let url = Url::parse(raw).expect("URL fixture parses");
             assert!(
@@ -5851,9 +5806,8 @@ mod tests {
             .as_slice(),
             &[public]
         );
-        let excessive = (1..=HARD_MAX_DNS_ANSWERS + 1).map(|suffix| {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, suffix as u8)), 443)
-        });
+        let excessive = (1..=HARD_MAX_DNS_ANSWERS + 1)
+            .map(|suffix| SocketAddr::from(([93, 184, 216, suffix as u8], 443)));
         assert!(matches!(
             validate_resolved_addresses(
                 "privacy.example.org",

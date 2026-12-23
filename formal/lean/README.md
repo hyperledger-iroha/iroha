@@ -77,7 +77,8 @@ lake env leanchecker Iroha.Isi.Privacy.SettlementPadding Iroha.Isi.Witness.Priva
 The catalog characterizations describe the original instruction selection.
 The additional [pin and capacity model](Iroha/Isi/SorafsPin/Reliability.lean)
 covers atomic selection, byte reservations, fee rounding, placement independence,
-count release without orphaning successors, and independent telemetry.
+current admission of every selected provider, count release without orphaning
+successors, and independent telemetry.
 
 `selectedTelemetry` follows the root’s committed selection. With the original
 bindings, the owner reports capacity. A complete reliability selection requires
@@ -90,7 +91,8 @@ different authorized meter submits the report. The
 [witnesses](Iroha/Isi/Witness/SorafsPinCapacity.lean) exercise both selections.
 
 The [market model](Iroha/Isi/SorafsMarket/Reliability.lean) checks preservation
-of completed assignments, immutable recovery evidence, and the buyer and
+of completed assignments, current admission of every provider that gets a new
+slot by replacement or recovery, immutable recovery evidence, and the buyer and
 provider authorizations required for a single settlement. These are scoped
 proofs about accepted transitions. They assume correct runtime selection,
 authenticated input, consistent indexes and the stated cross-table checks.
@@ -1386,6 +1388,12 @@ exercise the real proof reads and signed checkpoint publication.
 
 The decision replay compares Rust and Lean with an independent enumeration of required heights on 7,872 histories. It checks the restore coverage verdict and the exact list of retained epochs across gaps, changes of witness, settled votes and saturating deadlines. It also runs the original Prepare capacity check and hold method against the Lean guards on 144 cases around the 4,096-row limit. `prepare_space_iff` and `hold_space_iff` characterize exactly when the incoming certificate frees a slot. A deadline at the watermark or an open Yes stays protected. DM61 restores the premature full-table refusal.
 
+For 256 combinations of No, open Yes, Abort and Commit, the decision replay runs
+the native `observe`, `entry` and `retain_escrow` functions. It compares the surviving
+vote identities and escrow identities and outcomes with `Resident.rows` and an
+independent calculation. Cases cover deadlines before, at and after the authenticated
+height, including a higher prior observation. HC1064 keeps obsolete closed records.
+
 The same replay checks 32 handoffs from the current and previous epochs. It compares
 the native code following certificate verification with Lean's `participantHandoff`
 and an independent verdict. It covers early blocks, missing or invalid boundaries,
@@ -1441,7 +1449,9 @@ cargo test --locked -p fastpq_prover --lib -- backend::compact_transfer_air::tes
 
 | Theorems | What Lean establishes |
 | --- | --- |
-| `Trace.settlement_agreement`, `Trace.closed_later` | Across different participant roots and observation times, closed escrows for the same transaction agree on the global outcome. Later steps preserve an already settled escrow. |
+| `Trace.settlement_agreement`, `Trace.closed_later` | Across different participant roots and observation times, settled legs of one transaction agree on the Global outcome. Later steps preserve that outcome in the logical history. |
+| `Resident.observed_iff`, `Resident.preserves_backing` | Publication retains all open escrows and only those closed escrows with a surviving prepared entry. Reclaiming the other closed rows preserves the required backing for every asset. |
+| `Resident.validate_iff`, `Resident.exact_bound` | The ordered scan matches every escrow with a current Yes by transaction, effect and outcome, and checks each leg against its effect. The number of resident rows equals the number of current Yes entries and cannot exceed the prepared table limit. |
 | `all_timely_yes_commit`, `no_vote_aborts`, `Trace.decision_by_due_block` | Fresh authenticated Yes votes from all outstanding participants commit while height is at most the deadline and time is strictly before expiry. A fresh admitted No aborts. Once a due global block closes, a previously pending Begin has a permanent decision, with Abort if it was still pending. |
 | `DecisionContext.cached_exact`, `DecisionContext.moved_handoff_exact` | Reusing the last matching open Yes gives the same retained epochs as scanning all votes afresh. Moving the verified successor and archiving the displaced epoch gives the same participant state as the handoff model after pruning. |
 | `DecisionCoverage.validate_iff`, `RestoredDecision.restored_delayed_decision` | Given ordered, disjoint archived ranges and a valid live tracker, the restore scan accepts exactly when each unresolved Yes has begun by the tip and has coverage through the earlier of that tip and the saturating abort height. With ordered epoch numbers, a covering committee remains retrievable after arbitrary observations and consecutive handoffs. Its certified, included decision still verifies. |
@@ -1462,9 +1472,13 @@ cargo test --locked -p fastpq_prover --lib -- backend::compact_transfer_air::tes
 | `RelayHistoricalHandoff.publication_gate`, `observation_requires_effect`, `check_sound`, `split_budget`, `occupied_cold_recovery` | A failed native proof check precedes file publication. When a later pair fills the handoff quota, a cold predecessor scan can advance the schedule only with a verified successful execution of the requested effect. Fixed-source visits compose across read budgets. Progress assumes stable trust and lease, an adequate height bound, successful successor reads and no shutdown. The volatile cursor confers no carrier acknowledgement, signing authority or durable checkpoint. |
 | `ready_closes`, `Trace.all_serviced_settle`, `Trace.eventual_atomic_resolution` | Starting from a pending Begin, eventual execution of a due global block and service of every outstanding funded leg imply a common time after which the global decision and all those settlements agree permanently. A matching admissible settlement attempt pays or refunds its escrow. |
 
-Names in this table are under `Amx`. The trace reuses the native ISI models for the global coordinator and independent data space roots. Assumptions include consistent initial state, transaction identity binding, authenticated inclusion and finality, original custody, and representable block heights and times. Settlement also depends on fees, available funds, and the asset policy admitting the movement at execution. Restore relies on the enclosing authenticated State or replay of certified handoffs for the provenance of each committee. Relay recovery assumes a stable finalized Global prefix and access to the original source. Ready permits an expiry submission. A subsequent decision or a destination policy can still determine the outcome of execution.
+Names in this table are under `Amx`. The trace reuses the native ISI models for the global coordinator and independent data space roots. Assumptions include consistent initial state, transaction identity binding, authenticated inclusion and finality, original custody, and representable block heights and times. Restore relies on the enclosing authenticated State or replay of certified handoffs for the provenance of each committee. Relay recovery assumes a stable finalized Global prefix and access to the original source. Ready permits an expiry submission. Global still checks admission and any intervening decision at execution.
 
-The examples execute a two-participant vote at both deadline boundaries, a 40-unit payment and refund, settlement after three handoffs, and rejection of a substituted decision block. They also exhibit an indefinitely idle pending Begin and a committed transfer whose participant policy rejects every retry. The verified protocol is native AMX with transparent escrows. The restart theorems assume same-directory atomic replacement on a Unix filesystem that honors file and directory sync, a stable cooperative lock, the original owner and trust, and a previously synced slot for checkpoint replacement. The reservation model also starts from absence on the Linux, Android and Apple exclusive-rename paths. It distinguishes a visible reservation from a synced one, including the interval between publishing the two handoff files. The link-and-unlink fallback, whole-node crash recovery, the private-note protocol and real-network deadlines have separate qualification. [AMX protocol](../../specs/sumeragi.md) · [Modeled custody counterexample](findings/game_amx_kaigi.md)
+In `Iroha.Isi.Amx`, `pays_requires_delivery` requires admission of the full payment before funding. The host supplies the policy result for the original leg and the separate custody debit check. `settle_policy_independent` shows that changing these checks preserves the result of settling a certified decision for fixed ledger, fees and transcript rules. Settlement still needs payable fees, a valid transcript, a registered receiver, adequate custody and representable balances.
+
+The trace uses closed escrow history to prove agreement and solvency. Native State stores the `Resident.rows` projection. If the authenticated Global height already exceeds the deadline, a delayed settlement reclaims its row in the same publication. Restore validates the supplied rows directly and rejects even a closed orphan. The model assumes the surrounding graph validator enforces strict key ordering, account identities and asset scope.
+
+The examples execute a two-participant vote at both deadline boundaries, a 40-unit payment and refund, settlement after three handoffs, and rejection of a substituted decision block. They cover an indefinitely idle pending Begin, a refusal before funding, and both certified outcomes after a policy change and revocation. The verified protocol is native AMX with transparent escrows. The restart theorems assume same-directory atomic replacement on a Unix filesystem that honors file and directory sync, a stable cooperative lock, the original owner and trust, and a previously synced slot for checkpoint replacement. The reservation model also starts from absence on the Linux, Android and Apple exclusive-rename paths. It distinguishes a visible reservation from a synced one, including the interval between publishing the two handoff files. The link-and-unlink fallback, whole-node crash recovery, the private-note protocol and real-network deadlines have separate qualification. [AMX protocol](../../specs/sumeragi.md) · [Payment policy and custody](findings/game_amx_kaigi.md#amx-payment-policy-at-prepare)
 
 Run the native regression tests for authenticated replacement, durable cursor recovery, consent and ambiguous submission with these filters.
 

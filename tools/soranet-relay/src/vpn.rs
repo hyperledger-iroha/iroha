@@ -4,7 +4,6 @@
 use crate::{
     config::{ConfigError, VPN_MAX_COVER_BURST_CELLS_V1, VpnConfig},
     metrics::Metrics,
-    vpn_adapter::{VpnAdapter, VpnBridge},
 };
 use iroha_crypto::PublicKey;
 use iroha_data_model::soranet::vpn::{
@@ -310,38 +309,6 @@ impl VpnOverlay {
             payload_len: 0,
         })
     }
-    /// Start a new VPN session and return a handle for accounting.
-    pub fn start_session(&self, metrics: Arc<Metrics>) -> VpnSession {
-        metrics.record_vpn_session();
-        VpnSession::from_parts(metrics)
-    }
-    /// Start a new VPN session and return an adapter for recording ingress/egress.
-    pub fn start_adapter(&self, metrics: Arc<Metrics>) -> VpnAdapter {
-        let session = self.start_session(metrics);
-        VpnAdapter::new(session, self.framing_only_overlay())
-    }
-    /// Start a new VPN session and return a bridge bound to the supplied identifiers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VpnFrameBuildError::CoverRandomnessUnavailable`] when the operating
-    /// system cannot provide a fresh, nonzero cover-scheduling seed.
-    pub fn start_bridge(
-        &self,
-        metrics: Arc<Metrics>,
-        circuit_id: [u8; 16],
-        flow_label: VpnFlowLabelV1,
-    ) -> Result<VpnBridge, VpnFrameBuildError> {
-        let adapter = self.start_adapter(metrics);
-        VpnBridge::new(adapter, circuit_id, flow_label)
-    }
-    fn framing_only_overlay(&self) -> Self {
-        Self {
-            config: self.config.clone(),
-            helper_ticket_issuer_public_key: None,
-            backend_bootstrap_secret: None,
-        }
-    }
     fn ensure_cell_size(&self) -> Result<(), VpnFrameBuildError> {
         let configured = usize::from(self.config.cell_size_bytes);
         if configured != VPN_CELL_LEN {
@@ -550,9 +517,7 @@ pub async fn send_scheduled_frames<W: AsyncWrite + Unpin>(
         // invariant; accounting is still committed only after a full write.
         session.record_egress_sequence(scheduled.sequence)?;
         write_frame_bytes(writer, scheduled.frame.as_ref()).await?;
-        session
-            .metrics()
-            .record_vpn_frame_egress_count(1, scheduled.is_cover);
+        session.metrics.record_vpn_frame_egress(scheduled.is_cover);
         session.record_egress(u64::from(scheduled.payload_len), scheduled.is_cover);
     }
     Ok(())
@@ -570,8 +535,10 @@ struct VpnSessionState {
     unavailable: AtomicBool,
 }
 impl VpnSession {
-    /// Construct a session without incrementing the session counter. Intended for tests or
-    /// adapters that already bumped the session meter elsewhere.
+    /// Start the sequence numbers of a new circuit.
+    ///
+    /// This does not count a session: a paid session can use several circuits, and the VPN service
+    /// counts it once.
     pub fn from_parts(metrics: Arc<Metrics>) -> Self {
         Self {
             metrics,
@@ -582,18 +549,10 @@ impl VpnSession {
             }),
         }
     }
-    /// Record aggregate byte counts against the session.
-    pub fn record_bytes(&self, bytes: u64) {
-        self.metrics.record_vpn_bytes(bytes);
-    }
-    /// Expose the metrics registry backing this session.
-    pub fn metrics(&self) -> &Metrics {
-        &self.metrics
-    }
-    pub fn record_ingress(&self, bytes: u64, is_cover: bool) {
+    fn record_ingress(&self, bytes: u64, is_cover: bool) {
         self.metrics.record_vpn_ingress(bytes, is_cover);
     }
-    pub fn record_egress(&self, bytes: u64, is_cover: bool) {
+    fn record_egress(&self, bytes: u64, is_cover: bool) {
         self.metrics.record_vpn_egress(bytes, is_cover);
     }
     pub(crate) fn record_classified_ingress(&self, class: VpnCellClassV1, payload_len: u64) {
@@ -626,36 +585,6 @@ impl VpnSession {
             }
         }
     }
-    /// Parse and account for an ingress VPN frame. Returns the parsed cell on success.
-    ///
-    /// Control/keepalive cells are tracked via control metrics and excluded from receipts.
-    pub fn record_frame_ingress(
-        &self,
-        overlay: &VpnOverlay,
-        frame: &[u8],
-    ) -> Result<VpnCellV1, VpnSessionStateError> {
-        let cell = overlay
-            .parse_frame(frame)
-            .map_err(VpnSessionStateError::Cell)?;
-        self.record_ingress_sequence(cell.header.sequence)?;
-        self.record_parsed_ingress(&cell);
-        Ok(cell)
-    }
-    /// Parse and account for an egress VPN frame. Returns the parsed cell on success.
-    ///
-    /// Control/keepalive cells are tracked via control metrics and excluded from receipts.
-    pub fn record_frame_egress(
-        &self,
-        overlay: &VpnOverlay,
-        frame: &[u8],
-    ) -> Result<VpnCellV1, VpnSessionStateError> {
-        let cell = overlay
-            .parse_frame(frame)
-            .map_err(VpnSessionStateError::Cell)?;
-        self.record_egress_sequence(cell.header.sequence)?;
-        self.record_parsed_egress(&cell);
-        Ok(cell)
-    }
     pub(crate) fn record_ingress_sequence(
         &self,
         sequence: u64,
@@ -672,14 +601,6 @@ impl VpnSession {
             &self.state.unavailable,
             sequence,
         )
-    }
-    /// Account for a parsed ingress cell without re-validating the frame.
-    pub(crate) fn record_parsed_ingress(&self, cell: &VpnCellV1) {
-        self.record_classified_ingress(cell.header.class, cell.payload.len() as u64);
-    }
-    /// Account for a parsed egress cell without re-validating the frame.
-    pub(crate) fn record_parsed_egress(&self, cell: &VpnCellV1) {
-        self.record_classified_egress(cell.header.class, cell.payload.len() as u64);
     }
 }
 fn record_monotonic_sequence(
@@ -853,9 +774,6 @@ mod tests {
         assert!(rendered.contains("<redacted>"));
         assert!(!rendered.contains("165, 165"));
         assert!(!rendered.contains("90, 90"));
-        let framing = overlay.framing_only_overlay();
-        assert!(framing.helper_ticket_issuer_public_key().is_none());
-        assert!(framing.backend_bootstrap_secret().is_none());
 
         let mut backend = Some([0x5A; 32]);
         clear_vpn_overlay_secret(&mut backend);

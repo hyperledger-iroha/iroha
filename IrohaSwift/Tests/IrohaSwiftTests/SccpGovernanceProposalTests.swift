@@ -7,6 +7,7 @@ import XCTest
 final class SccpGovernanceProposalTests: XCTestCase {
     private let safeMaximum: UInt64 = 9_007_199_254_740_991
     private let networks = ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]
+    private let tonNetworks = ["ton_mainnet", "ton_testnet", "ton_testnet_kusd"]
     // Independent inventory from SccpGovernanceActionV1::subject in the Rust model.
     private let subjects = [
         "register_route": "route", "activate_revision": "route", "switch_revision": "route",
@@ -50,7 +51,7 @@ final class SccpGovernanceProposalTests: XCTestCase {
             let code: [String: Any] = ["hash": Array(repeating: 0, count: 32), "depth": 0]
             body["revision"] = 1
             body["deployment"] =
-                ["ton_mainnet", "ton_testnet"].contains(name)
+                tonNetworks.contains(name)
                 ? [
                     "family": "ton",
                     "deployment": [
@@ -85,8 +86,8 @@ final class SccpGovernanceProposalTests: XCTestCase {
             body["expected"] = ["expected": "absent", "detail": NSNull()]
             var params: [String: Any] = [
                 "network": network(name), "set_retention_ms": 1,
-                "checkpoint_prune_after_ms": 1, "ws_bound_ms": ["ton_mainnet", "ton_testnet"].contains(name) ? 0 : 1,
-                "checkpoint_stride": ["ton_mainnet", "ton_testnet"].contains(name) ? 0 : 1,
+                "checkpoint_prune_after_ms": 1, "ws_bound_ms": tonNetworks.contains(name) ? 0 : 1,
+                "checkpoint_stride": tonNetworks.contains(name) ? 0 : 1,
             ]
             for field in [
                 "max_updates_per_advance", "max_segment_headers", "max_ancestry_headers",
@@ -251,14 +252,14 @@ final class SccpGovernanceProposalTests: XCTestCase {
         for name in networks {
             var body = payload("register_route", name)
             let maximum =
-                ["ton_mainnet", "ton_testnet"].contains(name) ? "79228162514264337593543950335" : "340282366920938463463374607431768211455"
+                tonNetworks.contains(name) ? "79228162514264337593543950335" : "340282366920938463463374607431768211455"
             body["max_wrapped_supply"] = maximum
             for field in ["generation", "start_height", "until_ms"] {
                 body = replacing(body, ["initial_committee", field], safeMaximum)
             }
             try accepted(proposal("register_route", body, name))
             let overflow =
-                ["ton_mainnet", "ton_testnet"].contains(name) ? "79228162514264337593543950336" : "340282366920938463463374607431768211456"
+                tonNetworks.contains(name) ? "79228162514264337593543950336" : "340282366920938463463374607431768211456"
             for invalid: Any in ["0", "01", "-1", "1.0", 1, overflow, String(repeating: "9", count: 10000)] {
                 body["max_wrapped_supply"] = invalid
                 try rejected(proposal("register_route", body, name), "\(name) cap")
@@ -305,9 +306,9 @@ final class SccpGovernanceProposalTests: XCTestCase {
 
         for name in ["ethereum_mainnet", "ton_mainnet", "ton_testnet"] {
             var other = payload("register_route", name)
-            let field = ["ton_mainnet", "ton_testnet"].contains(name) ? "master_account" : "address"
+            let field = tonNetworks.contains(name) ? "master_account" : "address"
             let address =
-                ["ton_mainnet", "ton_testnet"].contains(name)
+                tonNetworks.contains(name)
                 ? Array(repeating: 0, count: 12) + Array(repeating: 1, count: 20) : Array(repeating: 1, count: 20)
             other = replacing(other, ["deployment", "deployment", field], address)
             var pair = proposal("register_route")
@@ -325,18 +326,32 @@ final class SccpGovernanceProposalTests: XCTestCase {
         }
     }
 
+    func testKusdRouteHasItsOwnSubjectsAndNoLightClient() throws {
+        for (action, tag) in subjects.sorted(by: { $0.key < $1.key })
+        where tag != "parameters" && action != "release_stranded" {
+            var value = proposal(action, nil, "ton_testnet_kusd")
+            if tag == "light_client" {
+                try rejected(value)
+                continue
+            }
+            try accepted(value)
+            value["base_revisions"] = [base(tag, "ton_testnet")]
+            try rejected(value)
+        }
+    }
+
     func testLightClientBoundsAndCanonicalBootstrap() throws {
         let action = "initialize_light_client"
         for name in networks {
             let body = payload(action, name)
             try accepted(proposal(action, body, name))
             for field in ["params", "bootstrap"] {
-                let other = ["ton_mainnet", "ton_testnet"].contains(name) ? "bsc_mainnet" : "ton_mainnet"
+                let other = tonNetworks.contains(name) ? "bsc_mainnet" : "ton_mainnet"
                 try rejected(proposal(action, replacing(body, [field, "network"], network(other)), name))
             }
             let params = body["params"] as! [String: Any]
             for field in params.keys where field != "network" {
-                let derived = ["ton_mainnet", "ton_testnet"].contains(name) && ["ws_bound_ms", "checkpoint_stride"].contains(field)
+                let derived = tonNetworks.contains(name) && ["ws_bound_ms", "checkpoint_stride"].contains(field)
                 try rejected(proposal(action, replacing(body, ["params", field], derived ? 1 : 0), name), field)
             }
             try accepted(

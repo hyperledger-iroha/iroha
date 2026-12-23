@@ -14,7 +14,7 @@
 //!
 //! **Per-block cap.** Proposers include at most `max_exempt_transactions_per_block` eligible
 //! transactions per block: one keepalive, one forgery evidence, one keeper advance per
-//! network, and self-claims within what those quotas leave. Block validation enforces the
+//! source chain, and self-claims within what those quotas leave. Block validation enforces the
 //! same rule with [`block_exempt_cap_ok`]. Both sides count
 //! [`exempt_class_of_entrypoint`] over the external and sealed-reveal entry points against the
 //! committed parent World, so the count never depends on admission-time pre-verification, on
@@ -456,7 +456,7 @@ pub fn exempt_cap(world: &(impl WorldReadOnly + ?Sized)) -> Option<u32> {
 /// Return whether a block whose eligible SCCP transactions have `classes`
 /// ([`exempt_class_of_entrypoint`]), in block order, respects the per-block caps of the parent
 /// state `world` (§4.19): at most one keepalive, one forgery evidence and one keeper advance
-/// per network, and at most `max_exempt_transactions_per_block` less those fixed quotas of
+/// per source chain, and at most `max_exempt_transactions_per_block` less those fixed quotas of
 /// self-claims.
 ///
 /// This is the rule [`SccpExemptBlockBudgetV1`] applies during proposal selection, so a block
@@ -1008,7 +1008,7 @@ mod tests {
         ]
         .into_iter()
         .chain(
-            iroha_data_model::sccp::registry::SCCP_ROUTE_NETWORKS_V1
+            iroha_data_model::sccp::registry::SCCP_SOURCE_CHAINS_V1
                 .map(|network| SccpExemptClassV1::KeeperAdvance { network }),
         )
         .collect::<Vec<_>>();

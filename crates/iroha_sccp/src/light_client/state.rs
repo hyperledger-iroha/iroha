@@ -364,7 +364,10 @@ pub const fn retention_class(
     if stride == 0
         || matches!(
             network,
-            SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::SoraTaira
+            SccpNetworkV1::TonMainnet
+                | SccpNetworkV1::TonTestnet
+                | SccpNetworkV1::TonTestnetKusd
+                | SccpNetworkV1::SoraTaira
         )
     {
         return SccpLcRetentionClassV1::Prunable;

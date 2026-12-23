@@ -30,9 +30,9 @@ use iroha_data_model::{
 use iroha_executor_data_model::permission::sorafs::CanIssueSorafsReplicationOrder;
 use std::collections::BTreeSet;
 
-const LOSS_TICKET: &str = "REP-PUBLICATION-LOSS-1";
+pub(super) const LOSS_TICKET: &str = "REP-PUBLICATION-LOSS-1";
 /// This validator stores nothing and runs the issuer.
-const ISSUER_PEER: usize = 3;
+pub(super) const ISSUER_PEER: usize = 3;
 /// The issuer looks for work every second. This is how long a refusal must hold.
 const ISSUER_QUIET: Duration = Duration::from_secs(8);
 
@@ -44,23 +44,23 @@ fn issuer_id() -> AccountId {
     AccountId::new(issuer_key().public_key().clone())
 }
 
-fn issuer_permission() -> Permission {
+pub(super) fn issuer_permission() -> Permission {
     Permission::from(CanIssueSorafsReplicationOrder)
 }
 
 /// The three providers by what happens to them.
 #[derive(Clone, Copy)]
-struct Roles {
+pub(super) struct Roles {
     /// Received the publisher's bytes and loses its disk.
-    lost: usize,
+    pub(super) lost: usize,
     /// Copied the bytes from `lost` before the loss. The only remaining source.
-    survivor: usize,
+    pub(super) survivor: usize,
     /// Holds no copy until the replacement completes.
-    spare: usize,
+    pub(super) spare: usize,
 }
 
 impl Roles {
-    fn new(assigned: &[usize]) -> Result<Self> {
+    pub(super) fn new(assigned: &[usize]) -> Result<Self> {
         let [lost, survivor] = *assigned else {
             return Err(eyre!("this scenario needs exactly two copies"));
         };
@@ -77,11 +77,11 @@ impl Roles {
 
 /// One replication order as a storage gateway lists it from committed state.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ListedOrder {
+pub(super) struct ListedOrder {
     issued_by: String,
-    state: String,
-    order: ReplicationOrderV1,
-    completed_by: Vec<([u8; 32], String)>,
+    pub(super) state: String,
+    pub(super) order: ReplicationOrderV1,
+    pub(super) completed_by: Vec<([u8; 32], String)>,
 }
 
 fn listed_order(value: &norito::json::Value) -> Result<ListedOrder> {
@@ -148,7 +148,10 @@ async fn orders(published: &PublishedNetwork, peer: usize) -> Result<Vec<ListedO
 }
 
 /// The replacement orders, after checking that the original placement is still there once.
-async fn replacements(published: &PublishedNetwork, peer: usize) -> Result<Vec<ListedOrder>> {
+pub(super) async fn replacements(
+    published: &PublishedNetwork,
+    peer: usize,
+) -> Result<Vec<ListedOrder>> {
     let (originals, replacements): (Vec<_>, Vec<_>) = orders(published, peer)
         .await?
         .into_iter()
@@ -168,7 +171,7 @@ fn routing_peer(published: &PublishedNetwork, provider: usize) -> Result<String>
 }
 
 /// The providers that `peer` currently routes the published content to.
-async fn routed(published: &PublishedNetwork, peer: usize) -> Result<BTreeSet<usize>> {
+pub(super) async fn routed(published: &PublishedNetwork, peer: usize) -> Result<BTreeSet<usize>> {
     let names = (0..3)
         .map(|provider| routing_peer(published, provider))
         .collect::<Result<Vec<_>>>()?;
@@ -255,13 +258,13 @@ async fn reserve(
 
 /// Everything a replacement must not charge again.
 #[derive(Debug, PartialEq, Eq)]
-struct Accounts {
+pub(super) struct Accounts {
     pin_fee_treasury: Quantity,
     publisher: Quantity,
     reserves: Vec<ReserveProviderAccountV1>,
 }
 
-async fn accounts(published: &PublishedNetwork, peer: usize) -> Result<Accounts> {
+pub(super) async fn accounts(published: &PublishedNetwork, peer: usize) -> Result<Accounts> {
     let asset = publication_asset()?;
     let mut reserves = Vec::new();
     for provider in 0..3 {
@@ -355,7 +358,7 @@ async fn act_on_repair(
 }
 
 /// Report the loss and claim its repair. The outcome is still open.
-async fn open_repair(published: &PublishedNetwork, lost: usize) -> Result<()> {
+pub(super) async fn open_repair(published: &PublishedNetwork, lost: usize) -> Result<()> {
     let report = RepairReportV1 {
         version: REPAIR_REPORT_VERSION_V1,
         ticket_id: RepairTicketId(LOSS_TICKET.into()),
@@ -391,7 +394,7 @@ async fn open_repair(published: &PublishedNetwork, lost: usize) -> Result<()> {
 }
 
 /// Finalize the failure of the claimed repair. This instruction orders no replacement.
-async fn fail_repair(published: &PublishedNetwork) -> Result<()> {
+pub(super) async fn fail_repair(published: &PublishedNetwork) -> Result<()> {
     act_on_repair(
         published,
         2,
@@ -434,7 +437,7 @@ async fn nothing_is_ordered(published: &PublishedNetwork, peer: usize, why: &str
 }
 
 /// Ask the survivor for the content under the replacement order, as `requester`.
-async fn ask_for_source(
+pub(super) async fn ask_for_source(
     published: &PublishedNetwork,
     survivor: usize,
     order_id: [u8; 32],
@@ -779,6 +782,7 @@ fn four_peer_lost_copy_is_replaced_once_across_restarts() -> Result<()> {
                     ))
             },
             2,
+            ADMISSION_SECS,
             |_, _, _| {},
         ))
         .await?;

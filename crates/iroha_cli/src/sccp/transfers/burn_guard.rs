@@ -154,8 +154,8 @@ pub(super) fn preflight(
         .ok_or_else(|| eyre!("burn revision is absent"))?;
     require_route(revision, original.forgery_max(&capabilities)?)?;
     let profiles = original.light_client_profiles(client)?;
-    let detail = client.sccp().light_client(network)?;
-    let sets = client.sccp().light_client_sets(network)?;
+    let detail = client.sccp().light_client(network.source_chain())?;
+    let sets = client.sccp().light_client_sets(network.source_chain())?;
     let mut newest = sets
         .iter()
         .filter(|set| set.set_id == detail.light_client.head.latest_set_id);
@@ -176,14 +176,18 @@ pub(super) fn preflight(
         vec![newest_set.clone()],
         vec![],
     );
-    let deadline = weak_subjectivity_deadline_ms_with_profiles(&profiles, replay.state(), network)?;
+    let deadline = weak_subjectivity_deadline_ms_with_profiles(
+        &profiles,
+        replay.state(),
+        network.source_chain(),
+    )?;
     let now = wall_clock_ms().max(original_time);
     require_horizon(
         &detail.light_client,
         now,
         deadline,
         bound,
-        profiles.supported_until_ms(network),
+        profiles.supported_until_ms(network.source_chain()),
     )?;
     // The admission policy is the cut's own `world.parameters` cell, never a node's report.
     let parameters: Parameters = client.client().query_single(FindParameters)?;

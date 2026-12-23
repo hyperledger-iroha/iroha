@@ -10187,7 +10187,6 @@
     "sdk_literal": "/v1/pipeline/transactions/details",
     "sdk_files": {
      "rust": [
-      {"path": "crates/iroha_cli/src/commands/sorafs/reward_reconcile.rs", "via": ["route_path"]},
       {"path": "crates/iroha_cli/src/main_shared_tests/canonical_reads.rs", "via": ["route_path"]},
       {"path": "crates/iroha_cli/src/taira.rs", "via": ["route_path"]}
      ],
@@ -10246,7 +10245,6 @@
       {"path": "crates/iroha/src/blocking.rs", "via": ["route_path"]},
       {"path": "crates/iroha/src/client.rs", "via": ["route_path"]},
       {"path": "crates/iroha/src/client/private_settlement.rs", "via": ["route_path"]},
-      {"path": "crates/iroha_cli/src/commands/sorafs/reward_reconcile.rs", "via": ["route_path"]},
       {"path": "crates/iroha_cli/src/taira.rs", "via": ["route_path"]},
       {"path": "crates/iroha_wallet/src/operations_setup_test_support.rs", "via": ["route_path"]}
      ],

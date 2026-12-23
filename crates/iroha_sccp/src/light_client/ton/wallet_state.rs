@@ -1,6 +1,7 @@
 //! Read-only authenticated retirement of an original standard wallet v5r1 sequence.
 
 use super::*;
+use crate::light_client::profile::SccpChainProfilesV1;
 
 /// Native account proof collected from an untrusted TON liteserver.
 #[derive(Clone, Debug, norito::derive::JsonSerialize, norito::derive::JsonDeserialize)]
@@ -151,21 +152,31 @@ pub use crate::ton_native::minter_state::{TonMinterStateV1, TonRecoveryStateV1};
 
 /// Authenticate the locked minter's state directly from native TON account proofs.
 ///
+/// `route` is the profile whose minter this is. The light client and chain profile are those of
+/// its source chain ([`SccpNetworkV1::source_chain`]); the minter's storage must name `route`
+/// itself, because routes that share a chain differ only in that tag.
+///
 /// # Errors
-/// Refuses invalid native finality, substituted accounts/code, and malformed storage.
+/// Refuses invalid native finality, substituted accounts/code, malformed storage and the minter
+/// of another route.
 pub fn verify_minter_state<V: SccpLcStateView + ?Sized>(
-    profile: &TonChainProfileV1,
+    profiles: &SccpChainProfilesV1,
     view: &V,
+    route: SccpNetworkV1,
     proof: &TonAccountStateProofV1,
     account: [u8; 32],
     taira_now_ms: u64,
 ) -> Result<TonMinterStateV1, SccpLcError> {
+    let network = route.source_chain();
+    let profile = profiles
+        .ton_for(network)
+        .ok_or(SccpLcError::UnsupportedNetwork(network))?;
     let memory = LcMemory::detached();
     let (_, registered) = account_anchor(profile, view, proof, account, taira_now_ms, &memory)?;
     let entry = native_result(
         &memory,
         crate::ton_native::wallet_state::authenticated_account(
-            profile.network(),
+            network,
             registered,
             &proof.shard.header_proof,
             &proof.state_proof,
@@ -177,7 +188,7 @@ pub fn verify_minter_state<V: SccpLcStateView + ?Sized>(
     native_result(
         &memory,
         crate::ton_native::minter_state::parse_minter_state(
-            profile.network(),
+            route,
             &proof.account_state,
             &entry,
             &account,

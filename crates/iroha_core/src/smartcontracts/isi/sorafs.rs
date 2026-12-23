@@ -2425,7 +2425,7 @@ fn select_auto_replication_providers(
     issued_epoch: u64,
 ) -> Result<Vec<ProviderId>, InstructionExecutionError> {
     if reliability::enabled(state_transaction.world())? {
-        return reliability::select(state_transaction.world(), pin, issued_epoch);
+        return reliability::select(state_transaction, pin, issued_epoch);
     }
     let required_replicas = usize::from(pin.policy.min_replicas);
     if required_replicas == 0 {
@@ -2504,10 +2504,12 @@ fn select_auto_replication_providers(
     }
     Ok(providers)
 }
-/// Install canonical capacity and completion-authority fixtures for automatic replication tests.
+/// Install canonical capacity, completion-authority and admission fixtures for automatic
+/// replication tests.
 ///
 /// This fixture supplies the prerequisites of pin selection. It does not exercise
-/// governed provider admission, bond custody, or finalized network execution.
+/// governed provider admission, bond custody, or finalized network execution. A provider that
+/// already has an admission history keeps it.
 ///
 /// # Errors
 /// Returns an error for invalid capacity, overflowing validity, or a malformed declaration.
@@ -2640,6 +2642,18 @@ pub fn seed_eligible_auto_replication_providers_for_test(
                     },
                 ),
             );
+        let history = crate::query::provider_admission::read_head(
+            state_transaction.world(),
+            Some(provider_id),
+        );
+        if matches!(history, Ok(None)) {
+            super::sorafs_provider_admission::test_fixture::seed_admission_for_test(
+                state_transaction,
+                provider_id,
+                owner,
+                consensus_epoch..u64::MAX,
+            );
+        }
         state_transaction
             .world
             .capacity_declarations
@@ -5006,6 +5020,16 @@ impl Execute for iroha_data_model::isi::sorafs::CompleteReplicationOrder {
             return Err(invalid_parameter(format!(
                 "current consensus epoch {current_epoch} is later than deadline_epoch {} for replication order {order_label}",
                 record.deadline_epoch
+            )));
+        }
+        // No peer or gateway may read from an unadmitted provider, so its copy cannot count
+        // toward the redundancy the payer bought.
+        if reliability::enabled(state_transaction.world())?
+            && !reliability::executed_admission(state_transaction)(self.provider_id)?
+        {
+            return Err(invalid_parameter(format!(
+                "replication order {order_label} provider {} has no current native admission",
+                hex::encode(self.provider_id.as_bytes())
             )));
         }
         if record

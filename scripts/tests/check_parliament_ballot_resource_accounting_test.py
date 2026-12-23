@@ -10,6 +10,8 @@ import sys
 
 import pytest
 
+from parliament_ballot_measurement import measured_tool_digest
+
 SCRIPT = Path(__file__).resolve().parents[1] / "check_parliament_ballot_resource_accounting.py"
 sys.path.insert(0, str(SCRIPT.parent))
 SPEC = importlib.util.spec_from_file_location("ballot_resource_accounting", SCRIPT)
@@ -321,6 +323,20 @@ def test_current_bindings_preserve_every_historical_numeric_case():
     assert not current["profile_qualified"]
 
 
+def _measured_source_digest(current):
+    """Reconstruct the frozen build inventory and require byte identity for every provider source."""
+    folder = MODULE.ROOT / "docs/validation/parliament_ballot_resource_bindings_20261222"
+    manifest = (folder / "runtime.sha256").read_bytes()
+    receipt = json.loads((folder / "cold.json").read_bytes())
+    assert hashlib.sha256(manifest).hexdigest() == receipt["runtime_source_list_sha256"]
+    frozen = {path: sha for sha, path in (line.split("  ", 1) for line in manifest.decode().splitlines())}
+    files = current["files"]
+    measured = {name: frozen[name] for name in files}
+    assert len(measured) == 92
+    assert {name for name in files if measured[name] != files[name]} == {"Cargo.toml", "Cargo.lock"}
+    return hashlib.sha256(json.dumps(measured, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 @pytest.mark.parametrize("mode", ["portable", "accel"])
 def test_charged_peaks_and_timing_statement_ownership(mode):
     """Compare the two observed boundaries without hiding the timing runner's Box."""
@@ -333,7 +349,7 @@ def test_charged_peaks_and_timing_statement_ownership(mode):
     for relative, expected in receipt["worker_source_sha256"].items():
         assert hashlib.sha256((MODULE.ROOT / relative).read_bytes()).hexdigest() == expected
     model = MODULE.standalone_inventory(MODULE.ROOT)
-    assert model["sources"]["aggregate_sha256"] == receipt["source_sha256"]
+    assert _measured_source_digest(model["sources"]) == receipt["source_sha256"]
     schedules = {(c["row"], c["role"], c["seats"]): c["allocation"] for c in model["cases"]}
     worker = receipt["workers"][mode]
     if mode == "accel":
@@ -425,11 +441,24 @@ def test_inventory_refresh_is_bound_to_its_sources_and_retains_timing_failures(e
         assert sources.keys().isdisjoint(update["additional_sha256"])
         sources.update(update["additional_sha256"])
         assert len(sources) == 185
+        assert update["logical_accounting_sha256"] != current["accounting_sha256"]
+        revised = (folder / "codec-scope.json").read_bytes()
+        assert hashlib.sha256(revised).hexdigest() == "f270ec8db952e25d72359b26efa5f3079945cd79008162acd9db399e3c248cec"
+        scope = json.loads(revised)
+        assert scope["previous_update_sha256"] == hashlib.sha256(raw).hexdigest()
+        assert not scope["production_qualified"] and not scope["independent_review"]
+        assert not scope["compiled_correspondence"] and not scope["complete_workspace_certificate"]
+        for relative, expected in scope["updated_sha256"].items():
+            assert sources[relative] != expected
+            sources[relative] = expected
+        assert sources.keys().isdisjoint(scope["additional_sha256"])
+        sources.update(scope["additional_sha256"])
+        assert len(sources) == 195
         for relative, expected in sources.items():
             assert hashlib.sha256((MODULE.ROOT / relative).read_bytes()).hexdigest() == expected
         encoded = (json.dumps(MODULE.report(), indent=2, sort_keys=True) + "\n").encode()
-        assert hashlib.sha256(encoded).hexdigest() == update["logical_accounting_sha256"]
-        assert update["logical_accounting_sha256"] != current["accounting_sha256"]
+        assert hashlib.sha256(encoded).hexdigest() == scope["logical_accounting_sha256"]
+        assert scope["logical_accounting_sha256"] != update["logical_accounting_sha256"]
     elif edition == "optimized":
         # Freeze the prior receipt. Its workspace manifest predates the payment split.
         assert hashlib.sha256((folder / "cold.json").read_bytes()).hexdigest() == (
@@ -527,7 +556,7 @@ def test_compiled_worker_measurements_use_the_timed_builds():
         assert timing["builds"][mode]["build"]["overlay_sha256"] == timing["build_overlay_sha256"]
     assert not exceptions["complete_exception_semantics"] and not exceptions["complete_stack_certificate"]
     source = MODULE.reviewed_source_inventory(MODULE.ROOT)
-    assert provider["proof_and_provider_sha256"] == source["aggregate_sha256"] == charged["source_sha256"]
+    assert provider["proof_and_provider_sha256"] == _measured_source_digest(source) == charged["source_sha256"]
     assert provider["matched_source_files_per_build"] == len(source["files"])
     assert not provider["actual_dispatch_verified"]
     assert not tls["external_allocations_covered"] and not tls["complete_stack_certificate"]
@@ -542,7 +571,7 @@ def test_compiled_worker_measurements_use_the_timed_builds():
         assert not receipt["complete_native_cost_certificate"]
         assert set(receipt["workers"]) == set(images)
         for tool, expected in receipt["tool_sha256"].items():
-            assert hashlib.sha256((SCRIPT.parent / tool).read_bytes()).hexdigest() == expected
+            assert measured_tool_digest(tool) == expected
     for name, expected in images.items():
         memory, path = tls["workers"][name], provider["workers"][name]
         exceptional = exceptions["workers"][name]
@@ -719,7 +748,7 @@ def test_rebuilt_images_match_their_own_timing_and_work_receipts():
         assert hashlib.sha256(raw).hexdigest() == expected
         record = json.loads(raw)
         for tool, sha in record["tool_sha256"].items():
-            assert hashlib.sha256((SCRIPT.parent / tool).read_bytes()).hexdigest() == sha
+            assert measured_tool_digest(tool) == sha
         for flag in ("worker_executed", "complete_workspace_certificate", "complete_native_cost_certificate",
                      "production_qualified", "independent_review"):
             assert record[flag] is False

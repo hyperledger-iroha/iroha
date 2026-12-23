@@ -85,50 +85,6 @@ pub fn leading_zero_bits(bytes: &[u8]) -> u32 {
     }
     total
 }
-/// Whether `ip` is a globally routable unicast address (no private, loopback, link-local,
-/// multicast, documentation, benchmarking, shared, reserved, or transition ranges).
-#[must_use]
-pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(ip) => is_public_ipv4(ip),
-        std::net::IpAddr::V6(ip) => is_public_ipv6(ip),
-    }
-}
-fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || a == 0
-        || a >= 240
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 88 && c == 99)
-        || (a == 198 && (18..=19).contains(&b)))
-}
-fn is_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
-    let segments = ip.segments();
-    let documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
-    let documentation_v2 = segments[0] == 0x3fff && (segments[1] & 0xf000) == 0;
-    let orchid = segments[0] == 0x2001 && (segments[1] & 0xfff0) == 0x0010;
-    let transition = (segments[0] == 0x2001 && segments[1] == 0)
-        || segments[0] == 0x2002
-        || ip.to_ipv4_mapped().is_some();
-    !((segments[0] & 0xe000) != 0x2000
-        || ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || (segments[0] & 0xfe00) == 0xfc00
-        || (segments[0] & 0xffc0) == 0xfe80
-        || documentation
-        || documentation_v2
-        || orchid
-        || transition)
-}
 /// Return whether any syntactically valid `If-None-Match` validator weakly matches `etag`.
 ///
 /// Entity-tag opaque values are case-sensitive. A wildcard is accepted only as the sole

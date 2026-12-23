@@ -736,6 +736,12 @@ pub enum SccpGovernanceStaticError {
         /// Index of the offending action.
         action: usize,
     },
+    /// A light-client action names a route that has no light client of its own.
+    #[error("action {action} names a route whose source chain is another profile")]
+    NotSourceChain {
+        /// Index of the offending action.
+        action: usize,
+    },
     /// An action names revision 0.
     #[error("action {action} names revision 0; revisions start at 1")]
     ZeroRevision {
@@ -1001,6 +1007,10 @@ impl SccpGovernanceActionV1 {
         if self.network().is_some_and(|network| !network.is_external()) {
             return Err(SccpGovernanceStaticError::TairaNetwork { action });
         }
+        if matches!(self.subject(), SccpGovernanceSubjectV1::LightClient(network) if !network.is_source_chain())
+        {
+            return Err(SccpGovernanceStaticError::NotSourceChain { action });
+        }
         let nonzero = |revision: u32| {
             if revision == 0 {
                 Err(SccpGovernanceStaticError::ZeroRevision { action })
@@ -1151,12 +1161,12 @@ impl SccpGovernanceProposalV1 {
     /// Run every state-independent check of the §4.14.3 Propose step.
     ///
     /// `network_id` equals `live`; there are 1..=16 actions; every action names an external
-    /// network, nonzero revisions, a positive amount and cap (TON cap below `2^96`), a
-    /// deployment that fits its network, a memo of at most 256 bytes, valid light-client params
-    /// and a bounded bootstrap of the same network, no trusted checkpoint for TON, a light-client
-    /// profile version of at least 2 with a nonzero profile hash, and valid parameters; no two
-    /// `RegisterRoute` actions share a destination word; `base_revisions` lists exactly `S(P)`
-    /// in ascending order; and every `u64` is at most `2^53 − 1`.
+    /// network, every light-client action a source chain, nonzero revisions, a positive amount and
+    /// cap (TON cap below `2^96`), a deployment that fits its network, a memo of at most 256 bytes,
+    /// valid light-client params and a bounded bootstrap of the same network, no trusted checkpoint
+    /// for TON, a light-client profile version of at least 2 with a nonzero profile hash, and valid
+    /// parameters; no two `RegisterRoute` actions share a destination word; `base_revisions` lists
+    /// exactly `S(P)` in ascending order; and every `u64` is at most `2^53 − 1`.
     ///
     /// # Errors
     ///

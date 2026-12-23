@@ -1,11 +1,12 @@
 """Control mutations and source cross-checks for the retained ARM64 expansion paths."""
 
-import hashlib
 import json
 from pathlib import Path
 import struct
 
 import pytest
+
+from parliament_ballot_measurement import measured_tool_digest
 
 import parliament_ballot_worker_expansion as audit
 
@@ -139,7 +140,7 @@ def test_measured_cases_and_analysis_sources_match():
                                                "production_qualified", "complete_workspace_certificate",
                                                "complete_native_cost_certificate"))
     for name in (*audit.provider.TOOLS, Path(audit.__file__).name):
-        assert result["tool_sha256"][name] == hashlib.sha256((ROOT / "scripts" / name).read_bytes()).hexdigest()
+        assert result["tool_sha256"][name] == measured_tool_digest(name)
     cases = {c["row"] + "/" + c["role"]: c["backend"]["prg_detail"]
              for c in audit.provider.schedule.report()["cases"]}
     assert len(result["workers"]) == 4

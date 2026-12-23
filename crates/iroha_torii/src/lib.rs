@@ -2653,9 +2653,11 @@ struct AppState {
     /// Requests this node accepts at the public gateway.
     soracloud_public_lane: tenant_lane::TenantLane,
     /// Hosted requests this node has open at other nodes.
-    soracloud_forward_lane: tenant_lane::TenantLane,
+    #[cfg(feature = "connect")]
+    soracloud_forward_lane: tenant_lane::PeerLane,
     /// Hosted requests this node executes for other nodes.
-    soracloud_hosting_lane: tenant_lane::TenantLane,
+    #[cfg(feature = "connect")]
+    soracloud_hosting_lane: tenant_lane::PeerLane,
     soracloud_hosted_http: iroha_config::parameters::actual::SoracloudHostedHttp,
     #[cfg(feature = "app_api")]
     inrou_routes: iroha_core::soracloud_runtime::InrouRoutingCache,
@@ -6941,7 +6943,7 @@ async fn record_http_metrics(
             route_metadata.stable_route_id(),
             route_metadata.path_template(),
             route_surface_label(&route_metadata),
-            method.as_str(),
+            &method,
             status,
             content_type_label.as_str(),
             representation,
@@ -13012,27 +13014,33 @@ async fn handler_runtime_abi_hash(
     Ok(crate::utils::respond_with_format(&payload, format))
 }
 // -------------- Core info (AppState-based) --------------
+/// Report whether the ledger lists `peer_id` as a node of this network.
+///
+/// `topologies` are the current and the previous committee. A connected observer proves possession
+/// of a peer key, not authority to delegate account-visible reads or other internal operations.
+#[cfg(any(feature = "connect", feature = "app_api"))]
+fn torii_proxy_peer_is_registered(
+    world: &impl WorldReadOnly,
+    topologies: [&[PeerId]; 2],
+    peer_id: &PeerId,
+) -> bool {
+    world
+        .peers()
+        .iter()
+        .chain(topologies.into_iter().flatten())
+        .any(|listed| listed == peer_id)
+}
 #[cfg(feature = "connect")]
 fn torii_proxy_authenticated_peer_is_trusted(app: &AppState, peer_id: &PeerId) -> bool {
-    // A connected observer proves possession of a peer key, not authority to
-    // delegate account-visible reads or other internal Torii operations.
     app.local_peer_id.as_ref() == Some(peer_id)
-        || app
-            .state
-            .world_view()
-            .peers()
-            .iter()
-            .any(|registered_peer| registered_peer == peer_id)
-        || app
-            .state
-            .commit_topology_snapshot()
-            .iter()
-            .any(|validator| validator == peer_id)
-        || app
-            .state
-            .prev_commit_topology_snapshot()
-            .iter()
-            .any(|validator| validator == peer_id)
+        || torii_proxy_peer_is_registered(
+            &app.state.world_view(),
+            [
+                &app.state.commit_topology_snapshot(),
+                &app.state.prev_commit_topology_snapshot(),
+            ],
+            peer_id,
+        )
 }
 #[cfg(feature = "connect")]
 async fn handler_internal_torii_proxy_request(
@@ -14600,11 +14608,9 @@ fn sanitize_soracloud_public_runtime_headers(
     for value in &headers.get_all(axum::http::header::CONNECTION) {
         for token in value.as_bytes().split(|byte| *byte == b',') {
             let token = token.trim_ascii();
+            // Empty list elements carry no meaning, and recipients must accept them.
             if token.is_empty() {
-                return Err(SoracloudRuntimeExecutionError::new(
-                    SoracloudRuntimeExecutionErrorKind::InvalidRequest,
-                    "Soracloud public runtime request contains an invalid Connection option",
-                ));
+                continue;
             }
             let name = HeaderName::from_bytes(token).map_err(|_| {
                 SoracloudRuntimeExecutionError::new(
@@ -22347,11 +22353,8 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
         .as_ref()
         .is_some_and(|peer| torii_proxy_authenticated_peer_is_trusted(app.as_ref(), peer))
     {
-        return torii_proxy_error_response(
-            StatusCode::FORBIDDEN,
-            "untrusted_proxy_ingress",
-            "delegated reads and hosted requests require a registered or consensus-authorized ingress peer",
-        );
+        let (status, code, message) = IncomingProxyRefusal::UntrustedIngress.answer();
+        return torii_proxy_error_response(status, code, message);
     }
     // Fanout request variants carry the potentially large signed-query byte
     // vector. Dispatch them by ownership before the legacy proxy context clone
@@ -22608,32 +22611,61 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
     }
 }
 
+/// Why this node refuses a peer's request without executing any of it.
 #[cfg(feature = "connect")]
-fn reject_incoming_torii_proxy_request_capacity(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IncomingProxyRefusal {
+    /// This node, the peer, the service or the client has the most open requests allowed.
+    Capacity,
+    /// The ledger does not list the sender, so it may not delegate requests.
+    #[cfg(feature = "app_api")]
+    UntrustedIngress,
+}
+#[cfg(feature = "connect")]
+impl IncomingProxyRefusal {
+    /// The status, reject code and message of the refusal.
+    fn answer(self) -> (StatusCode, &'static str, &'static str) {
+        match self {
+            Self::Capacity => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "proxy_capacity_exceeded",
+                "Torii proxy memory capacity is exhausted",
+            ),
+            #[cfg(feature = "app_api")]
+            Self::UntrustedIngress => (
+                StatusCode::FORBIDDEN,
+                "untrusted_proxy_ingress",
+                "delegated reads and hosted requests require a registered or consensus-authorized ingress peer",
+            ),
+        }
+    }
+}
+/// Answer a peer's request with a refusal, without waiting for the network.
+#[cfg(feature = "connect")]
+fn refuse_incoming_torii_proxy_request(
     network: &iroha_core::IrohaNetwork,
     peer: &Peer,
     request_id: Hash,
     deadline_unix_ms: u64,
+    refusal: IncomingProxyRefusal,
 ) {
     if let Err(error) = validate_torii_proxy_deadline(deadline_unix_ms) {
         iroha_logger::debug!(
             %request_id,
             peer_id = %peer.id(),
+            ?refusal,
             %error,
-            "dropping Torii proxy capacity response for an invalid authenticated deadline"
+            "dropping Torii proxy refusal for an invalid authenticated deadline"
         );
         return;
     }
-    let reject_code = "proxy_capacity_exceeded";
-    let payload = ErrorEnvelope::new(
-        reject_code,
-        "Torii proxy memory capacity is exhausted".to_owned(),
-    );
+    let (status, reject_code, message) = refusal.answer();
+    let payload = ErrorEnvelope::new(reject_code, message.to_owned());
     let mut body = Vec::new();
     norito::core::to_bytes_in(&payload, &mut body)
-        .expect("the fixed Torii proxy capacity response must encode");
+        .expect("a fixed Torii proxy refusal must encode");
     let snapshot = ToriiProxyHttpResponseV1 {
-        status_code: StatusCode::TOO_MANY_REQUESTS.as_u16(),
+        status_code: status.as_u16(),
         headers: vec![
             iroha_core::torii_proxy::ToriiProxyHeaderV1 {
                 name: "content-type".to_owned(),
@@ -22669,8 +22701,9 @@ fn reject_incoming_torii_proxy_request_capacity(
         iroha_logger::warn!(
             %request_id,
             peer_id = %peer.id(),
+            ?refusal,
             %admission,
-            "dropping nonblocking Torii proxy capacity response at exact P2P admission"
+            "dropping nonblocking Torii proxy refusal at exact P2P admission"
         );
     }
 }
@@ -23351,36 +23384,64 @@ fn local_hosted_http_listener(
     )?;
     Ok(runtime.listen_base_url)
 }
-/// Report whether this node is, or is connected to, the peer that hosts `placement`.
+/// Report whether hosting nodes accept the hosted requests that this node forwards.
+///
+/// They apply the same rule to the sender, so this node can tell before it forwards anything.
 #[cfg(feature = "app_api")]
-fn hosted_http_peer_is_connected(
+fn hosted_http_ingress_is_registered(
     app: &AppState,
-    online: &std::collections::HashSet<Peer>,
-    placement: &iroha_data_model::soracloud::SoraInrouReplicaPlacementV1,
+    view: &iroha_core::state::StateView<'_>,
 ) -> bool {
-    placement.peer_id.parse::<PeerId>().is_ok_and(|peer| {
-        app.local_peer_id.as_ref() == Some(&peer)
-            || online.iter().any(|connected| connected.id() == &peer)
+    app.local_peer_id.as_ref().is_some_and(|local| {
+        torii_proxy_peer_is_registered(
+            view.world(),
+            [
+                view.commit_topology.as_slice(),
+                view.prev_commit_topology.as_slice(),
+            ],
+            local,
+        )
     })
 }
-/// Report whether this node can hand a request to the replica right now.
+/// Name what keeps this node from forwarding a request to `peer`, if anything does.
+///
+/// `is_registered` is the answer of [`hosted_http_ingress_is_registered`]. Target choice,
+/// readiness and dispatch share this rule, so none of them counts on a peer that would refuse.
+#[cfg(feature = "app_api")]
+fn hosted_http_peer_obstacle(
+    app: &AppState,
+    is_registered: bool,
+    peer: &PeerId,
+) -> Option<&'static str> {
+    if !is_registered {
+        return Some(
+            "the ledger does not list this node as a peer, so hosting nodes refuse its requests",
+        );
+    }
+    let is_connected = app
+        .online_peers
+        .with_snapshot(|online| online.iter().any(|connected| connected.id() == peer));
+    (!is_connected).then_some("this node has no connection to the hosting node")
+}
+/// Name what keeps this node from handing a request to the replica right now, if anything does.
 ///
 /// The ledger row alone cannot tell: a host writes it only when something changes, so the row of
 /// a crashed host stays healthy. A lost connection, or a local runtime that withdrew its
 /// listener, shows the failure at once.
 #[cfg(feature = "app_api")]
-fn hosted_http_replica_is_reachable(
+fn hosted_http_replica_obstacle(
     app: &SharedAppState,
+    is_registered: bool,
     service: (&str, &str),
     placement: &iroha_data_model::soracloud::SoraInrouReplicaPlacementV1,
     admitted_bundle_hash: &iroha_crypto::Hash,
     process_generation: u64,
-) -> bool {
-    let is_local = app
-        .local_peer_id
-        .as_ref()
-        .is_some_and(|peer| peer.to_string() == placement.peer_id);
-    if is_local {
+) -> Option<String> {
+    let peer = match placement.peer_id.parse::<PeerId>() {
+        Ok(peer) => peer,
+        Err(error) => return Some(format!("the hosting node's peer id is invalid: {error}")),
+    };
+    if app.local_peer_id.as_ref() == Some(&peer) {
         return local_hosted_http_listener(
             app,
             service,
@@ -23388,10 +23449,10 @@ fn hosted_http_replica_is_reachable(
             admitted_bundle_hash,
             process_generation,
         )
-        .is_ok();
+        .err()
+        .map(|error| error.message);
     }
-    app.online_peers
-        .with_snapshot(|online| hosted_http_peer_is_connected(app, online, placement))
+    hosted_http_peer_obstacle(app, is_registered, &peer).map(ToOwned::to_owned)
 }
 /// Return the scheme of the service's public route, or refuse a service without one.
 ///
@@ -23477,18 +23538,24 @@ fn resolve_hosted_http_runtime_target(
     );
     let slot = affinity.slot(&service_name, bundle.service.replicas.get());
     let may_change_replica = hosted_http_can_change_replica(method, body);
+    let is_registered = hosted_http_ingress_is_registered(app, &state_view);
     drop(state_view);
     if may_change_replica {
-        // Prefer an online peer to a known disconnected one. A local snapshot
+        // Prefer a node that can take the request to one that is known not to. A local snapshot
         // still has to prove the exact generation and listener below.
-        app.online_peers.with_snapshot(|online| {
-            healthy.sort_by_cached_key(|(placement, _)| {
-                (
-                    !hosted_http_peer_is_connected(app, online, placement),
-                    placement.replica_slot < slot,
-                    placement.replica_slot,
-                )
-            });
+        let may_serve = |peer: &PeerId| {
+            app.local_peer_id.as_ref() == Some(peer)
+                || hosted_http_peer_obstacle(app, is_registered, peer).is_none()
+        };
+        healthy.sort_by_cached_key(|(placement, _)| {
+            (
+                !placement
+                    .peer_id
+                    .parse::<PeerId>()
+                    .is_ok_and(|peer| may_serve(&peer)),
+                placement.replica_slot < slot,
+                placement.replica_slot,
+            )
         });
     } else {
         healthy.retain(|(placement, _)| placement.replica_slot == slot);
@@ -42259,22 +42326,25 @@ ingress,
         let soracloud_public_lane = tenant_lane::TenantLane::new(tenant_lane::LaneLimits {
             total: soracloud_public_inflight_total,
             per_service: hosted_http.max_inflight_per_service.get(),
-            per_remote: hosted_http.max_inflight_per_client.get(),
+            per_client: hosted_http.max_inflight_per_client.get(),
         });
-        let soracloud_proxy_inflight_total = validate_semaphore_permits(
-            "soracloud_hosted_http.proxy_max_inflight",
-            hosted_http.proxy_max_inflight.get(),
-        )?;
-        // Two lanes, so that nodes which forward to each other cannot starve each other.
-        let soracloud_proxy_lane = || {
-            tenant_lane::TenantLane::new(tenant_lane::LaneLimits {
-                total: soracloud_proxy_inflight_total,
+        #[cfg(feature = "connect")]
+        let (soracloud_forward_lane, soracloud_hosting_lane) = {
+            let limits = tenant_lane::LaneLimits {
+                total: validate_semaphore_permits(
+                    "soracloud_hosted_http.proxy_max_inflight",
+                    hosted_http.proxy_max_inflight.get(),
+                )?,
                 per_service: hosted_http.proxy_max_inflight_per_service.get(),
-                per_remote: hosted_http.proxy_max_inflight_per_peer.get(),
-            })
+                per_client: hosted_http.max_inflight_per_client.get(),
+            };
+            let per_peer = hosted_http.proxy_max_inflight_per_peer.get();
+            // Two lanes, so that nodes which forward to each other cannot starve each other.
+            (
+                tenant_lane::PeerLane::new(limits, per_peer),
+                tenant_lane::PeerLane::new(limits, per_peer),
+            )
         };
-        let soracloud_forward_lane = soracloud_proxy_lane();
-        let soracloud_hosting_lane = soracloud_proxy_lane();
         let soracloud_mutation_inflight_total = validate_semaphore_permits(
             "soracloud.mutation_max_inflight",
             self.soracloud_mutation_max_inflight.max(1),
@@ -42572,7 +42642,9 @@ ingress,
             unverified_body_memory,
             unverified_body_shares,
             soracloud_public_lane,
+            #[cfg(feature = "connect")]
             soracloud_forward_lane,
+            #[cfg(feature = "connect")]
             soracloud_hosting_lane,
             soracloud_hosted_http: self.soracloud_hosted_http,
             #[cfg(feature = "app_api")]

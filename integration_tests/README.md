@@ -860,6 +860,17 @@ and it cannot read reserved capacity from a node. The daemon's certified recover
 the first, and the ledger's reliability tests cover the second. Set the same variables as for
 the publication scenario.
 
+`core_api::sorafs_publication::expiry::four_peer_ended_admission_gets_no_copy_source_or_route`
+lets every provider admission end while a paid replacement is open. Permissions, reserves,
+capacity and content stay as they are, and each refused operation succeeded or was owed just
+before. Afterwards the surviving provider refuses the source request, its gateway refuses the
+content, a new advert is refused, and no provider is routed. The replacement provider returns and
+does not fetch the bytes. The ledger refuses a completion signed by that provider's own signer,
+refuses a new paid pin, and changes no fee, reserve or order. The refusals hold after the survivor
+restarts. The run waits for admissions that last 15 minutes, and it fails if setup outlasts them.
+Revoking an admission before it ends needs an enacted Parliament action, so that case has only the
+certified and ledger tests. Set the same variables as for the publication scenario.
+
 The `core_api` target also contains
 `sorafs_publication::da_lifecycle::four_peer_multipart_da_publication_and_cold_parity_recovery`.
 Its signed multipart upload is included with paid ordinary work. The test

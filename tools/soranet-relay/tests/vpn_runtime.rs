@@ -1,3 +1,4 @@
+//! Schedule, pacing and accounting of the cells that a relay sends.
 use iroha_data_model::soranet::vpn::{
     VPN_CELL_LEN, VpnCellClassV1, VpnCellError, VpnCellFlagsV1, VpnCellHeaderV1, VpnCellV1,
     VpnFlowLabelV1,
@@ -362,7 +363,7 @@ async fn cover_and_data_metrics_accounted_separately() {
     assert!(cover_frames > 0, "schedule should inject cover frames");
     let metrics = Arc::new(Metrics::new());
     metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-    let session = overlay.start_session(Arc::clone(&metrics));
+    let session = VpnSession::from_parts(Arc::clone(&metrics));
     let (mut writer, mut reader) = duplex(2 * iroha_data_model::soranet::vpn::VPN_CELL_LEN);
     let schedule_len = schedule.len();
     let send_schedule = schedule;
@@ -384,7 +385,6 @@ async fn cover_and_data_metrics_accounted_separately() {
     let frames = frames.expect("read frames");
     assert_eq!(frames.len() as u64, data_frames + cover_frames);
     let snapshot = metrics.snapshot();
-    assert_eq!(snapshot.vpn_sessions, 1);
     assert_eq!(snapshot.vpn_egress_frames, data_frames + cover_frames);
     assert_eq!(snapshot.vpn_data_frames, data_frames);
     assert_eq!(snapshot.vpn_cover_frames, cover_frames);

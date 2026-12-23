@@ -660,7 +660,7 @@ impl SourceSelection for TonBuilder {
 
 impl SourceChainBuilder for TonBuilder {
     fn network(&self) -> SccpNetworkV1 {
-        self.lite.network()
+        self.lite.network().source_chain()
     }
 
     /// The bootstrap of the newest key block.

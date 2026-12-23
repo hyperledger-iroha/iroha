@@ -676,7 +676,7 @@ async fn request_bodies_are_bounded_in_size_and_time_before_dispatch() {
             super::tenant_lane::TenantLane::new(super::tenant_lane::LaneLimits {
                 total: 1,
                 per_service: 1,
-                per_remote: 1,
+                per_client: 1,
             });
     });
     let gateway = hosted.router();
@@ -755,7 +755,7 @@ async fn an_open_stream_holds_only_its_own_services_share() {
             super::tenant_lane::TenantLane::new(super::tenant_lane::LaneLimits {
                 total: 2,
                 per_service: 1,
-                per_remote: 2,
+                per_client: 2,
             });
         app.soracloud_hosted_http.body_hold_timeout = Duration::from_millis(400);
     });
@@ -777,7 +777,7 @@ async fn an_open_stream_holds_only_its_own_services_share() {
         hosted
             .app
             .soracloud_public_lane
-            .try_acquire("client", "other")
+            .try_acquire(None, "other")
             .is_some(),
         "another service still has room"
     );
@@ -813,6 +813,10 @@ async fn a_tenant_cannot_choose_the_framing_of_its_response() {
         GuestReply::Respond(
             if request.starts_with("HEAD /v1/chunked") {
                 "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-length: 5\r\n\r\n"
+            } else if request.starts_with("HEAD /v1/unstated") {
+                "HTTP/1.1 200 OK\r\n\r\n"
+            } else if request.contains("/v1/deleted") {
+                "HTTP/1.1 204 No Content\r\n\r\n"
             } else if request.starts_with("HEAD") {
                 "HTTP/1.1 200 OK\r\ncontent-length: 17\r\n\r\n"
             } else if request.contains("/v1/unchanged") {
@@ -831,7 +835,9 @@ async fn a_tenant_cannot_choose_the_framing_of_its_response() {
         ("GET", "contradictory", None, whole.as_str()),
         ("GET", "old", None, "old application"),
         ("GET", "unchanged", None, ""),
+        ("GET", "deleted", None, ""),
         ("HEAD", "chunked", None, ""),
+        ("HEAD", "unstated", None, ""),
         ("HEAD", "plain", Some("17"), ""),
     ] {
         let response = gateway
@@ -868,7 +874,7 @@ async fn one_client_address_cannot_occupy_the_gateway() {
             super::tenant_lane::TenantLane::new(super::tenant_lane::LaneLimits {
                 total: 3,
                 per_service: 3,
-                per_remote: 1,
+                per_client: 1,
             });
     });
     let gateway = hosted.router();
@@ -893,6 +899,183 @@ async fn one_client_address_cannot_occupy_the_gateway() {
     assert_eq!(stream([203, 0, 113, 6]).await.status(), StatusCode::OK);
     drop(slow);
     assert_eq!(stream([203, 0, 113, 5]).await.status(), StatusCode::OK);
+}
+
+/// Connect this node to the peer that hosts slot 2 of the two-host fixture.
+///
+/// The closure takes the requests that were sent there and returns their ids.
+#[cfg(all(feature = "app_api", feature = "connect"))]
+fn hosted_http_remote_replica(
+    temp: &tempfile::TempDir,
+) -> (SharedAppState, PeerId, impl FnMut() -> Vec<Hash>) {
+    let mut app = hosted_http_two_healthy_hosts(temp);
+    let peers = hosted_http_assigned_peers(&app);
+    connect_hosted_http_peers(&mut app, &peers);
+    let remote = peers[1].clone();
+    let (network, mut actor) = iroha_core::IrohaNetwork::actor_admission_for_tests(
+        app.local_peer_id.clone().expect("local peer"),
+        BTreeSet::from([remote.clone()]),
+        std::num::NonZeroUsize::new(4).expect("queue capacity"),
+    );
+    Arc::get_mut(&mut app).expect("unique app").p2p = Some(network);
+    let hosting_node = remote.clone();
+    let take_requests = move || {
+        let mut requests = Vec::new();
+        actor.drain_posts(|post| {
+            assert_eq!(post.peer_id, hosting_node);
+            let iroha_core::NetworkMessage::ToriiProxyRequest(request) = &post.data else {
+                panic!("expected a proxied request");
+            };
+            requests.push(request.request_id);
+        });
+        requests
+    };
+    (app, remote, take_requests)
+}
+/// Start a client's write to the replica in slot 2.
+#[cfg(all(feature = "app_api", feature = "connect"))]
+fn write_to_remote_replica(app: &SharedAppState) -> tokio::task::JoinHandle<Response> {
+    let app = Arc::clone(app);
+    tokio::spawn(async move {
+        let route = hosted_http_health_route(&app);
+        super::hosted_http::serve_hosted_http(
+            &app,
+            &route,
+            &super::HostedHttpAffinity::Declared(hosted_affinity_for_slot(2)),
+            hosted_tenant_request(HttpMethod::POST, HeaderMap::new(), b"order"),
+        )
+        .await
+    })
+}
+/// Wait until `ready` has a value.
+#[cfg(all(feature = "app_api", feature = "connect"))]
+async fn hosted_http_eventually<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(value) = ready() {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"))
+}
+
+#[cfg(all(feature = "app_api", feature = "connect"))]
+#[tokio::test]
+async fn a_client_that_leaves_keeps_its_place_at_the_hosting_node() {
+    let temp = tempfile::tempdir().expect("runtime directory");
+    let (mut app, remote, mut take_requests) = hosted_http_remote_replica(&temp);
+    Arc::get_mut(&mut app)
+        .expect("unique app")
+        .soracloud_forward_lane = super::tenant_lane::PeerLane::new(
+        super::tenant_lane::LaneLimits {
+            total: 2,
+            per_service: 2,
+            per_client: 1,
+        },
+        2,
+    );
+    let client = write_to_remote_replica(&app);
+    let request_id =
+        hosted_http_eventually("the request leaves this node", || take_requests().pop()).await;
+    client.abort();
+    assert!(client.await.expect_err("the client left").is_cancelled());
+    // The application still runs the first write, so the same client cannot start another.
+    assert_eq!(app.soracloud_forward_lane.available_permits(), 1);
+    assert_hosted_http_failure(
+        &write_to_remote_replica(&app).await.expect("second write"),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "hosted_http_not_dispatched",
+    );
+    assert!(take_requests().is_empty());
+
+    // The answer frees the place, although nobody waits for it any more.
+    super::process_incoming_torii_proxy_response(
+        &app,
+        remote,
+        ToriiProxyResponseV1 {
+            schema_version: TORII_PROXY_RESPONSE_VERSION_V1,
+            request_id,
+            response: ToriiProxyHttpResponseV1 {
+                status_code: StatusCode::OK.as_u16(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+        },
+    )
+    .await;
+    hosted_http_eventually("the answer frees the place", || {
+        (app.soracloud_forward_lane.available_permits() == 2).then_some(())
+    })
+    .await;
+    assert!(app.torii_proxy_pending.lock().is_empty());
+}
+
+#[cfg(all(feature = "app_api", feature = "connect"))]
+#[tokio::test]
+async fn shutdown_ends_an_exchange_with_the_hosting_node() {
+    let temp = tempfile::tempdir().expect("runtime directory");
+    let (app, _remote, mut take_requests) = hosted_http_remote_replica(&temp);
+    let client = write_to_remote_replica(&app);
+    hosted_http_eventually("the request leaves this node", || take_requests().pop()).await;
+    app.shutdown_signal.send();
+    let response = tokio::time::timeout(Duration::from_secs(5), client)
+        .await
+        .expect("shutdown does not wait for the hosting node")
+        .expect("client task");
+    assert_hosted_http_failure(
+        &response,
+        StatusCode::GATEWAY_TIMEOUT,
+        "hosted_http_outcome_unknown",
+    );
+    assert_eq!(
+        app.soracloud_forward_lane.available_permits(),
+        app.soracloud_forward_lane.capacity()
+    );
+}
+
+#[cfg(all(feature = "app_api", feature = "connect"))]
+#[tokio::test]
+async fn a_node_that_the_ledger_does_not_list_uses_only_its_own_replica() {
+    let temp = tempfile::tempdir().expect("runtime directory");
+    let (app, remote, mut take_requests) = hosted_http_remote_replica(&temp);
+    assert!(hosted_http_test_readiness(&app).ready);
+    let local = app.local_peer_id.clone().expect("local peer");
+    let mut topology = app.state.commit_topology.block();
+    topology.retain(|peer| peer != &local);
+    topology.commit();
+
+    // The connection alone does not help: the hosting node would refuse this node's requests.
+    let readiness = hosted_http_test_readiness(&app);
+    assert_eq!(
+        hosted_http_slot_states(&readiness),
+        [InrouSlotState::Ready, InrouSlotState::Unreachable]
+    );
+    let reason = readiness.slots[1].reason.as_deref().expect("a reason");
+    assert!(
+        reason.contains("does not list this node as a peer"),
+        "{reason}"
+    );
+    let target = |method: &HttpMethod| {
+        super::resolve_hosted_http_runtime_target(
+            &app,
+            &hosted_http_health_route(&app),
+            &super::HostedHttpAffinity::Declared(hosted_affinity_for_slot(2)),
+            method,
+            b"",
+        )
+        .expect("a healthy replica")
+    };
+    assert_eq!(target(&HttpMethod::GET).replica_slot, 1);
+    assert_eq!(target(&HttpMethod::POST).assigned_peer_id, remote);
+    assert_hosted_http_failure(
+        &write_to_remote_replica(&app).await.expect("client task"),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "hosted_http_not_dispatched",
+    );
+    assert!(take_requests().is_empty());
 }
 
 /// Send one request through the peer entry point of the hosting node.
@@ -951,6 +1134,76 @@ async fn a_peer_gets_the_true_length_of_a_tenant_body() {
         torii_body_bytes(response, "tenant body").await.as_ref(),
         whole.as_bytes()
     );
+}
+
+#[cfg(all(feature = "app_api", feature = "connect"))]
+#[tokio::test]
+async fn a_peer_learns_the_length_of_a_head_answer_only_if_the_tenant_states_it() {
+    for (headers, length) in [("content-length: 17\r\n", Some("17")), ("", None)] {
+        let hosted = HostedApplication::start(move |_| {
+            GuestReply::Respond(format!("HTTP/1.1 200 OK\r\n{headers}\r\n").into_bytes())
+        })
+        .await;
+        let response = hosted_response_for_peer(&hosted, "HEAD", b"").await;
+        assert_served_by_slot(&response, "1");
+        assert_eq!(torii_response_header(&response, "content-length"), length);
+        assert!(torii_body_bytes(response, "tenant body").await.is_empty());
+    }
+}
+
+#[cfg(all(feature = "app_api", feature = "connect"))]
+#[tokio::test]
+async fn the_header_bound_does_not_depend_on_which_node_hosts_the_replica() {
+    // The application streams its body, so only a peer that has read it knows its length.
+    let filler = Arc::new(AtomicUsize::new(0));
+    let requested = Arc::clone(&filler);
+    let hosted = HostedApplication::start(move |_| {
+        let mut left = requested.load(Ordering::SeqCst);
+        let mut head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n".to_owned();
+        while left > 0 {
+            // The last field takes the rest, so no field is too short for its own name.
+            let size = if left > 16 * 1024 { 8 * 1024 } else { left };
+            head.push_str(&format!(
+                "x-fill: {}\r\n",
+                "f".repeat(size - "x-fill".len())
+            ));
+            left -= size;
+        }
+        GuestReply::Respond(format!("{head}\r\n2\r\nok\r\n0\r\n\r\n").into_bytes())
+    })
+    .await;
+    let own_bytes: usize = hosted_response_for_peer(&hosted, "GET", b"")
+        .await
+        .headers()
+        .iter()
+        .filter(|(name, _)| *name != axum::http::header::CONTENT_LENGTH)
+        .map(|(name, value)| name.as_str().len() + value.len())
+        .sum();
+    // The first answer has room for everything but the length field, and the second for that too.
+    for (spare, fits) in [(0, false), (64, true)] {
+        filler.store(
+            super::TORII_PROXY_MAX_HEADER_BYTES_V1 - own_bytes - spare,
+            Ordering::SeqCst,
+        );
+        let request = hosted_client_request("GET", "/api/v1/items")
+            .body(Body::empty())
+            .expect("request");
+        for response in [
+            hosted_response_for_peer(&hosted, "GET", b"").await,
+            hosted.router().send(request).await,
+        ] {
+            if fits {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_served_by_slot(&response, "1");
+            } else {
+                assert_hosted_http_failure(
+                    &response,
+                    StatusCode::BAD_GATEWAY,
+                    "hosted_http_response_invalid",
+                );
+            }
+        }
+    }
 }
 
 #[cfg(all(feature = "app_api", feature = "connect"))]

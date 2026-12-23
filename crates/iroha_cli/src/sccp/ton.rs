@@ -60,7 +60,7 @@ pub(super) fn connect_config(
     liteservers: &str,
 ) -> Result<LiteClient> {
     let servers = if liteservers.trim().is_empty() {
-        let entries = match network {
+        let entries = match network.source_chain() {
             SccpNetworkV1::TonMainnet => &config.endpoints.ton_liteservers,
             SccpNetworkV1::TonTestnet => &config.endpoints.ton_testnet_liteservers,
             _ => return Err(eyre!("expected a TON profile")),
@@ -402,10 +402,13 @@ pub(super) fn account_state_evidence(
     let client = bounded_client.as_ref().unwrap_or(client);
     let profiles = origin.light_client_profiles(client)?;
     let network = lite.network();
-    let light_client = client.sccp().light_client(network)?.light_client;
+    let light_client = client
+        .sccp()
+        .light_client(network.source_chain())?
+        .light_client;
     let newest = client
         .sccp()
-        .light_client_sets(network)?
+        .light_client_sets(network.source_chain())?
         .into_iter()
         .find(|set| set.set_id == light_client.head.latest_set_id)
         .ok_or_else(|| eyre!("the original TON signing set is unavailable"))?;
@@ -426,7 +429,7 @@ pub(super) fn account_state_evidence(
     .with_budget(lite.budget().clone());
     let builder = iroha_sccp_rpc::builders::ton::TonBuilder::new(
         *profiles
-            .ton_for(network)
+            .ton_for(network.source_chain())
             .ok_or_else(|| eyre!("missing TON profile"))?,
         proof_lite,
     );
@@ -464,7 +467,7 @@ pub(super) fn wallet_retirement(
     let verified = verify_wallet_state(
         evidence
             .profiles
-            .ton_for(lite.network())
+            .ton_for(lite.network().source_chain())
             .ok_or_else(|| eyre!("missing TON profile"))?,
         evidence.replay.state(),
         &evidence.proof,
@@ -1854,7 +1857,7 @@ impl TonDestination {
         };
         let builder = iroha_sccp_rpc::builders::ton::TonBuilder::new(
             *profiles
-                .ton_for(self.lite.network())
+                .ton_for(self.lite.network().source_chain())
                 .ok_or_else(|| eyre!("missing TON profile"))?,
             connect_config(self.lite.network(), &self.config, &self.liteservers)?
                 .with_budget(self.lite.budget().clone()),
@@ -2090,7 +2093,7 @@ impl TonDestination {
         };
         let builder = iroha_sccp_rpc::builders::ton::TonBuilder::new(
             *profiles
-                .ton_for(self.lite.network())
+                .ton_for(self.lite.network().source_chain())
                 .ok_or_else(|| eyre!("missing TON profile"))?,
             connect_config(self.lite.network(), &self.config, &self.liteservers)?
                 .with_budget(self.lite.budget().clone()),

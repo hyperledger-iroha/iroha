@@ -20,10 +20,16 @@ possible.
 Three lanes hold hosted requests: the public lane, the forwarding lane to other
 nodes and the hosting lane for other nodes. The last two are separate, so two
 nodes that forward to each other cannot starve each other. Each lane limits all
-requests together, each service, and each remote end: a client address in the
-public lane, the other node in the other two. A response body keeps its permit
-until it ends or reaches the hold deadline, so without the last limit a few slow
-clients could occupy the lane for every service.
+requests together, each service and each client. The two lanes between nodes
+also limit each peer. A response body keeps its permit until it ends or reaches
+the hold deadline, so without the client limit a few slow clients could occupy
+the lane for every service.
+
+The hosting node counts the client by the address that the ingress determined.
+It copies an admitted request and gives the buffers back to the P2P transport
+before the tenant runs, because a tenant decides how long its request takes. The
+hosting lane bounds these copies: at most `proxy_max_inflight`, each no larger
+than one peer message.
 
 ## Target selection
 
@@ -32,6 +38,11 @@ healthy or not. Leaving out an unhealthy replica would move the clients of the
 others to different disks. Only a `GET` or `HEAD` without a body may use another
 healthy slot, and only before dispatch. It prefers connected peers and local
 listeners in cyclic slot order.
+
+Hosting nodes refuse what an unregistered node forwards. An ingress therefore
+applies their rule to itself: if the ledger does not list it, a read goes to its
+own replica, a write fails before dispatch, and readiness reports the remote
+slots as `Unreachable`.
 
 The matched path belongs to one service version and process generation. Both
 must still be current at target selection.
@@ -48,8 +59,14 @@ same host. A peer still checks the running worker's generation before dispatch.
 
 ## Peer contract
 
-The hosting node accepts a hosted request only from a peer that may delegate
-requests, and only for a service with a public route.
+The hosting node accepts a hosted request only from a registered peer or a
+validator, and only for a service with a public route. It checks the sender
+before the request takes a place in the lane.
+
+One task owns the exchange with the hosting node, and its place in the
+forwarding lane. The task ends with the answer, at the request's deadline or at
+shutdown. A client that goes away does not end it, because the tenant keeps
+running and keeps its place at the hosting node.
 
 The `ToriiHostedHttpProxyRequestV1.headers` list carries exactly one Torii-owned
 `x-iroha-inrou-target-v1` field. Its value is the lowercase hex BLAKE3 digest
@@ -77,9 +94,12 @@ hosting node removes `x-iroha-*` headers from what the tenant sends.
 - With the commitment, ingress checks the served-revision headers and returns
   the response. A mismatch proves nothing, so its outcome is unknown.
 - Without it, a known reject code decides. Codes that precede dispatch become
-  `hosted_http_not_dispatched`. Everything else has an unknown outcome,
-  including a deadline, because a timeout cannot show that the guest did not
-  execute the request.
+  `hosted_http_not_dispatched`, or 400 `hosted_http_request_invalid` if the
+  request can never succeed. Everything else has an unknown outcome, including
+  a deadline, because a timeout cannot show that the guest did not execute the
+  request.
+
+An informational status is not an answer, on either path.
 
 ## Dispatch
 
@@ -94,7 +114,10 @@ a request twice.
 Torii writes the framing of every response itself. It removes the tenant's
 `Transfer-Encoding` and replaces its `Content-Length` with the length of the
 body it sends. A tenant that sends contradictory framing therefore cannot make a
-client read part of its body as another response from this node.
+client read part of its body as another response from this node. An answer to
+`HEAD` states the length only if the tenant states it, and 204 and 304 never
+state one. These bodies are empty streams, because the router would give an
+exactly empty body a length of zero.
 
 ## The boundary to Torii's own contract
 

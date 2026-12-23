@@ -58,27 +58,24 @@ back before the activation cannot be rekeyed (`ensure_rekeyed_id_was_not_given_u
 others. Calls that metadata still holds keep the baseline rule: a lineage that was locked out before the
 activation stays locked out of them.
 
-## A certified AMX Commit can be refused by the destination's transfer policy
+## AMX payment policy at Prepare
 
-`PrepareAmxV1` votes `Yes` when the payer's balance covers the leg and neither party is enrolled in
-retail maintenance (`sumeragi/amx/native.rs:750-772`). It prepares the debit into custody but never
-the delivery. `SettleAmxV1` then runs the delivery through the complete transfer policy of the
-escrow custody class (`smartcontracts/isi/asset.rs:5918`, `RetainedNumericAssetMovementPurpose::NativeAmx`
-with `NumericAssetTransferControlPolicy::Enforce`): holding limits, UID limits, usage and
-transparency policies, controls on the custody account. A refusal aborts the settlement
-(`native.rs:925`), and nothing but a certified decision can close the escrow.
+Checking a recipient's holding limit for the first time at settlement can strand a funded
+leg after the other data spaces have already paid. The participant checks the full payment
+to the intended recipient during `PrepareAmxV1`, alongside the owner's current direct grant.
+An incoming or holding-limit denial produces a `No` with no debit. A validation fault, resource
+refusal or failed custody debit produces no vote. A successful `Yes` binds the protected amount,
+asset, scope and parties to the transaction.
 
-State: root P voted `Yes` for a leg of 10 units to account B; before settlement B reaches its holding
-limit, or B's data-space usage policy changes. The coordinator commits, the other legs settle, and
-P's settlement is refused for as long as the policy stands; the recipient or the asset's
-administrator decides when, and whether, the transaction becomes complete. No leg is ever settled
-both ways and no unit is lost (`Amx.never_both`, `Amx.all_or_none`, `Amx.settle_solvent`).
-`Amx.Veto.commit_vetoed_counterexample` gives the state in which every protocol check passes and the
-instruction fails.
+Only a certified Global decision can release that original escrow. Commit pays the bound
+recipient and Abort refunds the original payer. A later change to ordinary transfer policy
+cannot veto either movement. The posting still requires an existing account, sufficient custody,
+checked arithmetic, fees and a valid transcript.
 
-Reserve the delivery at Prepare (check and hold the destination's limits), or let a certified
-decision deliver through a custody class that only conservation and the account's existence can
-refuse, as finality-owned movements of other protocols already do.
+[`settle_policy_independent`](../Iroha/Isi/Amx/Veto.lean) proves that changing payment and
+funding admission checks preserves the settlement result. The [executable examples](../Amx/Examples.lean)
+exercise rejection before funding, both outcomes after a grant and policy change, duplicate
+delivery, a missing receiver and insufficient custody.
 
 ## Cancelled game transfers exhaust a world's identity retention
 

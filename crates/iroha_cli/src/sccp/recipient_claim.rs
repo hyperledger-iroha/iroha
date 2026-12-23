@@ -203,14 +203,14 @@ pub(super) fn instructions(
     }
     for advance in evidence.advances {
         eyre::ensure!(
-            advance.network == network && advance.expected_state_hash.is_some(),
+            advance.network == network.source_chain() && advance.expected_state_hash.is_some(),
             "claim catch-up advance lacks its original network and state expectation"
         );
         instructions.push(advance.into());
     }
     instructions.extend(evidence.source.backfills.into_iter().map(|advance| {
         AdvanceSccpLightClientV1 {
-            network,
+            network: network.source_chain(),
             expected_state_hash: None,
             advance,
         }

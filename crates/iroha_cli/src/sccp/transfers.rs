@@ -68,7 +68,7 @@ pub struct BurnArgs {
     /// Canonical Taira recipient; defaults to the configured account.
     #[arg(long)]
     recipient: Option<String>,
-    /// Positive XOR amount in decimal units.
+    /// Positive amount of the route's asset in decimal units.
     #[arg(long)]
     amount: Numeric,
     /// External-chain endpoint.
@@ -205,7 +205,7 @@ pub(super) fn refund(context: &mut impl RunContext, args: RefundArgs) -> Result<
             Action::Advance,
             vec![
                 AdvanceSccpLightClientV1 {
-                    network: record.network,
+                    network: record.network.source_chain(),
                     expected_state_hash: None,
                     advance,
                 }

@@ -738,7 +738,12 @@ fn execute_prepare_with_transfer(
     .map_err(|error| state.attempt_error_to_instruction_error(error.map_rejection(invalid)))?;
     let effects = iroha_data_model::sumeragi_amx::native_transfer_effects_hash(transfer)
         .map_err(|error| super::amx_error(&error, state))?;
-    let record = (!held && available && supported).then_some(EscrowInput {
+    let admitted = !held
+        && available
+        && supported
+        && (cfg!(all(test, sumeragi_core_mutation = "HC1061"))
+            || crate::smartcontracts::isi::asset::isi::admit_native_amx_delivery(state, transfer)?);
+    let record = admitted.then_some(EscrowInput {
         tx,
         effects_hash: effects,
         leg: transfer,

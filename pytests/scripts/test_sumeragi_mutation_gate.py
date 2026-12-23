@@ -844,6 +844,10 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC1041": {"sumeragi/penalties/funded_actions.rs"},
         "HC1046": {"sumeragi/penalties.rs"},
         "HC1047": {"sumeragi/penalties/funded_actions.rs"},
+        "HC1061": {"sumeragi/amx/native.rs"},
+        "HC1062": {"smartcontracts/isi/asset.rs"},
+        "HC1064": {"sumeragi/amx/native/retained.rs"},
+        "HC1063": {"smartcontracts/isi/asset.rs"},
         "HC1060": {"smartcontracts/isi/sccp/reconciliation.rs"},
     }
     registered = gate.index_mutations(gate.CORE_MUTATIONS)

@@ -182,6 +182,18 @@ sites require ownership and execution analysis before any native memory
 bound can be claimed. The tool makes no assumptions about the contents
 of registers on landing.
 
+The [release audit](recheck/worker-release.json) checks the rebuilt
+canonical workers, including the two extra calls. Of 16 direct sites
+per worker, 14 test the arena range. Six of the eight sites in the
+verifier subset use this test. The audit follows each argument from
+the range comparison to the native transfer and checks incoming edges
+and landing pads. Given a stable, published arena and the stated layout,
+the guard bypasses the native call for any pointer P at or above the
+heap base H with P minus H less than the heap length. The two remaining
+sites drop thread objects through the System allocator. The guard
+establishes neither their ownership nor the validity of pointers
+outside the heap. Counts refer to call sites, with no frequency bound.
+
 The [routing audit](worker-routing.json) identified six direct native
 allocation sites in each canonical verifier and ten in each charged
 verifier. Conditional on activation, flag integrity and fatal calls never
@@ -225,6 +237,29 @@ registration encoding and proof charge do not change. These observations preserv
 pass counts in the logical model. They do not transfer the compiled
 measurements to a new executable.
 
+The [next source delta](codec-scope.json) binds 195 paths after the
+Norito derive split. It adds both derive manifests and eight sources
+covering field destinations, validation, slice decoding and attribute
+syntax. The fixed scalar widths, field order, enum tags, authorization
+checks and accepted sizes remain the same. The new Kaigi dispatch entries
+add six unsuccessful type tests in the gas path for a registration.
+The total for that registration remains 1,803,145 gas. The instruction
+registry also scans a changed list on cold lookup. These are changes to
+execution work outside the quoted byte and gas bounds. The remaining
+transaction change affects JSON output for IVM proofs. The crypto crate
+adds a network helper export. Neither changes the ballot wire format.
+
+Of the 92 standalone verifier inputs, only the workspace manifest and
+lockfile changed. The provider dependencies and schedule are unchanged.
+The tests reconstruct the original 92 digests from the measured manifest
+and check both versions of the two affected analysis tools. Every
+numerical term in the combined logical report is unchanged. The
+[dependent](codec-scope/ideal_sampler_accounting/receipt.json)
+[reports](codec-scope/oracle_log_circuit/receipt.json) retain their
+numerical terms and qualification refusals. Use the original sources
+to replay compiled receipts. This delta supplies no measurements for
+a rebuilt executable.
+
 The updated schedule counts AES-256 key setup and outer schema hashing.
 The workspace model separates the maximum backing before decimal decode,
 before the first policy check and after bond validation. The retained
@@ -257,6 +292,26 @@ instructions and excludes allocator, stub and native bodies. The
 constructor is additional to encryption and drop. Instruction visits
 assume ordinary execution and the named provider. The audit does
 not measure elapsed time.
+
+The [dispatch audit](recheck/worker-dispatch.json) follows the successful
+constructor result through three callers in all four rebuilt ARM64 images.
+The fold, leaf commitment and node expansion use five direct calls to
+the fill routine between them. Both the verifier and worker graphs include
+the same calls when every reachable function's landing pads are included.
+The checker verifies the local branch destinations and incoming edges,
+including the two loop back edges in the fill routine. The data pointer
+is passed in X0. For whole batches the routine uses the function in X26.
+The short tail reloads the table from the stack and the function into X8.
+Both paths load the encryption function at byte offset 24 of the table.
+
+The caller spans start at result-address preparation and end at the
+fill call. They count 26 instructions for a fold, 27, 30 or 33 for a
+leaf, and 26 or 23 for an accelerated or portable node respectively.
+They include the two direct calls and exclude their bodies. They are
+conditional visits per path. The analysis assumes successful 32-byte
+construction, the recorded platform path, ordinary ABI behavior,
+relocation, disjoint locals and no unmodeled transfers. It cannot
+establish how often those paths run or the CPU path a host selects.
 
 ## Evidence boundary
 

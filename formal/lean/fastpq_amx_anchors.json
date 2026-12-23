@@ -10,7 +10,7 @@
   },
   "Amx.DecisionContext": {
     "crates/iroha_core/src/sumeragi/amx/native.rs::impl Execute for RelayGlobalAmxHandoffV1": "75f8359cf7bbc2631f1d40bd819086e695e884f07bebcb880c4e60d18312b420",
-    "crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn copy(": "6ce678d859e5163b4f18bb9d8f114a8a582dc245be363afbaff7532af81f8fac",
+    "crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn copy(": "1837e3ce9b07e4a8cb0819ace7234e649018d26fa101870fcec34dcb69cb05d2",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn covers_decision_intervals(": "030206075b0ab2641f13778d9d293cdcf11ab6fcb28a09fe84c35ccbcabcd3dc",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn decision_context_filter(": "cad943211a04b83d7d7859f768e84683bfd356c3da5823b4f524a8b229d7e430",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn handoff(": "0ca82ff377ab6e426dfd47c454807ab87b8a37c50d7bd433b1d0e89929b7b57b",
@@ -35,25 +35,31 @@
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn validate(&self)": "14bac02db951825b16867a55b4c5da6176ac5c54bbddf6e9b04e3804f18f68e7"
   },
   "Amx.Examples": {
+    "crates/iroha_core/src/sumeragi/amx/native/tests.rs::fn native_amx_certified_commit_reserves_receiver_capacity_and_survives_tighter_limit(": "0e6f360e33644fd4a393db4f8bcfd1b4180e8fb953fd0aea5c98c545f3525706",
+    "crates/iroha_core/src/sumeragi/amx/native/tests.rs::fn native_amx_full_receiver_votes_no_and_certified_abort_reserves_refund_capacity(": "87f35b167b8549c4b5123c6ef8d24077734b4c6c596d6fd5581a266800b49915",
+    "crates/iroha_core/src/sumeragi/amx/native/tests.rs::fn native_amx_pruning_retires_only_closed_records_and_preserves_late_delivery(": "457c7196d2ef447417231bc3b4d5cccc360a9ca3dfb8280283a73caae1ddaeac",
     "crates/iroha_data_model/src/sumeragi_amx/tests.rs::fn sumeragi_amx_commit_needs_every_yes_by_the_deadline(": "5d65ebcfb7b1f94671ab0ab8a503313f503413b20f60395b42bf5a2d1c140acd",
     "crates/iroha_data_model/src/sumeragi_amx/tests.rs::fn sumeragi_amx_delayed_decisions_survive_three_rotations_and_restart(": "ff59e067291713d3b77102083ebcae98a4a0ed5cc2cf9617832f01f8e094389e",
     "crates/iroha_data_model/src/sumeragi_amx/tests.rs::fn sumeragi_amx_first_no_or_the_deadline_aborts(": "aa3af6bfee923533bef21b92cfc1287dad6ef767853bdfc27eddcfefdc0f83df",
     "crates/iroha_data_model/src/sumeragi_amx/tests.rs::fn sumeragi_amx_participant_escrows_once_and_applies_on_commit(": "e4ea52c80671073d6b0fefffcaf63702fa4e592ef1cf21bdee2ffdbcc884f402"
   },
   "Amx.HandoffSettlement": {
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(": "d83df2ad0b9de63652c2e931b68636c08a775528b9d03e6e1c300594b7fab278",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_verified_amx_movement(": "e66d851ae4876e63e48eb44a0a24fbf9b369b0d282e213432b07a016c81b13c4",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_transfer_delta_exact_with_control_policy(": "4aec892d79bae48894a4e74cf01e7c7d7a5dd24804d18b454b7e2746533d6d66",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn retained(": "a4af3a972c7f76cee31c96e56e9e0ca059f2a77c88af43da72b7f5a3ebc3b7aa",
     "crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_settle_original(": "8e846ba483e8b02c723327691fbfea5018ef6f8c1995022b17a8c44a168d4581",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn observe(": "085f1332c4fcfd95cd856becc8a078bd5ea444bfa1607dfc6396b666c3834bfc",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle<E: AmxEscrow>(": "f2cca5aca14bc15ab8e0c6e2b0d32e842580d4ac62b21a9c787ab288cec11972",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle_prepared<E: AmxEscrow>(": "f9f2f1a0f529ba38cf484741ddf6a1ac21384b099908260199625ce1b1fb6fbe"
   },
   "Amx.RelayDelivery": {
-    "crates/iroha_payment/src/workflow/engine.rs::async fn advance_transaction(": "2b1d84505cd8916570aaf7a6f11e5e73f7a42d2349203da9d1d3bffc77f810fc",
-    "crates/iroha_payment/src/workflow/engine.rs::async fn dispatch_persisted(": "12e588666c409a27b9bf1c43189ce2cab91a9b20438110d608b6e4a9b7264424",
-    "crates/iroha_payment/src/workflow/journal.rs::impl TransactionOperationV1 {": "89365043b2944caa65ec16e63db361160fedc72011187cb628249f39271099fa",
     "crates/iroha_data_model/src/sumeragi_finality.rs::pub fn authenticated_height(": "d4ebc744bbc0c34687a8f21e89d7664ed092f904e9fc3583a8a90674ec017b53",
     "crates/iroha_data_model/src/sumeragi_finality.rs::pub fn into_genesis_verifier(": "d9430e27169eae71e8d2f26ad32b6164ac0329978b00c50f398b598fdb3b8aa7",
     "crates/iroha_data_model/src/sumeragi_finality/preparation.rs::pub(super) fn selection_for(": "b6b00b92df704775fa0788a9437e6c50ca3f49a899911a9268b1e48c13710575",
+    "crates/iroha_payment/src/workflow/engine.rs::async fn advance_transaction(": "2b1d84505cd8916570aaf7a6f11e5e73f7a42d2349203da9d1d3bffc77f810fc",
+    "crates/iroha_payment/src/workflow/engine.rs::async fn dispatch_persisted(": "12e588666c409a27b9bf1c43189ce2cab91a9b20438110d608b6e4a9b7264424",
+    "crates/iroha_payment/src/workflow/journal.rs::impl TransactionOperationV1 {": "89365043b2944caa65ec16e63db361160fedc72011187cb628249f39271099fa",
     "crates/irohad/src/amx_relay.rs::async fn deliver(": "4e34551d5ec176817979a792e1e173cfed9ae354f6876f9d6136587f5576a19d",
     "crates/irohad/src/amx_relay.rs::async fn run_delivery(": "75efef070cae2ef58413237d02eeca9186d6b2c49206e84148f2b89a27319a18",
     "crates/irohad/src/amx_relay.rs::const MAX_CARRIER_IDENTITIES:": "9fddbd08f729c87b15488518f081db595b9d8c7eb6a8c2abcee0ff31956a3107",
@@ -190,13 +196,22 @@
     "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn verify_record_with_contexts(": "f7f1dbb2450f041ed6a9de127a70e6ea484b02508973a2a6deea9320318ee9f5"
   },
   "Amx.Settlement": {
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit(": "0eb48a685ca1badf66e2eebb5d2710078cb5555c5b9dc6c46ccbc0cd25fe0a34",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_verified_amx_movement(": "e66d851ae4876e63e48eb44a0a24fbf9b369b0d282e213432b07a016c81b13c4",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn admit_native_amx_delivery(": "329019cb0ccb0b7f5c14f8e0695bf3c42045b5501eafe54f8d337513d9962637",
+    "crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_prepare_with_transfer(": "34a0e7be6d560c520fdea1b554a27c383109d62677870dee372dc225fd14c5bc",
     "crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_settle_original(": "8e846ba483e8b02c723327691fbfea5018ef6f8c1995022b17a8c44a168d4581",
+    "crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn copy(": "1837e3ce9b07e4a8cb0819ace7234e649018d26fa101870fcec34dcb69cb05d2",
+    "crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn release_removed<T>(": "9de4464fb362e899255364b5e9633e76c3d06ac9020e9efa066fbbc2a9c403a4",
+    "crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn retain_escrow(": "5d7ab962da295821dfba954558de89f7b10f2d7e513790fbf0f0d8339c00e9bd",
+    "crates/iroha_core/src/sumeragi/amx/native/retained.rs::pub(super) fn finish(": "4c1dd0b8090a797999f6f6819688bf92da349dbde9ca4ebd6eed4cef799ab43c",
+    "crates/iroha_data_model/src/sumeragi_amx/native.rs::pub fn validate(": "7edc28e1bba510bece8003f534efa4b7755a2cf3e40223ade632f9f2bbf24922",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn fits_after_pruning<T>(": "0fa284de05db00f3594fcd251aec66a1b1aeadc505a75f201b55bb0e268dbf68",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn hold(": "343da554ac9407909b2be76786f09b23a05d1e92772a54ebdcd8a7010bc08f82",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn prepare<E: AmxEscrow>(": "c33d3b7032b82ff73731e2f2393b2fd37162f4237f65dddb07360b5ccefd874c",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle<E: AmxEscrow>(": "f2cca5aca14bc15ab8e0c6e2b0d32e842580d4ac62b21a9c787ab288cec11972",
-    "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle_prepared<E: AmxEscrow>(": "f9f2f1a0f529ba38cf484741ddf6a1ac21384b099908260199625ce1b1fb6fbe"
+    "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle_prepared<E: AmxEscrow>(": "f9f2f1a0f529ba38cf484741ddf6a1ac21384b099908260199625ce1b1fb6fbe",
+    "crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn entry(": "463ba18f213338a6d8f29e0c716ae8ad5a99ff4bbcf2ea3d4ca6b4cb7cc1f939"
   },
   "Amx.Voting": {
     "crates/iroha_core/src/sumeragi/amx/mod.rs::fn execute_relay_prepared_original(": "d078ab8af7823fcfa27d3e16a01344dfc0a6a1881dce4e3f683d892adac705d1",

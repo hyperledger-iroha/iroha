@@ -360,7 +360,8 @@ pub(in super::super) fn authorize(
     }
     let existing = live(world, pin)?;
     require_vacancy(pin.policy.min_replicas, existing.len())?;
-    validated_sources(world, pin, order, existing, false).map(|_| ())
+    let mut admitted = executed_admission(tx);
+    validated_sources(world, pin, order, existing, Some(&mut admitted)).map(|_| ())
 }
 
 /// Return only completed copies that are not being replaced. This check also
@@ -397,7 +398,7 @@ pub(crate) fn source_candidates(
     {
         return Err(invalid_parameter("wrong recovery target or profile"));
     }
-    surviving_sources(world, pin, &order, existing, true)
+    surviving_sources(world, pin, &order, existing, None)
 }
 
 // Off-chain planning and peer pulls need a live source. Issuance can also
@@ -407,9 +408,9 @@ fn surviving_sources(
     pin: &PinManifestRecord,
     order: &ReplicationOrderV1,
     existing: Vec<&ReplicationOrderRecord>,
-    already_charged: bool,
+    new_spare: Option<Admission<'_>>,
 ) -> ResultOf<BTreeSet<[u8; 32]>> {
-    let candidates = validated_sources(world, pin, order, existing, already_charged)?;
+    let candidates = validated_sources(world, pin, order, existing, new_spare)?;
     let mut survivors = BTreeSet::new();
     for provider in candidates {
         if recorded_loss(world, &pin.digest, provider)?.is_none() {
@@ -419,13 +420,17 @@ fn surviving_sources(
     Ok(survivors)
 }
 
+/// `new_spare` checks the admission of a spare that this order would charge for the first time.
+/// Pass `None` for an order the ledger already charges: a later revocation or expiry must not
+/// make its retained rows invalid.
 fn validated_sources(
     world: &impl WorldReadOnly,
     pin: &PinManifestRecord,
     order: &ReplicationOrderV1,
     existing: Vec<&ReplicationOrderRecord>,
-    already_charged: bool,
+    new_spare: Option<Admission<'_>>,
 ) -> ResultOf<BTreeSet<[u8; 32]>> {
+    let already_charged = new_spare.is_none();
     let (original, lost) = validate_ticket(world, pin, order)?;
     let recorded = recorded_loss(world, &pin.digest, lost)?;
     if already_charged && recorded.is_none_or(|loss| loss.replacement != order.order_id) {
@@ -501,6 +506,13 @@ fn validated_sources(
                 "recovery must use an independent provider",
             ));
         }
+    }
+    if let Some(admitted) = new_spare
+        && !admitted(id)?
+    {
+        return Err(invalid_parameter(
+            "recovery provider has no current native admission",
+        ));
     }
     Ok(sources)
 }

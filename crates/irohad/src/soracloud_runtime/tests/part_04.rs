@@ -2220,8 +2220,12 @@ fn durable_inrou_egress_checkpoint_recovers_precharge_and_rejects_deletion() -> 
         &session_stop,
         Some(&accounting),
     )?;
-    let durable_value = accounting.reporter_accounted_egress_bytes();
-    assert_eq!(durable_value, b"durable-response".len() as u64);
+    assert_eq!(
+        accounting.reporter_accounted_egress_bytes(),
+        b"durable-response".len() as u64
+    );
+    // Without a clean stop, nothing records how much of the reserved block was spent.
+    let durable_value = SORACLOUD_INROU_EGRESS_BLOCK_BYTES;
     drop(accounting);
 
     let recovered = InrouDurableEgressCheckpoint::load_or_create(
@@ -2418,12 +2422,13 @@ fn durable_inrou_egress_persistence_failure_exposes_no_response_bytes() -> Resul
         &ALICE_ID,
         None,
     )?;
-    let checkpoint_dir = durable
-        .path
+    let checkpoint_path = durable.path.clone();
+    let reporter_key_digest = durable.reporter_key_digest;
+    let checkpoint_dir = checkpoint_path
         .parent()
         .expect("checkpoint parent")
         .to_path_buf();
-    fs::remove_file(&durable.path)?;
+    fs::remove_file(&checkpoint_path)?;
     fs::remove_dir(&checkpoint_dir)?;
     fs::write(&checkpoint_dir, b"block atomic checkpoint writes")?;
     let revision = PortableVmEgressAccounting::new(0);
@@ -2447,10 +2452,191 @@ fn durable_inrou_egress_persistence_failure_exposes_no_response_bytes() -> Resul
         &session_stop,
         Some(&accounting),
     )
-    .expect_err("checkpoint persistence failure must stop the bridge before writing");
+    .expect_err("checkpoint persistence failure must end the session before writing");
     assert!(writer.bytes.is_empty());
+    assert_eq!(accounting.revision_accounted_egress_bytes(), 0);
     assert_eq!(accounting.reporter_accounted_egress_bytes(), 0);
-    assert!(global_stop.load(AtomicOrdering::Acquire));
+    assert!(
+        !global_stop.load(AtomicOrdering::Acquire),
+        "nothing was charged and nothing was sent, so other sessions can still try"
+    );
+    let health = || {
+        metered_inrou_health(
+            Some(&accounting.reporter),
+            SoraServiceHealthStatusV1::Healthy,
+            None,
+        )
+    };
+    accounting.reporter.retry_failed_checkpoint_write();
+    let (status, reason) = health();
+    assert_eq!(status, SoraServiceHealthStatusV1::Unavailable);
+    let reason = reason.expect("reason of the refusal");
+    assert!(
+        reason.contains("durable Inrou egress checkpoint cannot be written"),
+        "{reason}"
+    );
+    accounting
+        .reporter
+        .settle()
+        .expect_err("a counter that is not on disk is not final");
+
+    // Once the disk works again, the same reporter goes on from the same counter.
+    fs::remove_file(&checkpoint_dir)?;
+    prepare_inrou_egress_checkpoint_dir(&checkpoint_dir)?;
+    write_inrou_bridge_buffer_bounded(
+        &mut writer,
+        b"after-the-repair",
+        &global_stop,
+        &session_stop,
+        Some(&accounting),
+    )?;
+    assert_eq!(writer.bytes, b"after-the-repair");
+    assert_eq!(accounting.reporter_accounted_egress_bytes(), 16);
+    assert_eq!(health(), (SoraServiceHealthStatusV1::Healthy, None));
+    assert_eq!(
+        read_inrou_durable_egress_checkpoint(&checkpoint_path, &reporter_key_digest)?,
+        SORACLOUD_INROU_EGRESS_BLOCK_BYTES
+    );
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn small_inrou_responses_share_one_durable_write_and_a_restart_never_undercharges() -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    const RESPONSE: u64 = 100;
+    const BLOCK: u64 = SORACLOUD_INROU_EGRESS_BLOCK_BYTES;
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
+    // Each call is one start of the daemon.
+    let start = || -> Result<(PathBuf, PortableVmReplicaEgressAccounting)> {
+        let durable = InrouDurableEgressCheckpoint::load_or_create(
+            &state_dir,
+            "portal",
+            (11, 17),
+            "1.0.0",
+            (1, &Hash::new(b"placement-1")),
+            &ALICE_ID,
+            None,
+        )?;
+        let path = durable.path.clone();
+        let revision = PortableVmEgressAccounting::new(0);
+        let reporter = PortableVmEgressAccounting::new_durable_with_gate(
+            durable.accounted_egress_bytes(),
+            Arc::clone(&revision.update_gate),
+            durable,
+        )?;
+        Ok((
+            path,
+            PortableVmReplicaEgressAccounting::from_shared(revision, reporter)?,
+        ))
+    };
+    let (path, accounting) = start()?;
+    let on_disk = || -> io::Result<u64> {
+        let durable = accounting
+            .reporter
+            .durable_checkpoint
+            .as_ref()
+            .expect("durable reporter");
+        read_inrou_durable_egress_checkpoint(&path, &durable.reporter_key_digest)
+    };
+    let mut writes = 0;
+    // Every write replaces the file, so it changes the inode.
+    let mut inode = fs::metadata(&path)?.ino();
+    let mut respond = |bytes: u64| -> Result<u32> {
+        assert_eq!(accounting.precharge(bytes)?, bytes);
+        let current = fs::metadata(&path)?.ino();
+        writes += u32::from(current != inode);
+        inode = current;
+        assert!(
+            on_disk()? >= accounting.reporter_accounted_egress_bytes(),
+            "a response must be covered before it is sent"
+        );
+        Ok(writes)
+    };
+    for _ in 0..64 {
+        assert_eq!(respond(RESPONSE)?, 1);
+    }
+    let sent = 64 * RESPONSE;
+    assert_eq!(accounting.reporter_accounted_egress_bytes(), sent);
+    assert_eq!(on_disk()?, BLOCK);
+
+    // A crash charges the unspent block, and nothing more.
+    let (_, crashed) = start()?;
+    assert_eq!(crashed.reporter_accounted_egress_bytes(), BLOCK);
+    drop(crashed);
+
+    // A clean stop records the exact counter. A late session raises the file again first.
+    accounting.reporter.settle()?;
+    assert_eq!(on_disk()?, sent);
+    let (_, restarted) = start()?;
+    assert_eq!(restarted.reporter_accounted_egress_bytes(), sent);
+    drop(restarted);
+    assert_eq!(respond(1)?, 2, "the byte waits for the next block");
+    assert_eq!(on_disk()?, sent + BLOCK);
+    assert_eq!(accounting.reporter_accounted_egress_bytes(), sent + 1);
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn an_inrou_window_is_spent_to_its_last_byte_and_bounds_the_durable_block() -> Result<()> {
+    const BLOCK: u64 = SORACLOUD_INROU_EGRESS_BLOCK_BYTES;
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
+    let durable = InrouDurableEgressCheckpoint::load_or_create(
+        &state_dir,
+        "portal",
+        (11, 17),
+        "1.0.0",
+        (1, &Hash::new(b"placement-1")),
+        &ALICE_ID,
+        None,
+    )?;
+    let revision = PortableVmEgressAccounting::new(0);
+    let reporter = PortableVmEgressAccounting::new_durable_with_gate(
+        0,
+        Arc::clone(&revision.update_gate),
+        Arc::clone(&durable),
+    )?;
+    let accounting = PortableVmReplicaEgressAccounting::from_shared(revision, reporter)?;
+    accounting.reporter.advance_with_window(0, 100)?;
+    assert_eq!(accounting.precharge(200)?, 100, "the rest of the window");
+    assert_eq!(
+        durable.accounted_egress_bytes(),
+        100,
+        "a restart must not find more than the ledger can admit"
+    );
+    assert_eq!(
+        accounting.precharge(1).expect_err("nothing is left").kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(!accounting.exhausted());
+
+    // The next window is longer than one block. Its end bounds the second one.
+    accounting.reporter.advance_with_window(100, BLOCK + 10)?;
+    let mut reserved = 0;
+    let error = loop {
+        match accounting.precharge(u64::MAX) {
+            Ok(bytes) => reserved += bytes,
+            Err(error) => break error,
+        }
+        assert!(durable.accounted_egress_bytes() >= accounting.reporter_accounted_egress_bytes());
+        assert!(durable.accounted_egress_bytes() <= 100 + BLOCK + 10);
+    };
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(reserved, BLOCK + 10);
+    assert_eq!(durable.accounted_egress_bytes(), 100 + BLOCK + 10);
+    assert_eq!(
+        metered_inrou_health(
+            Some(&accounting.reporter),
+            SoraServiceHealthStatusV1::Healthy,
+            None
+        ),
+        (
+            SoraServiceHealthStatusV1::Unavailable,
+            Some(INROU_EGRESS_UNAVAILABLE.to_owned())
+        )
+    );
     Ok(())
 }
 #[cfg(unix)]

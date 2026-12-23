@@ -21,11 +21,11 @@ struct InitialPin {
 
 /// `minter_config#_` — immutable deployment configuration.
 struct MinterConfig {
-    /// `GLOBALID` of the TON network this deployment is bound to: −239
-    /// (`ton-mainnet`) or −3 (`ton-testnet`). It selects the profile of
-    /// `sccp-profile.tolk` and every entry point requires the chain's
-    /// `GLOBALID` to equal it.
-    globalId: int32
+    /// Tag of the TON profile this deployment is bound to (§2.1): `0x44`
+    /// (`ton-mainnet`), `0x45` (`ton-testnet`) or `0x46` (`ton-testnet-kusd`).
+    /// It selects the row of `sccp-profile.tolk`, and every entry point
+    /// requires the chain's `GLOBALID` to equal that row's.
+    profileTag: uint8
     tairaNetworkId: uint256
     /// Taira's Sumeragi instance id `I` (§0), bound into every Commit preimage.
     consensusInstance: uint256

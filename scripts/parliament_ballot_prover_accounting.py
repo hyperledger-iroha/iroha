@@ -15,7 +15,7 @@ import types
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = Path("scripts/check_parliament_ballot_resource_accounting.py")
-REVIEWED_SOURCE_SHA256 = "0a6751d3b8b012c23c4c3232de777790d11c1daf3cc8e3d04857cf4b4c2451fe"
+REVIEWED_SOURCE_SHA256 = "c51e80b46d65f6beb3a905c2a208e944fbab3755a5e7b3a87ed8d6329f8ec98f"
 ALLOWANCE = 65_536
 MAX_ATTEMPTS = 1 << 20
 ROWS = {"candidate": (33, 8, 704), "comparator": (22, 6, 696)}

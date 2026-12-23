@@ -75,7 +75,10 @@ fn parse_context(
         duration_ms: exact_u64(duration, "durationMs")?,
         billed_gas: exact_u64(gas, "billedGas")?,
     };
-    context.validate().map_err(invalid)?;
+    // The shared client gives this refusal the same class in every SDK.
+    context
+        .validate()
+        .map_err(|error| client_error(KaigiClientErrorV1::Context(error.to_string())))?;
     Ok(context)
 }
 
@@ -223,19 +226,19 @@ mod tests {
         assert_eq!(maximum.segment_index, u32::MAX);
         assert_eq!(maximum.duration_ms, u64::MAX);
         assert_eq!(maximum.billed_gas, u64::MAX);
-        assert!(
-            parse_context(
-                &[0x13; 32],
-                "kaigi.universal",
-                "native-usage",
-                &host(),
-                &[0x35; 32],
-                0.0,
-                &BigInt::from(0_u64),
-                &BigInt::from(0_u64)
-            )
-            .is_err()
-        );
+        let no_duration = parse_context(
+            &[0x13; 32],
+            "kaigi.universal",
+            "native-usage",
+            &host(),
+            &[0x35; 32],
+            0.0,
+            &BigInt::from(0_u64),
+            &BigInt::from(0_u64),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(no_duration.status.as_ref(), "INVALID_STATEMENT");
         for value in [
             BigInt {
                 sign_bit: true,

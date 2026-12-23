@@ -37,10 +37,15 @@ fn hosted_http_defaults_leave_room_for_other_services_and_clients() {
     let public = torii.soracloud_public_max_inflight.get();
     assert_eq!(public / lane.max_inflight_per_service.get(), 8);
     assert_eq!(public / lane.max_inflight_per_client.get(), 16);
-    // The other three nodes of the smallest network cannot fill a node's hosting lane together.
+    // A service gets the same share whichever node hosts its replica, and one service or peer
+    // still leaves half of the lane between nodes to the others.
+    assert_eq!(
+        lane.proxy_max_inflight_per_service,
+        lane.max_inflight_per_service
+    );
     let proxied = lane.proxy_max_inflight.get();
-    assert!(3 * lane.proxy_max_inflight_per_peer.get() < proxied);
-    assert_eq!(proxied / lane.proxy_max_inflight_per_service.get(), 8);
+    assert_eq!(proxied / lane.proxy_max_inflight_per_service.get(), 2);
+    assert_eq!(proxied / lane.proxy_max_inflight_per_peer.get(), 2);
 }
 #[test]
 fn hosted_http_overrides_reach_actual_config() {
@@ -48,8 +53,8 @@ fn hosted_http_overrides_reach_actual_config() {
         r"
 [torii.soracloud_hosted_http]
 max_request_bytes = 1000
-max_inflight_per_service = 2
-max_inflight_per_client = 8
+max_inflight_per_service = 3
+max_inflight_per_client = 2
 body_read_timeout_ms = 3000
 body_hold_timeout_ms = 4000
 proxy_max_inflight = 5
@@ -62,14 +67,37 @@ proxy_body_timeout_ms = 7000
     .torii
     .soracloud_hosted_http;
     assert_eq!(lane.max_request_bytes.get(), 1_000);
-    assert_eq!(lane.max_inflight_per_service.get(), 2);
-    assert_eq!(lane.max_inflight_per_client.get(), 8);
+    assert_eq!(lane.max_inflight_per_service.get(), 3);
+    assert_eq!(lane.max_inflight_per_client.get(), 2);
     assert_eq!(lane.body_read_timeout, Duration::from_secs(3));
     assert_eq!(lane.body_hold_timeout, Duration::from_secs(4));
     assert_eq!(lane.proxy_max_inflight.get(), 5);
     assert_eq!(lane.proxy_max_inflight_per_service.get(), 6);
     assert_eq!(lane.proxy_max_inflight_per_peer.get(), 9);
     assert_eq!(lane.proxy_body_timeout, Duration::from_secs(7));
+}
+#[test]
+fn hosted_http_bounds_keep_room_beside_one_client() {
+    let parse = |key: &str, limit: usize| {
+        parse_actual_config(&format!(
+            "[torii.soracloud_hosted_http]\nmax_inflight_per_client = 4\n{key} = {limit}\n"
+        ))
+    };
+    for key in [
+        "max_inflight_per_service",
+        "proxy_max_inflight",
+        "proxy_max_inflight_per_service",
+        "proxy_max_inflight_per_peer",
+    ] {
+        parse(key, 5).expect("one place beside the client is enough");
+        for limit in [3, 4] {
+            let error = parse(key, limit).expect_err("one client could use up this limit");
+            let expected = format!(
+                "torii.soracloud_hosted_http.max_inflight_per_client (4) must be smaller than torii.soracloud_hosted_http.{key} ({limit})"
+            );
+            assert!(error.contains(&expected), "{key} = {limit}: {error}");
+        }
+    }
 }
 #[test]
 fn hosted_http_bounds_reject_zero() {

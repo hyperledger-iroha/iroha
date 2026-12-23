@@ -19057,7 +19057,9 @@ pub struct SoracloudHostedHttp {
     /// Public requests one service may hold at once under the global limit.
     #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_SERVICE")]
     pub max_inflight_per_service: NonZeroUsize,
-    /// Public requests one client address may hold at once under the global limit.
+    /// Requests one client address may hold at once at the gateway and in each direction between
+    /// nodes. It must be smaller than `max_inflight_per_service`,
+    /// `proxy_max_inflight_per_service`, `proxy_max_inflight_per_peer` and `proxy_max_inflight`.
     #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_CLIENT")]
     pub max_inflight_per_client: NonZeroUsize,
     /// Absolute deadline for reading one public request body.
@@ -19117,6 +19119,30 @@ impl SoracloudHostedHttp {
                 emit_torii_config_error(
                     emitter,
                     format!("torii.soracloud_hosted_http.{field} must be greater than zero"),
+                );
+            }
+        }
+        // Otherwise one slow client could use up the share of a service, of a peer or of a whole
+        // lane, and every other client of it would be refused.
+        for (field, limit) in [
+            ("max_inflight_per_service", self.max_inflight_per_service),
+            ("proxy_max_inflight", self.proxy_max_inflight),
+            (
+                "proxy_max_inflight_per_service",
+                self.proxy_max_inflight_per_service,
+            ),
+            (
+                "proxy_max_inflight_per_peer",
+                self.proxy_max_inflight_per_peer,
+            ),
+        ] {
+            if self.max_inflight_per_client >= limit {
+                emit_torii_config_error(
+                    emitter,
+                    format!(
+                        "torii.soracloud_hosted_http.max_inflight_per_client ({}) must be smaller than torii.soracloud_hosted_http.{field} ({limit}), so that one client leaves room for others",
+                        self.max_inflight_per_client
+                    ),
                 );
             }
         }

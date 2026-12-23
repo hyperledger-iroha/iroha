@@ -368,7 +368,8 @@ mod tests {
     use super::*;
     use crate::commands::sorafs::tests::{
         TestContext, initialize_incentives_state, sample_budget_id_hex, sample_metrics,
-        sample_reward_config, write_metrics_file, write_sample_reward_config_file,
+        sample_reward_config, write_metrics_file, write_reward_config_with_budget,
+        write_sample_reward_config_file,
     };
     use iroha_crypto::KeyPair;
 
@@ -629,6 +630,21 @@ mod tests {
             ..window.args()
         };
         assert!(build_report(&args, unix_now()).is_err());
+    }
+
+    #[test]
+    fn incentives_shadow_run_rejects_a_config_without_budget_id() {
+        let window = Window::complete();
+        let unapproved = write_reward_config_with_budget(None);
+        let args = IncentivesServiceShadowRunArgs {
+            config: unapproved.path().to_owned(),
+            ..window.args()
+        };
+        let error = build_report(&args, unix_now()).unwrap_err();
+        assert!(
+            error.to_string().contains("budget_approval_id is required"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

@@ -1325,15 +1325,8 @@ fn enum_writer(
                     let field_name = field.ident.as_ref().unwrap();
                     let binding = format_ident!("__norito_v{index}");
                     patterns.push(quote!(#field_name: #binding));
-                    let key = attrs
-                        .rename
-                        .clone()
-                        .unwrap_or_else(|| field_name.to_string());
-                    writers.push(named_field_writer(
-                        &attrs,
-                        &string_literal(&key),
-                        quote!(#binding),
-                    ));
+                    let key = string_literal(&attrs.variant_field_name(field_name));
+                    writers.push(named_field_writer(&attrs, &key, quote!(#binding)));
                 }
                 let payload = quote! {
                     norito::json::write_json_container(out, '{', '}', |out| {
@@ -1832,7 +1825,7 @@ fn derive_enum_json_deserialize(
                 for field in fields.named.iter() {
                     let attrs = enum_field_attrs(field, "struct")?;
                     let field_ident = field.ident.as_ref().unwrap();
-                    let key = container_attrs.rename(field_ident, attrs.rename.as_deref());
+                    let key = attrs.variant_field_name(field_ident);
                     let key_lit = string_literal(&key);
                     require_json_deserialize_bound(&attrs, &mut gen_local, &field.ty);
                     let var_ident = format_ident!("__norito_variant_field_{}", field_ident);

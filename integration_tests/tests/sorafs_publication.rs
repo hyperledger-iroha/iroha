@@ -9,7 +9,7 @@ use super::{
     sorafs_network::{
         bounded_storage, prepare_transaction, submit_instruction, submit_transaction,
     },
-    sorafs_publication_authority::PublicationAuthorityFixture,
+    sorafs_publication_authority::{ADMISSION_SECS, PublicationAuthorityFixture},
     sorafs_publication_compliance::PublicationComplianceFixture,
     sorafs_publication_config::{ProviderFixture, set},
     sorafs_publication_http as wire,
@@ -353,13 +353,47 @@ pub async fn refresh_network_adverts(
 pub async fn create_and_publish(
     transform: impl FnOnce(NetworkBuilder) -> NetworkBuilder,
 ) -> Result<PublishedNetwork> {
-    create_publication_network(transform, 3, |_, _, _| {}).await
+    create_publication_network(transform, 3, ADMISSION_SECS, |_, _, _| {}).await
 }
 
-/// Publish with `replicas` copies on three providers. The ledger selects the providers.
+/// Pack one file for `replicas` hot copies that are kept until `retention_epoch`.
+fn package(
+    data: Vec<u8>,
+    replicas: u16,
+    retention_epoch: u64,
+) -> Result<(ManifestV1, CarBuildPlan, Vec<u8>)> {
+    let (plan, payload) = CarBuildPlan::from_files(vec![FileEntry {
+        path: vec!["payload.bin".into()],
+        data,
+    }])?;
+    let car = CarWriter::new(&plan, &payload)?.write_to(std::io::sink())?;
+    let manifest = ManifestBuilder::new()
+        .root_cid(car.root_cids[0].clone())
+        .dag_codec(DagCodecId(car.dag_codec))
+        .chunking_from_profile(
+            plan.chunk_profile,
+            sorafs_manifest::BLAKE3_256_MULTIHASH_CODE,
+        )
+        .chunk_digest_sha3_256(sorafs_car::compute_chunk_plan_digest_sha3(&plan.chunks))
+        .por_root(sorafs_car::compute_por_root(&payload, &plan)?)
+        .content_length(plan.content_length)
+        .car_digest(*car.car_archive_digest.as_bytes())
+        .car_size(car.car_size)
+        .pin_policy(PinPolicy {
+            min_replicas: replicas,
+            retention_epoch,
+            storage_class: sorafs_manifest::StorageClass::Hot,
+        })
+        .build()?;
+    Ok((manifest, plan, payload))
+}
+
+/// Publish with `replicas` copies on three providers. The ledger selects the providers, whose
+/// admissions all end `admission_secs` after this call.
 async fn create_publication_network(
     transform: impl FnOnce(NetworkBuilder) -> NetworkBuilder,
     replicas: u16,
+    admission_secs: u64,
     configure_peer: impl Fn(usize, &std::path::Path, &mut toml::Table),
 ) -> Result<PublishedNetwork> {
     init_instruction_registry();
@@ -380,7 +414,7 @@ async fn create_publication_network(
     let providers = (0..3)
         .map(|index| ProviderFixture::new(runtime_directory.path(), index))
         .collect::<Result<Vec<_>>>()?;
-    let authority = PublicationAuthorityFixture::new(
+    let authority = PublicationAuthorityFixture::with_admission(
         &providers
             .iter()
             .map(|provider| *provider.id.as_bytes())
@@ -389,6 +423,7 @@ async fn create_publication_network(
             .iter()
             .map(ProviderFixture::owner)
             .collect::<Vec<_>>(),
+        admission_secs,
     )?;
     let compliance = PublicationComplianceFixture::new(runtime_directory.path(), 3)?;
     let domain = DomainId::try_new("sorafspublication", "universal")?;
@@ -525,31 +560,9 @@ async fn create_publication_network(
             u8::try_from((index * 17 + index / 251) % 251).expect("fixture residue is below 251")
         })
         .collect::<Vec<_>>();
-    let (plan, payload) = CarBuildPlan::from_files(vec![FileEntry {
-        path: vec!["payload.bin".into()],
-        data,
-    }])?;
-    let car = CarWriter::new(&plan, &payload)?.write_to(std::io::sink())?;
-    let manifest = ManifestBuilder::new()
-        .root_cid(car.root_cids[0].clone())
-        .dag_codec(DagCodecId(car.dag_codec))
-        .chunking_from_profile(
-            plan.chunk_profile,
-            sorafs_manifest::BLAKE3_256_MULTIHASH_CODE,
-        )
-        .chunk_digest_sha3_256(sorafs_car::compute_chunk_plan_digest_sha3(&plan.chunks))
-        .por_root(sorafs_car::compute_por_root(&payload, &plan)?)
-        .content_length(plan.content_length)
-        .car_digest(*car.car_archive_digest.as_bytes())
-        .car_size(car.car_size)
-        .pin_policy(PinPolicy {
-            min_replicas: replicas,
-            // Keep the content exactly as long as every provider has committed its capacity.
-            // The reliability rules refuse a provider whose capacity ends before the pin does.
-            retention_epoch: capacity_expiry,
-            storage_class: sorafs_manifest::StorageClass::Hot,
-        })
-        .build()?;
+    // Keep the content exactly as long as every provider has committed its capacity.
+    // The reliability rules refuse a provider whose capacity ends before the pin does.
+    let (manifest, plan, payload) = package(data, replicas, capacity_expiry)?;
     let digest = ManifestDigest::from_manifest(&manifest)?;
     let publisher = client(&network, 0, &ALICE_KEYPAIR);
     ensure!(
@@ -1409,5 +1422,7 @@ fn cid_encoding_uses_canonical_multibase_bits() {
 
 #[path = "sorafs_publication_da.rs"]
 mod da_lifecycle;
+#[path = "sorafs_publication_expiry.rs"]
+mod expiry;
 #[path = "sorafs_publication_replacement.rs"]
 mod replacement;

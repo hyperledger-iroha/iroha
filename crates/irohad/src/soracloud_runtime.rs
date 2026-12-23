@@ -351,10 +351,16 @@ const SORACLOUD_INROU_BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(any(target_os = "linux", test))]
 const SORACLOUD_INROU_BRIDGE_IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
 #[cfg(any(target_os = "linux", test))]
-// Each response direction durably prepays at most one 16-KiB window before a
-// socket write. With the 256-session cap, a crash can overcharge at most 4 MiB
-// per hosted replica, while it can never expose unaccounted response bytes.
+// Each session charges at most this much before a socket write. A session that ends in between
+// has paid for bytes that it did not send. No response byte is ever sent unpaid.
 const SORACLOUD_INROU_EGRESS_RESERVATION_BYTES: usize = 16 * 1024;
+/// How far the durable egress checkpoint is raised at once.
+///
+/// Each raise replaces and synchronizes a file on the validator's disk. A tenant that sends many
+/// small responses therefore causes one per block, not one per response. After a crash the counter
+/// resumes from the file, so the tenant pays for at most one unspent block.
+#[cfg(any(target_os = "linux", test))]
+const SORACLOUD_INROU_EGRESS_BLOCK_BYTES: u64 = 1024 * 1024;
 const SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR: &str = "inrou_egress_checkpoints";
 const SORACLOUD_INROU_LEDGER_HEIGHT_FILE: &str = "inrou_ledger_height.json";
 const SORACLOUD_INROU_LEDGER_HEIGHT_MAX_BYTES: u64 = 512;
@@ -5069,6 +5075,16 @@ impl SoracloudRuntimeManager {
                 );
             }
         }
+        // A session that outlives its worker raises its file again before it sends anything.
+        let reporters = self.inrou_replica_egress_accounting.lock();
+        for accounting in reporters.values() {
+            if let Err(error) = accounting.settle() {
+                iroha_logger::warn!(
+                    ?error,
+                    "an Inrou egress checkpoint keeps its unspent block, which the tenant pays"
+                );
+            }
+        }
     }
     /// Reconcile the node-local materialization plan against authoritative state once.
     pub(crate) fn reconcile_once(&self) -> eyre::Result<()> {
@@ -7078,23 +7094,27 @@ impl SoracloudRuntimeManager {
             ) = key.clone();
             let placement_incarnation_hash = Hash::from_str(&placement_incarnation)
                 .wrap_err("parse stale Inrou worker placement incarnation")?;
-            let accounted_egress_bytes = {
+            let accounting = {
                 let mut worker = worker.lock();
                 worker.stop()?;
-                worker.accounted_egress_bytes().ok_or_else(|| {
+                worker.reporter_egress_accounting().ok_or_else(|| {
                     eyre::eyre!(
                         "stale hosted worker `{service_name}` revision `{service_version}` replica {replica_slot} has no reporter accounting"
                     )
                 })?
             };
             self.hosted_http_workers.lock().remove(&key);
+            let terminal = !failed_services.contains(&service_name);
+            if terminal && !self.settle_retired_reporter(&service_name, &accounting) {
+                continue;
+            }
             self.submit_http_service_lease_usage_update(
                 view,
                 (&service_name, &service_version),
                 (lease_started_height, reporting_epoch),
                 (replica_slot, placement_incarnation_hash),
-                accounted_egress_bytes,
-                !failed_services.contains(&service_name),
+                accounting.accounted_egress_bytes(),
+                terminal,
             );
         }
         let pending_terminal_reporters = self
@@ -7185,6 +7205,9 @@ impl SoracloudRuntimeManager {
                             .or_default();
                         *pending = pending.saturating_add(local_accounted_egress_bytes - committed);
                     }
+                    if !self.settle_retired_reporter(&service_name, &accounting) {
+                        continue;
+                    }
                     self.submit_http_service_lease_usage_update(
                         view,
                         (&service_name, &service_version),
@@ -7256,6 +7279,23 @@ impl SoracloudRuntimeManager {
             }
         }
         Ok(())
+    }
+    /// Whether the counter of a stopped replica is final on disk, so that it can be reported as
+    /// final. If not, the reporter stays open and the next pass tries again.
+    fn settle_retired_reporter(
+        &self,
+        service_name: &str,
+        accounting: &PortableVmEgressAccounting,
+    ) -> bool {
+        let Err(error) = accounting.settle() else {
+            return true;
+        };
+        self.failures
+            .lock()
+            .maintenance(&eyre::Report::new(error).wrap_err(format!(
+                "record the final Inrou egress of service `{service_name}`; its last report waits"
+            )));
+        false
     }
     fn launch_worker(&self, order: InrouLaunchOrder) {
         let InrouLaunchOrder {
@@ -7554,6 +7594,7 @@ authoritative_reporter_checkpoint,
                         "advance Inrou reporter egress accounting floor for service `{service_name}` revision `{service_version}` replica {replica_slot}"
                     )
                 })?;
+            reporter_egress_accounting.retry_failed_checkpoint_write();
             let replica_egress_accounting = PortableVmReplicaEgressAccounting::from_shared(
                 reporter_revision_egress_accounting,
                 reporter_egress_accounting.clone(),
@@ -7605,17 +7646,24 @@ authoritative_reporter_checkpoint,
                 let (status, reason) = if awaiting_prior_custodian {
                     (
                         SoraServiceHealthStatusV1::Unavailable,
-                        "awaiting terminal Inrou egress checkpoint from the previous slot owner",
+                        "awaiting terminal Inrou egress checkpoint from the previous slot owner"
+                            .to_owned(),
                     )
+                } else if let Some(refusal) = reporter_egress_accounting
+                    .refusal()
+                    .filter(|refusal| *refusal != InrouEgressRefusal::Window)
+                {
+                    (SoraServiceHealthStatusV1::Unavailable, refusal.to_string())
                 } else if target_reporting_epoch == reporting_epoch && reporter_window == 0 {
                     (
                         SoraServiceHealthStatusV1::Unavailable,
-                        INROU_EGRESS_UNAVAILABLE,
+                        INROU_EGRESS_UNAVAILABLE.to_owned(),
                     )
                 } else {
                     (
                         SoraServiceHealthStatusV1::Hydrating,
-                        "awaiting authoritative Inrou egress reporter checkpoint catch-up",
+                        "awaiting authoritative Inrou egress reporter checkpoint catch-up"
+                            .to_owned(),
                     )
                 };
                 persist_hosted_http_replica_runtime_state(
@@ -7625,7 +7673,7 @@ authoritative_reporter_checkpoint,
                     status,
                     (None, None),
                     reporter_egress_accounting.accounted_egress_bytes(),
-                    Some(reason.to_owned()),
+                    Some(reason),
                 )
             };
             let existing_worker = self.hosted_http_workers.lock().get(&key).cloned();
@@ -7682,9 +7730,11 @@ authoritative_reporter_checkpoint,
                         if health.is_ok() {
                             guard.failed_probes = 0;
                             self.launch_backoff.lock().remove(&key);
-                        } else {
+                        } else if reporter_egress_accounting.has_response_capacity() {
                             guard.failed_probes = guard.failed_probes.saturating_add(1);
                         }
+                        // Otherwise other responses spent the window during the probe, and the
+                        // answer of the guest may have been cut off.
                         health
                     } else {
                         Err(eyre::eyre!(INROU_EGRESS_UNAVAILABLE))
@@ -8010,6 +8060,12 @@ authoritative_reporter_checkpoint,
                     .iter()
                     .map(|disk| (&disk.directory, &disk.image_name, disk.exact_bytes)),
             ),
+            || {
+                inrou_storage::held_storage(
+                    &native_service_data_root(&self.config.state_dir),
+                    self.config.inrou.ended_lease_retention,
+                )
+            },
         )?;
         let data_volume_mounts = build_inrou_portable_data_volume_mounts(&lease_disks);
         let PortableVmNetworkPlan {
@@ -8707,6 +8763,10 @@ authoritative_reporter_checkpoint,
         if !self.advance_inrou_ledger_height(view)? {
             return Ok(());
         }
+        // The retention is measured in ledger time. Without a block, no lease has ended.
+        let Some(now_ms) = view.authenticated_query_ledger_time_ms() else {
+            return Ok(());
+        };
         let height = committed_height(view);
         let live = view
             .world()
@@ -8739,7 +8799,7 @@ authoritative_reporter_checkpoint,
                 time: self.config.inrou.ended_lease_retention,
                 maximum_bytes: self.config.inrou.max_storage_bytes.get(),
             },
-            std::time::SystemTime::now(),
+            now_ms,
         )
     }
     fn prune_stale_apartment_materializations(
@@ -12988,44 +13048,6 @@ fn parse_soracloud_egress_url(raw: &str) -> Option<reqwest::Url> {
     }
     Some(parsed)
 }
-fn soracloud_egress_ip_is_public(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => {
-            let [first, second, third, _] = address.octets();
-            !address.is_private()
-                && !address.is_loopback()
-                && !address.is_link_local()
-                && !address.is_broadcast()
-                && !address.is_documentation()
-                && !address.is_unspecified()
-                && !address.is_multicast()
-                && first != 0
-                && !(first == 100 && (64..=127).contains(&second))
-                && !(first == 192 && second == 0 && third == 0)
-                && !(first == 192 && second == 88 && third == 99)
-                && !(first == 198 && (18..=19).contains(&second))
-                && first < 240
-        }
-        IpAddr::V6(address) => {
-            if let Some(mapped) = address.to_ipv4_mapped() {
-                return soracloud_egress_ip_is_public(IpAddr::V4(mapped));
-            }
-            let segments = address.segments();
-            let global_unicast = segments[0] & 0xe000 == 0x2000;
-            let documentation = (segments[0] == 0x2001 && segments[1] == 0x0db8)
-                || (segments[0] == 0x3fff && segments[1] & 0xf000 == 0);
-            let special_purpose = segments[0] == 0x2001 && segments[1] <= 0x01ff;
-            let six_to_four = segments[0] == 0x2002;
-            global_unicast
-                && !documentation
-                && !special_purpose
-                && !six_to_four
-                && !address.is_loopback()
-                && !address.is_unspecified()
-                && !address.is_multicast()
-        }
-    }
-}
 fn validate_soracloud_egress_socket_addrs(
     mut addresses: Vec<SocketAddr>,
     expected_port: u16,
@@ -13035,7 +13057,7 @@ fn validate_soracloud_egress_socket_addrs(
         || addresses.len() > SORACLOUD_EGRESS_DNS_MAX_ADDRESSES_V1
         || addresses.iter().any(|address| {
             address.port() != expected_port
-                || !(soracloud_egress_ip_is_public(address.ip())
+                || !(iroha_crypto::is_public_ip(address.ip().to_canonical())
                     || (allow_test_loopback && address.ip().is_loopback()))
         })
     {
@@ -13208,7 +13230,8 @@ fn normalize_provider_origin_url(
     }
     match url.scheme() {
         "https" => {
-            if ip_literal.is_some_and(|address| !soracloud_egress_ip_is_public(address)) {
+            if ip_literal.is_some_and(|address| !iroha_crypto::is_public_ip(address.to_canonical()))
+            {
                 return None;
             }
         }
@@ -13646,11 +13669,9 @@ impl HostedHttpWorker {
         (self.failed_probes >= SORACLOUD_INROU_MAX_FAILED_PROBES)
             .then_some(InrouWorkerFailure::ProbesFailed(self.failed_probes))
     }
-    fn accounted_egress_bytes(&self) -> Option<u64> {
-        if self.cache_key.runtime != SoraContainerRuntimeV1::Inrou {
-            return None;
-        }
-        Some(self.egress_accounting.reporter_accounted_egress_bytes())
+    fn reporter_egress_accounting(&self) -> Option<PortableVmEgressAccounting> {
+        (self.cache_key.runtime == SoraContainerRuntimeV1::Inrou)
+            .then(|| self.egress_accounting.reporter.clone())
     }
     fn force_stop_child(&mut self) -> eyre::Result<std::process::ExitStatus> {
         #[cfg(target_os = "linux")]
@@ -14181,9 +14202,9 @@ fn build_hosted_http_service_volume_dir(
     // Data disks follow the lease through an atomic upgrade and rollback.
     let volume_dir = match root_revision {
         Some(revision) => lease_dir
-            .join("roots")
+            .join(inrou_storage::ROOTS)
             .join(storage_path_component(revision)),
-        None => lease_dir.join("volumes"),
+        None => lease_dir.join(inrou_storage::VOLUMES),
     };
     volume_dir
         .join("per-replica")
@@ -14314,10 +14335,21 @@ struct PortableVmKvmDeviceAccess {
 type PortableVmQmpControl = inrou_qmp::QmpChannel;
 #[cfg(not(target_os = "linux"))]
 struct PortableVmQmpControl {}
+/// The file from which a reporter's egress counter resumes after a restart.
+///
+/// It is reserved ahead of the exact counter in memory: the file is raised first, and bytes are
+/// charged against what it covers. It is therefore never below the exact counter. Reports, windows
+/// and lease checks use only the exact counter.
 struct InrouDurableEgressCheckpoint {
     path: PathBuf,
     reporter_key_digest: [u8; 32],
-    accounted_egress_bytes: Mutex<u64>,
+    state: Mutex<InrouDurableEgressState>,
+}
+struct InrouDurableEgressState {
+    /// The file covers the counter up to here.
+    accounted_egress_bytes: u64,
+    /// Why the last write failed. The file may then hold the old or the new value.
+    write_error: Option<String>,
 }
 impl std::fmt::Debug for InrouDurableEgressCheckpoint {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -14398,32 +14430,85 @@ impl InrouDurableEgressCheckpoint {
         Ok(Arc::new(Self {
             path,
             reporter_key_digest,
-            accounted_egress_bytes: Mutex::new(recovered),
+            state: Mutex::new(InrouDurableEgressState {
+                accounted_egress_bytes: recovered,
+                write_error: None,
+            }),
         }))
     }
 
+    /// The counter from which a restart resumes.
     fn accounted_egress_bytes(&self) -> u64 {
-        *self.accounted_egress_bytes.lock()
+        self.state.lock().accounted_egress_bytes
     }
 
-    fn advance_to(&self, accounted_egress_bytes: u64) -> io::Result<()> {
-        let mut current = self.accounted_egress_bytes.lock();
-        if accounted_egress_bytes < *current {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "durable Inrou reporter checkpoint must never decrease",
-            ));
-        }
-        if accounted_egress_bytes == *current {
-            return Ok(());
-        }
-        write_inrou_durable_egress_checkpoint(
+    fn write_error(&self) -> Option<String> {
+        self.state.lock().write_error.clone()
+    }
+
+    fn write(
+        &self,
+        state: &mut InrouDurableEgressState,
+        accounted_egress_bytes: u64,
+    ) -> io::Result<()> {
+        let written = write_inrou_durable_egress_checkpoint(
             &self.path,
             &self.reporter_key_digest,
             accounted_egress_bytes,
-        )?;
-        *current = accounted_egress_bytes;
-        Ok(())
+        );
+        match &written {
+            Ok(()) => {
+                state.accounted_egress_bytes = accounted_egress_bytes;
+                state.write_error = None;
+            }
+            Err(error) => state.write_error = Some(runtime_error_summary(&eyre::eyre!("{error}"))),
+        }
+        written
+    }
+
+    /// Raise the file to `accounted_egress_bytes`, unless it already covers that value.
+    fn advance_to(&self, accounted_egress_bytes: u64) -> io::Result<()> {
+        let mut state = self.state.lock();
+        if accounted_egress_bytes <= state.accounted_egress_bytes {
+            return Ok(());
+        }
+        self.write(&mut state, accounted_egress_bytes)
+    }
+
+    /// The bytes that can be charged above `exact` now. Once a block is spent, the file is first
+    /// raised by the next one, which stays inside `window_left`.
+    #[cfg(any(target_os = "linux", test))]
+    fn cover(&self, exact: u64, window_left: u64) -> io::Result<u64> {
+        let mut state = self.state.lock();
+        let unspent = state.accounted_egress_bytes.saturating_sub(exact);
+        if unspent > 0 {
+            return Ok(unspent);
+        }
+        let block = window_left
+            .min(SORACLOUD_INROU_EGRESS_BLOCK_BYTES)
+            .min(u64::MAX - exact);
+        self.write(&mut state, exact + block)?;
+        Ok(block)
+    }
+
+    /// Lower the file to the exact counter, so that a restart does not charge the unspent block.
+    ///
+    /// The caller holds the update gate, so no charge is in progress. The next one raises the file
+    /// again before a byte is sent. That also holds if the write fails: nothing above `exact` counts
+    /// as covered any more, whatever the file holds.
+    fn settle(&self, exact: u64) -> io::Result<()> {
+        let mut state = self.state.lock();
+        if state.accounted_egress_bytes < exact {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "durable Inrou reporter checkpoint is below its in-memory counter",
+            ));
+        }
+        if state.accounted_egress_bytes == exact && state.write_error.is_none() {
+            return Ok(());
+        }
+        state.accounted_egress_bytes = exact;
+        self.write(&mut state, exact)
     }
 }
 
@@ -14836,6 +14921,31 @@ fn require_absent_inrou_egress_state(
 const INROU_EGRESS_UNAVAILABLE: &str =
     "awaiting committed Inrou egress capacity for metered readiness";
 
+/// Why a replica can send no response byte now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InrouEgressRefusal {
+    /// The counter diverged or reached its end. Only this one lasts until the daemon restarts.
+    Counter,
+    /// The durable checkpoint could not be written. Nothing was charged and nothing was sent.
+    Checkpoint(String),
+    /// The window is spent until the ledger commits the reported usage.
+    Window,
+}
+impl std::fmt::Display for InrouEgressRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Counter => f.write_str(
+                "the Inrou egress counter diverged or reached its end; metering stopped",
+            ),
+            Self::Checkpoint(error) => write!(
+                f,
+                "the durable Inrou egress checkpoint cannot be written: {error}"
+            ),
+            Self::Window => f.write_str(INROU_EGRESS_UNAVAILABLE),
+        }
+    }
+}
+
 /// A successful readiness probe may itself spend the final byte. Recheck
 /// immediately before publishing local or authoritative serving health.
 fn metered_inrou_health(
@@ -14846,11 +14956,13 @@ fn metered_inrou_health(
     if matches!(
         status,
         SoraServiceHealthStatusV1::Healthy | SoraServiceHealthStatusV1::Degraded
-    ) && !reporter.is_some_and(PortableVmEgressAccounting::has_response_capacity)
-    {
+    ) && let Some(refusal) = reporter.map_or(
+        Some(InrouEgressRefusal::Window),
+        PortableVmEgressAccounting::refusal,
+    ) {
         return (
             SoraServiceHealthStatusV1::Unavailable,
-            Some(INROU_EGRESS_UNAVAILABLE.to_owned()),
+            Some(refusal.to_string()),
         );
     }
     (status, error)
@@ -14910,11 +15022,56 @@ impl PortableVmEgressAccounting {
     }
 
     fn has_response_capacity(&self) -> bool {
+        self.refusal().is_none()
+    }
+
+    fn refusal(&self) -> Option<InrouEgressRefusal> {
         let _guard = self.update_gate.read();
+        if self.exhausted.load(AtomicOrdering::Acquire) {
+            return Some(InrouEgressRefusal::Counter);
+        }
+        if let Some(error) = self
+            .durable_checkpoint
+            .as_ref()
+            .and_then(|durable| durable.write_error())
+        {
+            return Some(InrouEgressRefusal::Checkpoint(error));
+        }
+        (self.window_left() == 0).then_some(InrouEgressRefusal::Window)
+    }
+
+    /// The bytes that may still be sent before the ledger commits more usage. The caller holds
+    /// the update gate.
+    fn window_left(&self) -> u64 {
         let committed = self.committed_egress_bytes.load(AtomicOrdering::Acquire);
-        !self.exhausted.load(AtomicOrdering::Acquire)
-            && self.accounted_egress_bytes().saturating_sub(committed)
-                < self.outstanding_window.load(AtomicOrdering::Acquire)
+        self.outstanding_window
+            .load(AtomicOrdering::Acquire)
+            .saturating_sub(self.accounted_egress_bytes().saturating_sub(committed))
+    }
+
+    /// Make the durable checkpoint equal to the exact counter.
+    ///
+    /// A terminal report states the exact counter for good, so the file must not resume above it.
+    fn settle(&self) -> io::Result<()> {
+        let _guard = self.update_gate.write();
+        self.durable_checkpoint.as_ref().map_or(Ok(()), |durable| {
+            durable.settle(self.accounted_egress_bytes())
+        })
+    }
+
+    /// Try the checkpoint file again after a failed write, so that neither a probe nor a guest boot
+    /// is spent on finding out whether it can be written.
+    fn retry_failed_checkpoint_write(&self) {
+        let _guard = self.update_gate.write();
+        if let Some(durable) = self.durable_checkpoint.as_ref()
+            && durable.write_error().is_some()
+            && let Err(error) = durable.settle(self.accounted_egress_bytes())
+        {
+            iroha_logger::warn!(
+                ?error,
+                "the durable Inrou egress checkpoint cannot be written"
+            );
+        }
     }
 
     fn advance_floor(&self, accounted_egress_bytes: u64) -> io::Result<()> {
@@ -14926,38 +15083,37 @@ impl PortableVmEgressAccounting {
 
     fn advance_with_window(&self, accounted_egress_bytes: u64, window: u64) -> io::Result<()> {
         let _guard = self.update_gate.write();
+        let current = self.accounted_egress_bytes();
+        if accounted_egress_bytes > current {
+            // Bytes below the committed counter were already charged once. Close the window, so
+            // that none of them is sent again if this step fails. The next pass repeats it.
+            self.outstanding_window.store(0, AtomicOrdering::Release);
+            let delta = accounted_egress_bytes - current;
+            let remaining = self.remaining_egress_bytes.load(AtomicOrdering::Acquire);
+            if delta > remaining {
+                self.exhausted.store(true, AtomicOrdering::Release);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Inrou revision egress accounting floor exceeds the remaining counter budget",
+                ));
+            }
+            if let Some(durable_checkpoint) = self.durable_checkpoint.as_ref() {
+                durable_checkpoint.advance_to(accounted_egress_bytes)?;
+            }
+            self.remaining_egress_bytes
+                .store(remaining - delta, AtomicOrdering::Release);
+            self.accounted_egress_bytes
+                .store(accounted_egress_bytes, AtomicOrdering::Release);
+            if accounted_egress_bytes == u64::MAX {
+                self.exhausted.store(true, AtomicOrdering::Release);
+            }
+        }
+        self.committed_egress_bytes
+            .store(accounted_egress_bytes, AtomicOrdering::Release);
         self.outstanding_window.store(
             window.min(SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1),
             AtomicOrdering::Release,
         );
-        self.committed_egress_bytes
-            .store(accounted_egress_bytes, AtomicOrdering::Release);
-        let current = self.accounted_egress_bytes();
-        if accounted_egress_bytes <= current {
-            return Ok(());
-        }
-        let delta = accounted_egress_bytes - current;
-        let remaining = self.remaining_egress_bytes.load(AtomicOrdering::Acquire);
-        if delta > remaining {
-            self.exhausted.store(true, AtomicOrdering::Release);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Inrou revision egress accounting floor exceeds the remaining counter budget",
-            ));
-        }
-        if let Some(durable_checkpoint) = self.durable_checkpoint.as_ref()
-            && let Err(error) = durable_checkpoint.advance_to(accounted_egress_bytes)
-        {
-            self.exhausted.store(true, AtomicOrdering::Release);
-            return Err(error);
-        }
-        self.remaining_egress_bytes
-            .store(remaining - delta, AtomicOrdering::Release);
-        self.accounted_egress_bytes
-            .fetch_max(accounted_egress_bytes, AtomicOrdering::AcqRel);
-        if accounted_egress_bytes == u64::MAX {
-            self.exhausted.store(true, AtomicOrdering::Release);
-        }
         Ok(())
     }
 }
@@ -14991,6 +15147,11 @@ impl PortableVmReplicaEgressAccounting {
         Ok(Self { revision, reporter })
     }
 
+    /// Charge up to `requested` bytes before they are sent. Returns how many may be sent now.
+    ///
+    /// A request that does not fit gets what is left, so a refusal means that nothing is left.
+    /// [`Self::exhausted`] tells a refusal that ends the metering from one that a later request can
+    /// overcome.
     #[cfg(any(target_os = "linux", test))]
     fn precharge(&self, requested: u64) -> io::Result<u64> {
         if requested == 0 {
@@ -15023,53 +15184,41 @@ impl PortableVmReplicaEgressAccounting {
                 "Inrou egress accounting counter and remaining budget diverged",
             ));
         }
-        let reserved = requested.min(revision_remaining).min(reporter_remaining);
-        if reserved == 0 {
+        let counter_left = revision_remaining.min(reporter_remaining);
+        if counter_left == 0 {
             self.fail_closed();
             return Err(inrou_egress_accounting_exhausted_error());
         }
-        let revision_next = revision_current
-            .checked_add(reserved)
-            .ok_or_else(inrou_egress_accounting_exhausted_error)?;
-        let reporter_next = reporter_current
-            .checked_add(reserved)
-            .ok_or_else(inrou_egress_accounting_exhausted_error)?;
         // Bound the outstanding delta even when consensus stops advancing. A
         // single subsequent block can then admit the complete durable report.
-        let committed = self
-            .reporter
-            .committed_egress_bytes
-            .load(AtomicOrdering::Acquire);
-        if reporter_next.saturating_sub(committed)
-            > self
-                .reporter
-                .outstanding_window
-                .load(AtomicOrdering::Acquire)
-        {
+        let window_left = self.reporter.window_left();
+        if window_left == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Inrou response is waiting for a committed egress checkpoint",
             ));
         }
-        if let Some(durable_checkpoint) = self.reporter.durable_checkpoint.as_ref() {
-            if durable_checkpoint.accounted_egress_bytes() != reporter_current {
+        let covered = if let Some(durable_checkpoint) = self.reporter.durable_checkpoint.as_ref() {
+            if durable_checkpoint.accounted_egress_bytes() < reporter_current {
                 self.fail_closed();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "durable Inrou reporter checkpoint diverged from its in-memory counter",
+                    "durable Inrou reporter checkpoint is below its in-memory counter",
                 ));
             }
-            if let Err(error) = durable_checkpoint.advance_to(reporter_next) {
-                self.fail_closed();
-                return Err(error);
-            }
-        } else if !cfg!(test) {
+            durable_checkpoint.cover(reporter_current, window_left)?
+        } else if cfg!(test) {
+            window_left
+        } else {
             self.fail_closed();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "production Inrou reporter accounting has no durable checkpoint",
             ));
-        }
+        };
+        let reserved = requested.min(counter_left).min(window_left).min(covered);
+        let revision_next = revision_current + reserved;
+        let reporter_next = reporter_current + reserved;
         self.revision
             .accounted_egress_bytes
             .store(revision_next, AtomicOrdering::Release);
@@ -15093,6 +15242,7 @@ impl PortableVmReplicaEgressAccounting {
         self.revision.accounted_egress_bytes()
     }
 
+    #[cfg(test)]
     fn reporter_accounted_egress_bytes(&self) -> u64 {
         self.reporter.accounted_egress_bytes()
     }
@@ -17722,11 +17872,13 @@ fn inrou_lease_disk_is_unwritten(file: &fs::File) -> io::Result<bool> {
 /// Require free space for everything that these sparse disks can still grow by.
 ///
 /// The validator keeps its own state on this host. A guest must never be able to fill the
-/// filesystem under it.
+/// filesystem under it. A refusal also names the storage that `held` finds, because no guest uses
+/// it and it is freed later.
 #[cfg(any(target_os = "linux", test))]
 #[cfg(unix)]
 fn require_inrou_disk_space<'a>(
     disks: impl IntoIterator<Item = (&'a PinnedInrouDirectory, &'a OsString, u64)>,
+    held: impl FnOnce() -> io::Result<inrou_storage::HeldStorage>,
 ) -> eyre::Result<()> {
     let mut growth_bytes = 0_u64;
     let mut available_bytes = u64::MAX;
@@ -17745,11 +17897,13 @@ fn require_inrou_disk_space<'a>(
         available_bytes =
             available_bytes.min(filesystem.f_bavail.saturating_mul(filesystem.f_frsize));
     }
-    eyre::ensure!(
-        growth_bytes <= available_bytes,
-        "the disks of this replica can still grow by {growth_bytes} bytes, but their filesystem has only {available_bytes} bytes free; free space there or offer less with `soracloud_runtime.inrou.max_storage_bytes`"
-    );
-    Ok(())
+    if growth_bytes <= available_bytes {
+        return Ok(());
+    }
+    let held = held().wrap_err("measure the storage that no guest uses")?;
+    eyre::bail!(
+        "the disks of this replica can still grow by {growth_bytes} bytes, but their filesystem has only {available_bytes} bytes free; free space there or offer less with `soracloud_runtime.inrou.max_storage_bytes`; {held}"
+    )
 }
 /// The UUID in the ext4 superblock of the image, if it has one. A guest may have written the image,
 /// so this compares bytes at fixed offsets and parses nothing.
@@ -17885,7 +18039,8 @@ fn ensure_inrou_portable_lease_disks(
                 // Without a superblock no guest ever mounted this disk: its first formatting was
                 // interrupted. The host never formats a written disk, so it starts a new one and
                 // keeps the last interrupted one beside it.
-                let set_aside = inrou_lease_disk_sidecar_name(&image_name, "interrupted-format")?;
+                let set_aside =
+                    inrou_lease_disk_sidecar_name(&image_name, inrou_storage::INTERRUPTED_FORMAT)?;
                 rustix::fs::renameat(
                     &volume_dir.directory,
                     &image_name,
@@ -18587,15 +18742,12 @@ fn write_inrou_bridge_buffer_bounded<W: io::Write>(
                         "Inrou durable egress precharge exceeds the platform buffer range",
                     )
                 })?,
-                // A full reporting window closes this session. Keep the
-                // listener available for the next committed checkpoint.
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock && !accounting.exhausted() =>
-                {
-                    return Err(error);
-                }
+                // A refusal closes this session. The listener stays available for the next
+                // committed checkpoint or the next successful write, unless the counter ended.
                 Err(error) => {
-                    global_stop.store(true, AtomicOrdering::Release);
+                    if accounting.exhausted() {
+                        global_stop.store(true, AtomicOrdering::Release);
+                    }
                     return Err(error);
                 }
             }

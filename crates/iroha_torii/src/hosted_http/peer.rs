@@ -8,16 +8,20 @@ use std::sync::Arc;
 
 use iroha_core::torii_proxy::{
     ToriiHostedHttpProxyRequestV1, ToriiProxyHeaderV1, ToriiProxyHttpResponseV1,
-    ToriiProxyRequestKindV1,
+    ToriiProxyRequestKindV1, ToriiProxyRequestV1,
 };
+use iroha_model_base::peer::PeerId;
 
 use super::*;
 use crate::{
-    execute_torii_proxy_request_via_peer, mark_torii_proxy_request_completed,
-    new_torii_proxy_request, require_hosted_http_proxy_commitment,
-    resolve_exact_hosted_http_runtime_target,
-    soracloud_public_runtime_headers_to_torii_proxy_headers, torii_proxy_headers_to_header_map,
-    torii_proxy_now_unix_ms, torii_proxy_snapshot_to_response,
+    ToriiProxyAttemptError, execute_torii_proxy_request_via_peer,
+    hosted_http_ingress_is_registered, hosted_http_peer_obstacle,
+    mark_torii_proxy_request_completed, new_torii_proxy_request,
+    panic_recovery::{join_recoverable, spawn_joined_recoverable},
+    require_hosted_http_proxy_commitment, resolve_exact_hosted_http_runtime_target,
+    soracloud_public_runtime_headers_to_torii_proxy_headers,
+    tenant_lane::PeerLanePermit,
+    torii_proxy_headers_to_header_map, torii_proxy_now_unix_ms, torii_proxy_snapshot_to_response,
     validate_soracloud_served_revision_headers,
 };
 
@@ -38,17 +42,23 @@ pub(super) async fn dispatch_through_peer(
             target.replica_slot, route.service_name
         ))
     };
-    if !app.online_peers.with_snapshot(|online| {
-        online
-            .iter()
-            .any(|peer| peer.id() == &target.assigned_peer_id)
-    }) {
-        return Err(refused("is not connected"));
+    let is_registered = hosted_http_ingress_is_registered(app, &app.state.view());
+    if let Some(obstacle) = hosted_http_peer_obstacle(app, is_registered, &target.assigned_peer_id)
+    {
+        return Err(refused(&format!("cannot be used: {obstacle}")));
     }
-    let _permit = app
+    let permit = app
         .soracloud_forward_lane
-        .try_acquire(target.assigned_peer_id.to_string(), &route.service_name)
-        .ok_or_else(|| refused("already has the most open requests this node allows"))?;
+        .try_acquire(
+            &target.assigned_peer_id,
+            request.client_ip,
+            &route.service_name,
+        )
+        .ok_or_else(|| {
+            refused(
+                "cannot be used: this node has the most open requests there that it allows one client, one service, one peer or all of them",
+            )
+        })?;
     let mut headers = soracloud_public_runtime_headers_to_torii_proxy_headers(&request.headers)?;
     headers.push(ToriiProxyHeaderV1 {
         name: HOSTED_HTTP_TARGET_HEADER.to_owned(),
@@ -75,15 +85,18 @@ pub(super) async fn dispatch_through_peer(
         .ok()
         .and_then(|now| now.checked_add(u64::try_from(remaining.as_millis()).ok()?))
         .ok_or_else(|| refused("cannot be given a deadline"))?;
-    let request_id = proxied.request_id;
     revalidate_hosted_http_target(app, target)?;
-    let outcome = execute_torii_proxy_request_via_peer(
-        app,
+    let exchange = spawn_joined_recoverable(exchange_with_peer(
+        Arc::clone(app),
         target.assigned_peer_id.clone(),
-        Arc::new(proxied),
-    )
-    .await;
-    mark_torii_proxy_request_completed(app, request_id).await;
+        proxied,
+        permit,
+    ));
+    let outcome = join_recoverable(exchange).await.map_err(|error| {
+        HostedHttpFailure::MayHaveExecuted(format!(
+            "the exchange with the hosting node failed: {error}"
+        ))
+    })?;
     let snapshot = outcome.map_err(|error| {
         if error.may_have_reached_authority() {
             return HostedHttpFailure::MayHaveExecuted(error.to_string());
@@ -98,6 +111,34 @@ pub(super) async fn dispatch_through_peer(
         refused("could not accept the request")
     })?;
     read_peer_answer(snapshot, target, &method)
+}
+
+/// Own one exchange with the hosting node until it has an outcome.
+///
+/// The handler of a client that goes away is dropped, but the tenant keeps running and keeps its
+/// place at the hosting node. This task therefore owns the permit. Otherwise a client could open
+/// and drop requests without end, and take every place that the hosting node has for this node.
+///
+/// The request's deadline ends the exchange. So does shutdown, after which no worker delivers the
+/// answer. The lane bounds how many of these tasks exist.
+///
+/// TODO: tell the hosting node when the client goes away, so that both places are free sooner.
+async fn exchange_with_peer(
+    app: SharedAppState,
+    peer_id: PeerId,
+    request: ToriiProxyRequestV1,
+    _permit: PeerLanePermit,
+) -> Result<ToriiProxyHttpResponseV1, ToriiProxyAttemptError> {
+    let request_id = request.request_id;
+    let outcome = tokio::select! {
+        biased;
+        () = app.shutdown_signal.receive() => Err(ToriiProxyAttemptError::after_dispatch(
+            "this node is shutting down",
+        )),
+        outcome = execute_torii_proxy_request_via_peer(&app, peer_id, Arc::new(request)) => outcome,
+    };
+    mark_torii_proxy_request_completed(&app, request_id).await;
+    outcome
 }
 
 /// Decide what the hosting node's answer means.
@@ -121,17 +162,21 @@ pub(super) fn read_peer_answer(
         require_hosted_http_proxy_commitment(&snapshot.headers, target).map_err(unproven)?;
         let mut response = torii_proxy_snapshot_to_response(snapshot);
         validate_soracloud_served_revision_headers(&response, target).map_err(unproven)?;
+        if response.status().is_informational() {
+            return Err(HostedHttpFailure::Undeliverable(
+                UndeliverableResponse::Invalid,
+            ));
+        }
         // Apply the tenant boundary here too, so that a faulty hosting node cannot add
         // connection-scoped or Torii-owned fields, or a length that its body contradicts.
         *response.headers_mut() = sanitize_soracloud_public_runtime_headers(response.headers())
             .map_err(|_| HostedHttpFailure::Undeliverable(UndeliverableResponse::Invalid))?;
         let length = if method == Method::HEAD {
-            *response.body_mut() = Body::empty();
             declared_length(response.headers())
         } else {
             response.body().size_hint().exact()
         };
-        set_content_length(&mut response, length);
+        frame_tenant_response(&mut response, method, length);
         overwrite_soracloud_served_revision_headers(&mut response, target)
             .map_err(|_| HostedHttpFailure::Undeliverable(UndeliverableResponse::Invalid))?;
         return Ok(response);
@@ -147,14 +192,21 @@ pub(super) fn read_peer_answer(
         .and_then(|code| std::str::from_utf8(code).ok())
         .unwrap_or_default();
     Err(match code {
-        NOT_DISPATCHED
-        | REQUEST_INVALID
-        | "proxy_capacity_exceeded"
-        | "untrusted_proxy_ingress"
-        | "invalid_proxy_request" => HostedHttpFailure::NotDispatched(format!(
-            "the node that hosts replica {} of `{}` refused the request: {code}",
-            target.replica_slot, target.route_match.service_name
-        )),
+        NOT_DISPATCHED | "proxy_capacity_exceeded" | "untrusted_proxy_ingress" => {
+            HostedHttpFailure::NotDispatched(format!(
+                "the node that hosts replica {} of `{}` refused the request: {code}",
+                target.replica_slot, target.route_match.service_name
+            ))
+        }
+        // The same request would be refused again, so do not advise the client to repeat it.
+        REQUEST_INVALID | "invalid_proxy_request" => HostedHttpFailure::Rejected(
+            StatusCode::BAD_REQUEST,
+            REQUEST_INVALID,
+            format!(
+                "the node that hosts replica {} of `{}` found the request invalid: {code}",
+                target.replica_slot, target.route_match.service_name
+            ),
+        ),
         REQUEST_TOO_LARGE => HostedHttpFailure::Rejected(
             StatusCode::PAYLOAD_TOO_LARGE,
             REQUEST_TOO_LARGE,
@@ -230,11 +282,10 @@ async fn execute(
     )?;
     require_hosted_http_proxy_commitment(&request.headers, &target)?;
     target.route_match.request_path = request.request_path;
-    let is_head = method == Method::HEAD;
     let response = dispatch_to_local_tenant(
         app,
         TenantRequest {
-            method,
+            method: method.clone(),
             query: request.query_string,
             headers: torii_proxy_headers_to_header_map(&request.headers),
             body: Bytes::from(request.body),
@@ -244,8 +295,8 @@ async fn execute(
         &target,
     )
     .await?;
-    if is_head {
-        return Ok(response.map(|_| Body::empty()));
+    if method == Method::HEAD {
+        return Ok(response);
     }
     let (parts, body) = response.into_parts();
     let is_event_stream = parts
@@ -275,6 +326,6 @@ async fn execute(
         })?;
     let length = u64::try_from(body.len()).ok();
     let mut response = Response::from_parts(parts, Body::from(body));
-    set_content_length(&mut response, length);
+    frame_tenant_response(&mut response, &method, length);
     Ok(response)
 }

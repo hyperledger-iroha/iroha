@@ -2905,12 +2905,14 @@ fn a_guest_needs_free_space_for_all_that_its_disks_can_still_grow() -> Result<()
             exact_bytes
                 .iter()
                 .map(|bytes| (&disk.directory, &disk.image_name, *bytes)),
+            || inrou_storage::held_storage(disk.directory.path(), Duration::from_secs(60)),
         )
     };
     require(&[4096, 4096])?;
     for impossible in [&[u64::MAX][..], &[u64::MAX / 2, u64::MAX / 2]] {
         let error = require(impossible).expect_err("no filesystem is that large");
         assert_eyre_error_contains(&error, "can still grow by");
+        assert_eyre_error_contains(&error, "ended leases hold 0 bytes");
     }
     Ok(())
 }

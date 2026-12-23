@@ -103,11 +103,9 @@ fn observe(
         return Ok(None);
     };
     let state = verify_minter_state(
-        source
-            .profiles
-            .ton_for(lite.network())
-            .ok_or_else(|| eyre!("missing TON profile"))?,
+        &source.profiles,
         source.replay.state(),
+        lite.network(),
         &source.proof,
         minter,
         source.now,

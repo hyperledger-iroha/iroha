@@ -39,8 +39,18 @@ SOURCES = (
     "crates/norito/src/core/byte_sequence.rs",
     "crates/norito/src/core/encoder.rs",
     "crates/norito_derive/src/binary_decode.rs",
+    "crates/norito_derive/Cargo.toml",
+    "crates/norito_derive/src/decode_validation.rs",
+    "crates/norito_derive/src/field_destination.rs",
+    "crates/norito_derive/src/field_destination/enum_destination.rs",
+    "crates/norito_derive/src/slice_decode.rs",
+    "crates/norito_derive_syntax/Cargo.toml",
+    "crates/norito_derive_syntax/src/attributes.rs",
+    "crates/norito_derive_syntax/src/enum_index.rs",
+    "crates/norito_derive_syntax/src/lib.rs",
+    "crates/norito_derive_syntax/src/rename.rs",
 )
-SOURCE_SHA256 = "3292ab2c00e66fcdfcf8772c0da0ffb9b0619fa6d6fc21d3952ea7444d9cc9a2"
+SOURCE_SHA256 = "22b7218bca86dad647463939ad96fe3ea7afd9e6609df971098198c60dee2052"
 HEADER = 40
 PROOF = 233_012
 ENVELOPE_CAP = 262_144

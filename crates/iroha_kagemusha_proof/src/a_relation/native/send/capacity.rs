@@ -5,13 +5,15 @@
 
 use super::*;
 use crate::{
-    a_relation::QProofPlan,
+    a_relation::{QProofPlan, native::artifact::KeyArtifact, split::WKey},
     q_signature::{QSignatureCircuit, SignatureSlot, SignatureWitness},
 };
+use iroha_pasta::Fq;
 use iroha_plonk::{
-    cs::{Column, Instance},
-    frontend::synthesize,
-    keys::{KeygenConfigV2, keygen_pk_v2},
+    DescriptorBinding,
+    cs::{Column, ConstraintSystem, Instance, InstanceType},
+    frontend::{Circuit, SimpleFloorPlanner, synthesize},
+    keys::{KeygenConfigV2, keygen_pk_v2, pk::artifact::ReadConfig},
 };
 use iroha_plonk_gadgets::p256::native::Affine;
 use iroha_plonk_recursion::verifier::VerifierPlan;
@@ -103,12 +105,12 @@ fn rows<F: iroha_pasta::PastaField, C: Circuit<F>>(source: &C) -> usize {
 fn every_mask_inline_relation_stage_fits_k16() {
     for mask in 0..4 {
         let plan = original_plan(mask);
-        assert_eq!(plan.context.stage_count(), a_stage_count(mask));
+        assert_eq!(plan.context().stage_count(), a_stage_count(mask));
         let source = plan.source_circuit(0, None).unwrap();
         let a_rows = rows(&source);
         eprintln!(
             "lean Send mask{mask} A1 rows={a_rows} relation_permutations={}",
-            plan.shape().permutations()
+            plan.relation.shape().permutations()
         );
         // The stand-in predecessor has no fixed, advice or permutation commitments, so
         // A1 here is a lower bound: the two-stage packing passed this check and then
@@ -136,7 +138,7 @@ fn every_layout_original_sources_qualify_at_k16() {
     for mask in [0, 3] {
         let plan = original_plan(mask);
         let stages = a_stage_count(mask);
-        assert_eq!(plan.context.stage_count(), stages);
+        assert_eq!(plan.context().stage_count(), stages);
         assert!(plan.source_circuit(stages, None).is_err());
         assert!(plan.source_circuit(1, None).is_err());
         let mut wrappers: Vec<WKey> = Vec::new();

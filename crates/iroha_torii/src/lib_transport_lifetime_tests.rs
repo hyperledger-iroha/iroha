@@ -758,10 +758,10 @@ mod preauth_connection_lifetime_tests {
         let lane = tenant_lane::TenantLane::new(tenant_lane::LaneLimits {
             total: 1,
             per_service: 1,
-            per_remote: 1,
+            per_client: 1,
         });
         let permit = lane
-            .try_acquire("client", "web_portal")
+            .try_acquire(None, "web_portal")
             .expect("first public runtime request acquires capacity");
         let stream = futures::stream::once(async {
             Ok::<Bytes, Infallible>(Bytes::from_static(b"partial hosted response"))
@@ -789,12 +789,12 @@ mod preauth_connection_lifetime_tests {
             Bytes::from_static(b"partial hosted response")
         );
         assert!(
-            lane.try_acquire("client", "web_portal").is_none(),
+            lane.try_acquire(None, "web_portal").is_none(),
             "a second hosted request must remain rejected while the first body is live"
         );
         drop(body);
         drop(
-            lane.try_acquire("client", "web_portal")
+            lane.try_acquire(None, "web_portal")
                 .expect("dropping the hosted body releases route capacity"),
         );
     }

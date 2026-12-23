@@ -22,11 +22,11 @@ use crate::{
 use iroha_data_model::{
     NetworkId,
     account::{Account, AccountId},
-    asset::AssetId,
+    asset::{AssetDefinitionId, AssetId},
     bridge::SccpNetworkV1,
     isi::Register,
     sccp::{
-        escrow::{sccp_taira_xor_asset_definition_id, sccp_xor_route_escrow_account_id_v1},
+        escrow::{sccp_network_escrow_account_id_v1, sccp_route_asset_definition_id},
         registry::{SCCP_ROUTE_NETWORKS_V1, SccpRouteV1},
     },
 };
@@ -35,23 +35,23 @@ use iroha_primitives::numeric::{Numeric, Quantity};
 pub(in crate::smartcontracts::isi) mod preflight;
 pub(super) use preflight::PreparedReleases;
 
-/// Decimal scale of Taira XOR; every SCCP amount is in these Taira units (§0, §3.2).
-pub const SCCP_XOR_SCALE: u32 = 9;
+/// Decimal scale of every route's asset; every SCCP amount is in these Taira units (§0, §3.2).
+pub const SCCP_ASSET_SCALE: u32 = 9;
 
 /// Return the escrow account of `network`'s route under `network_id`, or `None` for the Taira
 /// profile, which has no route.
 #[must_use]
 pub fn escrow_account(network_id: &NetworkId, network: SccpNetworkV1) -> Option<AccountId> {
-    sccp_xor_route_escrow_account_id_v1(network_id, network)
+    sccp_network_escrow_account_id_v1(network_id, network)
 }
 
-/// Convert `amount` Taira units into the canonical XOR quantity.
+/// Convert `amount` Taira units into the canonical quantity of a route's asset.
 ///
 /// # Errors
 ///
 /// Fails when the amount does not form a canonical quantity.
-pub fn xor_quantity(amount: u128) -> Result<Quantity, Error> {
-    Numeric::try_new(amount, SCCP_XOR_SCALE)
+pub fn unit_quantity(amount: u128) -> Result<Quantity, Error> {
+    Numeric::try_new(amount, SCCP_ASSET_SCALE)
         .map_err(|error| error.to_string())
         .and_then(|numeric| Quantity::try_from_numeric(numeric).map_err(|error| error.to_string()))
         .map_err(|error| {
@@ -94,7 +94,18 @@ pub fn create_route_escrows(state_transaction: &mut StateTransaction<'_, '_>) ->
     Ok(())
 }
 
-/// Return the XOR balance id of `network`'s registered route escrow.
+/// Return the definition of the asset `network`'s route carries (§2.3).
+///
+/// # Errors
+///
+/// Fails for the Taira profile, which has no route.
+pub(super) fn route_asset(network: SccpNetworkV1) -> Result<AssetDefinitionId, Error> {
+    sccp_route_asset_definition_id(network).ok_or_else(|| {
+        Error::InvariantViolation(format!("SCCP: {} has no route", network.profile_key()).into())
+    })
+}
+
+/// Return the balance id of `network`'s registered route escrow in the route's asset.
 fn escrow_asset(
     world: &(impl WorldReadOnly + ?Sized),
     network: SccpNetworkV1,
@@ -104,13 +115,10 @@ fn escrow_asset(
             format!("SCCP: route {} is not registered", network.profile_key()).into(),
         )
     })?;
-    Ok(AssetId::of(
-        sccp_taira_xor_asset_definition_id(),
-        route.escrow.clone(),
-    ))
+    Ok(AssetId::of(route_asset(network)?, route.escrow.clone()))
 }
 
-/// Lock `amount` Taira units of XOR from `from` into `network`'s route escrow for an
+/// Lock `amount` Taira units of the route's asset from `from` into `network`'s route escrow for an
 /// outbound message or a domain-separated reconciliation contribution.
 ///
 /// `from` must be the transaction authority: only its own balance can be locked.
@@ -132,13 +140,13 @@ pub fn lock(
         from,
         source,
         escrow,
-        xor_quantity(amount)?,
+        unit_quantity(amount)?,
         binding,
     )
 }
 
-/// Release `amount` Taira units of XOR from `network`'s route escrow to the existing account
-/// `to`, bound to the record `record_id`.
+/// Release `amount` Taira units of the route's asset from `network`'s route escrow to the existing
+/// account `to`, bound to the record `record_id`.
 ///
 /// # Errors
 ///
@@ -157,7 +165,7 @@ pub fn release(
         state_transaction,
         escrow,
         destination,
-        xor_quantity(amount)?,
+        unit_quantity(amount)?,
         record_id,
     )
 }
@@ -252,6 +260,7 @@ mod tests {
         Registrable,
         asset::{AssetBalancePolicy, AssetDefinition},
         isi::{Burn, Mint, Transfer, Unregister},
+        sccp::escrow::sccp_taira_xor_asset_definition_id,
     };
     use mv::storage::StorageReadOnly;
 
@@ -271,7 +280,7 @@ mod tests {
             [definition],
             [iroha_data_model::asset::Asset::new(
                 AssetId::of(xor, holder.clone()),
-                xor_quantity(balance).expect("quantity"),
+                unit_quantity(balance).expect("quantity"),
             )],
             [],
         );
@@ -317,15 +326,15 @@ mod tests {
     #[test]
     fn taira_units_are_scale_nine_quantities() {
         assert_eq!(
-            xor_quantity(1_000_000_000).expect("one XOR"),
+            unit_quantity(1_000_000_000).expect("one XOR"),
             Quantity::try_from_numeric(Numeric::new(1_u32, 0)).expect("one")
         );
-        assert_eq!(xor_quantity(1).expect("nano").scale(), 9);
-        assert!(xor_quantity(0).expect("zero").is_zero());
+        assert_eq!(unit_quantity(1).expect("nano").scale(), 9);
+        assert!(unit_quantity(0).expect("zero").is_zero());
     }
 
     #[test]
-    fn genesis_creates_four_registered_escrows_once() {
+    fn genesis_creates_one_registered_escrow_per_route_once() {
         let state = blank_state();
         let mut block = state.block(header(1));
         let mut stx = block.transaction();
@@ -341,7 +350,8 @@ mod tests {
                 SccpNetworkV1::EthereumMainnet,
                 SccpNetworkV1::BscMainnet,
                 SccpNetworkV1::TonMainnet,
-                SccpNetworkV1::TonTestnet
+                SccpNetworkV1::TonTestnet,
+                SccpNetworkV1::TonTestnetKusd
             ],
             "one escrow per route network"
         );
@@ -428,15 +438,27 @@ mod tests {
         let escrow = escrow_account(stx.network_id(), network).expect("route");
 
         lock(&mut stx, network, &holder, 2_000_000_000, [1; 32]).expect("lock");
-        assert_eq!(balance(&stx, &escrow), xor_quantity(2_000_000_000).unwrap());
-        assert_eq!(balance(&stx, &holder), xor_quantity(3_000_000_000).unwrap());
+        assert_eq!(
+            balance(&stx, &escrow),
+            unit_quantity(2_000_000_000).unwrap()
+        );
+        assert_eq!(
+            balance(&stx, &holder),
+            unit_quantity(3_000_000_000).unwrap()
+        );
 
         let error = lock(&mut stx, network, &holder, 9_000_000_000, [2; 32]).expect_err("overdraw");
         assert!(!error.to_string().is_empty());
 
         release(&mut stx, network, &holder, 500_000_000, [3; 32]).expect("release");
-        assert_eq!(balance(&stx, &escrow), xor_quantity(1_500_000_000).unwrap());
-        assert_eq!(balance(&stx, &holder), xor_quantity(3_500_000_000).unwrap());
+        assert_eq!(
+            balance(&stx, &escrow),
+            unit_quantity(1_500_000_000).unwrap()
+        );
+        assert_eq!(
+            balance(&stx, &holder),
+            unit_quantity(3_500_000_000).unwrap()
+        );
 
         let unknown = authority(9);
         precheck_release(&stx, network, &unknown, 1).expect_err("absent recipient");
@@ -493,8 +515,14 @@ mod tests {
         }
         precheck_releases(&stx, network, &[None, Some((&holder, 1))])
             .expect("one occupied credit after an empty slot");
-        assert_eq!(balance(&stx, &escrow), xor_quantity(2_000_000_000).unwrap());
-        assert_eq!(balance(&stx, &holder), xor_quantity(3_000_000_000).unwrap());
+        assert_eq!(
+            balance(&stx, &escrow),
+            unit_quantity(2_000_000_000).unwrap()
+        );
+        assert_eq!(
+            balance(&stx, &holder),
+            unit_quantity(3_000_000_000).unwrap()
+        );
     }
 
     #[test]
@@ -511,7 +539,7 @@ mod tests {
         lock(&mut stx, network, &holder, 1_000_000_000, [1; 32]).expect("lock");
         let xor = sccp_taira_xor_asset_definition_id();
         let escrow_asset = AssetId::of(xor.clone(), escrow.clone());
-        let one = xor_quantity(1).expect("quantity");
+        let one = unit_quantity(1).expect("quantity");
 
         let credit = Transfer::asset_quantity(
             AssetId::of(xor.clone(), holder.clone()),
@@ -533,7 +561,10 @@ mod tests {
             .execute(&holder, &mut stx)
             .expect_err("mint into an escrow");
         assert!(mint.to_string().contains("SCCP route escrow"), "{mint}");
-        assert_eq!(balance(&stx, &escrow), xor_quantity(1_000_000_000).unwrap());
+        assert_eq!(
+            balance(&stx, &escrow),
+            unit_quantity(1_000_000_000).unwrap()
+        );
     }
 
     #[test]

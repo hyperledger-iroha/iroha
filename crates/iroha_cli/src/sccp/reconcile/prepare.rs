@@ -175,7 +175,7 @@ fn read_rotation_proof(
 ) -> Result<(SccpSourceProofBytesV1, Option<u64>)> {
     let bytes = origin::bounded_read(path, SCCP_SOURCE_PROOF_MAX_BYTES_V1)?;
     let proof = SccpSourceProofV1::from_frame(&bytes)?;
-    proof.expect_network(network)?;
+    proof.expect_network(network.source_chain())?;
     let (event, checkpoint) = match &proof {
         SccpSourceProofV1::Ethereum(p) => (
             Some(&p.event),

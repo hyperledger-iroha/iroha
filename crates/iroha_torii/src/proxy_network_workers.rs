@@ -21,11 +21,13 @@ pub struct RequestWork {
 }
 
 /// One hosted request, including its place in the hosting lane.
+///
+/// The place bounds the memory of the request. The transport's own buffers are free again before
+/// the tenant runs, because a tenant decides how long its request takes.
 pub struct HostedWork {
     peer: Peer,
     request: Arc<ToriiProxyRequestV1>,
-    permit: tenant_lane::TenantLanePermit,
-    transport: PeerMessageRetentionGuard,
+    permit: tenant_lane::PeerLanePermit,
 }
 
 /// Where the message pump sends the two kinds of incoming work.
@@ -92,6 +94,8 @@ where
     F: Fn(T) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    use crate::panic_recovery::catch_async_recoverable;
+
     // Dropping the set at shutdown cancels the requests it still holds.
     let mut active = tokio::task::JoinSet::new();
     loop {
@@ -99,10 +103,14 @@ where
             biased;
             () = shutdown.receive() => return ToriiCriticalWorkerExit::StoppedByShutdown,
             Some(finished) = active.join_next(), if !active.is_empty() => {
-                finished.expect("a hosted request contains its own panics");
+                // The tenant boundary contains its own panics. A panic elsewhere costs the node
+                // one answer, which the sender's deadline replaces, and not its other requests.
+                if !matches!(finished, Ok(Ok(()))) {
+                    iroha_logger::error!("a hosted request from a peer ended without an answer");
+                }
             }
             next = input.recv() => match next {
-                Some(work) => { active.spawn(process(work)); }
+                Some(work) => { active.spawn(catch_async_recoverable(process(work))); }
                 None if shutdown.is_sent() => return ToriiCriticalWorkerExit::StoppedByShutdown,
                 None => return ToriiCriticalWorkerExit::UnexpectedExit,
             },
@@ -160,11 +168,9 @@ pub fn start(
                     peer,
                     request,
                     permit,
-                    transport,
                 } = work;
                 process_incoming_torii_proxy_request(app, network, peer, request, None).await;
                 drop(permit);
-                drop(transport);
             }
         },
     ));
@@ -230,6 +236,29 @@ async fn pump(
     }
 }
 
+/// Admit one hosted request to the hosting lane.
+///
+/// A sender that may not delegate requests is refused first, so it cannot take any place in the
+/// lane. The client counts by the address that the sender determined, as it does at the gateway. A
+/// malformed address counts as an unknown one here, and execution refuses the request.
+fn admit_hosted(
+    app: &AppState,
+    peer: &Peer,
+    hosted: &iroha_core::torii_proxy::ToriiHostedHttpProxyRequestV1,
+) -> Result<tenant_lane::PeerLanePermit, IncomingProxyRefusal> {
+    #[cfg(feature = "app_api")]
+    if !torii_proxy_authenticated_peer_is_trusted(app, peer.id()) {
+        return Err(IncomingProxyRefusal::UntrustedIngress);
+    }
+    let client = hosted
+        .remote_ip
+        .as_deref()
+        .and_then(|address| address.parse().ok());
+    app.soracloud_hosting_lane
+        .try_acquire(peer.id(), client, &hosted.service_name)
+        .ok_or(IncomingProxyRefusal::Capacity)
+}
+
 /// Transfer each retained message to its final bounded owner, or drop it on explicit backpressure.
 pub async fn dispatch(
     app: &SharedAppState,
@@ -243,26 +272,27 @@ pub async fn dispatch(
             if let ToriiProxyRequestKindV1::HostedHttp(hosted) = &request.request {
                 let request_id = request.request_id;
                 let deadline_unix_ms = request.deadline_unix_ms;
-                let permit = app
-                    .soracloud_hosting_lane
-                    .try_acquire(peer.id().to_string(), &hosted.service_name);
-                let queued = permit.is_some_and(|permit| {
+                let admitted = admit_hosted(app, &peer, hosted).and_then(|permit| {
+                    let work = HostedWork {
+                        peer: peer.clone(),
+                        // The lane bounds this copy. The original stays with the transport's
+                        // guard, which has to outlive it, and both end here.
+                        request: Arc::new(ToriiProxyRequestV1::clone(&request)),
+                        permit,
+                    };
+                    drop((request, transport));
                     queues
                         .hosted
-                        .try_send(HostedWork {
-                            peer: peer.clone(),
-                            request,
-                            permit,
-                            transport,
-                        })
-                        .is_ok()
+                        .try_send(work)
+                        .map_err(|_| IncomingProxyRefusal::Capacity)
                 });
-                if !queued {
-                    reject_incoming_torii_proxy_request_capacity(
+                if let Err(refusal) = admitted {
+                    refuse_incoming_torii_proxy_request(
                         network,
                         &peer,
                         request_id,
                         deadline_unix_ms,
+                        refusal,
                     );
                 }
                 return;
@@ -271,11 +301,12 @@ pub async fn dispatch(
             {
                 reservation
             } else {
-                reject_incoming_torii_proxy_request_capacity(
+                refuse_incoming_torii_proxy_request(
                     network,
                     &peer,
                     request.request_id,
                     request.deadline_unix_ms,
+                    IncomingProxyRefusal::Capacity,
                 );
                 return;
             };
@@ -287,11 +318,12 @@ pub async fn dispatch(
             };
             if let Err(error) = queues.requests.try_send(work) {
                 let work = error.into_inner();
-                reject_incoming_torii_proxy_request_capacity(
+                refuse_incoming_torii_proxy_request(
                     network,
                     &work.peer,
                     work.request.request_id,
                     work.request.deadline_unix_ms,
+                    IncomingProxyRefusal::Capacity,
                 );
             }
         }

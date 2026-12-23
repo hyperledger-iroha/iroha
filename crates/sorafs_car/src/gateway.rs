@@ -17,6 +17,7 @@ use base64::{
 use ed25519_dalek::VerifyingKey;
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use hex::FromHexError;
+use iroha_crypto::is_public_ip;
 use norito::json::{self, Value};
 use rand::{rand_core::TryRng as _, rngs::SysRng};
 use reqwest::{
@@ -1530,41 +1531,6 @@ fn parse_gateway_url(value: &str) -> Result<Url, GatewayUrlError> {
         _ => {}
     }
     Ok(url)
-}
-fn is_public_ip(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => {
-            let [first, second, third, _] = address.octets();
-            !address.is_private()
-                && !address.is_loopback()
-                && !address.is_link_local()
-                && !address.is_broadcast()
-                && !address.is_documentation()
-                && !address.is_unspecified()
-                && !address.is_multicast()
-                && first != 0
-                && !(first == 100 && (64..=127).contains(&second))
-                && !(first == 192 && second == 0 && third == 0)
-                && !(first == 192 && second == 88 && third == 99)
-                && !(first == 198 && (18..=19).contains(&second))
-                && first < 240
-        }
-        IpAddr::V6(address) => {
-            let segments = address.segments();
-            let global_unicast = segments[0] & 0xe000 == 0x2000;
-            let documentation = (segments[0] == 0x2001 && segments[1] == 0x0db8)
-                || (segments[0] == 0x3fff && segments[1] & 0xf000 == 0);
-            let special_purpose = segments[0] == 0x2001 && segments[1] <= 0x01ff;
-            let six_to_four = segments[0] == 0x2002;
-            global_unicast
-                && !documentation
-                && !special_purpose
-                && !six_to_four
-                && !address.is_loopback()
-                && !address.is_unspecified()
-                && !address.is_multicast()
-        }
-    }
 }
 #[derive(Debug, Error)]
 pub enum GatewayUrlError {

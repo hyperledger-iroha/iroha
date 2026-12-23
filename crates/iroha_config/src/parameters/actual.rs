@@ -7979,7 +7979,8 @@ pub struct SoracloudHostedHttp {
     pub max_request_bytes: Bytes,
     /// Public requests one service may hold at once under the global limit.
     pub max_inflight_per_service: NonZeroUsize,
-    /// Public requests one client address may hold at once under the global limit.
+    /// Requests one client address may hold at once at the gateway and in each direction between
+    /// nodes. It is smaller than every other limit of the lanes.
     pub max_inflight_per_client: NonZeroUsize,
     /// Absolute deadline for reading one public request body.
     pub body_read_timeout: Duration,

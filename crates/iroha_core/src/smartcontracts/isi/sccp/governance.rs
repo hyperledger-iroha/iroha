@@ -287,7 +287,7 @@ fn mixed_client_progress(proposal: &SccpGovernanceProposalV1) -> Option<Prefligh
         let SccpGovernanceActionV1::AttestSccpDeploymentProgress(progress) = action else {
             return None;
         };
-        let client = SccpGovernanceSubjectV1::LightClient(progress.network);
+        let client = SccpGovernanceSubjectV1::LightClient(progress.network.source_chain());
         proposal
             .actions
             .iter()

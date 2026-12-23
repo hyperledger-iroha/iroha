@@ -1,6 +1,16 @@
 // Regression tests for the governed SoraFS reliability successor.
+use crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::{
+    enact_for_test, key, raw, revocation_of, seed_admission_for_test,
+};
+use iroha_data_model::sorafs::provider_admission::{
+    ProviderAdmissionCouncilPolicyV1, governance::ProviderAdmissionGovernanceActionV1,
+};
+
 fn reliability_state() -> State {
-    let state = make_state();
+    with_reliability(make_state())
+}
+
+fn with_reliability(state: State) -> State {
     crate::runtime::activate_additions_for_testing(
         &state.world,
         crate::runtime::catalog::additions::SORAFS_RELIABILITY.module,
@@ -125,6 +135,12 @@ fn sorafs_reliability_indexes_only_independent_full_term_replicas_and_preserves_
     revision(original, short)
         .execute(&alice(), &mut tx)
         .expect_err("insufficient term");
+    readmit(&mut tx, spare, 1..5);
+    let expired = revision(original, spare)
+        .execute(&alice(), &mut tx)
+        .expect_err("the spare's admission has expired");
+    assert!(smart_contract_error_message(&expired).contains("no current native admission"));
+    readmit(&mut tx, spare, 1..100);
     revision(original, spare)
         .execute(&alice(), &mut tx)
         .unwrap();
@@ -1637,7 +1653,7 @@ fn sorafs_reliability_a_provider_in_default_keeps_its_copies_and_gets_no_new_one
 
     // The original holder has no room left, so one fresh provider is the only candidate.
     seed_recovery_spares(&mut tx, 1);
-    let selected = reliability::select(tx.world(), &pin, 5);
+    let selected = reliability::select(&tx, &pin, 5);
     let error = selected.expect_err("only one provider may still take new copies");
     assert!(smart_contract_error_message(&error).contains("found 1"));
     reliability::validate_index(tx.world()).unwrap();
@@ -1779,5 +1795,202 @@ fn sorafs_reliability_only_the_owner_adds_a_successor() {
             .unwrap()
             .direct_successor_count,
         1
+    );
+}
+
+fn readmit(tx: &mut StateTransaction<'_, '_>, id: ProviderId, lifetime: core::ops::Range<u64>) {
+    let owner = tx.world.provider_owners.get(&id).unwrap().clone();
+    seed_admission_for_test(tx, id, &owner, lifetime);
+}
+
+/// Enact the next council policy as Parliament would.
+fn rotate_council(
+    tx: &mut StateTransaction<'_, '_>,
+    change: impl FnOnce(&mut ProviderAdmissionCouncilPolicyV1),
+) {
+    let previous = crate::query::provider_admission::read_policy(tx.world())
+        .unwrap()
+        .expect("a council policy");
+    let mut next = previous.clone();
+    next.revision += 1;
+    next.predecessor_policy_digest = Some(previous.canonical_digest().unwrap());
+    change(&mut next);
+    enact_for_test(
+        &ProviderAdmissionGovernanceActionV1::ConfigureCouncil(
+            norito::encode_canonical(&next).unwrap(),
+        ),
+        tx,
+    );
+}
+
+#[test]
+fn sorafs_reliability_only_a_currently_admitted_provider_gets_a_new_copy() {
+    let state = reliability_state();
+    let mut block = state.block(block_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    // The original holders have no room left, so every pick comes from the four spares.
+    let (_, pin, _) = seed_completed_recovery_placement(&mut tx);
+    let spares = seed_recovery_spares(&mut tx, 4);
+    let pick = |tx: &StateTransaction<'_, '_>| reliability::select(tx, &pin, 5).unwrap();
+    let stranger = AccountId::new(checked_ed25519_keypair().public_key().clone());
+
+    // The lifetime includes its first second and excludes its last.
+    for (name, lifetime) in [("expired", 1..5), ("not yet issued", 6..100)] {
+        let victim = pick(&tx)[0];
+        readmit(&mut tx, victim, lifetime);
+        assert!(!pick(&tx).contains(&victim), "{name}");
+        readmit(&mut tx, victim, 5..6);
+        assert!(pick(&tx).contains(&victim), "{name}: admitted again");
+    }
+    let victim = pick(&tx)[0];
+    seed_admission_for_test(&mut tx, victim, &stranger, 1..100);
+    assert!(!pick(&tx).contains(&victim), "admitted for another owner");
+    readmit(&mut tx, victim, 1..100);
+    let head = |id| {
+        iroha_data_model::sorafs::provider_admission::history::admission_history_path(
+            Some(id),
+            iroha_data_model::sorafs::provider_admission::history::AdmissionHistoryPathV1::Head,
+        )
+    };
+    let retained = tx
+        .world
+        .smart_contract_state
+        .get(&head(victim))
+        .unwrap()
+        .clone();
+    tx.world.smart_contract_state.remove(head(victim));
+    assert!(!pick(&tx).contains(&victim), "never admitted");
+
+    // Damaged evidence is an error. Skipping it would hide the corruption behind a placement.
+    tx.world
+        .smart_contract_state
+        .insert(head(victim), vec![0xFF; 8]);
+    let damaged = reliability::select(&tx, &pin, 5).unwrap_err();
+    assert!(
+        damaged
+            .to_string()
+            .contains("cannot read the native admission")
+    );
+    assert!(!tx.is_execution_deferred());
+    tx.world.smart_contract_state.insert(head(victim), retained);
+
+    // A pause stops admissions being granted. It does not withdraw one.
+    let before = pick(&tx);
+    rotate_council(&mut tx, |policy| policy.paused = true);
+    rotate_council(&mut tx, |policy| policy.paused = false);
+    assert_eq!(pick(&tx), before);
+    // A new council has to admit every provider again.
+    rotate_council(&mut tx, |policy| {
+        policy.trusted_signers = vec![raw(&key(0x46))];
+    });
+    let none = reliability::select(&tx, &pin, 5).unwrap_err();
+    assert!(smart_contract_error_message(&none).contains("found 0"));
+    for id in &spares[..3] {
+        readmit(&mut tx, *id, 1..100);
+    }
+    let mut renewed = spares[..3].to_vec();
+    renewed.sort_unstable();
+    assert_eq!(pick(&tx), renewed);
+    reliability::validate_index(tx.world()).unwrap();
+}
+
+#[test]
+fn sorafs_reliability_a_revoked_provider_gets_no_paid_slot_and_completes_none() {
+    let state = with_reliability(make_state_with_completion_anchor());
+    let mut block = state.block(block_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    let (providers, pin, _) = seed_completed_recovery_placement(&mut tx);
+    seed_recovery_spares(&mut tx, 2);
+    let ticket = "REP-REVOKED-1";
+    seed_escalated_recovery_ticket(&mut tx, ticket, [0xA7; 32], providers[0]);
+    let plan = |tx: &StateTransaction<'_, '_>| {
+        plan_replication_recovery(tx.world(), &alice(), ticket, 5_000)
+    };
+    let first = plan(&tx).unwrap();
+    let chosen = planned_spare(&first);
+
+    // An issuer need not use the planner, so issuance applies the same rule.
+    readmit(&mut tx, chosen, 1..5);
+    assert_ne!(planned_spare(&plan(&tx).unwrap()), chosen);
+    let refused = first.clone().execute(&alice(), &mut tx).unwrap_err();
+    assert!(smart_contract_error_message(&refused).contains("no current native admission"));
+    assert!(tx.world.replication_orders.get(&first.order_id).is_none());
+
+    // Peers could not read from an unadmitted survivor either.
+    readmit(&mut tx, chosen, 1..100);
+    for survivor in &providers[1..] {
+        readmit(&mut tx, *survivor, 1..5);
+    }
+    assert!(
+        smart_contract_error_message(&plan(&tx).unwrap_err())
+            .contains("no eligible completed recovery source")
+    );
+    for survivor in &providers[1..] {
+        readmit(&mut tx, *survivor, 1..100);
+    }
+    assert_eq!(plan(&tx).unwrap(), first);
+    first.clone().execute(&alice(), &mut tx).unwrap();
+    let issued = tx
+        .world
+        .replication_orders
+        .get(&first.order_id)
+        .unwrap()
+        .clone();
+
+    // The council withdraws the spare after the ledger charged it.
+    let policy = crate::query::provider_admission::read_policy(tx.world())
+        .unwrap()
+        .unwrap();
+    let owner = tx.world.provider_owners.get(&chosen).unwrap().clone();
+    let envelope = seed_admission_for_test(&mut tx, chosen, &owner, 1..100);
+    let revocation = revocation_of(&policy, &envelope, &key(0x45));
+    enact_for_test(
+        &ProviderAdmissionGovernanceActionV1::Revoke(
+            norito::encode_canonical(&revocation).unwrap(),
+        ),
+        &mut tx,
+    );
+    let complete = CompleteReplicationOrder {
+        order_id: first.order_id,
+        provider_id: chosen,
+        completion_epoch: 5,
+        expected_authority: tx
+            .world
+            .provider_ingest_completion_authorities
+            .get(&chosen)
+            .unwrap()
+            .clone(),
+        expected_assignment_revision: 1,
+        finalized_anchor: completion_anchor(),
+    };
+    let refused = complete.clone().execute(&owner, &mut tx).unwrap_err();
+    assert!(smart_contract_error_message(&refused).contains("no current native admission"));
+    assert_eq!(
+        tx.world.replication_orders.get(&first.order_id),
+        Some(&issued)
+    );
+    // Its charged rows stay valid: a revocation must never stop a node from restoring.
+    reliability::validate_index(tx.world()).unwrap();
+    assert!(
+        !reliability::recovery::source_candidates(tx.world(), &pin, &issued, chosen, 5)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn sorafs_reliability_a_local_decode_shortage_defers_the_admission_check() {
+    let state = reliability_state();
+    let mut block = state.block(block_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    let provider = seed_recovery_spares(&mut tx, 1)[0];
+    assert!(reliability::executed_admission(&tx)(provider).unwrap());
+    assert!(!tx.is_execution_deferred());
+    let tiny = norito::DecodeLimits::new(1, 1, 1, 1, 64);
+    norito::with_decode_limits_scope(tiny, || reliability::executed_admission(&tx)(provider))
+        .expect_err("this node cannot decode the head");
+    assert!(
+        tx.is_execution_deferred(),
+        "a local shortage must not become a rejection"
     );
 }

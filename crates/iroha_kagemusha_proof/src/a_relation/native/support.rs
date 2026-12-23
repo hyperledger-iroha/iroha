@@ -14,6 +14,7 @@ use crate::{
     },
     omega::OmegaWitness,
     operation_relation::objects::{ObjectKind, signed_message_native},
+    original_admission::OriginalAdmission,
     private_fold::PrivateFoldBytes,
     q_sigma::{QSigmaPlan, native::IncomingMode},
 };
@@ -27,14 +28,14 @@ use iroha_plonk::{
     DescriptorBinding, Protocol, ProverConfig, ProverRandomness, VerifyingKey,
     cs::{CurveV1, InstanceModeV1, InstanceType, ProofSuffixV1, TranscriptV2},
     frontend::Circuit,
-    keys::{SourceBoundViewV2, pk::artifact::ReadConfig},
+    keys::{SourceAdmissionSealV2, SourceBoundViewV2, pk::artifact::ReadConfig},
     pcs::ipa::PinnedParams,
 };
 use iroha_plonk_gadgets::{
     bytes::{le_value, p_bytes_native},
     statement::foreign_limbs,
 };
-use iroha_plonk_recursion::{AccumulatorT, FoldInput, K};
+use iroha_plonk_recursion::{AccumulatorT, FoldConfig, FoldInput, K};
 
 /// Canonical one-hot Accept, Trivial and Corrected words.
 pub(super) fn mode_words(mode: IncomingMode) -> [Fp; 3] {
@@ -289,6 +290,35 @@ where
     Ok(input)
 }
 
+/// Verify a proof in full, then fully decide its generator opening.
+///
+/// # Errors
+/// A failed proof or opening, or cancellation without a partial verdict.
+pub(super) fn verified_opening<C: PastaCurve>(
+    params: &PinnedParams<C>,
+    binding: &DescriptorBinding,
+    key: &VerifyingKey<C>,
+    instances: &[Vec<C::ScalarExt>],
+    proof: &[u8],
+    budget: MemoryBudget,
+    cancellation: Option<&iroha_pasta::CancellationToken>,
+) -> Result<FoldInput<C>, Error>
+where
+    C::ScalarExt: PoseidonField,
+    C::Base: PoseidonField,
+{
+    iroha_plonk::verifier::verify_full_cancellable(
+        params,
+        binding,
+        key,
+        instances,
+        proof,
+        budget,
+        cancellation,
+    )?;
+    decided_opening(params, binding, key, instances, proof, budget, cancellation)
+}
+
 /// Match a fixed original byte tape's context commitment exactly.
 pub(super) fn exact_context(
     spec: ContextObjectSpec,
@@ -466,6 +496,37 @@ pub(super) fn original_bounds(
     Ok(())
 }
 
+/// Admit one original proving key against its compiled source and installed verifier.
+/// The size bounds apply before `source` is built; only the compact seal survives.
+///
+/// # Errors
+/// An empty or over-limit original, a changed source, another verifier, or cancellation.
+pub(super) fn admit_original<C: PastaCurve, S: Circuit<C::ScalarExt>>(
+    artifact: &KeyArtifact<C>,
+    original: &[u8],
+    params: &PinnedParams<C>,
+    config: ReadConfig,
+    admission: OriginalAdmission,
+    cancellation: Option<&iroha_pasta::CancellationToken>,
+    source: impl FnOnce() -> Result<S, Error>,
+) -> Result<SourceAdmissionSealV2<C>, Error> {
+    original_bounds(original, artifact.binding().n(), config)?;
+    let key = admission.admit(
+        original,
+        artifact.binding(),
+        artifact.key(),
+        params,
+        &source()?,
+        config,
+        cancellation,
+    )?;
+    artifact
+        .require_source_bound(&key.view())
+        .map_err(|_| Error::Artifact)?;
+    let (_, _, seal) = key.into_parts();
+    Ok(seal)
+}
+
 /// The pinned opening of the trivial Vesta accumulator.
 pub(super) fn trivial_vesta_claim() -> Result<FoldInput<Eq>, Error> {
     let g = iroha_plonk::transcript::decode_point::<Eq>(
@@ -495,16 +556,7 @@ pub(super) fn prove_a<Ci: Circuit<Fp>>(
     let _self_verification = iroha_plonk::work_metrics::WorkTimer::start(
         iroha_plonk::work_metrics::WorkPhase::SelfVerify,
     );
-    iroha_plonk::verifier::verify_full_cancellable(
-        params,
-        key.binding(),
-        key.verifying_key(),
-        &public,
-        &output.proof,
-        budget,
-        config.cancellation,
-    )?;
-    let opening = decided_opening(
+    let opening = verified_opening(
         params,
         key.binding(),
         key.verifying_key(),
@@ -514,6 +566,23 @@ pub(super) fn prove_a<Ci: Circuit<Fp>>(
         config.cancellation,
     )?;
     Ok((output.proof, opening))
+}
+
+/// Give one stage's fold and proof the same signal: the proof's own, else the fold's.
+pub(super) fn one_signal<'a>(
+    fold: &'a FoldConfig,
+    config: ProverConfig<'a>,
+) -> (FoldConfig, ProverConfig<'a>) {
+    let cancellation = config.cancellation.or(fold.cancellation.as_ref());
+    let mut fold = fold.clone();
+    fold.cancellation = cancellation.cloned();
+    (
+        fold,
+        ProverConfig {
+            cancellation,
+            ..config
+        },
+    )
 }
 
 #[cfg(test)]

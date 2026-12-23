@@ -738,6 +738,7 @@ fn numeric_transfer_precheck_preserves_typed_source_and_receiver_controls() {
         (Policy::OracleDisputeResolution, true, false),
         (Policy::StakingUnbond, true, false),
         (Policy::StakingSlash, true, true),
+        (Policy::NativeAmxSettlement, true, true),
         (Policy::ModerationChallengeSettlement, true, true),
         (Policy::GovernanceSlash, true, false),
         (Policy::GovernanceRestitution, true, false),

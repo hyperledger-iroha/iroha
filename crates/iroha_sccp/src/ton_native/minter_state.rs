@@ -3,6 +3,7 @@
 use super::{wallet_state::TonAccountCells, *};
 use crate::v1::{
     committee::{CommitteeStateV1, committee_root, is_canonical_order, is_valid_committee_size},
+    network::tag,
     ton_cell::{CellBuilder, CellRef, locked_code_refs},
 };
 use iroha_data_model::sccp::deployment::{SccpCommitteePinV1, SccpTonCodeRefV1};
@@ -365,7 +366,7 @@ fn parse(
         return None;
     }
     let mut config = reader(&cells.boc, config)?;
-    if config.read_i32(32)? != ton_network.ton_global_id()? {
+    if !ton_network.is_ton() || config.read_u64(8)? != u64::from(tag(ton_network)) {
         return None;
     }
     let network = config.read_h256()?;

@@ -267,13 +267,15 @@ fn profile_pending(stx: &StateTransaction<'_, '_>, network: SccpNetworkV1) -> bo
         .is_some_and(|(_, activation)| activation.activation_height > stx.block_height())
 }
 
-/// Revision authorized to authenticate or consume a deployment progress proof.
+/// Revision of the light client that `route`'s source chain owns, authorized to
+/// authenticate or consume a deployment progress proof.
 /// Profile enactment increments the subject immediately, but the new verifier
 /// starts next block. During that gap the old verifier cannot speak for it.
 pub(super) fn progress_revision(
     stx: &StateTransaction<'_, '_>,
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
 ) -> Option<u64> {
+    let network = route.source_chain();
     let world = &*stx.world;
     if store::light_clients::get(world, &network)?.is_frozen() || profile_pending(stx, network) {
         return None;
@@ -377,16 +379,17 @@ pub fn admission_profiles(
         .map_err(|unavailable| SccpAdmissionRejectV1::new(unavailable.to_string()))
 }
 
-/// Return whether the light client of `network` is installed, not frozen and within its
-/// weak-subjectivity bound and active support horizon at Taira time `now_ms` (§4.13.2).
-/// Older proofs against an authenticated checkpoint may still verify after this horizon.
+/// Return whether the light client of `route`'s source chain is installed, not frozen and within
+/// its weak-subjectivity bound and active support horizon at Taira time `now_ms` (§4.13.2). Older
+/// proofs against an authenticated checkpoint may still verify after this horizon.
 #[must_use]
 pub fn is_usable(
     world: &(impl WorldReadOnly + ?Sized),
     profiles: &SccpChainProfilesV1,
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
     now_ms: u64,
 ) -> bool {
+    let network = route.source_chain();
     supported_client(world, profiles, network, now_ms).is_some()
         && lc::is_aged_with_profiles(profiles, &WorldLightClientView(world), network, now_ms)
             == Ok(false)
@@ -406,13 +409,15 @@ fn supported_client(
         .copied()
 }
 
-/// Exposure and reconciliation require a live verifier. Reopen the exact TON
-/// epoch under the executing pool so a local refusal cannot decide either gate.
+/// Exposure and reconciliation require a live verifier of the route's source chain.
+/// Reopen the exact TON epoch under the executing pool so a local refusal cannot decide either
+/// gate.
 pub(super) fn usable_in_transaction(
     state: &mut StateTransaction<'_, '_>,
     profiles: &SccpChainProfilesV1,
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
 ) -> Result<bool, Error> {
+    let network = route.source_chain();
     let now = state.block_unix_timestamp_ms();
     let Some(client) = supported_client(&*state.world, profiles, network, now) else {
         return Ok(false);
@@ -448,8 +453,8 @@ fn activate_profile_in(
     catalog: &SccpLcProfileCatalogV1<'_>,
 ) -> Result<(), Error> {
     let network = action.network;
-    if !network.is_external() {
-        return Err(refuse("light-client profiles belong to external networks"));
+    if !network.is_source_chain() {
+        return Err(refuse("light-client profiles belong to source chains"));
     }
     if recovery::deadline(&*state_transaction.world, network).is_some_and(|until| until != 0) {
         return Err(refuse(
@@ -902,9 +907,9 @@ pub fn execute_report_equivocation(
     Ok(())
 }
 
-/// Verify an inbound or void `proof` against `network`'s light client at the executing block
-/// time, record the checkpoints it proved, and return the normalized source event (§4.12.1
-/// step 4).
+/// Verify an inbound or void `proof` of `route` against its source chain's light client at the
+/// executing block time, record the checkpoints it proved, and return the normalized source event
+/// (§4.12.1 step 4).
 ///
 /// The proof's verifier work is reserved under the `[zk.sccp]` limits first.
 ///
@@ -913,7 +918,7 @@ pub fn execute_report_equivocation(
 /// Fails when the light client is unusable or the proof does not verify.
 pub fn verify_source_proof(
     state_transaction: &mut StateTransaction<'_, '_>,
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
     proof: &SccpSourceProofBytesV1,
 ) -> Result<SccpAdmittedProofV1, Error> {
     let maximum = usize::try_from(state_transaction.zk().sccp.max_proof_bytes_per_proof.get())
@@ -930,12 +935,12 @@ pub fn verify_source_proof(
         .verify_proof(
             &profiles,
             &WorldLightClientView(&*state_transaction.world),
-            network,
+            route,
             state_transaction.block_unix_timestamp_ms(),
         )
         .map_err(|error| native_attempt_error(state_transaction, error))?;
     for checkpoint in verified.checkpoints.checkpoints() {
-        record_checkpoint(state_transaction, network, *checkpoint)?;
+        record_checkpoint(state_transaction, route.source_chain(), *checkpoint)?;
     }
     Ok(verified)
 }
@@ -1024,7 +1029,7 @@ fn keeper_advance_keys(authority: &AccountId, network: SccpNetworkV1) -> SccpAdm
         .with_exclusive(&(norito::core::PayloadRef(authority), network))
 }
 
-/// Visit at most `budget` authenticated sets and checkpoints across the four source networks.
+/// Visit at most `budget` authenticated sets and checkpoints across the source chains.
 /// Each table gets an independent share, including when another contains only permanent rows.
 /// Descending scans resume *below* the previous key even if that row was removed. New higher
 /// heights cannot keep moving the end of the current pass away. The next pass starts at the

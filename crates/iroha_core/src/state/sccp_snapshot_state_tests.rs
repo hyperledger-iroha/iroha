@@ -586,7 +586,7 @@ fn installed_risk_tables_restore_with_the_original_pending_claim() {
         revision.activation = SccpRouteActivationV1::InboundOnly;
         revision.ever_activated = true;
         revision.liability = 3;
-        route.escrow = iroha_data_model::sccp::escrow::sccp_xor_route_escrow_account_id_v1(
+        route.escrow = iroha_data_model::sccp::escrow::sccp_network_escrow_account_id_v1(
             &DEFAULT_TEST_NETWORK_ID,
             network,
         )

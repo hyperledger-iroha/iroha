@@ -334,20 +334,92 @@ fn book(first: Cell, second: Cell, count: u16, next: u64) -> Cell {
 }
 
 #[test]
-fn minter_storage_binds_the_global_id_in_its_config() {
-    let mut init = init();
-    init.network = SccpNetworkV1::TonTestnet;
-    let data = minter_initial_data(&init).unwrap();
-    let account = account(data.root, locked_code_refs()[0]);
-    let hash = *account.hash();
-    let wire = proof_boc(account);
-    let open =
-        |network| parse_minter_state(network, &wire, &entry(hash), &[9; 32], &Memory::detached());
-    assert_eq!(
-        open(SccpNetworkV1::TonTestnet).unwrap().revision,
-        init.route_revision
-    );
-    assert!(open(SccpNetworkV1::TonMainnet).is_err());
+fn minter_storage_binds_the_profile_tag_in_its_config() {
+    let ton = [
+        SccpNetworkV1::TonMainnet,
+        SccpNetworkV1::TonTestnet,
+        SccpNetworkV1::TonTestnetKusd,
+    ];
+    for bound in ton {
+        let mut init = init();
+        init.network = bound;
+        let data = minter_initial_data(&init).unwrap();
+        let account = account(data.root, locked_code_refs()[0]);
+        let hash = *account.hash();
+        let wire = proof_boc(account);
+        let open = |network| {
+            parse_minter_state(network, &wire, &entry(hash), &[9; 32], &Memory::detached())
+        };
+        assert_eq!(open(bound).unwrap().revision, init.route_revision);
+        // The two testnet routes share a global id, so only the tag tells their minters apart.
+        for other in ton {
+            assert_eq!(
+                open(other).is_ok(),
+                other == bound,
+                "{other:?} on {bound:?}"
+            );
+        }
+        assert!(open(SccpNetworkV1::EthereumMainnet).is_err());
+    }
+}
+
+/// Two routes share TON testnet's light client, so its finality alone cannot tell which of them
+/// a finalized minter belongs to.
+#[test]
+fn a_finalized_minter_opens_on_its_own_route_only() {
+    use crate::{
+        light_client::{
+            SccpLcError, initialize_light_client_with_profiles, profile::SccpChainProfilesV1,
+            state::SccpLcMemoryStateV1, ton::wallet_state::verify_minter_state,
+        },
+        test_support::ton::SyntheticTonChainV1,
+    };
+    use iroha_data_model::sccp::light_client::{SccpLcInitExpectationV1, SccpLightClientParamsV1};
+
+    const T0: u32 = 1_790_000_000;
+    let network = SccpNetworkV1::TonTestnet;
+    let profiles = SccpChainProfilesV1::genesis();
+    let chain = SyntheticTonChainV1::testnet([72; 32]);
+    let now = u64::from(T0) * 1_000 + 60_000;
+    let mut view = SccpLcMemoryStateV1::new();
+    let initial = initialize_light_client_with_profiles(
+        profiles,
+        &view,
+        network,
+        SccpLcInitExpectationV1::Absent,
+        &SccpLightClientParamsV1::defaults_for(network).unwrap(),
+        &chain.bootstrap(100, 0, T0, T0 + 65_536),
+        now,
+    )
+    .unwrap();
+    view.install(network, &initial);
+    for bound in [SccpNetworkV1::TonTestnet, SccpNetworkV1::TonTestnetKusd] {
+        let mut init = init();
+        init.network = bound;
+        let data = minter_initial_data(&init).unwrap();
+        let state = account(data.root, locked_code_refs()[0]);
+        let proof = chain.account_state_proof([9; 32], state, 101, 2, T0);
+        let verify = |route| verify_minter_state(profiles, &view, route, &proof, [9; 32], now);
+        let verified = verify(bound).unwrap();
+        assert_eq!((verified.revision, verified.as_of_s), (3, T0));
+        for route in [SccpNetworkV1::TonTestnet, SccpNetworkV1::TonTestnetKusd] {
+            assert_eq!(
+                verify(route).is_ok(),
+                route == bound,
+                "{route:?} on the minter of {bound:?}"
+            );
+        }
+        assert!(matches!(
+            verify(SccpNetworkV1::TonMainnet),
+            Err(SccpLcError::NotInstalled(SccpNetworkV1::TonMainnet))
+        ));
+        assert!(matches!(
+            verify(SccpNetworkV1::EthereumMainnet),
+            Err(SccpLcError::UnsupportedNetwork(
+                SccpNetworkV1::EthereumMainnet
+            ))
+        ));
+    }
 }
 
 #[test]

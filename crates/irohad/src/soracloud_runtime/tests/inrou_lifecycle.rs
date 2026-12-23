@@ -5,6 +5,8 @@
 struct HealthEndpoint {
     base_url: String,
     healthy: Arc<AtomicBool>,
+    /// Runs once, between the next request and its answer.
+    before_answer: Arc<parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     stop: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
 }
@@ -15,8 +17,10 @@ impl HealthEndpoint {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let base_url = format!("http://{}/", listener.local_addr()?);
         let healthy = Arc::new(AtomicBool::new(true));
+        let before_answer = Arc::new(parking_lot::Mutex::new(None::<Box<dyn FnOnce() + Send>>));
         let stop = Arc::new(AtomicBool::new(false));
         let (answer, ended) = (Arc::clone(&healthy), Arc::clone(&stop));
+        let before = Arc::clone(&before_answer);
         let server = thread::spawn(move || {
             use std::io::BufRead as _;
             for stream in listener.incoming() {
@@ -29,6 +33,9 @@ impl HealthEndpoint {
                     .next()
                     .is_some_and(|line| line.is_ok_and(|line| !line.is_empty()))
                 {}
+                if let Some(run) = before.lock().take() {
+                    run();
+                }
                 let status = if answer.load(AtomicOrdering::Acquire) {
                     "204 No Content"
                 } else {
@@ -40,6 +47,7 @@ impl HealthEndpoint {
         Ok(Self {
             base_url,
             healthy,
+            before_answer,
             stop,
             server: Some(server),
         })
@@ -198,6 +206,124 @@ fn a_guest_that_loses_its_bridge_is_replaced_at_once() -> Result<()> {
         Some(InrouWorkerFailure::BridgeStopped.to_string())
     );
     assert!(manager.hosted_http_workers.lock().is_empty());
+    Ok(())
+}
+
+/// Makes every write of an egress checkpoint fail until `repair_egress_checkpoints`.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn break_egress_checkpoints(state_dir: &Path) -> io::Result<()> {
+    let directory = state_dir.join(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR);
+    fs::rename(&directory, state_dir.join("set-aside-checkpoints"))?;
+    fs::write(&directory, b"block atomic checkpoint writes")
+}
+#[cfg(all(unix, not(target_os = "linux")))]
+fn repair_egress_checkpoints(state_dir: &Path) -> io::Result<()> {
+    let directory = state_dir.join(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR);
+    fs::remove_file(&directory)?;
+    fs::rename(state_dir.join("set-aside-checkpoints"), &directory)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[test]
+fn a_probe_that_loses_its_metering_is_no_failed_probe() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let (manager, bundle) =
+        serving_host_fixture(&temp, Arc::new(RecordingRuntimeMutationSink::default()))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    let child_pid = insert_worker(&manager, &order, &endpoint, None)?;
+    endpoint.healthy.store(false, AtomicOrdering::Release);
+    let state_dir = manager.config.state_dir.clone();
+    for _ in 0..=SORACLOUD_INROU_MAX_FAILED_PROBES {
+        // The pass finds capacity. It is gone before the guest answers.
+        let (state_dir, accounting) = (state_dir.clone(), order.egress_accounting.clone());
+        *endpoint.before_answer.lock() = Some(Box::new(move || {
+            break_egress_checkpoints(&state_dir).expect("break the checkpoints");
+            accounting
+                .precharge(1)
+                .expect_err("the byte cannot be covered");
+        }));
+        let state = reconcile_replica(&manager, &bundle)?;
+        assert!(endpoint.before_answer.lock().is_none(), "the probe ran");
+        assert_eq!(state.health_status, SoraServiceHealthStatusV1::Unavailable);
+        assert_eq!(state.replicas[0].pid, Some(child_pid));
+        let reason = state.last_error.expect("reason");
+        assert!(
+            reason.contains("egress checkpoint cannot be written"),
+            "{reason}"
+        );
+        // While the file cannot be written, the pass does not spend a probe on it.
+        *endpoint.before_answer.lock() = Some(Box::new(|| ()));
+        reconcile_replica(&manager, &bundle)?;
+        assert!(endpoint.before_answer.lock().take().is_some());
+        repair_egress_checkpoints(&manager.config.state_dir)?;
+    }
+    endpoint.healthy.store(true, AtomicOrdering::Release);
+    let healthy = reconcile_replica(&manager, &bundle)?;
+    assert_eq!(healthy.health_status, SoraServiceHealthStatusV1::Healthy);
+    assert_eq!(healthy.pid, Some(child_pid));
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[test]
+fn a_terminal_report_waits_until_the_exact_counter_is_on_disk() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let (mut manager, bundle) = serving_host_fixture(&temp, Arc::clone(&sink))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    assert_eq!(order.egress_accounting.precharge(100)?, 100);
+    // Without its capability this host has no assignment, so the reporter must end.
+    *Arc::get_mut(&mut manager.state)
+        .expect("unique test state")
+        .world
+        .soracloud_inrou_host_capabilities_mut_for_testing() = Default::default();
+    push_committed_test_block_hash(&mut manager.state, 3)?;
+    let recorded = || -> io::Result<u64> {
+        let directory = manager
+            .config
+            .state_dir
+            .join(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR);
+        let name = fs::read_dir(&directory)?.next().expect("one counter")?;
+        let digest = parse_inrou_egress_checkpoint_file_name(&name.file_name())
+            .expect("checkpoint file name");
+        read_inrou_durable_egress_checkpoint(&name.path(), &digest)
+    };
+    assert_eq!(recorded()?, SORACLOUD_INROU_EGRESS_BLOCK_BYTES);
+    let retire = || {
+        manager.reconcile_hosted_http_workers(
+            &manager.state.view(),
+            &SoracloudRuntimeSnapshot::default(),
+        )
+    };
+    break_egress_checkpoints(&manager.config.state_dir)?;
+    retire()?;
+    assert!(
+        sink.submitted_service_lease_usage()
+            .iter()
+            .all(|report| !report.finalize_reporter),
+        "after a restart the counter would resume above its final value"
+    );
+    let reason = manager.failures.lock().maintenance.clone().expect("reason");
+    assert!(reason.contains("its last report waits"), "{reason}");
+    assert!(
+        manager
+            .inrou_replica_egress_accounting
+            .lock()
+            .contains_key(&order.reporter)
+    );
+
+    repair_egress_checkpoints(&manager.config.state_dir)?;
+    retire()?;
+    let last = sink
+        .submitted_service_lease_usage()
+        .pop()
+        .expect("terminal report");
+    assert!(last.finalize_reporter);
+    assert_eq!(last.replica_accounted_egress_bytes, 100);
+    assert_eq!(recorded()?, 100);
     Ok(())
 }
 

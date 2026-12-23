@@ -9,14 +9,14 @@
 mod bridge_files_windows;
 use crate::soranet::{GuardCacheKey, GuardCacheKeyError};
 #[cfg(feature = "local-quic-proxy")]
-use crate::{
-    OutboundNetworkPolicy, is_public_ip, resolve_and_validate_host, validate_public_dns_name,
-};
+use crate::{OutboundNetworkPolicy, resolve_and_validate_host, validate_public_dns_name};
 #[cfg(all(feature = "local-quic-proxy", windows))]
 use bridge_files_windows::{
     OpenBridgeFile, canonical_bridge_root, open_bridge_file, verify_bridge_file_unchanged,
 };
 use hex::ToHex;
+#[cfg(feature = "local-quic-proxy")]
+use iroha_crypto::is_public_ip;
 #[cfg(feature = "local-quic-proxy")]
 use iroha_telemetry::metrics::global_or_default;
 use norito::{NoritoDeserialize, NoritoSerialize, core::DecodeFromSlice};
@@ -2306,7 +2306,7 @@ fn parse_public_tcp_authority(authority: &str) -> Result<(String, u16), String> 
         }
         Host::Ipv6(ip) => {
             let ip = IpAddr::V6(ip);
-            if !is_public_ip(ip) {
+            if !is_public_ip(ip.to_canonical()) {
                 return Err("authority IP is not publicly routable".into());
             }
             ip.to_string()

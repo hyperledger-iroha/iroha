@@ -32,7 +32,7 @@ pub(super) fn sample_budget_id_hex() -> String {
 pub(super) fn sample_budget_id() -> [u8; 32] {
     sample_reward_config().budget_approval_id.unwrap()
 }
-fn write_reward_config_with_budget(budget_hex: Option<&str>) -> NamedTempFile {
+pub(super) fn write_reward_config_with_budget(budget_hex: Option<&str>) -> NamedTempFile {
     let mut config = sample_reward_config_json();
     let budget_value = budget_hex.map_or(Value::Null, |hex| Value::String(hex.to_string()));
     config

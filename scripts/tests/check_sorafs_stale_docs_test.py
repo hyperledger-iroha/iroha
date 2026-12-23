@@ -265,8 +265,18 @@ def test_stream_token_runtime_has_separate_trust_and_one_body_recovery_owners() 
     assert "Option<StreamTokenApprovedCustodyAnchorV1>" in issuer
     for phase in ("Startup", "BeforeProvider", "AfterCommit", "BeforeRelease"):
         assert f"Phase::{phase}" in lifecycle
-    assert re.sub(r"\s+", "", lifecycle).count("self.client.sign(") == 1
-    assert re.sub(r"\s+", "", lifecycle).count("self.client.recover(") == 1
+    # One signature request at most, and one read-only lookup at most: either the caller is
+    # recovering and never signs, or the signature request ended without a clear result.
+    calls = re.sub(r"\s+", "", lifecycle)
+    assert calls.count("self.client.sign(") == 1
+    assert calls.count("self.client.recover(") == 2
+    lookup = "self.client.recover(&prepared,&body).map_err(map_call_error)?}"
+    assert (
+        "ifmatches!(submission,Submission::Recover){" + lookup
+        + "else{matchself.client.sign(&prepared,&body){Ok(receipt)=>receipt,"
+        "Err(StreamTokenSignerCallErrorV1::AmbiguousCompletion)=>{self.check_handles()?;"
+        + lookup + "Err(error)=>returnErr(map_call_error(error)),}};"
+    ) in calls
     assert "StreamTokenSignerCallErrorV1::AmbiguousCompletion" in lifecycle
     for verifier in ("verify_stream_token_signer_current_evidence_v1", "verify_stream_token_signer_completed_observation_v1",
                      "verify_stream_token_signer_evidence_v1"):

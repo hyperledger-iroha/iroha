@@ -82,15 +82,24 @@ generic embedded store; a storage-disabled validator returns not found.
   Applications must support the resulting on-disk schema. A new lease gets
   new disks. After a lease ends, the host keeps its disks for
   `soracloud_runtime.inrou.ended_lease_retention_ms` (7 days by default), so
-  that an operator can still recover data, and then removes them. Ended leases
-  together use at most `soracloud_runtime.inrou.max_storage_bytes`; beyond that
-  the host removes the earliest ones sooner. The host records its highest
+  that an operator can still recover data, and then removes them. This time is
+  measured in committed ledger time, so the host clock cannot shorten it. Ended
+  leases together use at most `soracloud_runtime.inrou.max_storage_bytes`.
+  Beyond that the host first removes their root disks, earliest lease first,
+  because no guest can boot from them again. Data that a workload must be able
+  to recover therefore belongs on a data volume. If the data volumes alone are
+  still too large, the volumes of the lease that ended last stay, and each
+  earlier lease keeps its volumes only if they fit beside those of later ones.
+  A large lease never costs another one its volumes just by being removed. The
+  host records its highest
   ledger height in `inrou_ledger_height.json`. While it rebuilds its ledger
   below that height, it removes no disk and no egress record. Replicas cannot
   share disks or initiate outbound connections.
 - Guest disks are sparse, and the validator keeps its own state on the same
   host. A guest therefore starts only if the filesystem has free space for
-  everything that its disks can still grow by. The refusal names both sizes.
+  everything that its disks can still grow by. The refusal names both sizes and
+  how much ended leases, preceding root disks and interrupted disks hold and
+  until when. The host does not remove any of them early to make room.
   The check covers the guest of one validator. If several validators share a
   filesystem, plan it for the sum of their `max_storage_bytes`.
   A missing initialization marker alone never permits formatting a data disk.
@@ -131,7 +140,23 @@ generic embedded store; a storage-disabled validator returns not found.
   withdrawn from routing, stopped and started again. The first restart waits 5
   seconds. Each further failure doubles the wait, up to 5 minutes, until a
   probe succeeds or the launch plan changes. Exhausted egress is not a failed
-  probe. The replica reports `Degraded` with the reason while it waits.
+  probe, also when it is spent while the probe runs. The replica reports
+  `Degraded` with the reason while it waits.
+- The host charges each response byte before it sends it. A response that does
+  not fit in the rest of the window gets that rest and then ends. The counter on
+  disk is reserved ahead: it is raised by up to 1 MiB at a time, never beyond
+  the window, and the following responses spend that block in memory. Small
+  responses therefore do not each cause a synchronized write on the validator's
+  disk. The exact counter in memory never exceeds the one on disk, and reports,
+  windows and lease checks use only the exact one.
+  - A clean stop writes the exact counter. A terminal report waits until that
+    write has succeeded, because a final counter cannot change.
+  - After a crash the counter resumes from the disk. The tenant pays for at most
+    one unspent block per crash. No byte is ever sent unpaid.
+  - If the counter cannot be written, nothing is charged or sent and the request
+    ends. The replica reports `Unavailable` with the reason. The next request
+    and the next pass try the write again, and no restart is needed. Only a
+    counter that diverged or reached its end stops the metering for good.
 - At runtime, each mounted volume is exposed as:
   - `SORACLOUD_LEASE_VOLUME_<NAME>_DIR`
   - `SORACLOUD_LEASE_VOLUME_<NAME>_MOUNT_PATH`
@@ -926,6 +951,9 @@ The focused worker checks include the following regressions.
 - `ensure_inrou_portable_lease_disks_create_reusable_raw_images`
 - `hosted_http_readiness_requires_guest_health_even_with_a_live_listener`
 - `inrou_bridge_caps_unconfirmed_egress_across_restart_until_commit`
+- `small_inrou_responses_share_one_durable_write_and_a_restart_never_undercharges`
+- `an_inrou_window_is_spent_to_its_last_byte_and_bounds_the_durable_block`
+- `durable_inrou_egress_persistence_failure_exposes_no_response_bytes`
 - `durable_inrou_egress_restart_finalizes_a_replaced_revision_with_its_last_precharge`
 - `build_inrou_user_data_never_formats_existing_portable_block_mounts`
 - `ensure_inrou_portable_root_disk_is_a_standalone_authenticated_copy`
@@ -958,7 +986,7 @@ pass. None names a tenant.
 | `soracloud_runtime_passes_total{result}` | Passes that ended with `success` or `failure` |
 | `soracloud_failed_workloads{kind}` | Services and apartments that this node could not run |
 | `soracloud_local_replicas{health}` | Replicas assigned to this node, by last observed health |
-| `soracloud_local_replicas_without_egress` | Running replicas that wait for their next committed egress checkpoint |
+| `soracloud_local_replicas_without_egress` | Running replicas that can send no response: they wait for their next committed egress checkpoint, or their local counter cannot be written |
 | `soracloud_local_lease_remaining_blocks` | Blocks until the first lease of a service with a replica here ends, or 0 without one |
 | `soracloud_guest_starts_total{result}` | Guest starts |
 | `soracloud_guest_replacements_total{reason}` | Running guests replaced after an `exit`, a lost `bridge` or failed `probes` |
@@ -1000,8 +1028,8 @@ writes carries its code in `x-iroha-reject-code`.
 | 503 | `hosted_http_not_dispatched` | The application did not receive the request. The client may send it again. |
 | 504 | `hosted_http_outcome_unknown` | The application may have executed the request. There is no `Retry-After`. |
 | 502 | `hosted_http_response_too_large`, `hosted_http_streaming_unsupported`, `hosted_http_response_invalid` | The application answered, but Torii cannot deliver the answer. |
-| 400, 408, 413, 431 | `hosted_http_request_invalid`, `hosted_http_request_timeout`, `hosted_http_request_too_large` | Torii refused the request before dispatch. |
-| 503 | `soracloud_public_busy` | The node, or this service on it, has the most open requests allowed. |
+| 400, 408, 413, 431 | `hosted_http_request_invalid`, `hosted_http_request_timeout`, `hosted_http_request_too_large` | Torii refused the request before dispatch, here or at the hosting node. Repeating an invalid request does not help. |
+| 503 | `soracloud_public_busy` | The node, this service on it, or the client has the most open requests allowed. |
 
 An answer that the application has given stands. A deployment change after
 dispatch does not replace it.
@@ -1059,26 +1087,36 @@ have working defaults:
 | `soracloud_public_max_response_bytes` | 960 KiB |
 | `soracloud_public_max_inflight` | 128 |
 | `soracloud_hosted_http.max_inflight_per_service` | 16 |
-| `soracloud_hosted_http.max_inflight_per_client` | 8 for each client address |
+| `soracloud_hosted_http.max_inflight_per_client` | 8 at the gateway and in each direction between nodes |
 | `soracloud_hosted_http.body_read_timeout_ms` | 10 seconds |
 | `soracloud_hosted_http.body_hold_timeout_ms` | 120 seconds |
 | `soracloud_hosted_http.proxy_max_inflight` | 32 in each direction |
-| `soracloud_hosted_http.proxy_max_inflight_per_service` | 4 in each direction |
-| `soracloud_hosted_http.proxy_max_inflight_per_peer` | 8 in each direction |
+| `soracloud_hosted_http.proxy_max_inflight_per_service` | 16 in each direction |
+| `soracloud_hosted_http.proxy_max_inflight_per_peer` | 16 in each direction |
 | `soracloud_hosted_http.proxy_body_timeout_ms` | 15 seconds |
 
 A peer message carries at most 960 KiB of body. Torii applies this ceiling to
 local replicas too, because a client cannot tell where its replica runs. A
 larger configured value has no effect.
 
-The addresses of one IPv6 /64 count as one client. Behind a reverse proxy, list
-the proxy in `torii.transport.trusted_proxy_cidrs`. Otherwise all its clients
-share one address, and so one share.
+The addresses of one IPv6 /64 count as one client, and so do all requests
+without a client address. Behind a reverse proxy, list the proxy in
+`torii.transport.trusted_proxy_cidrs`. Otherwise all its clients share one
+address, and so one share.
+
+A client and a service get the same share whichever node hosts the replica. A
+request that goes to another node counts on the way there and again at the
+hosting node. `max_inflight_per_client` must be smaller than
+`max_inflight_per_service`, `proxy_max_inflight_per_service`,
+`proxy_max_inflight_per_peer` and `proxy_max_inflight`. Torii refuses other
+values, because one slow client could then use up what others share.
 
 Hosted requests hold their own permits on the receiving node and on the hosting
 node. They never take permits from transactions, queries or other proxied
 reads. A response body, including a stream, returns its permit when it ends or
-after `body_hold_timeout_ms`.
+after `body_hold_timeout_ms`. A client that leaves does not end a request that
+another node executes. The request keeps its place on the way there until that
+node has answered or the request's deadline has passed.
 
 Streams such as `text/event-stream` work only when the replica runs on the
 receiving node. The hosting node refuses to send one through a peer, with
@@ -1100,8 +1138,11 @@ through any node has to offer polling.
 
 A host reports its health only when something changes, so an old healthy report
 proves nothing about a host that has crashed. A slot is therefore `Ready` only
-if the answering node is also connected to its host, or runs the replica itself
-with a matching listener. Two nodes can give different answers.
+if the answering node can hand it a request now. It either runs the replica
+itself with a matching listener, or it is connected to the host and is itself a
+registered peer or a validator. Hosting nodes refuse what any other node
+forwards, and `reason` then names the missing registration. Two nodes can give
+different answers.
 
 `topology` counts `desired_replica_count`, `assigned_replica_count` and
 `healthy_replica_count` separately. If the ledger state of one service is

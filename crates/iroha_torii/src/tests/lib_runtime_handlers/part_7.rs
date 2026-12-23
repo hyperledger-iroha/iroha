@@ -843,8 +843,8 @@ fn assert_hosted_http_failure(response: &Response, status: StatusCode, code: &st
         "retry advice of `{code}`"
     );
 }
-/// Let `peer` delegate requests to this node, as a current validator does.
-#[cfg(all(feature = "app_api", feature = "connect"))]
+/// List `peer` as a current validator, whose hosted requests the other nodes accept.
+#[cfg(feature = "app_api")]
 fn trust_hosted_http_ingress(app: &SharedAppState, peer: &PeerId) {
     let mut topology = app.state.commit_topology.block();
     topology.push(peer.clone());
@@ -1895,6 +1895,11 @@ async fn hosted_http_admitted_timeout_does_not_replay_on_another_replica() {
         actor.drain_posts(|post| assert_eq!(post.peer_id, remote)),
         1
     );
+    assert_eq!(
+        app.soracloud_forward_lane.available_permits(),
+        app.soracloud_forward_lane.capacity(),
+        "the deadline frees the place at the hosting node"
+    );
 }
 
 #[tokio::test]
@@ -2028,7 +2033,8 @@ async fn hosted_http_readiness_excludes_replicas_this_node_cannot_reach() {
         [InrouSlotState::Ready, InrouSlotState::Unreachable]
     );
     assert_eq!(offline.slots[1].peer_id, Some(peers[1].to_string()));
-    assert!(offline.slots[1].reason.is_some());
+    let reason = offline.slots[1].reason.as_deref().expect("a reason");
+    assert!(reason.contains("no connection"), "{reason}");
     assert!(offline.slots[0].remaining_egress_bytes > Some(0));
 
     connect_hosted_http_peers(&mut app, &peers);
@@ -2965,6 +2971,7 @@ async fn proxy_soracloud_public_hosted_http_falls_back_to_remote_peer() {
             )],
         );
     }
+    trust_hosted_http_ingress(&app, &local_peer_id);
     let route_match = hosted_http_health_route(&app);
     let method = HttpMethod::GET;
     let baseline_ip = hosted_http_replica_test_ip("web_portal", |bucket| bucket % 2 == 0);

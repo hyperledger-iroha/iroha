@@ -196,7 +196,8 @@ def test_report_is_diagnostic_and_rejects_source_drift(monkeypatch, tmp_path):
     for relative in (M.BALLOT + "registration_input.rs", M.MODEL + "isi/mod.rs",
                      M.MODEL + "isi/registry/wire_ids.rs", "crates/iroha_core/src/tx.rs",
                      "crates/norito/src/core/byte_sequence.rs", "crates/norito/src/core/encoder.rs",
-                     "crates/norito_derive/src/binary_decode.rs", "crates/norito/src/core/encode_frames.rs"):
+                     "crates/norito_derive/src/binary_decode.rs", "crates/norito/src/core/encode_frames.rs",
+                     "crates/norito_derive/src/decode_validation.rs", "crates/norito_derive_syntax/src/lib.rs"):
         target = ROOT / relative
         with monkeypatch.context() as patch:
             patch.setattr(Path, "read_bytes", lambda p: original(p) + (b" " if p == target else b""))

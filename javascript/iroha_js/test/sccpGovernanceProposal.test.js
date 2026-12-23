@@ -165,7 +165,7 @@ function actionPayload(action, network = "bsc_mainnet") {
   }
 }
 
-const tonNetworks = new Set(["ton_mainnet", "ton_testnet"]);
+const tonNetworks = new Set(["ton_mainnet", "ton_testnet", "ton_testnet_kusd"]);
 
 function deployment(network) {
   if (!tonNetworks.has(network)) {
@@ -386,6 +386,21 @@ for (const action of ["activate_light_client_profile", "attest_deployment_progre
     }
   });
 }
+
+test("SCCP KUSD route actions are its own and its light client is ton_testnet's", () => {
+  const actions = actionSubjects.filter(([action, tag]) => tag !== "parameters" && action !== "release_stranded");
+  for (const [action, tag] of actions) {
+    const value = actionFixture(action, actionPayload(action, "ton_testnet_kusd"));
+    value.payload.proposal.base_revisions[0].subject = subject(tag, "ton_testnet_kusd");
+    if (tag === "light_client") {
+      assert.throws(() => normalizeGovernanceProposalWireV1(value), /its own light client/u, action);
+    } else {
+      assert.deepEqual(normalizeGovernanceProposalWireV1(value), value, action);
+      value.payload.proposal.base_revisions[0].subject = subject(tag, "ton_testnet");
+      assert.throws(() => normalizeGovernanceProposalWireV1(value), /action subjects/u, action);
+    }
+  }
+});
 
 test("SCCP trusted checkpoints support EVM networks and exact u64 bounds", () => {
   for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]) {

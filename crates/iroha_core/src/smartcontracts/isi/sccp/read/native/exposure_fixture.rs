@@ -70,12 +70,12 @@ pub(super) fn prepare_routes(
         ))
         .into(),
         Mint::asset_quantity(
-            escrow::xor_quantity(balance).unwrap(),
+            escrow::unit_quantity(balance).unwrap(),
             AssetId::of(xor.clone(), sender),
         )
         .into(),
     ]);
-    let bond = escrow::xor_quantity(1_000 * ONE_XOR).unwrap();
+    let bond = escrow::unit_quantity(1_000 * ONE_XOR).unwrap();
     for key in &validators {
         let validator = AccountId::new(key.public_key().clone());
         let source = AssetId::of(xor.clone(), validator.clone());

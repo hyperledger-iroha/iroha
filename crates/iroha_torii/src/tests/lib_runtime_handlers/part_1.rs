@@ -2674,14 +2674,18 @@ fn mk_app_state_for_tests_with_native_scope(
         super::tenant_lane::TenantLane::new(super::tenant_lane::LaneLimits {
             total: defaults::torii::SORACLOUD_PUBLIC_MAX_INFLIGHT.get(),
             per_service: soracloud_hosted_http.max_inflight_per_service.get(),
-            per_remote: soracloud_hosted_http.max_inflight_per_client.get(),
+            per_client: soracloud_hosted_http.max_inflight_per_client.get(),
         });
+    #[cfg(feature = "connect")]
     let soracloud_proxy_lane = || {
-        super::tenant_lane::TenantLane::new(super::tenant_lane::LaneLimits {
-            total: soracloud_hosted_http.proxy_max_inflight.get(),
-            per_service: soracloud_hosted_http.proxy_max_inflight_per_service.get(),
-            per_remote: soracloud_hosted_http.proxy_max_inflight_per_peer.get(),
-        })
+        super::tenant_lane::PeerLane::new(
+            super::tenant_lane::LaneLimits {
+                total: soracloud_hosted_http.proxy_max_inflight.get(),
+                per_service: soracloud_hosted_http.proxy_max_inflight_per_service.get(),
+                per_client: soracloud_hosted_http.max_inflight_per_client.get(),
+            },
+            soracloud_hosted_http.proxy_max_inflight_per_peer.get(),
+        )
     };
     let soracloud_mutation_inflight = Arc::new(tokio::sync::Semaphore::new(
         defaults::torii::SORACLOUD_MUTATION_MAX_INFLIGHT.get(),
@@ -2914,7 +2918,9 @@ fn mk_app_state_for_tests_with_native_scope(
         unverified_body_memory: super::ByteWeightedMemoryPool::new(64 * 1024 * 1024)
             .expect("test body pool"),
         soracloud_public_lane,
+        #[cfg(feature = "connect")]
         soracloud_forward_lane: soracloud_proxy_lane(),
+        #[cfg(feature = "connect")]
         soracloud_hosting_lane: soracloud_proxy_lane(),
         soracloud_hosted_http,
         #[cfg(feature = "app_api")]

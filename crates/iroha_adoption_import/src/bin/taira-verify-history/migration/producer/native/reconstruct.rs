@@ -388,6 +388,21 @@ fn require_blockers(report: &Refusals) -> Checked<()> {
 }
 
 impl Refusals {
+    // A split read leaves the runtime, code, manifests, multisig archive and
+    // bridge sender blocked. A second refusal on any of them is a failed read.
+    fn split_read_matches(&self, keyed: bool) -> bool {
+        keyed
+            && require_blockers(self).is_ok()
+            && self.fields.len() == 5
+            && self.fields.values().all(|codes| codes.len() == 1)
+            && self
+                .fields
+                .get("world.smart_contract_state")
+                .map(Vec::as_slice)
+                == Some(&[1287][..])
+            && self.fields.get("state.sccp").map(Vec::as_slice) == Some(&[654][..])
+    }
+
     fn reject(&mut self, status: &mut Status, key: String, code: u32) {
         self.first.get_or_insert(code);
         status.insert(key.clone(), "rejected");
@@ -1119,6 +1134,7 @@ fn materialize(
         }
         Err(e) => record_failure(&mut status, &mut diagnostic, e),
     }
+    let mut keyed_custody_read = false;
     match cold::inspect(candidate.as_bytes(), g.height, g.block, &budget) {
         Ok(readback) => {
             if readback.accounts != census.accounts as u64
@@ -1129,21 +1145,7 @@ fn materialize(
             }
             if mode == Mode::Custody {
                 require_blockers(&diagnostic)?;
-                if readback.keyed
-                    && diagnostic.fields.len() == 4
-                    && diagnostic
-                        .fields
-                        .get("world.smart_contract_state")
-                        .map(Vec::as_slice)
-                        == Some(&[1287][..])
-                    && diagnostic.fields.values().all(|v| v.len() == 1)
-                {
-                    diagnostic
-                        .custody
-                        .as_mut()
-                        .ok_or(1280u32)?
-                        .split_storage_read = true;
-                }
+                keyed_custody_read = readback.keyed;
             } else if diagnostic.first.is_none() {
                 status.insert("state.world".into(), "verified");
             }
@@ -1165,13 +1167,15 @@ fn materialize(
         }
     }
     if let Some(evidence) = multisig_archive {
-        let report = diagnostic.custody.as_ref().ok_or(1280u32)?;
+        let split_read = diagnostic.split_read_matches(keyed_custody_read);
+        let report = diagnostic.custody.as_mut().ok_or(1280u32)?;
         if report.storage_read
             || report.executable
             || report.multisig_sha256 != hex::encode(evidence.recheck()?)
         {
             return Err(1295);
         }
+        report.split_storage_read = split_read;
     }
     Ok((status, census, diagnostic))
 }

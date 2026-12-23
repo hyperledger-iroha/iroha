@@ -9,7 +9,8 @@ use iroha_data_model::isi::sorafs::IssueReplicationOrder;
 ///
 /// Pass the world and finalized ledger timestamp from the same certified view.
 /// The planner requires a currently authorized issuer, at least one eligible
-/// surviving source and an independent spare. The ticket may name an original
+/// surviving source and an independent spare, both with a current native
+/// admission. The ticket may name an original
 /// provider or one that completed an earlier replacement. Providers whose loss
 /// was established by an issued recovery remain excluded after its expiry.
 /// The order uses the original SLA with the ingest window shortened if needed
@@ -226,9 +227,17 @@ fn plan_for_target(
     set_recovery_window(&mut order, issued, pin.policy.retention_epoch)?;
     let existing = live(world, pin)?;
     require_vacancy(pin.policy.min_replicas, existing.len())?;
-    let mut admitted = |provider| match &mut admission {
-        Some(check) => check(provider),
-        None => Ok(true),
+    // Issuance applies the ledger's own admission rule, so no plan may break it. The daemon adds
+    // the authenticated lookup, which also covers local time and the evidence behind each head.
+    let mut executed = ExecutedAdmissionsV1::new(world, issued);
+    let mut admitted = |provider| {
+        let current = executed
+            .admits(provider)
+            .map_err(|_| unreadable_admission(provider))?;
+        match &mut admission {
+            Some(check) if current => check(provider),
+            _ => Ok(current),
+        }
     };
     let spare = select_spare(world, pin, original, &order, &existing, &mut admitted)?;
     order.order_id = *id.as_bytes();
@@ -247,7 +256,7 @@ fn plan_for_target(
         .map_err(|err| invalid_parameter(format!("invalid recovery order: {err}")))?;
     // Rerun the exact issuance checks for the winner, including immutable
     // original receipts, overlapping recoveries and retained identities.
-    let sources = surviving_sources(world, pin, &order, existing, false)?;
+    let sources = surviving_sources(world, pin, &order, existing, Some(&mut admitted))?;
     require_survivor(world, pin, issued, sources, &mut admitted)?;
     prepare_instruction(world, pin, authority, &order)
 }

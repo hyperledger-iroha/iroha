@@ -317,13 +317,13 @@ async fn backpressured_busy_rejection_cannot_block_proxy_response_dispatch() {
             panic!("valid BLS capacity response must reach exact actor backpressure: {other:?}")
         }
     }
-    let capacity_rejection_completed_inline: () =
-        super::reject_incoming_torii_proxy_request_capacity(
-            &network,
-            &busy_peer,
-            busy_request_id,
-            super::torii_proxy_test_deadline_unix_ms(),
-        );
+    let capacity_rejection_completed_inline: () = super::refuse_incoming_torii_proxy_request(
+        &network,
+        &busy_peer,
+        busy_request_id,
+        super::torii_proxy_test_deadline_unix_ms(),
+        super::IncomingProxyRefusal::Capacity,
+    );
     let () = capacity_rejection_completed_inline;
     let responder_key = checked_torii_test_ed25519_keypair(
         0xc6,

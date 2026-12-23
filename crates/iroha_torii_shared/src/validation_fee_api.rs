@@ -774,7 +774,12 @@ impl norito::json::JsonDeserialize for ValidationFeeProposalDetailQueryV1 {
 #[derive(
     Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize,
 )]
-#[norito(tag = "kind", content = "payload", rename_all = "SCREAMING_SNAKE_CASE")]
+#[norito(
+    tag = "kind",
+    content = "payload",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    deny_unknown_fields
+)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(
     name = "iroha_torii_shared::validation_fee_api::ValidationFeeProposalDraftPayloadV1"
@@ -1160,6 +1165,50 @@ mod tests {
             assert!(
                 norito::json::from_str::<ValidationFeeProposalStatusV1>(retired).is_err(),
                 "retired status representation must reject: {retired}"
+            );
+        }
+    }
+    #[test]
+    fn proposal_draft_json_is_exact_and_reads_back() {
+        let registry = compaction_tests::registry(NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed([7; 32])),
+        ));
+        let policy = registry.registered_policies[0].policy.clone();
+        let payout_binding = registry.payout_policies.entries[0].payout_binding.clone();
+        let policy_json = norito::json::to_json(&policy).expect("policy JSON");
+        let binding_json = norito::json::to_json(&payout_binding).expect("binding JSON");
+        for (proposal, expected) in [
+            (
+                ValidationFeeProposalDraftPayloadV1::Policy { policy },
+                format!(r#"{{"kind":"POLICY","payload":{{"policy":{policy_json}}}}}"#),
+            ),
+            (
+                ValidationFeeProposalDraftPayloadV1::PayoutLifecycle { payout_binding },
+                format!(
+                    r#"{{"kind":"PAYOUT_LIFECYCLE","payload":{{"payout_binding":{binding_json}}}}}"#
+                ),
+            ),
+        ] {
+            let request = ValidationFeeProposalDraftRequestV1 {
+                version: VALIDATION_FEE_PROPOSAL_API_VERSION_V1,
+                proposal_operator: fixture_account(3),
+                proposal,
+            };
+            assert_eq!(
+                norito::json::to_json(&request.proposal).expect("write the draft payload"),
+                expected
+            );
+            let json = norito::json::to_json(&request).expect("write the draft request");
+            assert_eq!(
+                norito::json::from_json::<ValidationFeeProposalDraftRequestV1>(&json)
+                    .expect("read the draft request back"),
+                request
+            );
+            let extended =
+                expected.replacen(r#""payload":{"#, r#""payload":{"unexpected":null,"#, 1);
+            assert!(
+                norito::json::from_json::<ValidationFeeProposalDraftPayloadV1>(&extended).is_err(),
+                "an unknown draft field must not be dropped"
             );
         }
     }

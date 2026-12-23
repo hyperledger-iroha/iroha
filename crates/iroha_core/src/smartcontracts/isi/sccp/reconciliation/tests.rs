@@ -4,6 +4,7 @@ use super::*;
 use crate::smartcontracts::isi::sccp::test_support::{blank_state, header, sample_route};
 use iroha_data_model::sccp::{
     governance::SccpGovernanceSubjectV1, native::SccpQuarantineV1, params::SccpParametersV1,
+    risk::SccpRiskV1,
 };
 use iroha_sccp::light_client::proof::SccpSourceEmitterV1;
 
@@ -475,6 +476,37 @@ fn catch_up_preserves_proven_heights_without_moving_the_target_ahead_of_the_clie
     assert!(reason.to_string().contains("SccpAdvanceRequired"));
     assert_eq!(risk::get(&*stx.world, key).latest_verified_height, 120);
     close_with_source(&mut stx);
+}
+
+#[test]
+fn a_replaced_client_forgets_heights_on_every_route_of_its_chain_only() {
+    let state = blank_state();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
+    let mut block = state.block(header(500_000));
+    let mut stx = block.transaction();
+    let chain = SccpNetworkV1::TonTestnet;
+    for network in SCCP_ROUTE_NETWORKS_V1 {
+        store::routes::insert(&mut stx, network, sample_route(network)).unwrap();
+        let row = SccpRiskV1 {
+            latest_verified_height: 900,
+            ..SccpRiskV1::default()
+        };
+        risk::put(&mut stx, (network, 1), row).unwrap();
+    }
+    for (height, kept) in [(950, 900), (700, 700), (800, 700)] {
+        forget_unvetted_heights(&mut stx, chain, source(height)).unwrap();
+        for network in SCCP_ROUTE_NETWORKS_V1 {
+            assert_eq!(
+                risk::get(&*stx.world, (network, 1)).latest_verified_height,
+                if network.source_chain() == chain {
+                    kept
+                } else {
+                    900
+                },
+                "{network:?} after a replacement at {height}"
+            );
+        }
+    }
 }
 
 #[test]

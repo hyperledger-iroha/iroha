@@ -108,8 +108,8 @@ impl ContainerAttr {
         Ok(out)
     }
 
-    /// The external name of a field or variant: its explicit name, else the
-    /// container's rule, else the Rust identifier.
+    /// The external name of a struct field or enum variant: its explicit name,
+    /// else the container's rule, else the Rust identifier.
     #[must_use]
     pub fn rename(&self, ident: &Ident, explicit: Option<&str>) -> String {
         match (explicit, self.rename_all) {
@@ -222,6 +222,13 @@ impl FieldAttr {
         })?;
         Ok(out)
     }
+
+    /// The JSON key of an enum variant's field: its explicit name, else the
+    /// Rust identifier. An enum's `rename_all` names only the variants.
+    #[must_use]
+    pub fn variant_field_name(&self, ident: &Ident) -> String {
+        self.rename.clone().unwrap_or_else(|| ident.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -297,6 +304,18 @@ mod tests {
             assert_eq!(attrs.rename(&field, None), expected);
             assert_eq!(attrs.rename(&field, Some("other name")), "other name");
         }
+    }
+
+    #[test]
+    fn a_variant_field_keeps_its_identifier_without_an_explicit_name() {
+        let field: Ident = parse_quote!(field_name);
+        assert_eq!(
+            FieldAttr::default().variant_field_name(&field),
+            "field_name"
+        );
+        let renamed = FieldAttr::parse(&[parse_quote!(#[norito(rename = "other name")])])
+            .expect("supported option");
+        assert_eq!(renamed.variant_field_name(&field), "other name");
     }
 
     #[test]

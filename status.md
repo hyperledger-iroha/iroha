@@ -428,29 +428,20 @@ lifecycle-witness and release qualification remain open.
 
 ## Deployment state
 
-Public Taira has run on network `2536F596…FAEE5B` since 2026-12-22 and reports build
-`7e3dae85f0`. The network below is retained on the same host.
+Following the 2026-12-22 Taira upgrade, the public endpoint serves network
+`hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5`
+and reports build `7e3dae85f0`. The first 154 public headers link to this
+genesis. Its four advertised genesis validator keys differ from all four
+original keys. The basic doctor accepted the faucet policy. Runtime and
+selection reads still require authentication.
 
-Taira is live on chain `fc56984b-2be7-431d-840e-21514d1883f0`, network
-`hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774`, with four
-validators and the nginx edge on one OVH Linux x86_64 host. On 2026-12-21 all
-four seats reported build `bda9ddc0cd` at 22,443. The offline importer verified
-the full chain, all 24,611 receipts and four signatures on the same snapshot.
-The published World authenticated at that tip covers 22,442. The transition
-requires the next certified decision to bind the published World at 22,443.
-The candidate's basic
-doctor rejected the live faucet policy's 52-character authority. The
-[account format](specs/account_id_commitment.md#24-text-forms) requires 69 or
-70 characters for the `test` prefix. Ledger recovery and release qualification remain open.
-The runtime boundary and selection endpoints require authentication.
-Recheck the live selections before servicing the validators.
-Units 1-3 keep SoraFS data on `/data`. Stopping one unit takes the others' network time
-unhealthy and blocks writes for about 25 minutes. Idle chains create no empty blocks.
-The [Taira deployment decision](specs/account_id_commitment.md#92-owner-decision-and-taira)
-allows automatic replacement when all four validators confirm the same
-incompatibility. The [controller](docs/source/taira_release.md#deploy-taira)
-checks the original signed ledger archives for BPNG transaction recovery.
-A live replacement and archive verification remain unqualified.
+Original Taira used chain `fc56984b-2be7-431d-840e-21514d1883f0`, network
+`hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774`,
+which is retained on the same host. The archived public proofs verify through
+22,481 with 24,649 inputs. The published World at that tip covers 22,480. The final stop, [retained validator
+archives](docs/source/taira_release.md#deploy-taira) and [independent replay
+of four restored stores](docs/source/taira_release.md#offline-handoff-for-the-original-network)
+remain unverified. Reconcile any certified suffix before selecting a boundary.
 
 Changes on the original network require governed successors for affected definitions.
 The [offline donor reader](docs/source/sumeragi_pq_archive.md#inspect-a-complete-donor-offline)
@@ -463,8 +454,8 @@ for all account classes, separate controller witnesses and native bridge ABI 34.
 Local four-validator networks finalized transfers and returned independently
 decoded level-M QR codes for Ed25519, ML-DSA-65, ML-DSA-87 and ML-DSA multisig
 accounts under both named prefixes and the numeric prefix 65535. Local Taira
-genesis generation, signing and all four configuration checks passed. The candidate cannot run on Taira's
-existing history.
+genesis generation, signing and all four configuration checks passed. The candidate cannot restart the original
+Taira history without the governed transition.
 
 Minamoto uses a separate governed checkpoint. The isolated
 [XOR import](crates/iroha_adoption_import/src/xor_checkpoint.rs)

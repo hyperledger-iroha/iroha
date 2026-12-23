@@ -7,7 +7,7 @@
 //! the World of the next block, which it then commits. Each commit is one second after the
 //! previous block: genesis at `now - 1`, the first commit at `now + 1`.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use iroha_crypto::{Algorithm, KeyPair, Signature};
 use iroha_data_model::{
@@ -18,6 +18,7 @@ use iroha_data_model::{
         provider_admission::{
             PROVIDER_ADMISSION_COUNCIL_POLICY_VERSION_V1, ProviderAdmissionCouncilPolicyV1,
             governance::ProviderAdmissionGovernanceActionV1 as Action,
+            history::AdmissionHistoryPathV1,
         },
     },
 };
@@ -30,7 +31,8 @@ use sorafs_manifest::{
 };
 
 use crate::{
-    state::{State, StateTransaction, World},
+    query::provider_admission::{self as native, AdmissionHistoryRecordV1},
+    state::{State, StateReadOnly, StateTransaction, StorageReadOnly, World},
     sumeragi::test_chain::{CertifiedTestChain, Signers, TestChainConfig},
 };
 
@@ -102,6 +104,132 @@ pub fn enact_for_test(action: &Action, tx: &mut StateTransaction<'_, '_>) {
     );
 }
 
+/// Give `provider` an admission that is current during `lifetime` (Unix seconds), directly in
+/// State. This is for transaction tests that need an admitted provider and not its history.
+///
+/// The records look like the first transition of each subject, executed in this block. State
+/// without a council gets a policy whose single signer is `key(0x45)`. Every earlier admission
+/// of the provider is replaced, and further transitions can follow through [`enact_for_test`].
+/// The envelope is signed by `key(0x45)`, so authenticated readers refuse it under any other
+/// council.
+///
+/// # Panics
+/// The retained council policy cannot be read or a record does not encode.
+pub fn seed_admission_for_test(
+    tx: &mut StateTransaction<'_, '_>,
+    provider: ProviderId,
+    owner: &AccountId,
+    lifetime: Range<u64>,
+) -> ProviderAdmissionEnvelopeV1 {
+    let network_id = *tx.network_id().as_bytes();
+    let policy = native::read_policy(tx.world())
+        .expect("readable council policy")
+        .unwrap_or_else(|| {
+            let policy = council_policy(network_id, &key(0x45));
+            store_first(tx, None, None, native::encode(&policy).expect("policy"));
+            policy
+        });
+    let mut envelope: ProviderAdmissionEnvelopeV1 =
+        norito::decode_from_bytes(ENVELOPE).expect("canonical envelope fixture");
+    envelope.proposal.provider_id = *provider.as_bytes();
+    envelope.advert_body.provider_id = *provider.as_bytes();
+    envelope.admission_revision = 1;
+    envelope.expected_current_event_digest = None;
+    envelope.issued_at = lifetime.start;
+    envelope.retention_epoch = lifetime.end;
+    envelope.notes = None;
+    sign_envelope(&mut envelope, &policy, &key(0x45));
+    let material = native::encode(&envelope).expect("envelope");
+    store_first(tx, Some(provider), Some(owner.clone()), material);
+    envelope
+}
+
+fn store_first(
+    tx: &mut StateTransaction<'_, '_>,
+    subject: Option<ProviderId>,
+    owner: Option<AccountId>,
+    material: Vec<u8>,
+) {
+    let mut later = 2;
+    loop {
+        let path = native::path(subject, AdmissionHistoryPathV1::Revision(later));
+        if tx.world.smart_contract_state.get(&path).is_none() {
+            break;
+        }
+        tx.world.smart_contract_state.remove(path);
+        later += 1;
+    }
+    let record = AdmissionHistoryRecordV1 {
+        network_id: *tx.network_id().as_bytes(),
+        genesis_origin: None,
+        revision: 1,
+        predecessor: None,
+        height: tx._curr_block.height().get(),
+        recorded_at_unix_ms: tx.block_unix_timestamp_ms().max(1),
+        owner,
+        revoked: false,
+        material,
+    };
+    let frame = native::encode(&record).expect("admission record");
+    for suffix in [
+        AdmissionHistoryPathV1::Head,
+        AdmissionHistoryPathV1::Revision(1),
+    ] {
+        tx.world
+            .smart_contract_state
+            .insert(native::path(subject, suffix), frame.clone());
+    }
+}
+
+fn council_policy(network_id: [u8; 32], signer: &KeyPair) -> ProviderAdmissionCouncilPolicyV1 {
+    ProviderAdmissionCouncilPolicyV1 {
+        network_id,
+        policy_id: [0xC1; 32],
+        version: PROVIDER_ADMISSION_COUNCIL_POLICY_VERSION_V1,
+        revision: 1,
+        predecessor_policy_digest: None,
+        trusted_signers: vec![raw(signer)],
+        signature_threshold: 1,
+        paused: false,
+    }
+}
+
+/// The council-signed revocation of a first admission, effective when it was issued.
+///
+/// # Panics
+/// The envelope or policy does not encode.
+#[must_use]
+pub fn revocation_of(
+    policy: &ProviderAdmissionCouncilPolicyV1,
+    envelope: &ProviderAdmissionEnvelopeV1,
+    signer: &KeyPair,
+) -> ProviderAdmissionRevocationV1 {
+    let digest = compute_envelope_digest(envelope).expect("envelope digest");
+    let mut revocation = ProviderAdmissionRevocationV1 {
+        version: PROVIDER_ADMISSION_REVOCATION_VERSION_V1,
+        network_id: policy.network_id,
+        policy_id: policy.policy_id,
+        policy_revision: policy.revision,
+        policy_digest: policy.canonical_digest().expect("policy digest"),
+        transition_revision: 2,
+        expected_current_event_digest: digest,
+        provider_id: envelope.proposal.provider_id,
+        envelope_digest: digest,
+        revoked_at: envelope.issued_at,
+        reason: "fixture revocation".into(),
+        council_signatures: Vec::new(),
+        notes: None,
+    };
+    let signed = revocation.digest().expect("revocation digest");
+    revocation.council_signatures = vec![CouncilSignature {
+        signer: raw(signer),
+        signature: Signature::new(signer.private_key(), &signed)
+            .payload()
+            .to_vec(),
+    }];
+    revocation
+}
+
 /// A certified chain with one council policy and one provider envelope ready to admit.
 pub struct ProviderAdmissionTestFixtureV1 {
     chain: CertifiedTestChain,
@@ -157,16 +285,7 @@ impl ProviderAdmissionTestFixtureV1 {
         .map_err(|failure| failure.error)
         .expect("the certified fixture chain starts");
         let signer = key(0x45);
-        let policy = ProviderAdmissionCouncilPolicyV1 {
-            network_id: *chain.network_id().as_bytes(),
-            policy_id: [0xC1; 32],
-            version: PROVIDER_ADMISSION_COUNCIL_POLICY_VERSION_V1,
-            revision: 1,
-            predecessor_policy_digest: None,
-            trusted_signers: vec![raw(&signer)],
-            signature_threshold: 1,
-            paused: false,
-        };
+        let policy = council_policy(*chain.network_id().as_bytes(), &signer);
         let mut envelope: ProviderAdmissionEnvelopeV1 =
             norito::decode_from_bytes(ENVELOPE).expect("canonical envelope fixture");
         envelope.admission_revision = 1;
@@ -245,30 +364,7 @@ impl ProviderAdmissionTestFixtureV1 {
     /// The envelope or policy does not encode.
     #[must_use]
     pub fn revocation(&self) -> ProviderAdmissionRevocationV1 {
-        let digest = compute_envelope_digest(&self.envelope).expect("envelope digest");
-        let mut revocation = ProviderAdmissionRevocationV1 {
-            version: PROVIDER_ADMISSION_REVOCATION_VERSION_V1,
-            network_id: self.policy.network_id,
-            policy_id: self.policy.policy_id,
-            policy_revision: self.policy.revision,
-            policy_digest: self.policy.canonical_digest().expect("policy digest"),
-            transition_revision: 2,
-            expected_current_event_digest: digest,
-            provider_id: self.envelope.proposal.provider_id,
-            envelope_digest: digest,
-            revoked_at: self.envelope.issued_at,
-            reason: "fixture revocation".into(),
-            council_signatures: Vec::new(),
-            notes: None,
-        };
-        let signed = revocation.digest().expect("revocation digest");
-        revocation.council_signatures = vec![CouncilSignature {
-            signer: raw(&self.signer),
-            signature: Signature::new(self.signer.private_key(), &signed)
-                .payload()
-                .to_vec(),
-        }];
-        revocation
+        revocation_of(&self.policy, &self.envelope, &self.signer)
     }
 
     /// Revoke the admitted provider in the next certified block.

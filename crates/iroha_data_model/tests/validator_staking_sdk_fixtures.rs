@@ -624,10 +624,10 @@ fn instruction_rows_sign_the_exact_prepared_plans() {
         .as_any()
         .downcast_ref::<RegisterPublicLaneValidator>()
         .unwrap();
-    assert_eq!(register.stake_account, register.validator);
-    assert_eq!(register.initial_stake, register.monetary_plan.amount);
+    assert_eq!(register.stake_account(), register.validator());
+    assert_eq!(register.initial_stake(), &register.monetary_plan().amount);
     assert_eq!(
-        DelegationTerms::read(&register.metadata).unwrap(),
+        DelegationTerms::read(register.metadata()).unwrap(),
         Some(DelegationTerms {
             limit_xor_minor: u64::MAX,
             commission_bps: 525,
@@ -635,34 +635,34 @@ fn instruction_rows_sign_the_exact_prepared_plans() {
     );
     assert_eq!(
         prepared("prepare_direct_registration_response"),
-        PublicLanePreparedPlanV1::Monetary(register.monetary_plan.clone())
+        PublicLanePreparedPlanV1::Monetary(register.monetary_plan().clone())
     );
     let bond = instruction("bond_stake_instruction");
     let bond = bond.as_any().downcast_ref::<BondPublicLaneStake>().unwrap();
-    assert_eq!(bond.metadata, Metadata::default());
+    assert_eq!(bond.metadata(), &Metadata::default());
     assert_eq!(
         prepared("prepare_bond_response"),
-        PublicLanePreparedPlanV1::Monetary(bond.monetary_plan.clone())
+        PublicLanePreparedPlanV1::Monetary(bond.monetary_plan().clone())
     );
     let unbond = instruction("finalize_unbond_instruction");
     let unbond = unbond
         .as_any()
         .downcast_ref::<FinalizePublicLaneUnbond>()
         .unwrap();
-    assert_eq!(unbond.request_id, Hash::new(b"sdk-withdrawal-request"));
+    assert_eq!(unbond.request_id(), &Hash::new(b"sdk-withdrawal-request"));
     assert_eq!(
         prepared("prepare_unbond_response"),
-        PublicLanePreparedPlanV1::Monetary(unbond.monetary_plan.clone())
+        PublicLanePreparedPlanV1::Monetary(unbond.monetary_plan().clone())
     );
     let claim = instruction("claim_rewards_instruction");
     let claim = claim
         .as_any()
         .downcast_ref::<ClaimPublicLaneRewards>()
         .unwrap();
-    assert!(claim.claim_plan.has_canonical_shape(&claim.account));
+    assert!(claim.claim_plan().has_canonical_shape(claim.account()));
     assert_eq!(
         prepared("prepare_claim_response"),
-        PublicLanePreparedPlanV1::Claim(claim.claim_plan.clone())
+        PublicLanePreparedPlanV1::Claim(claim.claim_plan().clone())
     );
 }
 

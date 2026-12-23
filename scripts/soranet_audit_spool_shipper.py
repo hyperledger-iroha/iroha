@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, List, Sequence, Tuple
@@ -30,6 +31,7 @@ MAX_EVENTS_PER_RUN = 100_000
 MAX_EVENT_BYTES = 256 * 1024
 MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
 SHIP_TIMEOUT_SECONDS = 300
+GROUP_EXIT_SECONDS = 5
 DIRECTORY_MODE = 0o700
 FILE_MODE = 0o600
 ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -407,27 +409,44 @@ def ship_archive(
         raise
     # A trusted shipping adapter is still not allowed to detach background work that retains
     # inherited resources or continues using credentials after the requested shipment completes.
-    _signal_shipping_process_group(process.pid, signal.SIGKILL)
+    _signal_shipping_process_group(process, signal.SIGKILL)
     if return_code != 0:
         raise subprocess.CalledProcessError(return_code, [program, *arguments])
 
 
-def _signal_shipping_process_group(process_group: int, requested_signal: int) -> None:
-    try:
-        os.killpg(process_group, requested_signal)
-    except ProcessLookupError:
-        pass
+def _signal_shipping_process_group(
+    process: subprocess.Popen, requested_signal: int
+) -> None:
+    """Signal what is left of the process group that the shipping program leads.
+
+    macOS answers EPERM and not ESRCH while the last processes of a group are exiting.
+    That passes. A process of another user stays, and is an error.
+    """
+
+    deadline = time.monotonic() + GROUP_EXIT_SECONDS
+    while True:
+        try:
+            os.killpg(process.pid, requested_signal)
+            return
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+        # An exited program keeps its group until its exit status is read.
+        process.poll()
+        time.sleep(0.01)
 
 
 def _terminate_shipping_process_group(process: subprocess.Popen) -> None:
     """Bounded cleanup for a failed or interrupted shipping process tree."""
 
-    _signal_shipping_process_group(process.pid, signal.SIGTERM)
+    _signal_shipping_process_group(process, signal.SIGTERM)
     try:
         process.wait(timeout=1)
     except subprocess.TimeoutExpired:
         pass
-    _signal_shipping_process_group(process.pid, signal.SIGKILL)
+    _signal_shipping_process_group(process, signal.SIGKILL)
     if process.poll() is None:
         process.wait()
 

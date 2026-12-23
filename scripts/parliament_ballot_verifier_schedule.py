@@ -43,6 +43,17 @@ DEPENDENCIES = (
     "crates/norito/src/core/encoder.rs",
     "crates/norito_derive/src/binary_decode.rs",
     "crates/norito_derive/src/schema_identity.rs",
+    "crates/norito_derive/src/lib.rs",
+    "crates/norito_derive/Cargo.toml",
+    "crates/norito_derive/src/decode_validation.rs",
+    "crates/norito_derive/src/field_destination.rs",
+    "crates/norito_derive/src/field_destination/enum_destination.rs",
+    "crates/norito_derive/src/slice_decode.rs",
+    "crates/norito_derive_syntax/Cargo.toml",
+    "crates/norito_derive_syntax/src/attributes.rs",
+    "crates/norito_derive_syntax/src/enum_index.rs",
+    "crates/norito_derive_syntax/src/lib.rs",
+    "crates/norito_derive_syntax/src/rename.rs",
 )
 # Bind the shared calculations independently of the driver's output formatting.
 SHARED = {
@@ -50,7 +61,7 @@ SHARED = {
     "sponge_permutations", "parse_rust_array", "matrix_weight", "table_inventory",
     "relation_operations", "backend_schedule", "proof_layout",
 }
-REVIEWED = "daaf1eec2e3f933869bb3a5c7dd507be42a96015e7cf539666844397ecf48693"
+REVIEWED = "96c89a3f105764d0d266293736d952f4b82c9d95157c59a3ecc0a24fa41e4337"
 
 
 def _module(relative: str):

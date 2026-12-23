@@ -405,9 +405,6 @@ impl Metrics {
             saturating_add(&self.vpn_data_egress_frames, frames);
         }
     }
-    pub fn record_vpn_bytes(&self, bytes: u64) {
-        saturating_add(&self.vpn_bytes, bytes);
-    }
     pub fn record_vpn_ingress(&self, bytes: u64, is_cover: bool) {
         saturating_add(&self.vpn_bytes, bytes);
         saturating_add(&self.vpn_ingress_bytes, bytes);
@@ -1497,8 +1494,8 @@ mod tests {
     #[test]
     fn vpn_metrics_saturate_instead_of_wrapping() {
         let metrics = Metrics::new();
-        metrics.record_vpn_bytes(u64::MAX);
-        metrics.record_vpn_bytes(1);
+        metrics.record_vpn_ingress(u64::MAX, false);
+        metrics.record_vpn_egress(1, false);
         metrics.record_vpn_frame_ingress_count(u64::MAX, false);
         metrics.record_vpn_frame_ingress(false);
         let snapshot = metrics.snapshot();
@@ -1542,7 +1539,6 @@ mod tests {
         metrics.set_vpn_runtime_state(VpnRuntimeState::Active);
         metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
         metrics.record_vpn_session();
-        metrics.record_vpn_bytes(1_500);
         metrics.record_vpn_ingress(300, false);
         metrics.record_vpn_ingress(50, true);
         metrics.record_vpn_egress(200, false);
@@ -1675,7 +1671,7 @@ mod tests {
             labels = vpn_label_block
         )));
         assert!(rendered.contains(&format!(
-            "soranet_vpn_bytes_total{{{labels}}} 2070",
+            "soranet_vpn_bytes_total{{{labels}}} 570",
             labels = vpn_label_block
         )));
         assert!(rendered.contains(&format!(

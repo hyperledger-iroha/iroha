@@ -14,7 +14,7 @@ use crate::{
             inbound::{SccpProvenInboundV1, record_proven},
             test_support::{
                 ONE_XOR, assert_escrow_invariant, authority, funded_route_state, header,
-                install_value_route, xor_balance,
+                install_value_route, route_balance, xor_balance,
             },
             voids::{SccpProvenVoidV1, apply_void},
         },
@@ -81,7 +81,7 @@ fn fund(stx: &mut StateTransaction<'_, '_>, network: SccpNetworkV1, revision: u3
     let escrow = escrow_of(stx, network);
     let binding = id_of(&format!(
         "fund/{network:?}/{}",
-        xor_balance(&*stx.world, &escrow)
+        route_balance(&*stx.world, network, &escrow)
     ));
     escrow::lock(stx, network, &holder(), amount, binding).expect("lock");
     credit_liability(stx, network, revision, amount).expect("liability");
@@ -222,7 +222,7 @@ fn set_holding_limit(stx: &mut StateTransaction<'_, '_>, account: &AccountId, li
     SetAssetHoldingLimit::new(
         account.clone(),
         sccp_taira_xor_asset_definition_id(),
-        limit.map(|limit| escrow::xor_quantity(limit).expect("quantity")),
+        limit.map(|limit| escrow::unit_quantity(limit).expect("quantity")),
     )
     .execute(&holder(), stx)
     .expect("holding limit");

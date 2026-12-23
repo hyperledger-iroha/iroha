@@ -1,7 +1,16 @@
 //! Native Refresh artifact and exact-original rejection coverage.
 
 use super::*;
+use crate::a_relation::native::{
+    artifact::source_descriptor,
+    support::{
+        DESCRIPTOR_MAX_BYTES, VERIFYING_KEY_MAX_BYTES, internal_public, omega_instances,
+        terminal_digest,
+    },
+};
 use iroha_pasta::PastaAffine;
+use iroha_plonk::DescriptorBinding;
+use iroha_plonk_recursion::AccumulatorT;
 
 #[test]
 fn fixed_refresh_schedules_require_each_owner_exactly_once() {
@@ -489,4 +498,18 @@ fn identity_generator_claims_preserve_public_word_and_frame_encoding() {
     assert_eq!(public[0], [Fq::from(23)]);
     assert_eq!(public[1], [Fq::ZERO; 2]);
     assert_eq!(public[2], [Fq::ONE; K]);
+}
+
+#[test]
+fn malformed_original_metadata_rejects_before_source_or_prover_admission() {
+    // Raw codec refusals migrated from the superseded all-keys-at-once
+    // constructor. The current catalog bounds these originals before reading;
+    // metadata installation and one-key source imports remain separate owners.
+    for bytes in [vec![], vec![1], vec![0; DESCRIPTOR_MAX_BYTES + 1]] {
+        assert!(DescriptorBinding::decode_v2(&bytes).is_err());
+    }
+    let binding = source_descriptor::<StageCircuit>(Relation::INTERNAL_RANGE_BUSES).unwrap();
+    for bytes in [vec![], vec![1], vec![0; VERIFYING_KEY_MAX_BYTES + 1]] {
+        assert!(VerifyingKey::<Eq>::read(&bytes, &binding).is_err());
+    }
 }

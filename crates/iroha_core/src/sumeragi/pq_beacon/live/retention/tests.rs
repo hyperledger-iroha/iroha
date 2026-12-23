@@ -24,7 +24,7 @@ impl Fixture {
         let block = chain.block_with_submitted_work(chain.next_header());
         let certified = chain.certify_beacon_freeze(block, &marker);
         let tip = verifier.verify(&certified).unwrap();
-        let instance = tip.native_instance_id().unwrap();
+        let instance = verifier.instance().0;
         let first = tip.commitment().schedule.current.clone();
         let rounds = (1..=count)
             .map(|index| {

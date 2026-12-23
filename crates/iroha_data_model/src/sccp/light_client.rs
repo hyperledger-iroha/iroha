@@ -114,8 +114,8 @@ pub struct SccpLightClientParamsV1 {
 /// Invalid [`SccpLightClientParamsV1`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SccpLightClientParamsError {
-    /// The network is `sora-taira`, not an external source chain.
-    #[error("light-client network must be an external profile")]
+    /// The network does not name an external source chain.
+    #[error("light-client network must name an external source chain")]
     NotExternal,
     /// A `u64` field exceeds `2^53 − 1`.
     #[error("light-client parameter `{field}` exceeds the exact JSON integer maximum")]
@@ -141,7 +141,8 @@ pub enum SccpLightClientParamsError {
 }
 
 impl SccpLightClientParamsV1 {
-    /// Return the default parameters for an external source chain, or `None` for `sora-taira`.
+    /// Return the default parameters for an external source chain, or `None` for a profile that
+    /// names no chain of its own ([`SccpNetworkV1::is_source_chain`]).
     #[must_use]
     pub const fn defaults_for(network: SccpNetworkV1) -> Option<Self> {
         let (
@@ -151,7 +152,7 @@ impl SccpLightClientParamsV1 {
             max_segment_headers,
             max_ancestry_headers,
         ) = match network {
-            SccpNetworkV1::SoraTaira => return None,
+            SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => return None,
             SccpNetworkV1::EthereumMainnet => (
                 SCCP_LC_ETHEREUM_WS_BOUND_MS_V1,
                 SCCP_LC_ETHEREUM_SET_RETENTION_MS_V1,
@@ -191,16 +192,16 @@ impl SccpLightClientParamsV1 {
 
     /// Check the parameters independently of world state.
     ///
-    /// The network is external, every `u64` is at most `2^53 − 1`, and every bound is nonzero,
-    /// except that TON's `ws_bound_ms` and `checkpoint_stride` are exactly zero (derived bound,
-    /// no permanent checkpoints). `set_retention_ms` covers `ws_bound_ms`, so that no set is
-    /// pruned while it can still verify a proof.
+    /// The network names an external source chain, every `u64` is at most `2^53 − 1`, and every
+    /// bound is nonzero, except that TON's `ws_bound_ms` and `checkpoint_stride` are exactly zero
+    /// (derived bound, no permanent checkpoints). `set_retention_ms` covers `ws_bound_ms`, so
+    /// that no set is pruned while it can still verify a proof.
     ///
     /// # Errors
     ///
     /// Returns the first violated rule.
     pub fn validate(&self) -> Result<(), SccpLightClientParamsError> {
-        if !self.network.is_external() {
+        if !self.network.is_source_chain() {
             return Err(SccpLightClientParamsError::NotExternal);
         }
         if let Some(field) = self.first_json_u64_field(SCCP_JSON_SAFE_U64_MAX_V1) {
@@ -811,12 +812,7 @@ mod tests {
 
     const JSON_MAX: u64 = (1_u64 << 53) - 1;
     const DAY_MS: u64 = 86_400_000;
-    const EXTERNAL: [SccpNetworkV1; 4] = [
-        SccpNetworkV1::EthereumMainnet,
-        SccpNetworkV1::BscMainnet,
-        SccpNetworkV1::TonMainnet,
-        SccpNetworkV1::TonTestnet,
-    ];
+    use crate::sccp::registry::SCCP_SOURCE_CHAINS_V1;
 
     fn params(network: SccpNetworkV1) -> SccpLightClientParamsV1 {
         SccpLightClientParamsV1::defaults_for(network).expect("external network")
@@ -850,7 +846,7 @@ mod tests {
             assert_eq!(defaults.ws_bound_ms, 0);
             assert_eq!(defaults.checkpoint_stride, 0);
         }
-        for network in EXTERNAL {
+        for network in SCCP_SOURCE_CHAINS_V1 {
             let defaults = params(network);
             assert_eq!(defaults.network, network);
             let retention = match network {
@@ -867,13 +863,16 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_taira_and_zero_bounds() {
+    fn validate_rejects_routes_without_a_chain_and_zero_bounds() {
         let mut taira = params(SccpNetworkV1::EthereumMainnet);
-        taira.network = SccpNetworkV1::SoraTaira;
-        assert_eq!(
-            taira.validate(),
-            Err(SccpLightClientParamsError::NotExternal)
-        );
+        for routeless in [SccpNetworkV1::SoraTaira, SccpNetworkV1::TonTestnetKusd] {
+            assert_eq!(SccpLightClientParamsV1::defaults_for(routeless), None);
+            taira.network = routeless;
+            assert_eq!(
+                taira.validate(),
+                Err(SccpLightClientParamsError::NotExternal)
+            );
+        }
         let setters: [(&str, ZeroSetter); 10] = [
             ("ws_bound_ms", |p| p.ws_bound_ms = 0),
             ("checkpoint_stride", |p| p.checkpoint_stride = 0),
@@ -888,7 +887,7 @@ mod tests {
             ("max_advance_bytes", |p| p.max_advance_bytes = 0),
             ("max_proof_bytes", |p| p.max_proof_bytes = 0),
         ];
-        for network in EXTERNAL {
+        for network in SCCP_SOURCE_CHAINS_V1 {
             for (field, set) in setters {
                 let mut candidate = params(network);
                 set(&mut candidate);
@@ -994,7 +993,7 @@ mod tests {
 
     #[test]
     fn binary_and_json_roundtrip() {
-        for network in EXTERNAL {
+        for network in SCCP_SOURCE_CHAINS_V1 {
             roundtrip(&params(network));
             roundtrip(&SccpLcBootstrapV1 {
                 network,
@@ -1073,7 +1072,7 @@ mod tests {
                 proposal_id: [0x52; 32],
             }),
         ];
-        for network in EXTERNAL {
+        for network in SCCP_SOURCE_CHAINS_V1 {
             let mut client = SccpLightClientV1 {
                 params: params(network),
                 head: head(),

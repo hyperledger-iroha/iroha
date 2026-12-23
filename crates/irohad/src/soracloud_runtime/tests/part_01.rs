@@ -344,17 +344,21 @@ fn soracloud_egress_rejects_special_use_and_mixed_dns_answers() {
         "fe80::1",
         "ff02::1",
         "2001:db8::1",
+        "64:ff9b::a00:1",
+        "2002:a00:1::",
     ] {
         let address = address.parse::<IpAddr>().expect("valid IP fixture");
         assert!(
-            !soracloud_egress_ip_is_public(address),
+            validate_soracloud_egress_socket_addrs(vec![SocketAddr::new(address, 443)], 443, false)
+                .is_none(),
             "special-use address was admitted: {address}"
         );
     }
     for address in ["1.1.1.1", "8.8.8.8", "2001:4860:4860::8888"] {
         let address = address.parse::<IpAddr>().expect("valid IP fixture");
         assert!(
-            soracloud_egress_ip_is_public(address),
+            validate_soracloud_egress_socket_addrs(vec![SocketAddr::new(address, 443)], 443, false)
+                .is_some(),
             "public address was rejected: {address}"
         );
     }
