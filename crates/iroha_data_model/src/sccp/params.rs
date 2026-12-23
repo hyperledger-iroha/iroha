@@ -53,9 +53,9 @@ pub const SCCP_MAX_MIN_OUTBOUND_AMOUNT_V1: u128 = 1_000_000_000_000_000;
 /// Largest admitted `inbound_self_claim_fee` in Taira units (10 XOR).
 pub const SCCP_MAX_INBOUND_SELF_CLAIM_FEE_V1: u128 = 10_000_000_000;
 /// Sum of the fixed per-class exempt quotas of one block (§4.19): `Keepalive` 1,
-/// `ForgeryEvidence` 1 and `KeeperAdvance` 1 for each external network.
+/// `ForgeryEvidence` 1 and `KeeperAdvance` 1 for each external chain.
 pub const SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1: u32 =
-    2 + super::registry::SCCP_ROUTE_NETWORKS_V1.len() as u32;
+    2 + super::registry::SCCP_SOURCE_CHAINS_V1.len() as u32;
 /// Smallest admitted `max_exempt_transactions_per_block`.
 pub const SCCP_MIN_EXEMPT_TRANSACTIONS_PER_BLOCK_V1: u32 = 8;
 /// Largest admitted `max_exempt_transactions_per_block`.

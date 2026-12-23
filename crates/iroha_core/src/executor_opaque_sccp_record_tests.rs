@@ -101,7 +101,7 @@ fn assert_unrecorded(tx: &StateTransaction<'_, '_>, authority: &AccountId) {
     assert!(outbound_sender(&*tx.world, 0).is_none());
     assert_eq!(
         xor_balance(tx, authority),
-        Some(crate::smartcontracts::isi::sccp::escrow::xor_quantity(10 * ONE_XOR).unwrap())
+        Some(crate::smartcontracts::isi::sccp::escrow::unit_quantity(10 * ONE_XOR).unwrap())
     );
 }
 
@@ -162,7 +162,7 @@ fn top_level_signed_record_executes() {
             assert_eq!(outbound_sender(&*tx.world, 0), Some(authority.clone()));
             assert_eq!(
                 xor_balance(&tx, authority),
-                Some(crate::smartcontracts::isi::sccp::escrow::xor_quantity(8 * ONE_XOR).unwrap())
+                Some(crate::smartcontracts::isi::sccp::escrow::unit_quantity(8 * ONE_XOR).unwrap())
             );
         }
     });

@@ -230,7 +230,7 @@ impl LiteServerSet {
 
     /// The compiled default public liteservers.
     pub fn compiled_defaults(network: SccpNetworkV1) -> Result<Self, PeerError> {
-        let entries = match network {
+        let entries = match network.source_chain() {
             SccpNetworkV1::TonMainnet => defaults::sccp::endpoints::TON_LITESERVERS,
             SccpNetworkV1::TonTestnet => defaults::sccp::endpoints::TON_TESTNET_LITESERVERS,
             _ => return Err(PeerError::new("expected TON network")),
@@ -247,7 +247,7 @@ impl LiteServerSet {
         network: SccpNetworkV1,
         keeper: &SccpLightClientKeeper,
     ) -> Result<Self, PeerError> {
-        let entries = match network {
+        let entries = match network.source_chain() {
             SccpNetworkV1::TonMainnet => &keeper.endpoints.ton_liteservers,
             SccpNetworkV1::TonTestnet => &keeper.endpoints.ton_testnet_liteservers,
             _ => return Err(PeerError::new("expected TON network")),

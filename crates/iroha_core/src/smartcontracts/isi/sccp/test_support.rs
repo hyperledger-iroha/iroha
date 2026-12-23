@@ -29,7 +29,7 @@ use iroha_data_model::{
         commitment::SccpBlockCommitmentV1,
         control::{SccpControlRecordV1, SccpLeafRefV1},
         deployment::{SccpDeploymentV1, SccpEvmDeploymentV1},
-        escrow::sccp_xor_route_escrow_account_id_v1,
+        escrow::sccp_network_escrow_account_id_v1,
         governance::{
             SccpGovernanceActionV1, SccpGovernanceProposalV1, SccpGovernanceSubjectV1,
             SccpSetParametersActionV1,
@@ -308,7 +308,7 @@ pub fn sample_signed_transaction() -> SignedTransaction {
 
 /// Return an empty route of `network` with one staged revision `1`.
 pub fn sample_route(network: SccpNetworkV1) -> SccpRouteV1 {
-    let escrow = sccp_xor_route_escrow_account_id_v1(&network_id(7), network)
+    let escrow = sccp_network_escrow_account_id_v1(&network_id(7), network)
         .expect("an external network has a route");
     let mut route = SccpRouteV1::empty(network, escrow).expect("an external network has a route");
     let deployment = SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
@@ -452,7 +452,7 @@ pub fn populate_every_sccp_map(
     // network. The seed picks distinct parties, not the next nonce or index.
     let mut route = block.sccp_routes.get(&network).cloned().unwrap_or_else(|| {
         let mut route = sample_route(network);
-        route.escrow = sccp_xor_route_escrow_account_id_v1(taira, network).unwrap();
+        route.escrow = sccp_network_escrow_account_id_v1(taira, network).unwrap();
         route
     });
     let revision = route.revisions.get_mut(&1).unwrap();
@@ -795,6 +795,39 @@ pub fn install_outbound_route(
     store::routes::insert(state_transaction, network, route).expect("route");
 }
 
+/// Define `network`'s asset if this world lacks it, owned by `holder`, and mint `units` Taira
+/// units of it to `holder`.
+pub fn mint_route_asset(
+    stx: &mut crate::state::StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+    holder: &AccountId,
+    units: u128,
+) {
+    use crate::{smartcontracts::Execute as _, state::WorldReadOnly as _};
+    use iroha_data_model::{
+        asset::{AssetBalancePolicy, AssetDefinition, AssetId},
+        isi::{Mint, Register},
+    };
+
+    let definition = super::escrow::route_asset(network).expect("route");
+    if stx.world.asset_definition(&definition).is_err() {
+        Register::asset_definition(AssetDefinition::numeric(
+            definition.clone(),
+            "asset".to_owned(),
+            AssetBalancePolicy::Global,
+            None,
+        ))
+        .execute(holder, stx)
+        .expect("route asset definition");
+    }
+    Mint::asset_quantity(
+        super::escrow::unit_quantity(units).expect("quantity"),
+        AssetId::of(definition, holder.clone()),
+    )
+    .execute(holder, stx)
+    .expect("route asset balance");
+}
+
 /// Set `holder`'s XOR balance to `units` Taira units.
 pub fn set_xor_balance(
     state_transaction: &mut crate::state::StateTransaction<'_, '_>,
@@ -808,7 +841,7 @@ pub fn set_xor_balance(
     };
 
     let asset = AssetId::of(sccp_taira_xor_asset_definition_id(), holder.clone());
-    let quantity = super::escrow::xor_quantity(units).expect("XOR quantity");
+    let quantity = super::escrow::unit_quantity(units).expect("XOR quantity");
     let (_, value) = Asset::new(asset.clone(), quantity).into_key_value();
     state_transaction.world.assets.insert(asset, value);
 }
@@ -870,7 +903,7 @@ pub fn funded_xor_state_with_network(
         [definition],
         [Asset::new(
             AssetId::of(xor, holder.clone()),
-            super::escrow::xor_quantity(balance).expect("quantity"),
+            super::escrow::unit_quantity(balance).expect("quantity"),
         )],
         [],
     );
@@ -969,18 +1002,27 @@ pub fn xor_balance(
     world: &(impl crate::state::WorldReadOnly + ?Sized),
     account: &AccountId,
 ) -> u128 {
-    use iroha_data_model::{asset::AssetId, sccp::escrow::sccp_taira_xor_asset_definition_id};
+    route_balance(world, SccpNetworkV1::EthereumMainnet, account)
+}
+
+/// Return the balance of `account` in Taira units of the asset `network`'s route carries.
+pub fn route_balance(
+    world: &(impl crate::state::WorldReadOnly + ?Sized),
+    network: SccpNetworkV1,
+    account: &AccountId,
+) -> u128 {
+    use iroha_data_model::asset::AssetId;
     use mv::storage::StorageReadOnly;
     world
         .assets()
         .get(&AssetId::of(
-            sccp_taira_xor_asset_definition_id(),
+            super::escrow::route_asset(network).expect("route"),
             account.clone(),
         ))
         .filter(|quantity| !quantity.as_ref().is_zero())
         .map_or(0, |quantity| {
             iroha_sccp::v1::amount::taira_units(quantity.as_ref().as_numeric())
-                .expect("a canonical XOR balance")
+                .expect("a canonical balance")
         })
 }
 
@@ -1004,7 +1046,7 @@ pub fn assert_escrow_invariant(world: &(impl crate::state::WorldReadOnly + ?Size
             })
             .sum();
         assert_eq!(
-            xor_balance(world, &route.escrow),
+            route_balance(world, *network, &route.escrow),
             liability + route.stranded,
             "{context}: {network:?} escrow balance != Σ liability {liability} + stranded {}",
             route.stranded
@@ -1232,7 +1274,7 @@ pub fn install_exposure_with_bond(
             policy.into_custom_parameter().unwrap(),
         ))
         .unwrap();
-    let amount = super::escrow::xor_quantity(bond).expect("fixture self-bond");
+    let amount = super::escrow::unit_quantity(bond).expect("fixture self-bond");
     let mut generation = sample_generation_at(1, 1);
     generation.members.clear();
     for index in 0..generation.keys.len() {
@@ -1276,7 +1318,8 @@ pub fn install_exposure_with_bond(
 
     install_generation(stx, 1, &generation).expect("backed generation");
     store::committee_current::set(stx, 1);
-    store::light_clients::insert(stx, network, exposure_client(network)).expect("fixture client");
+    let chain = network.source_chain();
+    store::light_clients::insert(stx, chain, exposure_client(chain)).expect("fixture client");
 }
 
 /// Synthetic freshness input only. No source proof verifies against this head.

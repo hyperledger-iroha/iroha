@@ -33,8 +33,8 @@ pub enum Command {
     ProveRotation(ProveRotationArgs),
     /// Print an unsigned FundSccpReconciliationV1. Never sign or submit.
     ///
-    /// Signing and submitting separately debits the signer's XOR for this quarantine.
-    /// A voluntary contribution creates no repayment or refund right. Core checks the
+    /// Signing and submitting separately debits the signer's balance of the route's asset for this
+    /// quarantine. A voluntary contribution creates no repayment or refund right. Core checks the
     /// current quote and payer at execution. Use --emit-instructions for an unsigned array.
     Fund(FundArgs),
 }
@@ -62,7 +62,8 @@ pub struct StatusArgs {
 /// Authenticated proof bundle and immutable route identity.
 #[derive(Debug, clap::Args)]
 pub struct ProveMintArgs {
-    /// Destination network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).
+    /// Destination network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`,
+    /// `ton-testnet-kusd`).
     #[arg(long)]
     network: String,
     /// Quarantined destination revision with an open reconciliation window.

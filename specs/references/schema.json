@@ -31082,6 +31082,10 @@
       {
         "discriminant": 69,
         "tag": "ton_testnet"
+      },
+      {
+        "discriminant": 70,
+        "tag": "ton_testnet_kusd"
       }
     ]
   },

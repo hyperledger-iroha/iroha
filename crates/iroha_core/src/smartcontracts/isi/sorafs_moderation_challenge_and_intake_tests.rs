@@ -96,7 +96,7 @@ fn sccp_unrelated_moderation_challenge_decode_refusal_defers_full_precheck() {
         .execute(&manager, &mut tx)
         .unwrap();
     Mint::asset_quantity(
-        escrow::xor_quantity(10 * test_support::ONE_XOR).unwrap(),
+        escrow::unit_quantity(10 * test_support::ONE_XOR).unwrap(),
         AssetId::of(xor.clone(), manager.clone()),
     )
     .execute(&manager, &mut tx)

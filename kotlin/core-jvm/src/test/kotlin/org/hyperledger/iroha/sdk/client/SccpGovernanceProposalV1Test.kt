@@ -108,6 +108,25 @@ class SccpGovernanceProposalV1Test {
     }
 
     @Test
+    fun kusdRouteHasItsOwnSubjectsAndNoLightClient() {
+        val name = "ton_testnet_kusd"
+        for ((action, subject) in SccpProposalFixtures.subjects) {
+            if (subject == "parameters" || action == "release_stranded") continue
+            val value = SccpProposalFixtures.proposal("remove_staged")
+            val proposal = SccpProposalFixtures.inner(value)
+            proposal["actions"] = listOf(SccpProposalFixtures.action(action, name))
+            proposal["base_revisions"] = listOf(SccpProposalFixtures.base(subject, name))
+            if (subject == "light_client") {
+                assertFailsWith<IllegalArgumentException>(action) { read(value) }
+                continue
+            }
+            read(value)
+            proposal["base_revisions"] = listOf(SccpProposalFixtures.base(subject, "ton_testnet"))
+            assertFailsWith<IllegalArgumentException>(action) { read(value) }
+        }
+    }
+
+    @Test
     fun outboundTtlMustLeaveAHeartbeatAndThePinMargin() {
         val proposal = SccpProposalFixtures.proposal("set_parameters")
         val body = SccpProposalFixtures.body(proposal)
@@ -123,7 +142,7 @@ class SccpGovernanceProposalV1Test {
         for (name in SccpProposalFixtures.networks) {
             val value = SccpProposalFixtures.proposal("register_route", name)
             val body = SccpProposalFixtures.body(value)
-            val cap = BigInteger.ONE.shiftLeft(if (name in listOf("ton_mainnet", "ton_testnet")) 96 else 128)
+            val cap = BigInteger.ONE.shiftLeft(if (name in SccpProposalFixtures.tonNetworks) 96 else 128)
             body["max_wrapped_supply"] = cap.subtract(BigInteger.ONE).toString()
             body["revision"] = 0xffff_ffffL
             read(value)
@@ -165,12 +184,12 @@ class SccpGovernanceProposalV1Test {
             val proposal = SccpProposalFixtures.inner(value)
             val other = SccpProposalFixtures.action("register_route", name)
             val otherBody = SccpProposalFixtures.map(other["payload"])
-            val path = listOf("deployment", "deployment", if (name in listOf("ton_mainnet", "ton_testnet")) "master_account" else "address")
-            val word = if (name in listOf("ton_mainnet", "ton_testnet")) List(12) { 0 } + List(20) { 1 } else List(20) { 1 }
+            val path = listOf("deployment", "deployment", if (name in SccpProposalFixtures.tonNetworks) "master_account" else "address")
+            val word = if (name in SccpProposalFixtures.tonNetworks) List(12) { 0 } + List(20) { 1 } else List(20) { 1 }
             SccpProposalFixtures.replace(otherBody, path, word)
             proposal["actions"] = listOf(SccpProposalFixtures.action("register_route"), other)
             proposal["base_revisions"] =
-                (if (name in listOf("ton_mainnet", "ton_testnet")) listOf("bsc_mainnet", name) else listOf(name, "bsc_mainnet")).map {
+                (if (name in SccpProposalFixtures.tonNetworks) listOf("bsc_mainnet", name) else listOf(name, "bsc_mainnet")).map {
                     SccpProposalFixtures.base("route", it)
                 }
             assertFailsWith<IllegalArgumentException> { read(value) }
@@ -412,6 +431,7 @@ class SccpGovernanceProposalV1Test {
 /** Shared authored payloads for pure parsing and mandatory native recipient tests. */
 internal object SccpProposalFixtures {
     val networks = listOf("ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet")
+    val tonNetworks = listOf("ton_mainnet", "ton_testnet", "ton_testnet_kusd")
     val subjects =
         linkedMapOf(
             "register_route" to "route", "activate_revision" to "route", "switch_revision" to "route",
@@ -520,7 +540,7 @@ internal object SccpProposalFixtures {
                                 "start_height" to 1, "until_ms" to 1,
                             ),
                         "deployment" to
-                            if (name in listOf("ton_mainnet", "ton_testnet")) {
+                            if (name in SccpProposalFixtures.tonNetworks) {
                                 linkedMapOf(
                                     "family" to "ton",
                                     "deployment" to
@@ -578,8 +598,8 @@ internal object SccpProposalFixtures {
                         "params" to
                             linkedMapOf(
                                 "network" to network(name),
-                                "ws_bound_ms" to if (name in listOf("ton_mainnet", "ton_testnet")) 0 else 1,
-                                "checkpoint_stride" to if (name in listOf("ton_mainnet", "ton_testnet")) 0 else 1,
+                                "ws_bound_ms" to if (name in SccpProposalFixtures.tonNetworks) 0 else 1,
+                                "checkpoint_stride" to if (name in SccpProposalFixtures.tonNetworks) 0 else 1,
                                 "set_retention_ms" to 1,
                                 "checkpoint_prune_after_ms" to 1,
                                 "max_updates_per_advance" to 1,

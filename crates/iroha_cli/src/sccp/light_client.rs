@@ -264,7 +264,7 @@ impl Run for Command {
                     Some(network) => context.print_data(
                         &client
                             .sccp()
-                            .light_client(super::parse_network(&network)?)?,
+                            .light_client(super::parse_source_chain(&network)?)?,
                     ),
                     None => context.print_data(&client.sccp().light_clients()?),
                 }

@@ -91,10 +91,10 @@ fn at_or_before(earlier: SccpLcPointV1, later: SccpLcPointV1) -> bool {
 /// Checkpoints can expire, and TON has no per-height EVM checkpoint table.
 fn checkpoint_agrees(
     view: &impl SccpLcStateView,
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
     cut: SccpLcPointV1,
 ) -> bool {
-    view.checkpoint(network, cut.source_height)
+    view.checkpoint(route.source_chain(), cut.source_height)
         .is_none_or(|row| {
             row.data.source_height == cut.source_height
                 && row.data.block_hash == cut.block_hash
@@ -117,7 +117,7 @@ pub(super) fn check_cutoff(
     };
     let row = risk::get(world, key);
     let head = view
-        .light_client(key.0)
+        .light_client(key.0.source_chain())
         .map(|client| client.head.latest_finalized);
     if let Some(window) = row.proof_window {
         if !at_or_before(finality, window.source)
@@ -446,7 +446,7 @@ fn proof_grace(
     let world = &*state.world;
     let mut row = risk::get(world, key);
     let target = cutoff_time(record.opened_at_ms, row.latest_deadline_ms)?;
-    let point = store::light_clients::get(world, &key.0)
+    let point = store::light_clients::get(world, &key.0.source_chain())
         .filter(|_| usable)
         .map(|client| client.head.latest_finalized)
         .filter(|point| {

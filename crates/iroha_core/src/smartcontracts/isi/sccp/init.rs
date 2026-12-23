@@ -327,7 +327,7 @@ mod tests {
             (1, 4_000, 4_000)
         );
         assert_eq!(generation.keys.len(), original.committee.len());
-        assert_eq!(SCCP_ROUTE_NETWORKS_V1.len(), 4, "four route escrows");
+        assert_eq!(SCCP_ROUTE_NETWORKS_V1.len(), 5, "one escrow per route");
         for network in SCCP_ROUTE_NETWORKS_V1 {
             let route = store::routes::get(&*stx.world, &network).expect("route");
             assert!(route.revisions.is_empty(), "genesis registers no route");

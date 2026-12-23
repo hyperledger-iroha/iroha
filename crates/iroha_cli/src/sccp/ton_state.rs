@@ -105,7 +105,7 @@ fn observe(
     let state = verify_minter_state(
         source
             .profiles
-            .ton_for(lite.network())
+            .ton_for(lite.network().source_chain())
             .ok_or_else(|| eyre!("missing TON profile"))?,
         source.replay.state(),
         &source.proof,

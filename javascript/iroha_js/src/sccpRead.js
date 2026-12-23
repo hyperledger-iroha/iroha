@@ -16,13 +16,17 @@ const EXTERNAL_NETWORKS = Object.freeze({
   "bsc-mainnet": "bsc_mainnet",
   "ton-mainnet": "ton_mainnet",
   "ton-testnet": "ton_testnet",
+  "ton-testnet-kusd": "ton_testnet_kusd",
 });
 const ROUTE_IDS = Object.freeze({
   ethereum_mainnet: "taira_eth_xor",
   bsc_mainnet: "taira_bsc_xor",
   ton_mainnet: "taira_ton_xor",
   ton_testnet: "taira_ton_testnet_xor",
+  ton_testnet_kusd: "taira_ton_testnet_kusd",
 });
+// Networks with a light client of their own; ton_testnet verifies ton_testnet_kusd.
+const SOURCE_CHAINS = Object.freeze(["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]);
 
 function fail(context, expected) {
   throw new TypeError(`${context} must be ${expected}`);
@@ -118,6 +122,7 @@ function units(tag, variants, content = "detail") {
   return tagged(tag, content, Object.fromEntries(variants.map((variant) => [variant, nil])));
 }
 const network = units("network", Object.values(EXTERNAL_NETWORKS), "profile");
+const sourceChain = units("network", SOURCE_CHAINS, "profile");
 const pendingReason = units("reason", ["disabled", "revision_not_settleable",
   "liability_shortfall", "credit_refused", "fee_sink_unavailable", "block_leaves_full",
   "held", "refund_deferred"]);
@@ -185,11 +190,11 @@ const capabilities = fields({
   parliament_binding_ballot_available: bool, reconciliation_available: bool,
   parameters: nullable(parameters), committed_height: u64,
   light_client_profiles: array(fields({
-    network, version: u32, profile_hash: hash, activation_height: nullable(u64),
+    network: sourceChain, version: u32, profile_hash: hash, activation_height: nullable(u64),
     proposal_id: nullable(hash), supported_until_ms: nullable(u64),
-  }), Object.keys(EXTERNAL_NETWORKS).length),
+  }), SOURCE_CHAINS.length),
   chain_id: text,
-  profiles: array(fields({ network, supported_until_ms: nullable(u64) }), Object.keys(EXTERNAL_NETWORKS).length),
+  profiles: array(fields({ network: sourceChain, supported_until_ms: nullable(u64) }), SOURCE_CHAINS.length),
   profiles_policy_hash: hash,
   limits: fields({ recent_messages: u32, outbound_page: u32, controls_page: u32, rotations_page: u32 }),
   path_templates: array(text, 128),
@@ -246,7 +251,7 @@ export function normalizeSccpRegistryV1(value) {
   for (const entry of value) {
     if (entry.route_id !== ROUTE_IDS[entry.network.network]) fail(`${context}.route_id`, "the current network route id");
     for (const item of Object.values(entry.revisions)) {
-      const family = ["ton_mainnet", "ton_testnet"].includes(entry.network.network) ? "ton" : "evm";
+      const family = ["ton_mainnet", "ton_testnet", "ton_testnet_kusd"].includes(entry.network.network) ? "ton" : "evm";
       if (item.deployment.family !== family) fail(`${context}.deployment.family`, "the network's deployment family");
     }
   }
